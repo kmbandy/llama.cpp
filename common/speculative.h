@@ -158,6 +158,10 @@ bool common_speculative_process(common_speculative * spec, const common_batch & 
 // written yet. Safe to call even when nothing is pending (no-op then too).
 bool common_speculative_flush_prefill(common_speculative * spec);
 
+// MAD-LAB: prompt tokens every implementation's draft cache retains per sequence
+// (sliding-window drafts), 0 if any implementation needs the whole prompt.
+int32_t common_speculative_prompt_tail(const common_speculative * spec);
+
 // generate drafts for the sequences specified with `common_speculative_get_draft_params`
 void common_speculative_draft(common_speculative * spec);
 

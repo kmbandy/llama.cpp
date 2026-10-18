@@ -4881,10 +4881,18 @@ private:
     // never something to run per checkpoint.
     // MAD-LAB: DFlash is the only draft type configured
     bool spec_dflash_only() const {
-        const auto & types = params_base.speculative.types;
-
-        return !types.empty() && std::all_of(types.begin(), types.end(),
-                [](common_speculative_type t) { return t == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH; });
+        // the types list keeps its default NONE entry when --spec-type adds one (e.g. {NONE, DFLASH})
+        bool any_dflash = false;
+        for (const common_speculative_type t : params_base.speculative.types) {
+            if (t == COMMON_SPECULATIVE_TYPE_NONE) {
+                continue;
+            }
+            if (t != COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH) {
+                return false;
+            }
+            any_dflash = true;
+        }
+        return any_dflash;
     }
 
     // MAD-LAB: prompt checkpoint at (prompt end - 4), read from the GDN rollback snapshot
@@ -8005,7 +8013,33 @@ private:
             }
         }
 
-        if (spec && !spec_defer_slot) {
+        // MAD-LAB: a sliding-window draft only ever keeps the last prompt_tail prompt tokens, and
+        // the next batch's catch-up drops older cells (see the DFlash process() tail logic). So a
+        // prompt batch followed by at least that many more prompt tokens of the same single slot
+        // feeds the draft nothing it keeps: skip its catch-up (and the tap gather behind it).
+        bool spec_skip_batch = false;
+        if (spec && !spec_defer_slot && spec_dflash_only() &&
+                !(segment_client && segment_client->has_remote_segments())) {
+            const int32_t tail = common_speculative_prompt_tail(spec);
+            server_slot * only = nullptr;
+            size_t n_active = 0;
+            for (server_slot * other : slots) {
+                if (other->is_processing()) {
+                    ++n_active;
+                    only = other;
+                }
+            }
+            // one-pass prefill puts the whole prompt in one batch, so the slot is already
+            // DONE_PROMPT while its earlier views decode; n_after is 0 for the final view
+            if (tail > 0 && n_active == 1 &&
+                    (only->state == SLOT_STATE_PROCESSING_PROMPT || only->state == SLOT_STATE_DONE_PROMPT)) {
+                const int64_t n_after = (int64_t) only->task->n_tokens() - only->prompt.n_tokens() +
+                                        (int64_t) batch.size() - (off + batch_view.n_tokens);
+                spec_skip_batch = n_after >= tail;
+            }
+        }
+
+        if (spec && !spec_defer_slot && !spec_skip_batch) {
             bool ok = true;
             queue_tasks.yield_to_queue([&]() {
                 ok = common_speculative_process(spec, batch_view); // MAD-LAB: spec is a raw ptr
@@ -8021,7 +8055,7 @@ private:
         if (spec_phase && spec) {
             SRV_INF("SPECPHASE process_us=%" PRId64 "\n", ggml_time_us() - t_proc0);
         }
-        if (wp_pp && spec && !spec_defer_slot) {
+        if (wp_pp && spec && !spec_defer_slot && !spec_skip_batch) {
             // buckets a/b/c: pulled from the impl's last-call snapshot (see
             // common_speculative_wp_prefill_last_call_stats() in
             // common/speculative.cpp). bucket d3: whatever this
