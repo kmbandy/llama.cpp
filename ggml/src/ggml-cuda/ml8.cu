@@ -6263,6 +6263,7 @@ void ggml_cuda_op_fp8_quant_rot(
     // fold x * sigmoid(gate) into the load stage of the tiled kernel; otherwise
     // materialize the gated row into a pool scratch and continue on the plain paths.
     ggml_cuda_pool_alloc<float> gated_scratch(ctx.pool());
+    ggml_tensor x_shadow; // must outlive the gate block below: x points at it for the rest of this function
     if (dst->src[2] != nullptr) {
         const ggml_tensor * gate = dst->src[2];
         GGML_ASSERT(x->type == GGML_TYPE_F32 && gate->type == GGML_TYPE_F32 && per_row);
@@ -6299,7 +6300,7 @@ void ggml_cuda_op_fp8_quant_rot(
         static bool logged_fb = false;
         if (!logged_fb) { logged_fb = true; fprintf(stderr, "[ml8-4][qrot-gate] sigmoid gate via scratch fallback K=%lld M=%lld\n", (long long) K, (long long) n_rows); }
         // shadow x with a scratch-backed view for the rest of this function
-        ggml_tensor x_shadow = *x;
+        x_shadow = *x;
         x_shadow.data = y;
         x = &x_shadow;
     }

@@ -737,9 +737,18 @@ __global__ void radp_ml8_qrot_gated_norm_kernel(
         const float mean = ss / (float)head_dim;
         rms = rsqrtf(mean + norm_eps);
       }
-      const int global_head = a * heads_per_a + local_head;
       const float* wb = (GATE == 0) ? norm_w + lane_in_head * E : nullptr;
-      const char* zblk = zrow + (size_t)global_head * z_nb1 + (size_t)(lane_in_head * E) * sizeof(float);
+      const char* zblk;
+      if constexpr (GATE == 0) {
+        const int global_head = a * heads_per_a + local_head;
+        zblk = zrow + (size_t)global_head * z_nb1 + (size_t)(lane_in_head * E) * sizeof(float);
+      } else {
+        // elementwise gate: no per-head reduction, so a head may span several
+        // a-blocks (head_dim > B) -- address z from the flat column instead
+        const int k0 = a * B + lane * E;
+        const int h  = k0 / head_dim;
+        zblk = zrow + (size_t)h * z_nb1 + (size_t)(k0 - h * head_dim) * sizeof(float);
+      }
 #pragma unroll
       for (int e = 0; e < E; e += 4) {
         const float4 zv = *reinterpret_cast<const float4*>(zblk + (size_t)e * sizeof(float));
@@ -2030,42 +2039,42 @@ bool rdna4_ml8_qrot_gate_sigmoid_tiled(const float* o, const float* z, size_t z_
   if ((M & 15) != 0) (void)hipMemsetAsync(A_tiled, 0, at_bytes, stream);
   const float* h_a_f = (const float*)h_a;
   const char* z_bytes = (const char*)z;
-  int lph = 0;
+  const int lph = 1;  // lanes_per_head is only used by the GATE=0 norm reduction
 
   using namespace ml8qrot;
   switch (disp) {
     case RadpQrotDisp::KRON_B1024_A5:
-      if (!radp_gated_lanes_per_head(head_dim, 1024, &lph)) return false;
+      if (head_dim % (1024 / 32) != 0) return false;
       radp_ml8_qrot_gated_norm_kernel<1024, 5, 1, true, 1><<<M, 32 * 5, 0, stream>>>(
           o, z_bytes, z_nb1, z_nb2, norm_w, norm_eps, head_dim, lph, h_a_f, A_tiled, a_scale, y_out, K, a_dim, M);
       break;
     case RadpQrotDisp::KRON_B1024_A8:
-      if (!radp_gated_lanes_per_head(head_dim, 1024, &lph)) return false;
+      if (head_dim % (1024 / 32) != 0) return false;
       radp_ml8_qrot_gated_norm_kernel<1024, 8, 1, true, 1><<<M, 32 * 8, 0, stream>>>(
           o, z_bytes, z_nb1, z_nb2, norm_w, norm_eps, head_dim, lph, h_a_f, A_tiled, a_scale, y_out, K, a_dim, M);
       break;
     case RadpQrotDisp::KRON_B512_A16:
-      if (!radp_gated_lanes_per_head(head_dim, 512, &lph)) return false;
+      if (head_dim % (512 / 32) != 0) return false;
       radp_ml8_qrot_gated_norm_kernel<512, 16, 1, true, 1><<<M, 32 * 16, 0, stream>>>(
           o, z_bytes, z_nb1, z_nb2, norm_w, norm_eps, head_dim, lph, h_a_f, A_tiled, a_scale, y_out, K, a_dim, M);
       break;
     case RadpQrotDisp::KRON_B256_A16:
-      if (!radp_gated_lanes_per_head(head_dim, 256, &lph)) return false;
+      if (head_dim % (256 / 32) != 0) return false;
       radp_ml8_qrot_gated_norm_kernel<256, 16, 1, true, 1><<<M, 32 * 16, 0, stream>>>(
           o, z_bytes, z_nb1, z_nb2, norm_w, norm_eps, head_dim, lph, h_a_f, A_tiled, a_scale, y_out, K, a_dim, M);
       break;
     case RadpQrotDisp::HAD_B128_NW32_A4:
-      if (!radp_gated_lanes_per_head(head_dim, 128, &lph)) return false;
+      if (head_dim % (128 / 32) != 0) return false;
       radp_ml8_qrot_gated_norm_kernel<128, 32, 4, false, 1><<<M, 32 * 32, 0, stream>>>(
           o, z_bytes, z_nb1, z_nb2, norm_w, norm_eps, head_dim, lph, nullptr, A_tiled, a_scale, y_out, K, a_dim, M);
       break;
     case RadpQrotDisp::HAD_B128_NW32_A12:
-      if (!radp_gated_lanes_per_head(head_dim, 128, &lph)) return false;
+      if (head_dim % (128 / 32) != 0) return false;
       radp_ml8_qrot_gated_norm_kernel<128, 32, 12, false, 1><<<M, 32 * 32, 0, stream>>>(
           o, z_bytes, z_nb1, z_nb2, norm_w, norm_eps, head_dim, lph, nullptr, A_tiled, a_scale, y_out, K, a_dim, M);
       break;
     case RadpQrotDisp::HAD_B128_NW16_A34:
-      if (!radp_gated_lanes_per_head(head_dim, 128, &lph)) return false;
+      if (head_dim % (128 / 32) != 0) return false;
       radp_ml8_qrot_gated_norm_kernel<128, 16, 34, false, 1><<<M, 32 * 16, 0, stream>>>(
           o, z_bytes, z_nb1, z_nb2, norm_w, norm_eps, head_dim, lph, nullptr, A_tiled, a_scale, y_out, K, a_dim, M);
       break;
