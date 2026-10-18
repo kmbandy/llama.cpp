@@ -462,6 +462,9 @@ struct llama_layer {
 
     // qwen3.5
     struct ggml_tensor * ssm_alpha = nullptr;
+    // qwen3.5: [n_embd, 2*n_v_heads] F16, beta rows then alpha rows, dequantized at load
+    // (llama_model_build_ssm_ba_merged) so both projections run as one f32 GEMM
+    struct ggml_tensor * ssm_ba_merged = nullptr;
 
     // rwkv
     struct ggml_tensor * time_mix_w1         = nullptr;
@@ -976,15 +979,11 @@ struct llama_model {
     struct ggml_context * ssm_a_log_ctx = nullptr;
     ggml_backend_buffer_t ssm_a_log_buf = nullptr;
 
-    // MAD-406 follow-up (rocprof chain 257): owns the backing store for every GDN layer's
-    // ssm_alpha/ssm_beta F16 sidecar (llama_model_build_ssm_ab_f16_sidecars, llama-model.cpp),
-    // dequantized once from the checkpoint's Q8_0 weight so build_lora_mm's plain ggml_mul_mat
-    // takes the F16 (hipBLAS/mul_mat_f16) path instead of mul_mat_q's N=48 MMQ shape. Gated by
-    // env MAD_GDN_AB_F16=1 (default off) — both stay null when unset or the model has no GDN
-    // layers to dequantize (nothing was allocated). Freed in ~llama_model. The ORIGINAL Q8_0
-    // tensors are left resident (not freed) when this fires — see that function's comment.
-    struct ggml_context * ssm_ab_f16_ctx = nullptr;
-    ggml_backend_buffer_t ssm_ab_f16_buf = nullptr;
+    // Backing store for every GDN layer's merged beta/alpha F32 weight
+    // (llama_model_build_ssm_ba_merged, llama-model.cpp). Null when MAD_GDN_AB_MERGE=0 or the
+    // model has nothing to merge. Freed in ~llama_model; the original weights stay resident.
+    struct ggml_context * ssm_ba_ctx = nullptr;
+    ggml_backend_buffer_t ssm_ba_buf = nullptr;
 
     // weight paging for NVMe→VRAM demand paging.
     //

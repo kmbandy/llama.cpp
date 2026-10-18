@@ -647,14 +647,28 @@ ggml_tensor * llama_model_qwen35::graph::build_layer_attn_linear(
     // which runs at that RMS_NORM, read an unwritten z (chain 254: all zeros).
     ggml_build_forward_expand(gf, z);
 
-    ggml_tensor * beta = build_lora_mm(model.layers[il].ssm_beta, cur, model.layers[il].ssm_beta_s);
+    // beta/alpha: one GEMM against the load-time merged F16 weight (llama_model_build_ssm_ba_merged)
+    // when available -- no activation quantize pass, one launch -- else the two separate projections
+    ggml_tensor * beta;
+    ggml_tensor * alpha;
+    if (model.layers[il].ssm_ba_merged != nullptr && loras->empty()) {
+        ggml_tensor * ba = ggml_mul_mat(ctx0, model.layers[il].ssm_ba_merged, cur);
+        ba = ggml_reshape_2d(ctx0, ba, 2 * num_v_heads, ggml_nelements(ba) / (2 * num_v_heads));
+        cb(ba, "ssm_ba", il);
+        beta  = ggml_cont(ctx0, ggml_view_2d(ctx0, ba, num_v_heads, ba->ne[1], ba->nb[1], 0));
+        alpha = ggml_cont(ctx0, ggml_view_2d(ctx0, ba, num_v_heads, ba->ne[1], ba->nb[1],
+                                             num_v_heads * ggml_element_size(ba)));
+    } else {
+        beta  = build_lora_mm(model.layers[il].ssm_beta,  cur, model.layers[il].ssm_beta_s);
+        alpha = build_lora_mm(model.layers[il].ssm_alpha, cur, model.layers[il].ssm_alpha_s);
+    }
+
     beta = ggml_reshape_4d(ctx0, beta, 1, num_v_heads, n_seq_tokens, n_seqs);
     cb(beta, "beta", il);
 
     beta = ggml_sigmoid(ctx0, beta);
     cb(beta, "beta_sigmoid", il);
 
-    ggml_tensor * alpha = build_lora_mm(model.layers[il].ssm_alpha, cur, model.layers[il].ssm_alpha_s);
     alpha = ggml_reshape_3d(ctx0, alpha, num_v_heads, n_seq_tokens, n_seqs);
     cb(alpha, "alpha", il);
 
