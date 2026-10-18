@@ -757,6 +757,9 @@ struct server_slot {
     // Set in pre_decode(), consumed in run_stream_decode_loop().
     bool snap_ckpt_pending  = false;
     int32_t snap_ckpt_batch = 0; // tokens in the batch that must be decoded in one call
+    // ...and, once that batch has decoded, taken right after the first token is sent (the
+    // rollback snapshots stay valid until the next target decode)
+    bool snap_ckpt_deferred = false;
 
     // MAD-LAB: DFlash prompt catch-up deferred until after the first token is sampled
     bool spec_prompt_deferred = false;
@@ -875,6 +878,7 @@ struct server_slot {
 
         spec_is_replay = false;
         snap_ckpt_pending = false;
+        snap_ckpt_deferred = false;
         spec_prompt_deferred = false;
 
         paged_preempt_no_progress_count    = 0;  // MAD-141
@@ -6194,7 +6198,7 @@ private:
                         slot_ckpt.snap_ckpt_pending = false;
 
                         if (off == 0 && n_tokens == sbatch.size() && sbatch.size() == slot_ckpt.snap_ckpt_batch) {
-                            create_snapshot_checkpoint(slot_ckpt, stream.ctx_dft_seq_rm_type);
+                            slot_ckpt.snap_ckpt_deferred = true; // created in post_decode()
                         }
                     }
 
@@ -7564,6 +7568,28 @@ private:
                             n_tokens_start > slot.prompt.checkpoints.back().n_tokens + params_base.checkpoint_min_step);
                     SLT_DBG(slot, "main/do_checkpoint = %s, pos_min = %d, pos_max = %d\n", do_checkpoint ? "yes" : "no", pos_min, pos_max);
 
+                    // MAD-LAB: a surviving checkpoint at this exact position already holds this state
+                    // (restoring the cache erases every checkpoint past the matched prefix), so
+                    // re-capturing it is a ~150 MiB copy on the TTFT path for nothing
+                    if (do_checkpoint) {
+                        const int64_t n_tokens_ckpt = (int64_t) slot.prompt.n_tokens() - n_tokens_cur;
+                        for (auto & ckpt : slot.prompt.checkpoints) {
+                            if (ckpt.n_tokens == n_tokens_ckpt) {
+                                ckpt.id_task  = slot.task->id;
+                                do_checkpoint = false;
+                                break;
+                            }
+                        }
+                    }
+
+                    // MAD-LAB: the (prompt - 4) checkpoint is taken after this batch's decode; a
+                    // checkpoint at this batch's start that exists only for being near the prompt
+                    // end is superseded by it (user-message boundaries keep theirs)
+                    const bool snap_will_take = snap_eligible && slot.state == SLOT_STATE_DONE_PROMPT && n_tokens_cur >= 5;
+                    if (do_checkpoint && snap_will_take && !is_user_start && !is_last_user_message) {
+                        do_checkpoint = false;
+                    }
+
                     // note: we create the checkpoint before calling llama_decode(), so the current batch is not
                     //       yet processed and therefore it is not part of the checkpoint.
                     if (do_checkpoint) {
@@ -7571,8 +7597,7 @@ private:
                             wp_spec_prefill_stats_enabled() ? &stream.wp_pp_stats : nullptr);
                     }
 
-                    // MAD-LAB: the (prompt - 4) checkpoint is taken after this batch's decode
-                    if (snap_eligible && slot.state == SLOT_STATE_DONE_PROMPT && n_tokens_cur >= 5) {
+                    if (snap_will_take) {
                         slot.snap_ckpt_pending = true;
                         slot.snap_ckpt_batch   = (int32_t) n_tokens_cur;
                     }
@@ -8149,6 +8174,15 @@ private:
         });
 
         // MAD-LAB: DFlash prompt catch-up deferred from decode(), then the begin() it was ordered before
+        // MAD-LAB: the (prompt - 4) snapshot checkpoint, off the TTFT path (see snap_ckpt_deferred)
+        auto run_deferred_snapshot = [&](server_slot & slot) {
+            if (!slot.snap_ckpt_deferred) {
+                return;
+            }
+            slot.snap_ckpt_deferred = false;
+            create_snapshot_checkpoint(slot, stream.ctx_dft_seq_rm_type);
+        };
+
         auto run_deferred_spec_prompt = [&](server_slot & slot) {
             if (!slot.spec_prompt_deferred) {
                 return;
@@ -8321,6 +8355,7 @@ private:
 
             // MAD-LAB: the first token is out before the deferred DFlash prompt catch-up runs
             const bool keep_going = process_token(result, slot);
+            run_deferred_snapshot(slot);
             run_deferred_spec_prompt(slot);
 
             if (!keep_going) {
@@ -8336,6 +8371,7 @@ private:
         });
 
         iterate(slots, [&](server_slot & slot) {
+            run_deferred_snapshot(slot);
             run_deferred_spec_prompt(slot);
         });
 
