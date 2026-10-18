@@ -1640,6 +1640,12 @@ static size_t ggml_backend_cuda_buffer_type_get_alloc_size(ggml_backend_buffer_t
         return std::max(size, ggml_cuda_ml8_inplace_alloc_size(tensor));
     }
 
+    // per-row FP8_QUANT_ROT may be written in the TILED layout, which pads M to 16 rows
+    if (tensor->op == GGML_OP_FP8_QUANT_ROT && tensor->type == GGML_TYPE_I8 &&
+            ((const int32_t *) tensor->op_params)[3] == 0 && ne0 > (int64_t) sizeof(float)) {
+        size = std::max(size, ml8_qrot_tiled_bytes(ggml_nrows(tensor), ne0 - (int64_t) sizeof(float)));
+    }
+
     // [TAG_ALLOC_SIZE_EXPAND]
     if (ggml_is_quantized(tensor->type)) {
         if (ne0 % MATRIX_ROW_PADDING != 0) {
@@ -7646,7 +7652,7 @@ static int ggml_cuda_try_ml8_radiance_exec_copy(
                 plan.offset + plan.bytes <= slot_info.capacity &&
                 "ml8-4 radiance exec_copy: plan offset/bytes do not fit the slot's actual layout");
     if (plan.is_qrot && cgraph != nullptr && node_idx >= 0 &&
-        plan.bytes == ggml_nbytes(node) && ml8_4_radiance_redirect_enabled()) {
+        ml8_4_radiance_redirect_enabled()) {
         int  n_consumers = 0;
         bool viewed      = false;
         for (int j = node_idx + 1; j < cgraph->n_nodes; ++j) {
@@ -8122,13 +8128,6 @@ static int ggml_cuda_try_ml8_radiance_pattern_a(
     if (M <= 32) {
         return 0; // decode tile -- not worth logging, this fires every decode step
     }
-    if (M % 16 != 0) {
-        ml8_4_radiance_fuse_log_once("decline-a-mpad",
-            "pattern A decline (" + std::string(ml8_radiance_tname(qrot)) + "): M=" + std::to_string(M) +
-            " is not a multiple of 16 -- the TILED layout (A_tiled=qrot->data, a_scale=qrot->data+M*K) "
-            "only fits qrot's own M*(K+4)-byte buffer when M%16==0");
-        return 0;
-    }
 
     std::vector<ggml_tensor *> consumers;
     if (!ml8_4_radiance_collect_mul_mat_consumers(cgraph, qrot, ggml_node_get_use_count(cgraph, qrot_idx), consumers, &why)) {
@@ -8144,7 +8143,7 @@ static int ggml_cuda_try_ml8_radiance_pattern_a(
     // norm/gate stage or the rotate/quant stage is the one producing a
     // wrong result.
     const bool   need_yout  = mul_has_other_consumer || verify;
-    const size_t qrot_bytes = (size_t) M * (size_t) K + (size_t) M * sizeof(float);
+    const size_t qrot_bytes = ml8_qrot_tiled_bytes(M, K);
     const size_t yout_bytes = need_yout ? (size_t) M * (size_t) K * sizeof(float) : 0;
     const size_t resid_bytes = (verify && add != nullptr) ? (size_t) M * (size_t) K * sizeof(float) : 0;
 
@@ -8232,7 +8231,7 @@ static int ggml_cuda_try_ml8_radiance_pattern_a(
         a_tiled          = scratch_base + scratch_cursor;
         scratch_cursor  += qrot_bytes;
     }
-    float * a_scale = (float *) (a_tiled + (size_t) M * (size_t) K);
+    float * a_scale = (float *) (a_tiled + ml8_qrot_tiled_scale_offset(M, K));
     float * y_out   = nullptr;
     if (need_yout) {
         if (yout_direct) {
@@ -8683,12 +8682,6 @@ static int ggml_cuda_try_ml8_radiance_pattern_c(
     if (M <= 32) {
         return 0; // decode tile
     }
-    if (M % 16 != 0) {
-        log_decline("decline-c-mpad",
-            "gdn_out decline (" + std::string(ml8_radiance_tname(qrot)) + "): M=" + std::to_string(M) +
-            " is not a multiple of 16 -- the TILED layout only fits qrot's own M*(K+4)-byte buffer when M%16==0");
-        return 0;
-    }
 
     std::vector<ggml_tensor *> consumers;
     if (!ml8_4_radiance_collect_mul_mat_consumers(cgraph, qrot, ggml_node_get_use_count(cgraph, qrot_idx), consumers, &why)) {
@@ -8717,7 +8710,7 @@ static int ggml_cuda_try_ml8_radiance_pattern_c(
     // Chain 249 item 1: always compute y_out in verify mode -- see pattern
     // A's own comment on `need_yout`.
     const bool   need_yout  = mul_gate_has_other_consumer || verify;
-    const size_t qrot_bytes = (size_t) M * (size_t) K + (size_t) M * sizeof(float);
+    const size_t qrot_bytes = ml8_qrot_tiled_bytes(M, K);
     const size_t yout_bytes = need_yout ? (size_t) M * (size_t) K * sizeof(float) : 0;
 
     float eps = 0.0f;
@@ -8786,7 +8779,7 @@ static int ggml_cuda_try_ml8_radiance_pattern_c(
         a_tiled          = scratch_base + scratch_cursor;
         scratch_cursor  += qrot_bytes;
     }
-    float * a_scale = (float *) (a_tiled + (size_t) M * (size_t) K);
+    float * a_scale = (float *) (a_tiled + ml8_qrot_tiled_scale_offset(M, K));
     float * y_out   = nullptr;
     if (need_yout) {
         if (yout_direct) {
@@ -8863,7 +8856,7 @@ static int ggml_cuda_try_ml8_radiance_pattern_c(
         } else {
             uint8_t * r4d_base  = (uint8_t *) g_ml8_radiance_scratch_slots[r4d_slot].ptr;
             uint8_t * r4d_tiled = r4d_base;
-            float *   r4d_scale = (float *) (r4d_tiled + (size_t) M * (size_t) K);
+            float *   r4d_scale = (float *) (r4d_tiled + ml8_qrot_tiled_scale_offset(M, K));
             float *   r4d_yout  = (float *) (r4d_base + qrot_bytes);
             const bool ok_r4d = rdna4_ml8_qrot_gated_norm_tiled_r4d(
                 raw.o_bf16, raw.o_nb_head, raw.o_nb_tok, raw.head_src,
@@ -9099,12 +9092,6 @@ static int ggml_cuda_try_ml8_radiance_pattern_b_split(
     if (M <= 32) {
         return 0; // decode tile
     }
-    if (M % 16 != 0) {
-        ml8_4_radiance_fuse_log_once("decline-bsplit-mpad",
-            "pattern B(split) decline ('" + std::string(ml8_radiance_tname(qrot)) + "'): M=" + std::to_string(M) +
-            " is not a multiple of 16 -- the TILED layout only fits qrot's own M*(N+4)-byte buffer when M%16==0");
-        return 0;
-    }
 
     std::vector<ggml_tensor *> consumers;
     if (!ml8_4_radiance_collect_mul_mat_consumers(cgraph, qrot, ggml_node_get_use_count(cgraph, qrot_idx), consumers, &why)) {
@@ -9117,7 +9104,7 @@ static int ggml_cuda_try_ml8_radiance_pattern_b_split(
     // normal consumer, so both buffers are guaranteed live at this position
     // regardless of how the allocator reused anything between glu_idx and
     // qrot_idx (no aliasing hazard for this pattern's inputs).
-    const size_t bytes = (size_t) M * (size_t) N + (size_t) M * sizeof(float);
+    const size_t bytes = ml8_qrot_tiled_bytes(M, N);
 
     // Chain 258: direct-vs-scratch -- see pattern A's own comment. Never
     // direct in verify mode (it must never touch qrot->data early).
@@ -9142,7 +9129,7 @@ static int ggml_cuda_try_ml8_radiance_pattern_b_split(
         }
     }
     uint8_t * a_tiled = qrot_direct ? (uint8_t *) qrot->data : (uint8_t *) g_ml8_radiance_scratch_slots[slot].ptr;
-    float   * a_scale = (float *) (a_tiled + (size_t) M * (size_t) N);
+    float   * a_scale = (float *) (a_tiled + ml8_qrot_tiled_scale_offset(M, N));
 
     const bool ok = bsplit_bf16
         ? rdna4_ml8_qrot_silu_mul_split_tiled_bf16(
