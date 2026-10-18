@@ -443,6 +443,30 @@ static void test_reconcile_table() {
     assert(from_json.size() == 2 && from_json[0].name == "a" && from_json[1].exit_code == 4 && from_json[1].killed);
 }
 
+// a machine going offline takes every group member on it as lost, whichever side the spine is on
+static void test_group_members_lost() {
+    router_group_members spine_away;     // dsv41: spine on mad-lab-main, a worker on each machine
+    spine_away.spine         = "dsv41";
+    spine_away.spine_machine = "mad-lab-main";
+    spine_away.workers       = { { "dsv41-w-enc", "mad-lab-main" }, { "dsv41-w-dec", "" } };
+    router_group_members worker_away;    // spine here, one worker on mad-lab-main
+    worker_away.spine         = "g2";
+    worker_away.spine_machine = "";
+    worker_away.workers       = { { "g2-w", "mad-lab-main" } };
+    router_group_members elsewhere;      // nothing on mad-lab-main
+    elsewhere.spine         = "g3";
+    elsewhere.spine_machine = "mad-lab-3";
+    elsewhere.workers       = { { "g3-w", "" } };
+
+    const auto lost = router_group_members_lost("mad-lab-main", { spine_away, worker_away, elsewhere });
+    assert(lost.size() == 3);
+    assert(has(lost, "dsv41") && has(lost, "dsv41-w-enc") && has(lost, "g2-w"));
+    assert(!has(lost, "dsv41-w-dec") && !has(lost, "g2") && !has(lost, "g3") && !has(lost, "g3-w"));
+    // this machine is never offline
+    assert(router_group_members_lost("", { spine_away, worker_away, elsewhere }).empty());
+    assert(router_group_members_lost("mad-lab-9", { spine_away, worker_away, elsewhere }).empty());
+}
+
 int main() {
     test_gpus_spec();
     test_slot_ids();
@@ -451,6 +475,7 @@ int main() {
     test_board_machine_resources();
     test_heartbeat_offline();
     test_reconcile_table();
+    test_group_members_lost();
     printf("test-router-multimachine: ok\n");
     return 0;
 }

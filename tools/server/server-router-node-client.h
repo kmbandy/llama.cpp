@@ -157,6 +157,19 @@ struct router_machine_availability {
     std::string first_offline(const std::vector<std::string> & machines) const;
 };
 
+// A loaded group as the router sees it when a machine goes offline: the spine and its workers, each
+// with the machine it runs on ("" = this one).
+struct router_group_members {
+    std::string                                      spine;
+    std::string                                      spine_machine;
+    std::vector<std::pair<std::string, std::string>> workers; // name, machine
+};
+
+// The group members that ran on `machine`, which went offline: the router gives them up (as if they
+// had exited) so no group outlives the loss of one of its members. The spine's exit stops the
+// workers; a worker's exit fails the group and stops the spine. "" (this machine) is never offline.
+std::vector<std::string> router_group_members_lost(const std::string & machine, const std::vector<router_group_members> & groups);
+
 // The status a model shows: "unavailable" while its machine is offline, else its own status.
 std::string router_effective_status(const std::string & status, bool machine_offline);
 
@@ -211,6 +224,10 @@ class router_node_link {
     void watch_existing(const std::string & name, int pid, router_node_watch w);
     // Drops the watch of a child without waiting for its exit (its callbacks are not called again).
     void unwatch(const std::string & name);
+    // Takes a watched child as exited without word from its node (the node is offline): its on_exit
+    // runs now, once, with exit_code -1, and the watch goes, so when the node is back the child is
+    // stopped if it still runs (nobody watches it). False when `name` is not watched (or still spawning).
+    bool give_up(const std::string & name);
 
     // synchronous: throw server_node_error like spawn()
     virtual node_child_info stop(const std::string & name, int timeout_s, const std::string & method) = 0;

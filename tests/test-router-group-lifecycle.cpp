@@ -7,6 +7,7 @@
 // end-to-end test here; it is checked live by the controller.
 
 #include "server-router-group-lifecycle.h"
+#include "server-router-node-client.h"
 
 #include <algorithm>
 #include <atomic>
@@ -507,6 +508,43 @@ static bool have_python3() {
 
 #endif // !_WIN32
 
+// a child given up (its node went offline) reports one exit, -1, at once; the process itself is
+// left alone (its node stops it), and its real exit later is not reported again
+static void test_give_up() {
+    server_node_config ncfg = server_node_default_config();
+    ncfg.base_env.clear();
+    router_node_link_config lc;
+    lc.gen = "gen-test";
+    auto node = router_node_make_local(lc, std::move(ncfg));
+    node->start();
+
+    const router_worker_spec spec = fake_spec("w-given-up", {});
+    std::atomic<int> exits{0};
+    std::atomic<int> code{0};
+    router_node_watch w;
+    w.on_exit = [&](const node_child_info & info) { exits++; code = info.exit_code; };
+    node_spawn_request req;
+    req.name = spec.name;
+    req.gen  = "gen-test";
+    req.args = spec.argv;
+    req.env  = spec.env;
+    req.port = spec.port;
+    const node_child_info info = node->spawn(req, w);
+    assert(info.pid > 0);
+
+    assert(!node->give_up("not-watched"));
+    assert(node->give_up(spec.name));
+    assert(exits == 1 && code == -1);
+    assert(pid_alive(info.pid));
+    assert(!node->give_up(spec.name)); // once
+
+    node->stop(spec.name, 5, "term");
+    assert(wait_until([&]() { return gone(info.pid); }, 10000));
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    assert(exits == 1);
+    node->shutdown();
+}
+
 int main() {
     test_classify();
     test_launch();
@@ -520,6 +558,7 @@ int main() {
         test_group_kill_after_bound();
         test_group_death_mid_serve();
         test_group_start_failures();
+        test_give_up();
     } else {
         fprintf(stderr, "python3 not found: skipping the fake-worker tests\n");
     }

@@ -334,6 +334,24 @@ std::string router_machine_availability::first_offline(const std::vector<std::st
     return "";
 }
 
+std::vector<std::string> router_group_members_lost(const std::string & machine, const std::vector<router_group_members> & groups) {
+    std::vector<std::string> lost;
+    if (machine.empty()) {
+        return lost;
+    }
+    for (const auto & g : groups) {
+        if (g.spine_machine == machine) {
+            lost.push_back(g.spine);
+        }
+        for (const auto & [name, m] : g.workers) {
+            if (m == machine) {
+                lost.push_back(name);
+            }
+        }
+    }
+    return lost;
+}
+
 std::string router_effective_status(const std::string & status, bool machine_offline) {
     return machine_offline ? "unavailable" : status;
 }
@@ -568,6 +586,26 @@ void router_node_link::unwatch(const std::string & name) {
     std::lock_guard<std::mutex> d(dispatch_mu); // no callback of it is running once this returns
     std::lock_guard<std::mutex> lk(mu);
     watches.erase(name);
+}
+
+bool router_node_link::give_up(const std::string & name) {
+    std::lock_guard<std::mutex> d(dispatch_mu); // in stream order with the events of the child
+    std::shared_ptr<watch_entry> e;
+    {
+        std::lock_guard<std::mutex> lk(mu);
+        auto it = watches.find(name);
+        if (it == watches.end() || it->second->pid <= 0) {
+            return false;
+        }
+        e = it->second;
+    }
+    node_child_info info;
+    info.name      = name;
+    info.pid       = e->pid;
+    info.status    = "exited";
+    info.exit_code = -1;
+    fire_exit(e, name, info);
+    return true;
 }
 
 std::shared_ptr<router_node_link::watch_entry> router_node_link::take_watch(const std::string & name, int pid) {

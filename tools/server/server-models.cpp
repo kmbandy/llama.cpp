@@ -2867,6 +2867,7 @@ std::string server_models::unavailable_machine(const std::string & name) {
 // reconcile decides what the node still runs (kept / re-adopted / stopped / gone).
 void server_models::on_machine_online(const std::string & machine, bool online) {
     std::vector<std::pair<std::string, std::string>> changed; // model -> status to announce
+    std::vector<std::string> lost; // group members that ran on the machine that went offline
     {
         std::lock_guard<std::mutex> lk(mutex);
         if (!availability.set_online(machine, online)) {
@@ -2874,6 +2875,23 @@ void server_models::on_machine_online(const std::string & machine, bool online) 
         }
         SRV_WRN("machine '%s' is %s: its GPU slots and models are %s\n", machine.c_str(),
                 online ? "back online" : "offline (heartbeat lost)", online ? "available again" : "unavailable");
+        if (!online) {
+            std::vector<router_group_members> loaded;
+            for (const auto & [spine, rt] : groups) {
+                auto it = mapping.find(spine);
+                if (!rt.workers || rt.stop_done || it == mapping.end() || !it->second.meta.is_running()) {
+                    continue;
+                }
+                router_group_members g;
+                g.spine         = spine;
+                g.spine_machine = it->second.meta.machine;
+                for (const auto & w : rt.workers->status()) {
+                    g.workers.emplace_back(w.name, w.machine);
+                }
+                loaded.push_back(std::move(g));
+            }
+            lost = router_group_members_lost(machine, loaded);
+        }
         for (const auto & [name, inst] : mapping) {
             if (inst.meta.is_external() || (inst.meta.hidden && inst.meta.replica_of.empty())) { // replicas announce too
                 continue;
@@ -2896,6 +2914,19 @@ void server_models::on_machine_online(const std::string & machine, bool online) 
     }
     for (const auto & [name, status] : changed) {
         notify_sse("status_change", name, { {"status", status}, {"machine", machine}, {"online", online} });
+    }
+    if (!lost.empty()) {
+        // a group does not outlive a member it can no longer reach: taking the member as exited runs
+        // the usual teardown (spine exit -> stop the workers; worker exit -> fail the group, stop the
+        // spine), and the node stops whatever still runs there when it is back
+        std::string err;
+        auto node = node_for_machine(machine, err);
+        for (const auto & name : lost) {
+            if (node && node->give_up(name)) {
+                SRV_WRN("machine '%s' is offline: group member %s taken as exited, its group is stopped\n",
+                        machine.c_str(), name.c_str());
+            }
+        }
     }
     if (board) {
         board->wake();
