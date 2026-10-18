@@ -7528,6 +7528,34 @@ struct ml8_radiance_plan {
 };
 static thread_local std::unordered_map<const ggml_tensor *, ml8_radiance_plan> g_ml8_radiance_plans;
 
+// Chain 269 backstop: force a y_out sibling's still-pending copy (see exec_copy).
+static void ml8_radiance_force_sibling(ggml_backend_cuda_context * cuda_ctx, const ml8_radiance_plan & plan,
+                                       const ggml_tensor * node) {
+    auto sib_it = g_ml8_radiance_plans.find(plan.sibling);
+    if (sib_it != g_ml8_radiance_plans.end()) {
+        const ml8_radiance_plan sib_plan = sib_it->second;
+        g_ml8_radiance_plans.erase(sib_it);
+        ggml_tensor * sib_node = const_cast<ggml_tensor *>(plan.sibling);
+        GGML_ASSERT(sib_plan.slot >= 0 && (size_t) sib_plan.slot < g_ml8_radiance_scratch_slots.size());
+        const ml8_radiance_scratch_slot & sib_slot_info = g_ml8_radiance_scratch_slots[sib_plan.slot];
+        const uint8_t * sib_src = (const uint8_t *) sib_slot_info.ptr + sib_plan.offset;
+        GGML_ASSERT(sib_src != nullptr && sib_slot_info.ptr != nullptr &&
+                    sib_plan.offset + sib_plan.bytes <= sib_slot_info.capacity &&
+                    "ml8-4 radiance exec_copy backstop: sibling plan offset/bytes do not fit the slot");
+        CUDA_CHECK(cudaMemcpyAsync(sib_node->data, sib_src, sib_plan.bytes, cudaMemcpyDeviceToDevice, cuda_ctx->stream()));
+        ml8_radiance_release_scratch_slot(sib_plan.slot);
+        if (sib_plan.is_qrot) {
+            ggml_set_op_params_i32(sib_node, ML8_QROT_OP_PARAM_FLAGS, ML8_QROT_FLAG_TILED);
+        }
+        g_fused_qrot_skip.insert(sib_node);
+        ml8_4_radiance_fuse_log_once(
+            std::string("bug-plan-backstop-") + ml8_radiance_tname(sib_node),
+            "ml8-4 radiance BUG (chain 269): '" + std::string(ml8_radiance_tname(sib_node)) +
+            "' plan never fired at its own cgraph turn -- forced here instead, at its sibling '" +
+            std::string(ml8_radiance_tname(node)) + "'s own turn, to avoid leaking its scratch-slot reference");
+    }
+}
+
 // Called from ggml_cuda_try_fuse for EVERY node (cheap map lookup) while the
 // radiance fuse is enabled: if a copy plan was registered for THIS node's
 // own tensor (by pattern A/C/B_SPLIT's detection, at the chain's head,
@@ -7617,10 +7645,7 @@ static int ggml_cuda_try_ml8_radiance_exec_copy(
     GGML_ASSERT(src != nullptr && slot_info.ptr != nullptr &&
                 plan.offset + plan.bytes <= slot_info.capacity &&
                 "ml8-4 radiance exec_copy: plan offset/bytes do not fit the slot's actual layout");
-    // a y_out sibling sharing the slot normally fires first (mul's turn precedes the qrot's);
-    // only when it has not (the backstop case below) must the copy path run instead
-    const bool sibling_pending = plan.sibling != nullptr && g_ml8_radiance_plans.count(plan.sibling) != 0;
-    if (plan.is_qrot && !sibling_pending && cgraph != nullptr && node_idx >= 0 &&
+    if (plan.is_qrot && cgraph != nullptr && node_idx >= 0 &&
         plan.bytes == ggml_nbytes(node) && ml8_4_radiance_redirect_enabled()) {
         int  n_consumers = 0;
         bool viewed      = false;
@@ -7638,6 +7663,11 @@ static int ggml_cuda_try_ml8_radiance_exec_copy(
             }
         }
         if (!viewed && n_consumers > 0 && !(node->flags & GGML_TENSOR_FLAG_OUTPUT)) {
+            // a y_out sibling still pending here gets its copy now, exactly as the copy path's
+            // backstop below would; only the qrot's own bytes stay in the slot
+            if (plan.sibling != nullptr) {
+                ml8_radiance_force_sibling(cuda_ctx, plan, node);
+            }
             g_ml8_radiance_redirects[node] = ml8_radiance_redirect{ node->data, plan.slot, n_consumers };
             node->data = const_cast<uint8_t *>(src);
             ggml_set_op_params_i32(node, ML8_QROT_OP_PARAM_FLAGS, ML8_QROT_FLAG_TILED);
@@ -7663,29 +7693,7 @@ static int ggml_cuda_try_ml8_radiance_exec_copy(
     // forever (chain 269 journal: "no free scratch slot" by ~layer 9, the
     // 4-slot ring silently exhausted one leaked reference at a time).
     if (plan.sibling != nullptr) {
-        auto sib_it = g_ml8_radiance_plans.find(plan.sibling);
-        if (sib_it != g_ml8_radiance_plans.end()) {
-            const ml8_radiance_plan sib_plan = sib_it->second;
-            g_ml8_radiance_plans.erase(sib_it);
-            ggml_tensor * sib_node = const_cast<ggml_tensor *>(plan.sibling);
-            GGML_ASSERT(sib_plan.slot >= 0 && (size_t) sib_plan.slot < g_ml8_radiance_scratch_slots.size());
-            const ml8_radiance_scratch_slot & sib_slot_info = g_ml8_radiance_scratch_slots[sib_plan.slot];
-            const uint8_t * sib_src = (const uint8_t *) sib_slot_info.ptr + sib_plan.offset;
-            GGML_ASSERT(sib_src != nullptr && sib_slot_info.ptr != nullptr &&
-                        sib_plan.offset + sib_plan.bytes <= sib_slot_info.capacity &&
-                        "ml8-4 radiance exec_copy backstop: sibling plan offset/bytes do not fit the slot");
-            CUDA_CHECK(cudaMemcpyAsync(sib_node->data, sib_src, sib_plan.bytes, cudaMemcpyDeviceToDevice, cuda_ctx->stream()));
-            ml8_radiance_release_scratch_slot(sib_plan.slot);
-            if (sib_plan.is_qrot) {
-                ggml_set_op_params_i32(sib_node, ML8_QROT_OP_PARAM_FLAGS, ML8_QROT_FLAG_TILED);
-            }
-            g_fused_qrot_skip.insert(sib_node);
-            ml8_4_radiance_fuse_log_once(
-                std::string("bug-plan-backstop-") + ml8_radiance_tname(sib_node),
-                "ml8-4 radiance BUG (chain 269): '" + std::string(ml8_radiance_tname(sib_node)) +
-                "' plan never fired at its own cgraph turn -- forced here instead, at its sibling '" +
-                std::string(ml8_radiance_tname(node)) + "'s own turn, to avoid leaking its scratch-slot reference");
-        }
+        ml8_radiance_force_sibling(cuda_ctx, plan, node);
         // Both halves of this slot's refcount are now accounted for --
         // either both fired naturally, or the second was just forced above.
         GGML_ASSERT(g_ml8_radiance_scratch_slots[plan.slot].refcount == 0 &&
