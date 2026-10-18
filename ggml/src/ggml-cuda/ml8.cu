@@ -732,10 +732,12 @@ static bool ml8_4_radiance_cache_get_or_build(
     const uint64_t n_weights = g_ml8_4_radiance_cache_count.fetch_add(1, std::memory_order_relaxed) + 1;
     // GGML_LOG_INFO is dropped by llama-server's logging config, so use
     // fprintf directly -- this is the only way the cached colscale's VRAM
-    // cost is visible outside a profiler. Fires once per newly-cached
-    // weight (not per call -- repeat lookups above return early).
-    fprintf(stderr, "ml8-4 radiance colscale cache: %llu bytes for %llu weights\n",
-            (unsigned long long) total_bytes, (unsigned long long) n_weights);
+    // cost is visible outside a profiler. Logged at power-of-two weight
+    // counts only, so a full model load emits ~10 lines instead of one per weight.
+    if ((n_weights & (n_weights - 1)) == 0) {
+        fprintf(stderr, "ml8-4 radiance colscale cache: %llu bytes for %llu weights\n",
+                (unsigned long long) total_bytes, (unsigned long long) n_weights);
+    }
 
     *out_colscale = d_colscale;
     return true;
