@@ -9343,10 +9343,15 @@ llama_pos llama_memory_seq_pos_min(
 }
 
 // MAD-LAB snapshot checkpoints (llama-ext.h): recurrent memory behind mem, or null.
-// Paged attention keeps its own serialized state, so it is excluded.
+// The checkpoint is written with PARTIAL_ONLY, which for a hybrid serializes the
+// recurrent state alone (the paged attention cache contributes nothing), so a paged
+// hybrid -- including one wrapped by --kv-tiered -- takes the snapshot path too.
 static llama_memory_recurrent * llama_memory_rs_view_target(llama_memory_t mem) {
+    if (auto * tiered = dynamic_cast<mt::llama_memory_tiered *>(mem)) {
+        mem = tiered->inner_for_test();
+    }
     if (auto * mh = dynamic_cast<llama_memory_hybrid *>(mem)) {
-        return mh->is_paged_attn() ? nullptr : mh->get_mem_recr();
+        return mh->get_mem_recr();
     }
 
     return dynamic_cast<llama_memory_recurrent *>(mem);
