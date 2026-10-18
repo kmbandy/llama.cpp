@@ -64,12 +64,26 @@ static __device__ __forceinline__ float ml8_block_scale(const float * v) {
 }
 
 // ---- ml8-4 -----------------------------------------------------------------
+// Scale bits -> float. Sign bit set = escape for amax > 65504 (fp16 would be inf):
+// payload is bf16 bits of the float32 scale, so the decoded d is float(bits) << 16.
+static __device__ __forceinline__ float ml8_4_scale_to_f32(uint16_t h) {
+    if (h & 0x8000u) {
+        return __uint_as_float(((uint32_t) (h & 0x7fffu)) << 16);
+    }
+    return __half2float(__ushort_as_half(h));
+}
+
 static __device__ __forceinline__ void ml8_4_quantize(const float * v, block_ml8_4_wire * b) {
     const float amax = ml8_block_scale(v);
-    const half  dh   = __float2half(amax);
-    const float d    = __half2float(dh);
-    const float inv  = d > 0.0f ? 1.0f / d : 0.0f;
-    b->d = dh;
+    uint16_t    h    = __half_as_ushort(__float2half(amax));
+    if (isfinite(amax) && (h & 0x7fffu) == 0x7c00u) {
+        // fp16 overflow: store 0x8000 | bf16(amax) rounded up, so decoded d >= amax.
+        const uint32_t u = __float_as_uint(amax);
+        h = (uint16_t) (0x8000u | ((u >> 16) + ((u & 0xffffu) != 0u)));
+    }
+    const float d   = ml8_4_scale_to_f32(h);
+    const float inv = d > 0.0f ? 1.0f / d : 0.0f;
+    b->d = __ushort_as_half(h);
     for (int j = 0; j < QK_ML8_WIRE; j += 2) {
         const int i0 = ml8_nearest(v[j + 0] * inv, ML8_4_CENTROIDS, ML8_4_N_CENT);
         const int i1 = ml8_nearest(v[j + 1] * inv, ML8_4_CENTROIDS, ML8_4_N_CENT);
@@ -78,7 +92,7 @@ static __device__ __forceinline__ void ml8_4_quantize(const float * v, block_ml8
 }
 
 static __device__ __forceinline__ void ml8_4_dequantize(const block_ml8_4_wire * b, float * v) {
-    const float d = __half2float(b->d);
+    const float d = ml8_4_scale_to_f32(__half_as_ushort(b->d));
     for (int j = 0; j < QK_ML8_WIRE; j += 2) {
         const uint8_t p = b->qs[j / 2];
         v[j + 0] = ML8_4_CENTROIDS[p & 0xF] * d;

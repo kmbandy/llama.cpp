@@ -76,14 +76,31 @@ static inline float f16_to_f32(uint16_t h) {
     float f; std::memcpy(&f, &out, 4); return f;
 }
 
+// Wire scale with the sign-bit escape for amax > 65504 (fp16 would overflow to inf):
+// stores 0x8000 | bf16(amax) rounded up, so the decoded scale d >= amax.
+static inline uint16_t ml8_4_scale_bits(float amax, uint16_t h) {
+    if (!std::isfinite(amax) || (h & 0x7fffu) != 0x7c00u) { return h; }
+    uint32_t u; std::memcpy(&u, &amax, 4);
+    return (uint16_t) (0x8000u | ((u >> 16) + ((u & 0xffffu) != 0u)));
+}
+
+// Decodes a wire scale: sign bit set = escape (float32 with bits (h & 0x7fff) << 16).
+static inline float ml8_4_scale_to_f32(uint16_t h) {
+    if (h & 0x8000u) {
+        const uint32_t u = (uint32_t) (h & 0x7fffu) << 16;
+        float f; std::memcpy(&f, &u, 4); return f;
+    }
+    return f16_to_f32(h);
+}
+
 static inline void pack_block_scalar(const float * v, uint8_t * blk) {
     float amax = 0.0f;
     for (int j = 0; j < 32; ++j) {
         const float a = std::fabs(v[j]);
         amax = a > amax ? a : amax;                // NaN -> keeps amax (fmaxf semantics)
     }
-    const uint16_t h = f32_to_f16_rne(amax);
-    const float d = f16_to_f32(h);
+    const uint16_t h = ml8_4_scale_bits(amax, f32_to_f16_rne(amax));
+    const float d = ml8_4_scale_to_f32(h);
     const float inv = d > 0.0f ? 1.0f / d : 0.0f;
     std::memcpy(blk, &h, 2);
     uint8_t * qs = blk + 2;
@@ -116,8 +133,8 @@ PIPE_ML8_TARGET static inline void pack_block_avx2(const float * v, uint8_t * bl
     m4 = _mm_max_ps(m4, _mm_movehl_ps(m4, m4));
     m4 = _mm_max_ss(m4, _mm_shuffle_ps(m4, m4, 1));
     const float amax = _mm_cvtss_f32(m4);
-    const uint16_t h = (uint16_t) _cvtss_sh(amax, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
-    const float d = _cvtsh_ss(h);
+    const uint16_t h = ml8_4_scale_bits(amax, (uint16_t) _cvtss_sh(amax, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
+    const float d = ml8_4_scale_to_f32(h);
     const float inv = d > 0.0f ? 1.0f / d : 0.0f;
     std::memcpy(blk, &h, 2);
     const __m256 vinv = _mm256_set1_ps(inv);

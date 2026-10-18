@@ -786,8 +786,19 @@ static std::vector<uint8_t> pack_ml8_4_for_test(const std::vector<float> & v) {
         for (int j = 0; j < 32; ++j) {
             amax = std::max(amax, std::fabs(blk_v[j]));
         }
-        const ggml_fp16_t h = ggml_fp32_to_fp16(amax);
-        const float d = ggml_fp16_to_fp32(h);
+        ggml_fp16_t h = ggml_fp32_to_fp16(amax);
+        if (std::isfinite(amax) && (h & 0x7fffu) == 0x7c00u) { // fp16 overflow -> sign-bit escape
+            uint32_t u;
+            std::memcpy(&u, &amax, sizeof(u));
+            h = (ggml_fp16_t) (0x8000u | ((u >> 16) + ((u & 0xffffu) != 0u)));
+        }
+        float d;
+        if (h & 0x8000u) {
+            const uint32_t u = (uint32_t) (h & 0x7fffu) << 16;
+            std::memcpy(&d, &u, sizeof(d));
+        } else {
+            d = ggml_fp16_to_fp32(h);
+        }
         const float inv = d > 0.0f ? 1.0f / d : 0.0f;
         uint8_t * blk = packed.data() + b * 18ull;
         std::memcpy(blk, &h, sizeof(h));
@@ -798,6 +809,53 @@ static std::vector<uint8_t> pack_ml8_4_for_test(const std::vector<float> & v) {
         }
     }
     return packed;
+}
+
+// ml8_4 wire scale escape for amax > 65504: (a) amax 3.0 keeps the plain fp16 scale
+// bytes (escape bit clear), (b) a block with 1.5e5 and -2e6 decodes all-finite with
+// <15% relative error on the max element, (c) the escape bit is set for (b).
+static void test_expert_wire_ml8_4_scale_escape() {
+    static const float cent[16] = {
+        -0.93750000f, -0.75000000f, -0.56250000f, -0.43750000f, -0.31250000f, -0.21875000f, -0.12500000f, -0.03906250f,
+        +0.04296875f, +0.12500000f, +0.21875000f, +0.31250000f, +0.43750000f, +0.56250000f, +0.75000000f, +0.93750000f,
+    };
+    // (a) amax 3.0: scale bytes identical to the plain fp16 encoding, escape bit clear.
+    {
+        std::vector<float> v(32);
+        for (int j = 0; j < 32; ++j) v[j] = (j % 3 == 0 ? -1.0f : 0.5f) * (j == 5 ? 3.0f : 1.0f);
+        v[5] = 3.0f;
+        const std::vector<uint8_t> packed = pack_ml8_4_for_test(v);
+        const ggml_fp16_t want = ggml_fp32_to_fp16(3.0f);
+        CHECK(packed[0] == (uint8_t) (want & 0xff) && packed[1] == (uint8_t) (want >> 8));
+        CHECK((packed[1] & 0x80) == 0);
+        std::vector<float> out(32);
+        pipe_expert_wire_unpack_ml8_4(out.data(), packed.data(), 32);
+        bool same = true;
+        for (int j = 0; j < 32; ++j) {
+            const uint8_t p = packed[2 + j / 2];
+            const uint8_t idx = (j & 1) ? (uint8_t) (p >> 4) : (uint8_t) (p & 0xF);
+            same = same && out[j] == cent[idx] * 3.0f;
+        }
+        CHECK(same);
+    }
+    // (b)/(c) amax 2e6 (> 65504): escape bit set, decoded values finite, max element close.
+    {
+        std::vector<float> v(32, 0.0f);
+        v[0] = 1.5e5f;
+        v[1] = -2e6f;
+        const std::vector<uint8_t> packed = pack_ml8_4_for_test(v);
+        CHECK((packed[1] & 0x80) != 0);                              // (c)
+        std::vector<float> out(32);
+        pipe_expert_wire_unpack_ml8_4(out.data(), packed.data(), 32);
+        bool finite = true;
+        for (float x : out) finite = finite && std::isfinite(x);
+        CHECK(finite);                                               // (b)
+        const float rel = std::fabs(out[1] - v[1]) / std::fabs(v[1]);
+        CHECK(rel < 0.15f);                                          // (b)
+        if (!finite || !(rel < 0.15f)) {
+            std::fprintf(stderr, "ml8_4 escape: finite=%d rel=%g out[1]=%g\n", (int) finite, (double) rel, (double) out[1]);
+        }
+    }
 }
 
 // WP_DISPATCH_STREAM's chunk path: pipe_decode_expert_partial_chunk() needs
@@ -2033,6 +2091,7 @@ int main(int argc, char ** argv) {
     test_expert_partial_dtype_rejects();
     test_expert_partial_ml8_4_keep_packed_roundtrip();
     test_expert_partial_chunk_ml8_4_keep_packed_roundtrip();
+    test_expert_wire_ml8_4_scale_escape();
 #ifndef _WIN32
     test_expert_wire_unpack_threads_bit_identical();
 #endif

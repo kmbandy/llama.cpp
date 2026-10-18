@@ -1004,6 +1004,15 @@ static const float k_ml8_4_centroids[16] = {
     +0.04296875f, +0.12500000f, +0.21875000f, +0.31250000f, +0.43750000f, +0.56250000f, +0.75000000f, +0.93750000f,
 };
 
+// ml8_4 wire scale with the sign-bit escape (see the pack site below): payload is the
+// upper 16 bits of a float32, so the decoded scale is that float with low bits zero.
+static float ml8_4_wire_scale_to_f32(uint16_t h) {
+    const uint32_t u = (uint32_t) (h & 0x7fffu) << 16;
+    float f;
+    std::memcpy(&f, &u, sizeof(f));
+    return f;
+}
+
 static int ml8_4_nearest(float v) {
     int   best = 0;
     float bd   = std::fabs(v - k_ml8_4_centroids[0]);
@@ -1045,8 +1054,14 @@ static void expert_wire_pack_ml8_4(uint8_t * dst, const float * src, size_t n,
         for (int j = 0; j < 32; ++j) {
             amax = std::max(amax, std::fabs(v[j]));
         }
-        const ggml_fp16_t h = ggml_fp32_to_fp16(amax);
-        const float d = ggml_fp16_to_fp32(h);
+        ggml_fp16_t h = ggml_fp32_to_fp16(amax);
+        if (std::isfinite(amax) && (h & 0x7fffu) == 0x7c00u) {
+            // fp16 overflow (amax > 65504): sign-bit escape, 0x8000 | bf16(amax) rounded up.
+            uint32_t u;
+            std::memcpy(&u, &amax, sizeof(u));
+            h = (ggml_fp16_t) (0x8000u | ((u >> 16) + ((u & 0xffffu) != 0u)));
+        }
+        const float d = (h & 0x8000u) ? ml8_4_wire_scale_to_f32(h) : ggml_fp16_to_fp32(h);
         const float inv = d > 0.0f ? 1.0f / d : 0.0f;
         uint8_t * blk = dst + b * 18ull;
         std::memcpy(blk, &h, sizeof(h));
@@ -1069,7 +1084,7 @@ static void expert_wire_unpack_ml8_4_blocks(float * dst, const uint8_t * src, si
         const uint8_t * blk = src + b * 18ull;
         ggml_fp16_t h;
         std::memcpy(&h, blk, sizeof(h));
-        const float d = ggml_fp16_to_fp32(h);
+        const float d = (h & 0x8000u) ? ml8_4_wire_scale_to_f32(h) : ggml_fp16_to_fp32(h);
         const uint8_t * qs = blk + sizeof(h);
         float * y = dst + b * 32ull;
         for (int j = 0; j < 32; j += 2) {
