@@ -7544,8 +7544,60 @@ static thread_local std::unordered_map<const ggml_tensor *, ml8_radiance_plan> g
 // nonzero COUNT here would skip whatever node happens to sit right after
 // this one in cgraph order, e.g. the qrot's own consumer ML8_MUL_MAT: chain
 // 242's garbage).
+// Qrot plans without a y_out sibling skip the scratch->qrot D2D copy entirely: at the
+// qrot's turn its data pointer is pointed at the scratch slot itself, so its consumers
+// (the ML8_MUL_MAT GEMMs right after it) read the finished TILED bytes in place. The
+// slot stays claimed and the original pointer is restored once the last consumer has
+// been dispatched (or at the end of the graph compute, whichever comes first). Saves
+// one copy per GEMM input group per layer per ubatch (~175 ms per 16k prefill on the
+// R9700, Qwen3.8-27B ml8-4). MT_ML8_4_RADIANCE_REDIRECT=0 restores the copy.
+struct ml8_radiance_redirect {
+    void * orig;
+    int    slot;
+    int    remaining; // consumers still to be dispatched
+};
+static thread_local std::unordered_map<ggml_tensor *, ml8_radiance_redirect> g_ml8_radiance_redirects;
+
+static bool ml8_4_radiance_redirect_enabled() {
+    static const bool on = [] {
+        const char * e = std::getenv("MT_ML8_4_RADIANCE_REDIRECT");
+        return e == nullptr || std::atoi(e) != 0;
+    }();
+    return on;
+}
+
+static void ml8_radiance_redirect_restore(ggml_tensor * t, const ml8_radiance_redirect & r) {
+    t->data = r.orig;
+    ml8_radiance_release_scratch_slot(r.slot);
+}
+
+// After `node` has been dispatched: count it against every redirected source it reads.
+static void ml8_radiance_redirect_note_consumer(const ggml_tensor * node) {
+    for (int k = 0; k < GGML_MAX_SRC; ++k) {
+        ggml_tensor * src = node->src[k];
+        if (src == nullptr) {
+            continue;
+        }
+        auto it = g_ml8_radiance_redirects.find(src);
+        if (it != g_ml8_radiance_redirects.end() && --it->second.remaining <= 0) {
+            ml8_radiance_redirect_restore(src, it->second);
+            g_ml8_radiance_redirects.erase(it);
+        }
+    }
+}
+
+// Consumers fused into another node's launch are never dispatched themselves, so
+// anything still redirected at the end of a graph compute is restored here.
+static void ml8_radiance_redirect_restore_all() {
+    for (auto & [t, r] : g_ml8_radiance_redirects) {
+        ml8_radiance_redirect_restore(t, r);
+    }
+    g_ml8_radiance_redirects.clear();
+}
+
 static int ggml_cuda_try_ml8_radiance_exec_copy(
-        ggml_backend_cuda_context * cuda_ctx, ggml_tensor * node) {
+        ggml_backend_cuda_context * cuda_ctx, ggml_tensor * node,
+        const ggml_cgraph * cgraph = nullptr, int node_idx = -1) {
     auto it = g_ml8_radiance_plans.find(node);
     if (it == g_ml8_radiance_plans.end()) {
         return 0;
@@ -7565,6 +7617,34 @@ static int ggml_cuda_try_ml8_radiance_exec_copy(
     GGML_ASSERT(src != nullptr && slot_info.ptr != nullptr &&
                 plan.offset + plan.bytes <= slot_info.capacity &&
                 "ml8-4 radiance exec_copy: plan offset/bytes do not fit the slot's actual layout");
+    // a y_out sibling sharing the slot normally fires first (mul's turn precedes the qrot's);
+    // only when it has not (the backstop case below) must the copy path run instead
+    const bool sibling_pending = plan.sibling != nullptr && g_ml8_radiance_plans.count(plan.sibling) != 0;
+    if (plan.is_qrot && !sibling_pending && cgraph != nullptr && node_idx >= 0 &&
+        plan.bytes == ggml_nbytes(node) && ml8_4_radiance_redirect_enabled()) {
+        int  n_consumers = 0;
+        bool viewed      = false;
+        for (int j = node_idx + 1; j < cgraph->n_nodes; ++j) {
+            const ggml_tensor * t = cgraph->nodes[j];
+            if (t->view_src == node) {
+                viewed = true; // a view would capture the original pointer -- keep the copy
+                break;
+            }
+            for (int k = 0; k < GGML_MAX_SRC; ++k) {
+                if (t->src[k] == node) {
+                    ++n_consumers;
+                    break;
+                }
+            }
+        }
+        if (!viewed && n_consumers > 0 && !(node->flags & GGML_TENSOR_FLAG_OUTPUT)) {
+            g_ml8_radiance_redirects[node] = ml8_radiance_redirect{ node->data, plan.slot, n_consumers };
+            node->data = const_cast<uint8_t *>(src);
+            ggml_set_op_params_i32(node, ML8_QROT_OP_PARAM_FLAGS, ML8_QROT_FLAG_TILED);
+            g_fused_qrot_skip.insert(node);
+            return 0;
+        }
+    }
     CUDA_CHECK(cudaMemcpyAsync(node->data, src, plan.bytes, cudaMemcpyDeviceToDevice, cuda_ctx->stream()));
     ml8_radiance_release_scratch_slot(plan.slot);
     if (plan.is_qrot) {
@@ -9306,7 +9386,7 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
         // dispatch, in place, without touching whatever sits after it in
         // cgraph order (chain 242: a literal skip-count would have skipped
         // the qrot's own consumer ML8_MUL_MAT -- garbage).
-        (void) ggml_cuda_try_ml8_radiance_exec_copy(cuda_ctx, node);
+        (void) ggml_cuda_try_ml8_radiance_exec_copy(cuda_ctx, node, cgraph, i);
         if (g_fused_qrot_skip.count(node)) {
             return 0;
         }
@@ -10565,6 +10645,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
             // journal). Release every leaked plan's slot reference and log
             // once, by name, so a recurrence is loud instead of a slow
             // "no free scratch slot" decline several layers later.
+            ml8_radiance_redirect_restore_all(); // a prior compute that exited early
             if (!g_ml8_radiance_plans.empty()) {
                 std::string names;
                 for (const auto & [dst, plan] : g_ml8_radiance_plans) {
@@ -10707,7 +10788,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 // (usually-empty map lookup) and idempotent -- ggml_cuda_
                 // try_fuse's own call further down simply finds nothing.
                 if (ml8_4_radiance_fuse_enabled() && ml8_4_prefill_radiance_active()) {
-                    (void) ggml_cuda_try_ml8_radiance_exec_copy(cuda_ctx, node);
+                    (void) ggml_cuda_try_ml8_radiance_exec_copy(cuda_ctx, node, cgraph, i);
                 }
                 if (g_fused_qrot_skip.count(node)) {
                     prev_i = i;
@@ -10845,6 +10926,9 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     GGML_LOG_ERROR("%s: op not supported %s (%s)\n", __func__, node->name, ggml_op_name(node->op));
                 }
                 GGML_ASSERT(ok);
+                if (!g_ml8_radiance_redirects.empty()) {
+                    ml8_radiance_redirect_note_consumer(node);
+                }
                 if (wp_host_stall_us > 0) {
                     const int64_t dt = ggml_time_us() - wp_hs_t0;
                     if (dt > wp_host_stall_us) {
@@ -10875,6 +10959,8 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                }
             }
         }
+
+        ml8_radiance_redirect_restore_all();
 
 #ifdef USE_CUDA_GRAPH
         ggml_cuda_graph * graph = cuda_ctx->cuda_graph(graph_key);
