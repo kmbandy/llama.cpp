@@ -289,6 +289,11 @@ LLAMA_API bool llama_get_embeddings_layer_inp_external(const struct llama_contex
 LLAMA_API bool llama_set_layer_inp_data(struct llama_context * ctx, uint32_t lid,
                                         const float * data, int32_t n_tokens);
 
+// Only the last n_tail rows of each decode batch's layer-input taps will be read (a
+// sliding-window draft); ubatches that end before them skip the device->host copy and
+// leave their rows unwritten. 0 (default) copies every row.
+LLAMA_API void llama_set_layer_inp_tail(struct llama_context * ctx, int32_t n_tail);
+
 LLAMA_API llama_context * llama_get_ctx_other(struct llama_context * ctx);
 
 //

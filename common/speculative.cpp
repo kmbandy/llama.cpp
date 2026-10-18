@@ -1505,6 +1505,8 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                 prefill_tail = llama_model_n_swa(model_dft);
             }
             SPC_INF("DFlash prompt tail retention = %d tokens per sequence per process call\n", prefill_tail);
+            // the target's layer-input taps are then read only for those rows: skip copying the rest
+            llama_set_layer_inp_tail(ctx_tgt, prefill_tail);
         }
         // DSpark's stages are sliding-window, so the prompt catch-up only ever needs the
         // last n_swa rows: nothing earlier stays visible to a draft query. Trimming it

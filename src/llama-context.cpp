@@ -5572,7 +5572,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         }
 
         // [TAG_EXTRACT_TARGET_EMBEDDINGS]
-        bool extract_all_idxs = extract_layer_inputs(res, token_prev, ubatch.n_tokens, sched_active);
+        bool extract_all_idxs = extract_layer_inputs(res, token_prev, ubatch.n_tokens, sched_active, n_tokens_all);
 
         // extract nextn embeddings before
         // only meaningful in LLAMA_POOLING_TYPE_NONE (per-token); other pooling modes are ignored.
@@ -6396,9 +6396,13 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
 }
 
 bool llama_context::extract_layer_inputs(const llm_graph_result * res, size_t token_offset, size_t n_tokens,
-                                         ggml_backend_sched_t sched_override) {
+                                         ggml_backend_sched_t sched_override, size_t n_batch_tokens) {
     ggml_backend_sched_t sched_active = sched_override ? sched_override : sched.get();
     bool extracted = false;
+    // this whole ubatch lies before the rows the consumer reads (llama_set_layer_inp_tail):
+    // skip its copies, but report the rows as present so the batch bookkeeping stays in step
+    const bool skip_rows = layer_inp_tail > 0 && n_batch_tokens > 0 &&
+                           token_offset + n_tokens + (size_t) layer_inp_tail <= n_batch_tokens;
     for (uint32_t il = 0; il < cparams.embeddings_layer_inp.size(); ++il) {
         if (!cparams.embeddings_layer_inp[il]) {
             continue;
@@ -6416,6 +6420,10 @@ bool llama_context::extract_layer_inputs(const llm_graph_result * res, size_t to
         }
         if (!t) {
             GGML_ABORT("layer input tensor not found");
+        }
+        if (skip_rows) {
+            extracted = true;
+            continue;
         }
 
         const size_t nbytes = ggml_nbytes(t);
@@ -9048,6 +9056,10 @@ bool llama_output_project(llama_context * ctx, const float * hidden, int32_t n_t
 
 void llama_set_embeddings_layer_inp_external(llama_context * ctx, uint32_t lid, bool value) {
     ctx->set_embeddings_layer_inp_external(lid, value);
+}
+
+void llama_set_layer_inp_tail(llama_context * ctx, int32_t n_tail) {
+    ctx->set_layer_inp_tail(n_tail);
 }
 
 bool llama_set_layer_inp_data(llama_context * ctx, uint32_t lid, const float * data, int32_t n_tokens) {

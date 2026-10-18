@@ -233,6 +233,8 @@ struct llama_context {
     void set_embeddings_layer_inp_external(uint32_t lid, bool enable);
     bool is_embeddings_layer_inp_external(uint32_t lid) const;
     // Install [n_tokens][n_embd] F32 row-major rows, in batch order, for an armed layer.
+    // see llama_set_layer_inp_tail (llama-ext.h)
+    void set_layer_inp_tail(int32_t n_tail) { layer_inp_tail = n_tail > 0 ? n_tail : 0; }
     bool set_layer_inp_data(uint32_t lid, const float * data, int32_t n_tokens);
     void set_nextn_layer_offset(int32_t offset);
     void set_causal_attn(bool value);
@@ -425,7 +427,11 @@ private:
     // async-copy enabled layer-input tensors (per cparams.output_layer_inp)
     // from backend into host-side embd_layer_inp buffers
     bool extract_layer_inputs(const llm_graph_result * res, size_t token_offset, size_t n_tokens,
-                              ggml_backend_sched_t sched_override = nullptr);
+                              ggml_backend_sched_t sched_override = nullptr, size_t n_batch_tokens = 0);
+
+    // llama_set_layer_inp_tail: only the last layer_inp_tail rows of each decode batch are
+    // read by the tap's consumer, so extract_layer_inputs skips ubatches entirely before them
+    int32_t layer_inp_tail = 0;
 
     //
     // graph
