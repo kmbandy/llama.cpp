@@ -256,7 +256,7 @@ bool llama_context::tp_mirror_batch(const llama_batch_ext & batch, bool is_encod
     b.n_tokens = (int32_t) n;
     b.token    = token.data();
     // a non-null embd makes pipe_tp_encode_batch refuse the batch with its own message
-    b.embd     = has_embd ? const_cast<float *>(batch.embd.data()) : nullptr;
+    b.embd     = has_embd ? const_cast<float *>(batch.embd_data()) : nullptr;
     b.pos      = pos.data();
     b.n_seq_id = n_seq_id.data();
     b.seq_id   = seq_id.data();

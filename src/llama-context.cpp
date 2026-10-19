@@ -9628,13 +9628,29 @@ int llama_context::decode(const llama_batch & batch_inp) {
 
     // fork: carry the embd rows at the fork's per-batch width (llama_fork_n_embd)
     const size_t n_embd_row = batch_inp.embd ? llama_fork_n_embd(cparams, model, batch_inp.token != nullptr) : 0;
-    llama_batch_compat compat(this, batch_inp, n_embd_row);
-    if (!batch_inp.logits && cparams.embeddings) {
-        // fork: without logits an embeddings context outputs every row, also under embd_sparse_outputs
-        for (auto & tok : compat.batch_ext->tokens) {
-            tok.output = true;
+    auto mark_outputs = [&](llama_batch_ext & ext) {
+        if (!batch_inp.logits && cparams.embeddings) {
+            // fork: without logits an embeddings context outputs every row, also under embd_sparse_outputs
+            for (auto & tok : ext.tokens) {
+                tok.output = true;
+            }
         }
+    };
+    if (batch_inp.embd && !compat_ext_busy) {
+        if (!compat_ext) {
+            compat_ext = std::make_unique<llama_batch_ext>(this);
+        }
+        compat_ext->clear(); // keeps capacity
+        compat_ext->mem = llama_get_memory(this); // memory can be recreated between calls
+        llama_batch_compat::init(*compat_ext, batch_inp, n_embd_row);
+        mark_outputs(*compat_ext);
+        compat_ext_busy = true;
+        const int ret = decode(*compat_ext);
+        compat_ext_busy = false;
+        return ret;
     }
+    llama_batch_compat compat(this, batch_inp, n_embd_row);
+    mark_outputs(*compat.batch_ext);
     return decode(*compat.batch_ext);
 }
 

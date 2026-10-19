@@ -730,6 +730,12 @@ private:
     // reuse the batch_allocr to avoid unnecessary memory allocations
     std::unique_ptr<llama_batch_allocr> balloc;
 
+    // MAD-LAB 2026-10-19: decode(const llama_batch &) reuses this llama_batch_ext instead of building a
+    // fresh one per call, so a large embd batch (DFlash prompt catch-up: 26 MB per chunk) lands in
+    // warm memory rather than a newly faulted-in vector. Not reused under re-entry (compat_ext_busy).
+    std::unique_ptr<llama_batch_ext> compat_ext;
+    bool compat_ext_busy = false;
+
     uint32_t n_input_tensors = 0; // number of tensors marked as input during the last graph reserve
     uint32_t n_outputs = 0; // number of actually-used outputs in the current ubatch or last logical batch
 

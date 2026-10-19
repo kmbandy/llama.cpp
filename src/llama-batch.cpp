@@ -9,9 +9,24 @@
 
 #include <atomic>
 #include <cassert>
+#include <cstdlib>
 #include <cstring>
 #include <algorithm>
 #include <sstream>
+
+// MAD-LAB 2026-10-19: embd batches are read in place rather than copied, both when the allocator
+// flattens a llama_batch_ext and when it carves ubatches out of the flat batch. Every consumer reads
+// these rows only while the batch is being decoded (llm_graph_input_*::set_input), when the caller's
+// buffer is alive. DFlash prompt catch-up injects 256 rows x 25600 f32 = 26 MB per chunk, and each
+// copy (into a freshly allocated vector: page faults + zero-fill + memcpy) left the GPU idle.
+// WP_UBATCH_EMBD_NOCOPY=0 restores the copies.
+static bool llama_batch_embd_nocopy() {
+    static const bool enabled = [] {
+        const char * env = std::getenv("WP_UBATCH_EMBD_NOCOPY");
+        return env == nullptr || env[0] != '0';
+    }();
+    return enabled;
+}
 
 llama_batch_allocr::llama_batch_allocr(uint32_t n_pos_per_embd, bool allow_mixed) : n_pos_per_embd(n_pos_per_embd), allow_mixed(allow_mixed) {
     const char * LLAMA_BATCH_DEBUG = getenv("LLAMA_BATCH_DEBUG");
@@ -126,11 +141,11 @@ bool llama_batch_allocr::init(
         embd_vec.assign((size_t) n_tok*n_embd, 0.0f);
         for (int32_t i = 0; i < n_tok; ++i) {
             if (is_embd_vec[i]) {
-                const float * src = batch_inp.embd.data() + batch_inp.tokens[i].embd_off;
+                const float * src = batch_inp.embd_data() + batch_inp.tokens[i].embd_off;
                 std::copy(src, src + n_embd, embd_vec.data() + (size_t) i*n_embd);
             }
         }
-    } else if (has_embd) {
+    } else if (has_embd && !llama_batch_embd_nocopy()) {
         embd_vec = batch_inp.embd;
     }
 
@@ -235,7 +250,11 @@ bool llama_batch_allocr::init(
 
     batch.n_tokens = n_tok;
     batch.token    = has_token ? token_vec.data() : nullptr;
-    batch.embd     = has_embd  ? embd_vec.data()  : nullptr;
+    // MAD-LAB 2026-10-19: an unmixed embd batch reads batch_inp.embd in place (it outlives the decode)
+    // instead of a 26 MB-per-DFlash-chunk copy into embd_vec; see llama_batch_embd_nocopy().
+    batch.embd     = !has_embd ? nullptr
+                   : (!mixed && llama_batch_embd_nocopy()) ? const_cast<float *>(batch_inp.embd_data())
+                   : embd_vec.data();
     batch.pos      = pos.data();
     batch.n_seq_id = n_seq_id.data();
     batch.seq_id   = seq_id.data();
@@ -888,7 +907,14 @@ llama_ubatch llama_batch_allocr::ubatch_add(const std::vector<int32_t> & idxs, u
     const bool use_embd  = batch.embd  && !(mixed_batch && n_embd_rows == 0);
     const bool has_state = !state_vec.empty();
 
-    const int64_t n_embd_all  = use_embd  ? (int64_t) n_tokens*n_embd       : 0;
+    // MAD-LAB 2026-10-19: when the ubatch's rows are one ascending run of the caller's batch, point
+    // ubatch.embd straight into batch.embd instead of copying (see llama_batch_embd_nocopy()).
+    bool embd_alias = llama_batch_embd_nocopy() && use_embd && !idxs.empty();
+    for (size_t i = 1; embd_alias && i < idxs.size(); ++i) {
+        embd_alias = idxs[i] == idxs[0] + (int32_t) i;
+    }
+
+    const int64_t n_embd_all  = use_embd && !embd_alias ? (int64_t) n_tokens*n_embd : 0;
     const int64_t n_state_all = has_state ? (int64_t) n_tokens*n_embd_state : 0;
     const int64_t n_pos_all   =             (int64_t) n_tokens*n_pos_per_embd;
 
@@ -914,7 +940,7 @@ llama_ubatch llama_batch_allocr::ubatch_add(const std::vector<int32_t> & idxs, u
             udata->token[i] = batch.token[idxs[i]];
         }
 
-        if (use_embd) {
+        if (use_embd && !embd_alias) {
             memcpy(udata->embd.data() + i*n_embd, batch.embd + (int64_t) idxs[i]*n_embd, n_embd*sizeof(float));
         }
 
@@ -971,7 +997,7 @@ llama_ubatch llama_batch_allocr::ubatch_add(const std::vector<int32_t> & idxs, u
         /*.n_pos        =*/ n_pos_per_embd,
 
         /*.token        =*/ use_token ? udata->token.data() : nullptr,
-        /*.embd         =*/ use_embd  ? udata->embd.data()  : nullptr,
+        /*.embd         =*/ embd_alias ? batch.embd + (int64_t) idxs[0]*n_embd : use_embd ? udata->embd.data() : nullptr,
         /*.embd_state   =*/ has_state ? udata->embd_state.data() : nullptr,
         /*.pos          =*/ udata->pos.data(),
         /*.n_seq_id     =*/ udata->n_seq_id.data(),
@@ -1195,6 +1221,7 @@ void llama_batch_ext::clear() {
     tokens.clear();
     embd  .clear();
     state .clear();
+    embd_ext = nullptr;
     n_embd = 0;
 }
 
@@ -1434,7 +1461,13 @@ void llama_batch_compat::init(llama_batch_ext & dst, const llama_batch & batch_i
     }
 
     batch_ext->tokens.reserve(batch_ext->tokens.size() + (size_t) batch_inp.n_tokens);
-    if (has_embd) {
+    // a pure-embd batch into an empty ext references the caller's rows instead of copying them
+    // (26 MB per DFlash prompt catch-up chunk); the caller's batch outlives the decode
+    const bool embd_ref = has_embd && !has_token && llama_batch_embd_nocopy() &&
+                          batch_ext->tokens.empty() && batch_ext->embd.empty() && batch_ext->embd_ext == nullptr;
+    if (embd_ref) {
+        batch_ext->embd_ext = batch_inp.embd;
+    } else if (has_embd) {
         batch_ext->embd.reserve(batch_ext->embd.size() + (size_t) batch_inp.n_tokens * n_embd_row);
     }
 
@@ -1478,9 +1511,13 @@ void llama_batch_compat::init(llama_batch_ext & dst, const llama_batch & batch_i
             batch_ext->state.insert(batch_ext->state.end(), src, src + batch_ext->n_embd_state);
         } else if (has_embd) {
             t.has_embd = true;
-            t.embd_off = batch_ext->embd.size();
-            const float * src = batch_inp.embd + (size_t) i * n_embd_row;
-            batch_ext->embd.insert(batch_ext->embd.end(), src, src + n_embd_row);
+            if (embd_ref) {
+                t.embd_off = (size_t) i * n_embd_row;
+            } else {
+                t.embd_off = batch_ext->embd.size();
+                const float * src = batch_inp.embd + (size_t) i * n_embd_row;
+                batch_ext->embd.insert(batch_ext->embd.end(), src, src + n_embd_row);
+            }
             batch_ext->n_embd = n_embd_row;
         }
 
