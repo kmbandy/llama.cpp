@@ -737,9 +737,18 @@ __global__ void radp_ml8_qrot_gated_norm_kernel(
         const float mean = ss / (float)head_dim;
         rms = rsqrtf(mean + norm_eps);
       }
-      const int global_head = a * heads_per_a + local_head;
       const float* wb = (GATE == 0) ? norm_w + lane_in_head * E : nullptr;
-      const char* zblk = zrow + (size_t)global_head * z_nb1 + (size_t)(lane_in_head * E) * sizeof(float);
+      const char* zblk;
+      if constexpr (GATE == 0) {
+        const int global_head = a * heads_per_a + local_head;
+        zblk = zrow + (size_t)global_head * z_nb1 + (size_t)(lane_in_head * E) * sizeof(float);
+      } else {
+        // elementwise gate: no per-head reduction, so a head may span several
+        // a-blocks (head_dim > B) -- address z from the flat column instead
+        const int k0 = a * B + lane * E;
+        const int h  = k0 / head_dim;
+        zblk = zrow + (size_t)h * z_nb1 + (size_t)(k0 - h * head_dim) * sizeof(float);
+      }
 #pragma unroll
       for (int e = 0; e < E; e += 4) {
         const float4 zv = *reinterpret_cast<const float4*>(zblk + (size_t)e * sizeof(float));
@@ -1126,7 +1135,9 @@ __global__ void radp_ml8_qrot_silu_mul_split_bf16_kernel(
 // of residual_out (fp32). The norm, y_out and rotation still read the FP32 sum
 // (not the rounded bf16 value), so only the stored residual loses precision.
 // The fp32 residual_out pointer is ignored when RES_BF16 is set.
-template <int B, int NW, int MAXAW, bool HAS_HA, bool RES_BF16 = false>
+// YOUT_BF16: y_out (nullable) is stored bf16 (RNE) instead of fp32 -- the post-norm row of a
+// bf16 residual stream graph, whose MUL tensor is bf16.
+template <int B, int NW, int MAXAW, bool HAS_HA, bool RES_BF16 = false, bool YOUT_BF16 = false>
 __launch_bounds__(32 * NW, (MAXAW * (B / 32) <= 32) ? 2 : 1)
 __global__ void radp_ml8_qrot_add_bf16_kernel(
     const uint16_t* __restrict__ x_bf16, const uint16_t* __restrict__ residual_bf16,
@@ -1265,9 +1276,24 @@ __global__ void radp_ml8_qrot_add_bf16_kernel(
     for (int j = 0; j < MAXAW; j++) {
       const int a = wave + j * NW;
       if (a < a_dim) {
-        float* ob = yout_row + (size_t)a * B + lane * E;
+        // Vector stores (E is a power of two >= 4, lane*E and a*B multiples of 4, K%16==0):
+        // per-element 2/4-byte stores at a 64/128-byte lane stride cost more than the bytes saved.
+        if constexpr (YOUT_BF16) {
+          uint16_t* ob = reinterpret_cast<uint16_t*>(y_out) + (size_t)row * (size_t)K + (size_t)a * B + lane * E;
 #pragma unroll
-        for (int e = 0; e < E; e++) ob[e] = v[j][e];
+          for (int e = 0; e < E; e += 4) {
+            const uint32_t w0 = (uint32_t)radp_f32_to_bf16_rne(v[j][e]) |
+                                ((uint32_t)radp_f32_to_bf16_rne(v[j][e + 1]) << 16);
+            const uint32_t w1 = (uint32_t)radp_f32_to_bf16_rne(v[j][e + 2]) |
+                                ((uint32_t)radp_f32_to_bf16_rne(v[j][e + 3]) << 16);
+            *reinterpret_cast<uint2*>(ob + e) = make_uint2(w0, w1);
+          }
+        } else {
+          float4* ob = reinterpret_cast<float4*>(yout_row + (size_t)a * B + lane * E);
+#pragma unroll
+          for (int e = 0; e < E; e += 4)
+            ob[e / 4] = make_float4(v[j][e], v[j][e + 1], v[j][e + 2], v[j][e + 3]);
+        }
       }
     }
   }
@@ -1861,14 +1887,14 @@ namespace {
 // Shape switch shared by every bf16-input add-kernel launcher. RES_BF16 picks
 // the residual_out store type; both outputs are nullable. A null residual with
 // null outputs is the plain (norm-only) bf16 path.
-template <bool RES_BF16>
+template <bool RES_BF16, bool YOUT_BF16 = false>
 bool radp_launch_add_bf16(RadpQrotDisp disp, const uint16_t* x16, const uint16_t* r16,
                           float* rout_f32, uint16_t* rout_bf16, const float* h_a_f,
                           const float* norm_w, float norm_eps, uint8_t* A_tiled, float* a_scale,
                           float* y_out, int K, int a_dim, int M, hipStream_t stream) {
   using namespace ml8qrot;
 #define RADP_ADD_BF16_LAUNCH(B_, NW_, MAXAW_, HA_, HA_PTR_)                                      \
-  radp_ml8_qrot_add_bf16_kernel<B_, NW_, MAXAW_, HA_, RES_BF16><<<M, 32 * NW_, 0, stream>>>(     \
+  radp_ml8_qrot_add_bf16_kernel<B_, NW_, MAXAW_, HA_, RES_BF16, YOUT_BF16><<<M, 32 * NW_, 0, stream>>>( \
       x16, r16, rout_f32, rout_bf16, HA_PTR_, norm_w, norm_eps, A_tiled, a_scale, y_out, K, a_dim, \
       M)
   switch (disp) {
@@ -1888,15 +1914,16 @@ bool radp_launch_add_bf16(RadpQrotDisp disp, const uint16_t* x16, const uint16_t
 
 bool rdna4_ml8_qrot_tiled_bf16(const void* x_bf16, const void* h_a, int rot_kind, int a_dim,
                                int b_dim, const float* norm_w, float norm_eps, int M, int K,
-                               uint8_t* A_tiled, float* a_scale, hipStream_t stream, float* y_out) {
+                               uint8_t* A_tiled, float* a_scale, hipStream_t stream, float* y_out,
+                               bool y_out_bf16) {
   if (M <= 0 || K <= 0 || (K & 15) || !x_bf16) return false;
   RadpQrotDisp disp;
   if (!radp_qrot_shape_ok(rot_kind, a_dim, b_dim, K, &disp)) return false;
   const int Mt = (M + 15) >> 4;
   if ((M & 15) != 0) (void)hipMemsetAsync(A_tiled, 0, (size_t)Mt * 16 * (size_t)K, stream);
-  return radp_launch_add_bf16<false>(disp, (const uint16_t*)x_bf16, nullptr, nullptr, nullptr,
-                                     (const float*)h_a, norm_w, norm_eps, A_tiled, a_scale, y_out,
-                                     K, a_dim, M, stream);
+  return (y_out_bf16 ? radp_launch_add_bf16<false, true> : radp_launch_add_bf16<false, false>)(
+      disp, (const uint16_t*)x_bf16, nullptr, nullptr, nullptr, (const float*)h_a, norm_w, norm_eps,
+      A_tiled, a_scale, y_out, K, a_dim, M, stream);
 }
 
 bool rdna4_ml8_qrot_add_tiled_bf16(const void* x_bf16, const void* residual_bf16,
@@ -1918,15 +1945,16 @@ bool rdna4_ml8_qrot_add_tiled_bf16res(const void* x_bf16, const void* residual_b
                                        void* residual_out_bf16, const void* h_a, int rot_kind,
                                        int a_dim, int b_dim, const float* norm_w, float norm_eps,
                                        int M, int K, uint8_t* A_tiled, float* a_scale,
-                                       hipStream_t stream, float* y_out) {
+                                       hipStream_t stream, float* y_out, bool y_out_bf16) {
   if (M <= 0 || K <= 0 || (K & 15) || !x_bf16) return false;
   RadpQrotDisp disp;
   if (!radp_qrot_shape_ok(rot_kind, a_dim, b_dim, K, &disp)) return false;
   const int Mt = (M + 15) >> 4;
   if ((M & 15) != 0) (void)hipMemsetAsync(A_tiled, 0, (size_t)Mt * 16 * (size_t)K, stream);
-  return radp_launch_add_bf16<true>(disp, (const uint16_t*)x_bf16, (const uint16_t*)residual_bf16,
-                                    nullptr, (uint16_t*)residual_out_bf16, (const float*)h_a,
-                                    norm_w, norm_eps, A_tiled, a_scale, y_out, K, a_dim, M, stream);
+  return (y_out_bf16 ? radp_launch_add_bf16<true, true> : radp_launch_add_bf16<true, false>)(
+      disp, (const uint16_t*)x_bf16, (const uint16_t*)residual_bf16, nullptr,
+      (uint16_t*)residual_out_bf16, (const float*)h_a, norm_w, norm_eps, A_tiled, a_scale, y_out,
+      K, a_dim, M, stream);
 }
 
 #undef RADP_DISPATCH
@@ -2030,42 +2058,42 @@ bool rdna4_ml8_qrot_gate_sigmoid_tiled(const float* o, const float* z, size_t z_
   if ((M & 15) != 0) (void)hipMemsetAsync(A_tiled, 0, at_bytes, stream);
   const float* h_a_f = (const float*)h_a;
   const char* z_bytes = (const char*)z;
-  int lph = 0;
+  const int lph = 1;  // lanes_per_head is only used by the GATE=0 norm reduction
 
   using namespace ml8qrot;
   switch (disp) {
     case RadpQrotDisp::KRON_B1024_A5:
-      if (!radp_gated_lanes_per_head(head_dim, 1024, &lph)) return false;
+      if (head_dim % (1024 / 32) != 0) return false;
       radp_ml8_qrot_gated_norm_kernel<1024, 5, 1, true, 1><<<M, 32 * 5, 0, stream>>>(
           o, z_bytes, z_nb1, z_nb2, norm_w, norm_eps, head_dim, lph, h_a_f, A_tiled, a_scale, y_out, K, a_dim, M);
       break;
     case RadpQrotDisp::KRON_B1024_A8:
-      if (!radp_gated_lanes_per_head(head_dim, 1024, &lph)) return false;
+      if (head_dim % (1024 / 32) != 0) return false;
       radp_ml8_qrot_gated_norm_kernel<1024, 8, 1, true, 1><<<M, 32 * 8, 0, stream>>>(
           o, z_bytes, z_nb1, z_nb2, norm_w, norm_eps, head_dim, lph, h_a_f, A_tiled, a_scale, y_out, K, a_dim, M);
       break;
     case RadpQrotDisp::KRON_B512_A16:
-      if (!radp_gated_lanes_per_head(head_dim, 512, &lph)) return false;
+      if (head_dim % (512 / 32) != 0) return false;
       radp_ml8_qrot_gated_norm_kernel<512, 16, 1, true, 1><<<M, 32 * 16, 0, stream>>>(
           o, z_bytes, z_nb1, z_nb2, norm_w, norm_eps, head_dim, lph, h_a_f, A_tiled, a_scale, y_out, K, a_dim, M);
       break;
     case RadpQrotDisp::KRON_B256_A16:
-      if (!radp_gated_lanes_per_head(head_dim, 256, &lph)) return false;
+      if (head_dim % (256 / 32) != 0) return false;
       radp_ml8_qrot_gated_norm_kernel<256, 16, 1, true, 1><<<M, 32 * 16, 0, stream>>>(
           o, z_bytes, z_nb1, z_nb2, norm_w, norm_eps, head_dim, lph, h_a_f, A_tiled, a_scale, y_out, K, a_dim, M);
       break;
     case RadpQrotDisp::HAD_B128_NW32_A4:
-      if (!radp_gated_lanes_per_head(head_dim, 128, &lph)) return false;
+      if (head_dim % (128 / 32) != 0) return false;
       radp_ml8_qrot_gated_norm_kernel<128, 32, 4, false, 1><<<M, 32 * 32, 0, stream>>>(
           o, z_bytes, z_nb1, z_nb2, norm_w, norm_eps, head_dim, lph, nullptr, A_tiled, a_scale, y_out, K, a_dim, M);
       break;
     case RadpQrotDisp::HAD_B128_NW32_A12:
-      if (!radp_gated_lanes_per_head(head_dim, 128, &lph)) return false;
+      if (head_dim % (128 / 32) != 0) return false;
       radp_ml8_qrot_gated_norm_kernel<128, 32, 12, false, 1><<<M, 32 * 32, 0, stream>>>(
           o, z_bytes, z_nb1, z_nb2, norm_w, norm_eps, head_dim, lph, nullptr, A_tiled, a_scale, y_out, K, a_dim, M);
       break;
     case RadpQrotDisp::HAD_B128_NW16_A34:
-      if (!radp_gated_lanes_per_head(head_dim, 128, &lph)) return false;
+      if (head_dim % (128 / 32) != 0) return false;
       radp_ml8_qrot_gated_norm_kernel<128, 16, 34, false, 1><<<M, 32 * 16, 0, stream>>>(
           o, z_bytes, z_nb1, z_nb2, norm_w, norm_eps, head_dim, lph, nullptr, A_tiled, a_scale, y_out, K, a_dim, M);
       break;

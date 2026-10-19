@@ -472,6 +472,11 @@ struct common_speculative_impl {
     // pending. No-op (true) for every implementation that doesn't defer.
     virtual bool flush_pending() { return true; }
 
+    // Prompt tokens the draft cache retains per sequence (sliding-window drafts), or 0
+    // when it needs the whole prompt. A prompt batch followed by at least this many more
+    // prompt tokens contributes nothing the draft will keep.
+    virtual int32_t prompt_tail() const { return 0; }
+
     virtual void draft(common_speculative_draft_params_vec & dparams) = 0;
 
     virtual void accept(llama_seq_id seq_id, uint16_t n_accepted, bool is_other) = 0;
@@ -1295,6 +1300,8 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
     int32_t selector_top_k = 0;
     int32_t prefill_tail = 0;
 
+    int32_t prompt_tail() const override { return prefill_tail; }
+
     // draft-dspark: the draft carries a Markov head and uses an anchor-first block layout
     const bool is_dspark;
 
@@ -1498,6 +1505,8 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                 prefill_tail = llama_model_n_swa(model_dft);
             }
             SPC_INF("DFlash prompt tail retention = %d tokens per sequence per process call\n", prefill_tail);
+            // the target's layer-input taps are then read only for those rows: skip copying the rest
+            llama_set_layer_inp_tail(ctx_tgt, prefill_tail);
         }
         // DSpark's stages are sliding-window, so the prompt catch-up only ever needs the
         // last n_swa rows: nothing earlier stays visible to a draft query. Trimming it
@@ -5344,6 +5353,17 @@ bool common_speculative_flush_prefill(common_speculative * spec) {
     }
 
     return result;
+}
+
+int32_t common_speculative_prompt_tail(const common_speculative * spec) {
+    if (spec == nullptr || spec->impls.empty()) {
+        return 0;
+    }
+    int32_t tail = INT32_MAX;
+    for (const auto & impl : spec->impls) {
+        tail = std::min(tail, impl->prompt_tail()); // any full-prompt impl (0) wins
+    }
+    return tail;
 }
 
 bool common_speculative_need_embd_nextn(common_speculative * spec) {

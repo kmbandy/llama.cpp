@@ -757,6 +757,9 @@ struct server_slot {
     // Set in pre_decode(), consumed in run_stream_decode_loop().
     bool snap_ckpt_pending  = false;
     int32_t snap_ckpt_batch = 0; // tokens in the batch that must be decoded in one call
+    // ...and, once that batch has decoded, taken right after the first token is sent (the
+    // rollback snapshots stay valid until the next target decode)
+    bool snap_ckpt_deferred = false;
 
     // MAD-LAB: DFlash prompt catch-up deferred until after the first token is sampled
     bool spec_prompt_deferred = false;
@@ -875,6 +878,7 @@ struct server_slot {
 
         spec_is_replay = false;
         snap_ckpt_pending = false;
+        snap_ckpt_deferred = false;
         spec_prompt_deferred = false;
 
         paged_preempt_no_progress_count    = 0;  // MAD-141
@@ -4881,10 +4885,18 @@ private:
     // never something to run per checkpoint.
     // MAD-LAB: DFlash is the only draft type configured
     bool spec_dflash_only() const {
-        const auto & types = params_base.speculative.types;
-
-        return !types.empty() && std::all_of(types.begin(), types.end(),
-                [](common_speculative_type t) { return t == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH; });
+        // the types list keeps its default NONE entry when --spec-type adds one (e.g. {NONE, DFLASH})
+        bool any_dflash = false;
+        for (const common_speculative_type t : params_base.speculative.types) {
+            if (t == COMMON_SPECULATIVE_TYPE_NONE) {
+                continue;
+            }
+            if (t != COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH) {
+                return false;
+            }
+            any_dflash = true;
+        }
+        return any_dflash;
     }
 
     // MAD-LAB: prompt checkpoint at (prompt end - 4), read from the GDN rollback snapshot
@@ -6186,7 +6198,7 @@ private:
                         slot_ckpt.snap_ckpt_pending = false;
 
                         if (off == 0 && n_tokens == sbatch.size() && sbatch.size() == slot_ckpt.snap_ckpt_batch) {
-                            create_snapshot_checkpoint(slot_ckpt, stream.ctx_dft_seq_rm_type);
+                            slot_ckpt.snap_ckpt_deferred = true; // created in post_decode()
                         }
                     }
 
@@ -7556,6 +7568,28 @@ private:
                             n_tokens_start > slot.prompt.checkpoints.back().n_tokens + params_base.checkpoint_min_step);
                     SLT_DBG(slot, "main/do_checkpoint = %s, pos_min = %d, pos_max = %d\n", do_checkpoint ? "yes" : "no", pos_min, pos_max);
 
+                    // MAD-LAB: a surviving checkpoint at this exact position already holds this state
+                    // (restoring the cache erases every checkpoint past the matched prefix), so
+                    // re-capturing it is a ~150 MiB copy on the TTFT path for nothing
+                    if (do_checkpoint) {
+                        const int64_t n_tokens_ckpt = (int64_t) slot.prompt.n_tokens() - n_tokens_cur;
+                        for (auto & ckpt : slot.prompt.checkpoints) {
+                            if (ckpt.n_tokens == n_tokens_ckpt) {
+                                ckpt.id_task  = slot.task->id;
+                                do_checkpoint = false;
+                                break;
+                            }
+                        }
+                    }
+
+                    // MAD-LAB: the (prompt - 4) checkpoint is taken after this batch's decode; a
+                    // checkpoint at this batch's start that exists only for being near the prompt
+                    // end is superseded by it (user-message boundaries keep theirs)
+                    const bool snap_will_take = snap_eligible && slot.state == SLOT_STATE_DONE_PROMPT && n_tokens_cur >= 5;
+                    if (do_checkpoint && snap_will_take && !is_user_start && !is_last_user_message) {
+                        do_checkpoint = false;
+                    }
+
                     // note: we create the checkpoint before calling llama_decode(), so the current batch is not
                     //       yet processed and therefore it is not part of the checkpoint.
                     if (do_checkpoint) {
@@ -7563,8 +7597,7 @@ private:
                             wp_spec_prefill_stats_enabled() ? &stream.wp_pp_stats : nullptr);
                     }
 
-                    // MAD-LAB: the (prompt - 4) checkpoint is taken after this batch's decode
-                    if (snap_eligible && slot.state == SLOT_STATE_DONE_PROMPT && n_tokens_cur >= 5) {
+                    if (snap_will_take) {
                         slot.snap_ckpt_pending = true;
                         slot.snap_ckpt_batch   = (int32_t) n_tokens_cur;
                     }
@@ -8005,7 +8038,33 @@ private:
             }
         }
 
-        if (spec && !spec_defer_slot) {
+        // MAD-LAB: a sliding-window draft only ever keeps the last prompt_tail prompt tokens, and
+        // the next batch's catch-up drops older cells (see the DFlash process() tail logic). So a
+        // prompt batch followed by at least that many more prompt tokens of the same single slot
+        // feeds the draft nothing it keeps: skip its catch-up (and the tap gather behind it).
+        bool spec_skip_batch = false;
+        if (spec && !spec_defer_slot && spec_dflash_only() &&
+                !(segment_client && segment_client->has_remote_segments())) {
+            const int32_t tail = common_speculative_prompt_tail(spec);
+            server_slot * only = nullptr;
+            size_t n_active = 0;
+            for (server_slot * other : slots) {
+                if (other->is_processing()) {
+                    ++n_active;
+                    only = other;
+                }
+            }
+            // one-pass prefill puts the whole prompt in one batch, so the slot is already
+            // DONE_PROMPT while its earlier views decode; n_after is 0 for the final view
+            if (tail > 0 && n_active == 1 &&
+                    (only->state == SLOT_STATE_PROCESSING_PROMPT || only->state == SLOT_STATE_DONE_PROMPT)) {
+                const int64_t n_after = (int64_t) only->task->n_tokens() - only->prompt.n_tokens() +
+                                        (int64_t) batch.size() - (off + batch_view.n_tokens);
+                spec_skip_batch = n_after >= tail;
+            }
+        }
+
+        if (spec && !spec_defer_slot && !spec_skip_batch) {
             bool ok = true;
             queue_tasks.yield_to_queue([&]() {
                 ok = common_speculative_process(spec, batch_view); // MAD-LAB: spec is a raw ptr
@@ -8021,7 +8080,7 @@ private:
         if (spec_phase && spec) {
             SRV_INF("SPECPHASE process_us=%" PRId64 "\n", ggml_time_us() - t_proc0);
         }
-        if (wp_pp && spec && !spec_defer_slot) {
+        if (wp_pp && spec && !spec_defer_slot && !spec_skip_batch) {
             // buckets a/b/c: pulled from the impl's last-call snapshot (see
             // common_speculative_wp_prefill_last_call_stats() in
             // common/speculative.cpp). bucket d3: whatever this
@@ -8115,6 +8174,15 @@ private:
         });
 
         // MAD-LAB: DFlash prompt catch-up deferred from decode(), then the begin() it was ordered before
+        // MAD-LAB: the (prompt - 4) snapshot checkpoint, off the TTFT path (see snap_ckpt_deferred)
+        auto run_deferred_snapshot = [&](server_slot & slot) {
+            if (!slot.snap_ckpt_deferred) {
+                return;
+            }
+            slot.snap_ckpt_deferred = false;
+            create_snapshot_checkpoint(slot, stream.ctx_dft_seq_rm_type);
+        };
+
         auto run_deferred_spec_prompt = [&](server_slot & slot) {
             if (!slot.spec_prompt_deferred) {
                 return;
@@ -8287,6 +8355,7 @@ private:
 
             // MAD-LAB: the first token is out before the deferred DFlash prompt catch-up runs
             const bool keep_going = process_token(result, slot);
+            run_deferred_snapshot(slot);
             run_deferred_spec_prompt(slot);
 
             if (!keep_going) {
@@ -8302,6 +8371,7 @@ private:
         });
 
         iterate(slots, [&](server_slot & slot) {
+            run_deferred_snapshot(slot);
             run_deferred_spec_prompt(slot);
         });
 

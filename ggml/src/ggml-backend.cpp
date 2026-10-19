@@ -4015,6 +4015,7 @@ bool ggml_op_alloc_size_may_expand(enum ggml_op op) {
         case GGML_OP_CUMSUM:
         case GGML_OP_ARGSORT:
         case GGML_OP_TOP_K:
+        case GGML_OP_FP8_QUANT_ROT: // ggml-cuda pads a per-row output to 16 rows for its TILED layout
             return true;
         default:
             return false;

@@ -1647,13 +1647,12 @@ llama_model::~llama_model() {
     if (ssm_a_log_ctx) {
         ggml_free(ssm_a_log_ctx);
     }
-    // MAD-406 follow-up: same reasoning, for the ssm_alpha/ssm_beta F16 sidecars -- see
-    // llama_model_build_ssm_ab_f16_sidecars.
-    if (ssm_ab_f16_buf) {
-        ggml_backend_buffer_free(ssm_ab_f16_buf);
+    // same reasoning, for the merged ssm_beta/alpha weights -- see llama_model_build_ssm_ba_merged
+    if (ssm_ba_buf) {
+        ggml_backend_buffer_free(ssm_ba_buf);
     }
-    if (ssm_ab_f16_ctx) {
-        ggml_free(ssm_ab_f16_ctx);
+    if (ssm_ba_ctx) {
+        ggml_free(ssm_ba_ctx);
     }
 }
 
@@ -2328,136 +2327,112 @@ static void llama_model_build_ssm_a_log_sidecars(llama_model & model) {
                    __func__, gdn_layers.size());
 }
 
-// MAD-406 follow-up (rocprof, chain 257): ssm_alpha.weight/ssm_beta.weight are Q8_0
-// [n_embd x n_v_heads] (n_v_heads=48 in production) -- a terrible MMQ shape (N=48): rocprof
-// measured 116 ms/16k-prefill through quantize_mmq_q8_1 + mul_mat_q for these two projections
-// alone, where radiance's own harness runs the identical math as a plain bf16 GEMM in 16 ms.
-// Dequantizing to F16 once at load time (same sidecar mechanism as
-// llama_model_build_ssm_a_log_sidecars above: one shared ggml_context/buffer, one sidecar per
-// GDN layer, on the SAME buffer type as the original weight) lets build_lora_mm's plain
-// ggml_mul_mat take the F16 path (hipBLAS / mul_mat_f16) instead -- ssm_alpha/ssm_beta were never
-// registered in the ml8 sidecar registry (register_ml8_weight is only called for wqkv/wqkv_gate/
-// ssm_out in qwen35.cpp's tensor creation), so build_lora_mm already falls through to a plain
-// ggml_mul_mat for them; only the weight's OWN dtype needs to change for that call to pick a
-// different kernel family.
-//
-// Gated by env MAD_GDN_AB_F16=1 (default OFF, for an A/B against the Q8_0 path) -- when unset,
-// this function returns immediately and model.layers[il].ssm_alpha/ssm_beta keep pointing at the
-// original Q8_0 tensors exactly as loaded, a zero-cost no-op.
-//
-// The ORIGINAL Q8_0 tensors are left resident (NOT freed) when this fires: they typically live in
-// a shared multi-tensor backend buffer allocated as one block for the whole model (or a whole
-// weight-loading context), and freeing an individual tensor's sub-region out of that block is not
-// a supported operation without a custom sub-allocator -- doing so safely is out of scope here.
-// The extra cost is small (Q8_0 at [5120,48] is ~245 KB per tensor; at ~47 MB total for the F16
-// sidecars across every GDN layer/both tensors, the Q8_0 originals staying resident too adds
-// roughly a quarter of that, single-digit MB for a full 48-layer model) and is a one-time,
-// load-time-only concern, not a runtime cost.
-static void llama_model_build_ssm_ab_f16_sidecars(llama_model & model) {
-    const char * env = std::getenv("MAD_GDN_AB_F16");
-    if (env == nullptr || env[0] != '1') {
+// GDN beta/alpha projections: each is a tiny [n_embd, n_v_heads] Q8_0 matmul, and run separately
+// they cost two quantize_mmq_q8_1 passes over the full activation plus two N=48 mul_mat_q launches
+// per layer (~116 ms per 16k prefill on the R9700, Qwen3.8-27B; radiance merges them into its
+// in-proj GEMM). Dequantize both once at load into ONE F16 [n_embd, 2*n_v_heads] tensor (beta rows,
+// then alpha rows; f16 rounding of the int8*scale products is ~5e-4 relative, far under Q8_0's own
+// step) so the graph runs a single matrix-core GEMM with no Q8 quantize pass (an F32 weight took
+// hipBLAS's SIMD sgemm at ~9 TF for this N=96 shape). Same sidecar mechanism as
+// llama_model_build_ssm_a_log_sidecars: one shared context/buffer on the original weights' buffer
+// type; the originals stay resident. MAD_GDN_AB_MERGE=0 keeps the separate Q8_0 projections.
+static void llama_model_build_ssm_ba_merged(llama_model & model) {
+    const char * env = std::getenv("MAD_GDN_AB_MERGE");
+    if (env != nullptr && env[0] == '0') {
         return;
     }
-    const llm_arch arch = model.arch;
-    if (arch != LLM_ARCH_QWEN35 && arch != LLM_ARCH_QWEN35MOE && arch != LLM_ARCH_QWEN3NEXT) {
-        return; // the only arches this sidecar is verified against today
+    if (model.arch != LLM_ARCH_QWEN35) {
+        return;
     }
 
-    // Pass 1: which (layer, alpha-or-beta) pairs actually need dequantizing -- resident tensors
-    // that are not already F16/F32 (an unquantized checkpoint has nothing to do here).
-    struct ssm_ab_target {
-        uint32_t      il;
-        bool          is_alpha;
-        ggml_tensor * src;
-    };
-    std::vector<ssm_ab_target> targets;
+    std::vector<uint32_t> layers;
+    ggml_backend_buffer_type_t buft = nullptr;
     for (uint32_t il = 0; il < model.layers.size(); il++) {
-        ggml_tensor * a = model.layers[il].ssm_alpha;
-        ggml_tensor * b = model.layers[il].ssm_beta;
-        if (a != nullptr && a->buffer != nullptr && a->type != GGML_TYPE_F16 && a->type != GGML_TYPE_F32) {
-            targets.push_back({il, true, a});
+        const auto & l = model.layers[il];
+        if (l.ssm_alpha == nullptr || l.ssm_beta == nullptr || l.ssm_alpha->buffer == nullptr ||
+                l.ssm_beta->buffer == nullptr || l.ssm_alpha_s != nullptr || l.ssm_beta_s != nullptr ||
+                l.ssm_alpha->ne[0] != l.ssm_beta->ne[0] || l.ssm_alpha->ne[1] != l.ssm_beta->ne[1] ||
+                ggml_n_dims(l.ssm_alpha) > 2) {
+            continue;
         }
-        if (b != nullptr && b->buffer != nullptr && b->type != GGML_TYPE_F16 && b->type != GGML_TYPE_F32) {
-            targets.push_back({il, false, b});
+        ggml_backend_buffer_type_t lb = ggml_backend_buffer_get_type(l.ssm_alpha->buffer);
+        if (lb != ggml_backend_buffer_get_type(l.ssm_beta->buffer)) {
+            continue;
+        }
+        if (buft == nullptr) {
+            buft = lb;
+        }
+        if (lb == buft) {
+            layers.push_back(il); // one shared buffer: layers on another buffer type keep the Q8_0 path
         }
     }
-    if (targets.empty()) {
+    if (layers.empty()) {
         return;
     }
-
-    ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(targets[0].src->buffer);
 
     ggml_init_params ip = {
-        /*.mem_size   =*/ targets.size() * ggml_tensor_overhead() + ggml_graph_overhead(),
+        /*.mem_size   =*/ layers.size() * ggml_tensor_overhead(),
         /*.mem_buffer =*/ nullptr,
         /*.no_alloc   =*/ true,
     };
     ggml_context * ctx = ggml_init(ip);
     if (ctx == nullptr) {
-        LLAMA_LOG_WARN("%s: failed to allocate ssm_alpha/beta F16 sidecar context; "
-                        "MAD_GDN_AB_F16 stays off for this model\n", __func__);
+        LLAMA_LOG_WARN("%s: failed to allocate the merged ssm_beta/alpha context; keeping the Q8_0 projections\n", __func__);
         return;
     }
-
-    std::vector<ggml_tensor *> sidecars;
-    sidecars.reserve(targets.size());
-    for (const auto & t : targets) {
-        ggml_tensor * f16 = ggml_new_tensor(ctx, GGML_TYPE_F16, GGML_MAX_DIMS, t.src->ne);
-        const std::string name = "blk." + std::to_string(t.il) + (t.is_alpha ? ".ssm_alpha_f16" : ".ssm_beta_f16");
-        ggml_set_name(f16, name.c_str());
-        sidecars.push_back(f16);
+    // LLAMA_RESID_BF16=1 (bf16 residual stream): BF16, so the projection reads the bf16 normed row
+    // as-is (cuBLAS compute type == src1 type: no activation cast or convert); F16 otherwise.
+    const char *    resid_env = std::getenv("LLAMA_RESID_BF16");
+    const ggml_type ba_type   = resid_env != nullptr && resid_env[0] == '1' ? GGML_TYPE_BF16 : GGML_TYPE_F16;
+    std::vector<ggml_tensor *> merged;
+    for (uint32_t il : layers) {
+        const ggml_tensor * a = model.layers[il].ssm_alpha;
+        ggml_tensor * t = ggml_new_tensor_2d(ctx, ba_type, a->ne[0], 2 * a->ne[1]);
+        const std::string name = "blk." + std::to_string(il) + ".ssm_ba_merged";
+        ggml_set_name(t, name.c_str());
+        merged.push_back(t);
     }
-
     ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx, buft);
     if (buf == nullptr) {
-        LLAMA_LOG_WARN("%s: failed to allocate ssm_alpha/beta F16 sidecar buffer; "
-                        "MAD_GDN_AB_F16 stays off for this model\n", __func__);
+        LLAMA_LOG_WARN("%s: failed to allocate the merged ssm_beta/alpha buffer; keeping the Q8_0 projections\n", __func__);
         ggml_free(ctx);
         return;
     }
 
-    // Dequantize on the host: ggml_get_type_traits(src->type)->to_float is the generic CPU
-    // dequant every block-quantized ggml type provides (Q8_0 in production; this works for
-    // whatever other quantized type a differently-converted checkpoint might use too, as long as
-    // it has a to_float callback -- everything block-quantized does).
     std::vector<uint8_t>     raw;
-    std::vector<float>       f32;
-    std::vector<ggml_fp16_t> f16buf;
-    for (size_t i = 0; i < targets.size(); i++) {
-        ggml_tensor * src = targets[i].src;
-        ggml_tensor * dst = sidecars[i];
-        const int64_t n   = ggml_nelements(src);
-        GGML_ASSERT(ggml_nelements(dst) == n);
-
-        const size_t nbytes = ggml_nbytes(src);
-        raw.resize(nbytes);
-        ggml_backend_tensor_get(src, raw.data(), 0, nbytes);
-
+    std::vector<float>       rows;
+    std::vector<ggml_fp16_t> rows16;
+    auto to_f32 = [&](const ggml_tensor * src, float * dst) {
+        const int64_t n = ggml_nelements(src);
+        if (src->type == GGML_TYPE_F32) {
+            ggml_backend_tensor_get(src, dst, 0, (size_t) n * sizeof(float));
+            return;
+        }
         const ggml_type_traits * tt = ggml_get_type_traits(src->type);
-        if (tt == nullptr || tt->to_float == nullptr) {
-            GGML_ABORT("%s: blk.%u.%s has no CPU dequantization (type=%d) -- cannot build the F16 "
-                       "sidecar MAD_GDN_AB_F16=1 was asked for",
-                       __func__, targets[i].il, targets[i].is_alpha ? "ssm_alpha" : "ssm_beta",
-                       (int) src->type);
-        }
-        f32.resize((size_t) n);
-        tt->to_float(raw.data(), f32.data(), n);
-
-        f16buf.resize((size_t) n);
-        ggml_fp32_to_fp16_row(f32.data(), f16buf.data(), n);
-        ggml_backend_tensor_set(dst, f16buf.data(), 0, (size_t) n * sizeof(ggml_fp16_t));
-
-        if (targets[i].is_alpha) {
-            model.layers[targets[i].il].ssm_alpha = dst;
+        GGML_ASSERT(tt != nullptr && tt->to_float != nullptr && "ssm_alpha/beta type has no CPU dequantization");
+        raw.resize(ggml_nbytes(src));
+        ggml_backend_tensor_get(src, raw.data(), 0, raw.size());
+        tt->to_float(raw.data(), dst, n);
+    };
+    for (size_t i = 0; i < layers.size(); i++) {
+        auto & l = model.layers[layers[i]];
+        const int64_t n = ggml_nelements(l.ssm_beta);
+        rows.resize((size_t) 2 * n);
+        to_f32(l.ssm_beta,  rows.data());
+        to_f32(l.ssm_alpha, rows.data() + n);
+        rows16.resize(rows.size());
+        if (ba_type == GGML_TYPE_BF16) {
+            ggml_fp32_to_bf16_row(rows.data(), (ggml_bf16_t *) rows16.data(), (int64_t) rows.size());
         } else {
-            model.layers[targets[i].il].ssm_beta = dst;
+            ggml_fp32_to_fp16_row(rows.data(), rows16.data(), (int64_t) rows.size());
         }
+        ggml_backend_tensor_set(merged[i], rows16.data(), 0, rows16.size() * sizeof(ggml_fp16_t));
+        l.ssm_ba_merged = merged[i];
     }
-
-    model.ssm_ab_f16_ctx = ctx;
-    model.ssm_ab_f16_buf = buf;
-    LLAMA_LOG_INFO("%s: dequantized %zu ssm_alpha/ssm_beta tensor(s) to F16 (MAD_GDN_AB_F16=1)\n",
-                   __func__, targets.size());
+    model.ssm_ba_ctx = ctx;
+    model.ssm_ba_buf = buf;
+    LLAMA_LOG_INFO("%s: merged ssm_beta/ssm_alpha into one %s projection for %zu GDN layer(s)\n", __func__,
+                   ggml_type_name(ba_type), layers.size());
 }
 
 bool llama_model_base::load_tensors(llama_model_loader & ml) {
@@ -3625,7 +3600,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     if (!ml.no_alloc) {
         llama_model_validate_fp8_rotation_groups(*this);
         llama_model_build_ssm_a_log_sidecars(*this);
-        llama_model_build_ssm_ab_f16_sidecars(*this);
+        llama_model_build_ssm_ba_merged(*this);
     }
 
     load_tensors_hadamard();

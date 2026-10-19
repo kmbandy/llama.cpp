@@ -145,14 +145,15 @@ bool rdna4_ml8_qrot_add_tiled_bf16res(const void* x_bf16, const void* residual_b
                                        void* residual_out_bf16, const void* h_a, int rot_kind,
                                        int a_dim, int b_dim, const float* norm_w, float norm_eps,
                                        int M, int K, uint8_t* A_tiled, float* a_scale,
-                                       hipStream_t stream, float* y_out = nullptr);
+                                       hipStream_t stream, float* y_out = nullptr,
+                                       bool y_out_bf16 = false);
 
 // bf16-INPUT plain RMSNorm*w -> rotate -> quant (no residual, no residual_out).
 // Same as rdna4_ml8_qrot_tiled with x upcast from bf16 (exact).
 bool rdna4_ml8_qrot_tiled_bf16(const void* x_bf16, const void* h_a, int rot_kind, int a_dim,
                                 int b_dim, const float* norm_w, float norm_eps, int M, int K,
                                 uint8_t* A_tiled, float* a_scale, hipStream_t stream,
-                                float* y_out = nullptr);
+                                float* y_out = nullptr, bool y_out_bf16 = false);
 
 // bf16-INPUT gated per-head RMSNorm: `o` is bf16 packed [M, n_heads*head_dim]
 // (identity head order); z stays fp32. Same math as

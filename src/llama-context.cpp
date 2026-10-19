@@ -5572,7 +5572,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         }
 
         // [TAG_EXTRACT_TARGET_EMBEDDINGS]
-        bool extract_all_idxs = extract_layer_inputs(res, token_prev, ubatch.n_tokens, sched_active);
+        bool extract_all_idxs = extract_layer_inputs(res, token_prev, ubatch.n_tokens, sched_active, n_tokens_all);
 
         // extract nextn embeddings before
         // only meaningful in LLAMA_POOLING_TYPE_NONE (per-token); other pooling modes are ignored.
@@ -6396,9 +6396,13 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
 }
 
 bool llama_context::extract_layer_inputs(const llm_graph_result * res, size_t token_offset, size_t n_tokens,
-                                         ggml_backend_sched_t sched_override) {
+                                         ggml_backend_sched_t sched_override, size_t n_batch_tokens) {
     ggml_backend_sched_t sched_active = sched_override ? sched_override : sched.get();
     bool extracted = false;
+    // this whole ubatch lies before the rows the consumer reads (llama_set_layer_inp_tail):
+    // skip its copies, but report the rows as present so the batch bookkeeping stays in step
+    const bool skip_rows = layer_inp_tail > 0 && n_batch_tokens > 0 &&
+                           token_offset + n_tokens + (size_t) layer_inp_tail <= n_batch_tokens;
     for (uint32_t il = 0; il < cparams.embeddings_layer_inp.size(); ++il) {
         if (!cparams.embeddings_layer_inp[il]) {
             continue;
@@ -6416,6 +6420,10 @@ bool llama_context::extract_layer_inputs(const llm_graph_result * res, size_t to
         }
         if (!t) {
             GGML_ABORT("layer input tensor not found");
+        }
+        if (skip_rows) {
+            extracted = true;
+            continue;
         }
 
         const size_t nbytes = ggml_nbytes(t);
@@ -9050,6 +9058,10 @@ void llama_set_embeddings_layer_inp_external(llama_context * ctx, uint32_t lid, 
     ctx->set_embeddings_layer_inp_external(lid, value);
 }
 
+void llama_set_layer_inp_tail(llama_context * ctx, int32_t n_tail) {
+    ctx->set_layer_inp_tail(n_tail);
+}
+
 bool llama_set_layer_inp_data(llama_context * ctx, uint32_t lid, const float * data, int32_t n_tokens) {
     return ctx->set_layer_inp_data(lid, data, n_tokens);
 }
@@ -9343,10 +9355,15 @@ llama_pos llama_memory_seq_pos_min(
 }
 
 // MAD-LAB snapshot checkpoints (llama-ext.h): recurrent memory behind mem, or null.
-// Paged attention keeps its own serialized state, so it is excluded.
+// The checkpoint is written with PARTIAL_ONLY, which for a hybrid serializes the
+// recurrent state alone (the paged attention cache contributes nothing), so a paged
+// hybrid -- including one wrapped by --kv-tiered -- takes the snapshot path too.
 static llama_memory_recurrent * llama_memory_rs_view_target(llama_memory_t mem) {
+    if (auto * tiered = dynamic_cast<mt::llama_memory_tiered *>(mem)) {
+        mem = tiered->inner_for_test();
+    }
     if (auto * mh = dynamic_cast<llama_memory_hybrid *>(mem)) {
-        return mh->is_paged_attn() ? nullptr : mh->get_mem_recr();
+        return mh->get_mem_recr();
     }
 
     return dynamic_cast<llama_memory_recurrent *>(mem);
@@ -9611,13 +9628,29 @@ int llama_context::decode(const llama_batch & batch_inp) {
 
     // fork: carry the embd rows at the fork's per-batch width (llama_fork_n_embd)
     const size_t n_embd_row = batch_inp.embd ? llama_fork_n_embd(cparams, model, batch_inp.token != nullptr) : 0;
-    llama_batch_compat compat(this, batch_inp, n_embd_row);
-    if (!batch_inp.logits && cparams.embeddings) {
-        // fork: without logits an embeddings context outputs every row, also under embd_sparse_outputs
-        for (auto & tok : compat.batch_ext->tokens) {
-            tok.output = true;
+    auto mark_outputs = [&](llama_batch_ext & ext) {
+        if (!batch_inp.logits && cparams.embeddings) {
+            // fork: without logits an embeddings context outputs every row, also under embd_sparse_outputs
+            for (auto & tok : ext.tokens) {
+                tok.output = true;
+            }
         }
+    };
+    if (batch_inp.embd && !compat_ext_busy) {
+        if (!compat_ext) {
+            compat_ext = std::make_unique<llama_batch_ext>(this);
+        }
+        compat_ext->clear(); // keeps capacity
+        compat_ext->mem = llama_get_memory(this); // memory can be recreated between calls
+        llama_batch_compat::init(*compat_ext, batch_inp, n_embd_row);
+        mark_outputs(*compat_ext);
+        compat_ext_busy = true;
+        const int ret = decode(*compat_ext);
+        compat_ext_busy = false;
+        return ret;
     }
+    llama_batch_compat compat(this, batch_inp, n_embd_row);
+    mark_outputs(*compat.batch_ext);
     return decode(*compat.batch_ext);
 }
 

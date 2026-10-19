@@ -4362,7 +4362,7 @@ ggml_tensor * llm_graph_context::build_attn(
         // 6) Reshape to (head_dim*n_heads, n_tokens) for the wo projection.
         const int64_t n_embd_full = q_cur->ne[0] * q_cur->ne[1];
         const int64_t n_tokens    = q_cur->ne[2];
-        cur = ggml_reshape_2d(ctx0, ggml_cont(ctx0, cur), n_embd_full, n_tokens);
+        cur = ggml_reshape_2d(ctx0, ggml_is_contiguous(cur) ? cur : ggml_cont(ctx0, cur), n_embd_full, n_tokens);
 
         // 6) wo / wo_b post-projection (mirrors the regular path's tail).
         if (wo) {

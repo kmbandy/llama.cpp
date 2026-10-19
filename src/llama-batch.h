@@ -123,6 +123,12 @@ struct llama_batch_ext {
     std::vector<float> embd;
     std::vector<float> state;
 
+    // MAD-LAB 2026-10-19: rows referenced in place from a caller's llama_batch (set only by
+    // llama_batch_compat::init for a pure-embd batch, see llama_batch_embd_nocopy()); when set, the
+    // embd_off of every token indexes this pointer instead of `embd`. Read rows via embd_data().
+    const float * embd_ext = nullptr;
+    const float * embd_data() const { return embd_ext ? embd_ext : embd.data(); }
+
     llama_batch_ext(llama_context * ctx);
 
     // build without a llama_context, used by tests

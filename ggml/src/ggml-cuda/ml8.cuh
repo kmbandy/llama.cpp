@@ -556,3 +556,10 @@ bool ggml_cuda_fp8_b128_layout_is_per_row(void);
 //     (G!=0) or ungated (MT_ML8_4_PREFILL_RADIANCE=0) dst.
 #define ML8_QROT_OP_PARAM_FLAGS 4
 #define ML8_QROT_FLAG_TILED     (1 << 0)
+
+// TILED per-row FP8_QUANT_ROT output: radiance's fragment-tiled A for ceil16(M) rows (pad rows
+// zeroed by the producer), then the M per-row scales. Identical to the row-major M*(K+4) layout
+// when M%16==0; for a ragged M the tensor's allocation is padded to fit (get_alloc_size).
+static inline int64_t ml8_qrot_tiled_rows(int64_t M) { return (M + 15) & ~(int64_t) 15; }
+static inline size_t  ml8_qrot_tiled_scale_offset(int64_t M, int64_t K) { return (size_t) ml8_qrot_tiled_rows(M) * (size_t) K; }
+static inline size_t  ml8_qrot_tiled_bytes(int64_t M, int64_t K) { return ml8_qrot_tiled_scale_offset(M, K) + (size_t) M * sizeof(float); }

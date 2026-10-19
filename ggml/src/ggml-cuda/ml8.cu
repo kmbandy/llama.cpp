@@ -3692,8 +3692,11 @@ static void ml8_mul_mat_core(
 
     if (x_prequant) {
         const uint8_t * qs_base    = (const uint8_t *) x->data;
-        const float   * scale_base = (const float *) ((const uint8_t *) x->data + (size_t) M * (size_t) K);
-        if (M_pad == M) {
+        const float   * scale_base = (const float *) ((const uint8_t *) x->data +
+            (x_tiled ? ml8_qrot_tiled_scale_offset(M, K) : (size_t) M * (size_t) K));
+        // a TILED A already carries its own 16-row padding and the radiance GEMM takes any M,
+        // so it is consumed in place (no M_pad copy, which would also truncate its tiles)
+        if (M_pad == M || x_tiled) {
             a_fp8_ptr   = qs_base;
             a_scale_ptr = scale_base;
         } else {
@@ -3809,8 +3812,7 @@ static void ml8_mul_mat_core(
             // until this skip-retile landed.
             GGML_ASSERT((dst->type == GGML_TYPE_F32 || dst->type == GGML_TYPE_BF16) &&
                 "ML8_QROT_FLAG_TILED is only produced for the f32/bf16 prefill-radiance path");
-            GGML_ASSERT(M > 32 && (M % 16) == 0 &&
-                "ML8_QROT_FLAG_TILED is only set when M>32 && M%16==0");
+            GGML_ASSERT(M > 32 && "ML8_QROT_FLAG_TILED is only set when M>32");
             const int prefill_radiance_mode = ggml_cuda_ml8_4_prefill_radiance_mode();
             GGML_ASSERT(prefill_radiance_mode != 0 &&
                 "ML8_QROT_FLAG_TILED cannot be set when MT_ML8_4_PREFILL_RADIANCE=0");
@@ -4035,14 +4037,12 @@ static void ml8_mul_mat_core(
             const bool already_tiled = x_prequant &&
                 (ggml_get_op_params_i32(x, ML8_QROT_OP_PARAM_FLAGS) & ML8_QROT_FLAG_TILED);
             if (already_tiled) {
-                GGML_ASSERT((M % 16) == 0 &&
-                    "ML8_QROT_FLAG_TILED is only set when M%16==0");
                 if (!radiance_table_ready) {
                     GGML_ABORT("ML8_QROT_FLAG_TILED activation but radiance colscale was not ready");
                 }
                 const uint8_t * tiled_ptr   = (const uint8_t *) x->data;
                 const float   * tiled_scale = (const float *) ((const uint8_t *) x->data
-                    + (size_t) M * (size_t) K);
+                    + ml8_qrot_tiled_scale_offset(M, K));
                 if (ml8_4_radiance_gemm_tail(
                         M, tiled_ptr, tiled_scale, (const uint8_t *) repack->b_packed,
                         cent_data, (const float *) repack->b_scale, radiance_colscale, N, K, dst, stream,
@@ -6093,10 +6093,6 @@ static bool ggml_cuda_ml8_qrot_try_tiled(
         ml8_qrot_tiled_log_decline("decode path (M<=32)");
         return false;
     }
-    if ((n_rows % 16) != 0) {
-        ml8_qrot_tiled_log_decline("M % 16 != 0 (tiled A would need more bytes than dst has)");
-        return false;
-    }
     if ((K % 16) != 0) {
         ml8_qrot_tiled_log_decline("K % 16 != 0");
         return false;
@@ -6106,7 +6102,7 @@ static bool ggml_cuda_ml8_qrot_try_tiled(
         return false;
     }
     uint8_t * a_tiled = (uint8_t *) dst->data;
-    float   * a_scale = (float *) ((uint8_t *) dst->data + (size_t) n_rows * (size_t) K);
+    float   * a_scale = (float *) ((uint8_t *) dst->data + ml8_qrot_tiled_scale_offset(n_rows, K));
     if (!rdna4_ml8_qrot_tiled(x, h_a, rot_kind, a_dim, b_dim, norm_w, norm_eps,
                               (int) n_rows, (int) K, a_tiled, a_scale, stream)) {
         ml8_qrot_tiled_log_decline("rdna4_ml8_qrot_tiled declined the shape (its own dispatch coverage)");
@@ -6263,6 +6259,7 @@ void ggml_cuda_op_fp8_quant_rot(
     // fold x * sigmoid(gate) into the load stage of the tiled kernel; otherwise
     // materialize the gated row into a pool scratch and continue on the plain paths.
     ggml_cuda_pool_alloc<float> gated_scratch(ctx.pool());
+    ggml_tensor x_shadow; // must outlive the gate block below: x points at it for the rest of this function
     if (dst->src[2] != nullptr) {
         const ggml_tensor * gate = dst->src[2];
         GGML_ASSERT(x->type == GGML_TYPE_F32 && gate->type == GGML_TYPE_F32 && per_row);
@@ -6271,12 +6268,12 @@ void ggml_cuda_op_fp8_quant_rot(
         const int n_heads  = (int) gate->ne[1];
         GGML_ASSERT((int64_t) head_dim * n_heads == K);
         bool tiled_ok = false;
-        if (ggml_cuda_ml8_4_prefill_radiance_mode() != 0 && n_rows > 32 && (n_rows % 16) == 0 && (K % 16) == 0 &&
+        if (ggml_cuda_ml8_4_prefill_radiance_mode() != 0 && n_rows > 32 && (K % 16) == 0 &&
             kind != GGML_FP8_QUANT_ROT_KIND_NONE) {
             static const int tiled_env = [] { const char * e = std::getenv("MT_ML8_4_QROT_TILED"); return e ? std::atoi(e) : 0; }();
             if (tiled_env != 0) {
                 uint8_t * a_tiled = (uint8_t *) dst->data;
-                float   * a_scale = (float *) ((uint8_t *) dst->data + (size_t) n_rows * (size_t) K);
+                float   * a_scale = (float *) ((uint8_t *) dst->data + ml8_qrot_tiled_scale_offset(n_rows, K));
                 tiled_ok = rdna4_ml8_qrot_gate_sigmoid_tiled(
                     (const float *) x->data, (const float *) gate->data, gate->nb[1], gate->nb[2], head_dim, n_heads,
                     (kind == GGML_FP8_QUANT_ROT_KIND_KRONECKER && h_a) ? (const void *) h_a->data : nullptr,
@@ -6299,7 +6296,7 @@ void ggml_cuda_op_fp8_quant_rot(
         static bool logged_fb = false;
         if (!logged_fb) { logged_fb = true; fprintf(stderr, "[ml8-4][qrot-gate] sigmoid gate via scratch fallback K=%lld M=%lld\n", (long long) K, (long long) n_rows); }
         // shadow x with a scratch-backed view for the rest of this function
-        ggml_tensor x_shadow = *x;
+        x_shadow = *x;
         x_shadow.data = y;
         x = &x_shadow;
     }
