@@ -145,6 +145,19 @@ static inline bool rdna4_ml8_qrot_silu_mul_split_tiled_bf16(
     uint8_t * /*A_tiled*/, float * /*a_scale*/, cudaStream_t /*stream*/) {
     return false;
 }
+static inline bool rdna4_ml8_qrot_tiled_bf16(
+    const void * /*x_bf16*/, const void * /*h_a*/, int /*rot_kind*/, int /*a_dim*/, int /*b_dim*/,
+    const float * /*norm_w*/, float /*norm_eps*/, int /*M*/, int /*K*/, uint8_t * /*A_tiled*/,
+    float * /*a_scale*/, cudaStream_t /*stream*/, float * /*y_out*/ = nullptr, bool /*y_out_bf16*/ = false) {
+    return false;
+}
+static inline bool rdna4_ml8_qrot_add_tiled_bf16res(
+    const void * /*x_bf16*/, const void * /*residual_bf16*/, void * /*residual_out_bf16*/,
+    const void * /*h_a*/, int /*rot_kind*/, int /*a_dim*/, int /*b_dim*/, const float * /*norm_w*/,
+    float /*norm_eps*/, int /*M*/, int /*K*/, uint8_t * /*A_tiled*/, float * /*a_scale*/,
+    cudaStream_t /*stream*/, float * /*y_out*/ = nullptr, bool /*y_out_bf16*/ = false) {
+    return false;
+}
 static inline bool rdna4_ml8_qrot_gated_norm_tiled(
     const float * /*o*/, const float * /*z*/, size_t /*z_nb1*/, size_t /*z_nb2*/,
     const float * /*norm_w*/, float /*norm_eps*/, int /*head_dim*/, int /*n_heads*/,
@@ -7384,6 +7397,30 @@ static bool ml8_radiance_direct_write_safe(
     return true;
 }
 
+// Can a head-time kernel write `target` (a LATER node's dst) and have it survive until that
+// node's turn at `tail_idx`? The allocator only promised the range to the tail node from its own
+// position on, so no real node strictly between `head_idx` and `tail_idx` may write it (dst) or
+// read it (a src still living in that memory) -- matched/skipped nodes never run.
+static bool ml8_radiance_span_untouched(
+        const ggml_cgraph * cgraph, int head_idx, int tail_idx, const std::vector<int> & matched,
+        const ml8_byte_range & target) {
+    for (int j = head_idx + 1; j < tail_idx; ++j) {
+        const ggml_tensor * n = cgraph->nodes[j];
+        if (std::find(matched.begin(), matched.end(), j) != matched.end() || g_fused_qrot_skip.count(n)) {
+            continue;
+        }
+        if (!ggml_cuda_is_view_or_noop(n) && ml8_radiance_ranges_overlap(target, ml8_radiance_tensor_range(n))) {
+            return false;
+        }
+        for (int s = 0; s < GGML_MAX_SRC; ++s) {
+            if (n->src[s] && ml8_radiance_ranges_overlap(target, ml8_radiance_tensor_range(n->src[s]))) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 // Process-wide totals (chain 258 item: "count both per process") --
 // reported inline in each site's own once-per-site "fused" log line.
 static std::atomic<uint64_t> g_ml8_radiance_direct_writes{0};
@@ -8136,11 +8173,16 @@ static int ggml_cuda_try_ml8_radiance_pattern_a(
         matched.push_back(mul_idx);
     }
 
-    if (rms->type != GGML_TYPE_F32 || mul->type != GGML_TYPE_F32 || qrot->type != GGML_TYPE_I8 ||
+    // bf16 residual stream: the whole norm chain (and the residual add, checked below) is bf16;
+    // the bf16-input kernels read it directly and write residual_out/y_out as bf16
+    const bool      bf16_chain = rms->type == GGML_TYPE_BF16;
+    const ggml_type chain_type = bf16_chain ? GGML_TYPE_BF16 : GGML_TYPE_F32;
+    if (rms->type != chain_type || rms->src[0]->type != chain_type || mul->type != chain_type ||
+        qrot->type != GGML_TYPE_I8 ||
         !ggml_is_contiguous(rms->src[0]) || !ggml_is_contiguous(rms) || !ggml_is_contiguous(mul)) {
         ml8_4_radiance_fuse_log_once("decline-a-types",
-            "pattern A decline (" + std::string(ml8_radiance_tname(rms)) + "): non-f32/non-contiguous norm chain "
-            "(bf16 residual stream not covered by this fuse)");
+            "pattern A decline (" + std::string(ml8_radiance_tname(rms)) + "): norm chain is neither all-f32 "
+            "nor all-bf16, or non-contiguous");
         return 0;
     }
     if (norm_w->type != GGML_TYPE_F32 || !ggml_is_contiguous(norm_w) ||
@@ -8187,9 +8229,63 @@ static int ggml_cuda_try_ml8_radiance_pattern_a(
     // compared against mul->data regardless -- isolates whether the
     // norm/gate stage or the rotate/quant stage is the one producing a
     // wrong result.
-    const bool   need_yout  = mul_has_other_consumer || verify;
+    if (verify && bf16_chain) {
+        return 0; // the verify comparisons are f32-only
+    }
+    // bf16 residual stream: a GDN in_proj norm's other consumer is the f32 cast feeding the
+    // beta/alpha GEMM. Write that f32 row straight into the cast's dst from this kernel and skip
+    // both the bf16 y_out and the cast, which would otherwise read the bf16 row back to widen it.
+    ggml_tensor * cast_f32 = nullptr;
+    int           cast_idx = -1;
+    if (bf16_chain && mul_has_other_consumer) {
+        std::vector<int> others;
+        bool             any_other = false;
+        std::string      why_cast;
+        ml8_radiance_find_op_multiuse(cgraph, mul, mul_idx, cgraph->n_nodes - 1, GGML_OP_FP8_QUANT_ROT,
+                                      &why_cast, &any_other, &others);
+        ggml_tensor * c = others.size() == 1 ? cgraph->nodes[others[0]] : nullptr;
+        if (ml8_4_radiance_fuse_log_enabled()) {
+            std::string d = "pattern A bf16 y_out->cast: " + std::to_string(others.size()) + " other reader(s)";
+            for (int oi : others) {
+                const ggml_tensor * o = cgraph->nodes[oi];
+                d += std::string(" [") + ggml_op_name(o->op) + " '" + ml8_radiance_tname(o) + "' type=" + ggml_type_name(o->type) +
+                     " src0==mul=" + std::to_string(o->src[0] == mul) + "]";
+            }
+            ml8_4_radiance_fuse_log_once("a-cast-cand-" + std::to_string(others.size()), d);
+        }
+        if (c != nullptr && c->op == GGML_OP_CPY && c->src[0] == mul && c->type == GGML_TYPE_F32 &&
+                ggml_is_contiguous(c) && ggml_nelements(c) == ggml_nelements(mul) && c->data != nullptr) {
+            std::vector<int> scan = matched;
+            scan.push_back(mul_idx);
+            scan.push_back(others[0]);
+            const ml8_byte_range cast_range = ml8_radiance_tensor_range(c);
+            bool safe = ml8_radiance_span_untouched(cgraph, anchor_idx, others[0], scan, cast_range) &&
+                        !ml8_radiance_ranges_overlap(cast_range, ml8_radiance_tensor_range(norm_w)) &&
+                        !ml8_radiance_ranges_overlap(cast_range, ml8_radiance_raw_range(qrot->data, ml8_qrot_tiled_bytes(M, K)));
+            if (add != nullptr) {
+                for (const ggml_tensor * t : { (const ggml_tensor *) add->src[0], (const ggml_tensor *) add->src[1], (const ggml_tensor *) add }) {
+                    safe = safe && !ml8_radiance_ranges_overlap(cast_range, ml8_radiance_tensor_range(t));
+                }
+            } else {
+                safe = safe && !ml8_radiance_ranges_overlap(cast_range, ml8_radiance_tensor_range(rms->src[0]));
+            }
+            if (safe) {
+                cast_f32 = c;
+                cast_idx = others[0];
+            }
+            ml8_4_radiance_fuse_log_once(std::string("a-cast-") + (safe ? "taken" : "unsafe"),
+                std::string("pattern A bf16 y_out->cast '") + ml8_radiance_tname(c) + "': " +
+                (safe ? "fused (f32 row written into the cast's dst)" : "declined (a node between the head and the cast touches its range)"));
+        }
+    }
+    const bool   need_yout  = (mul_has_other_consumer && cast_f32 == nullptr) || verify;
+    if (cast_f32 != nullptr) {
+        matched.push_back(mul_idx);  // its only other reader, the cast, is fed directly below
+        matched.push_back(cast_idx);
+    }
+    float * const y_out_cast = cast_f32 != nullptr ? (float *) cast_f32->data : nullptr;
     const size_t qrot_bytes = ml8_qrot_tiled_bytes(M, K);
-    const size_t yout_bytes = need_yout ? (size_t) M * (size_t) K * sizeof(float) : 0;
+    const size_t yout_bytes = need_yout ? (size_t) M * (size_t) K * ggml_type_size(chain_type) : 0;
     const size_t resid_bytes = (verify && add != nullptr) ? (size_t) M * (size_t) K * sizeof(float) : 0;
 
     float eps = 0.0f;
@@ -8302,7 +8398,7 @@ static int ggml_cuda_try_ml8_radiance_pattern_a(
         // checks only covered rms/mul. Release the slot and decline otherwise.
         for (int si = 0; si < 2; ++si) {
             const ggml_tensor * asrc = add->src[si];
-            if (asrc == nullptr || asrc->type != GGML_TYPE_F32 || !ggml_is_contiguous(asrc) ||
+            if (asrc == nullptr || asrc->type != chain_type || add->type != chain_type || !ggml_is_contiguous(asrc) ||
                 asrc->ne[0] != K || ggml_nrows(asrc) != M || asrc->data == nullptr) {
                 if (slot >= 0) {
                     ml8_radiance_release_scratch_slot(slot);
@@ -8323,14 +8419,25 @@ static int ggml_cuda_try_ml8_radiance_pattern_a(
         const bool need_residual_out = (add->flags & GGML_TENSOR_FLAG_OUTPUT) ||
                                         ggml_node_get_use_count(cgraph, anchor_idx) > 1;
         float * residual_out = verify ? resid_scratch : (need_residual_out ? (float *) add->data : nullptr);
-        ok = rdna4_ml8_qrot_add_tiled(
-            (const float *) add->src[0]->data, (const float *) add->src[1]->data, residual_out,
-            h_a_data, kind, a_dim, b_dim, (const float *) norm_w->data, eps,
-            M, K, a_tiled, a_scale, cuda_ctx->stream(), y_out);
+        ok = bf16_chain
+            ? rdna4_ml8_qrot_add_tiled_bf16res(
+                add->src[0]->data, add->src[1]->data, residual_out,
+                h_a_data, kind, a_dim, b_dim, (const float *) norm_w->data, eps,
+                M, K, a_tiled, a_scale, cuda_ctx->stream(), y_out_cast ? y_out_cast : y_out,
+                /*y_out_bf16=*/y_out_cast == nullptr)
+            : rdna4_ml8_qrot_add_tiled(
+                (const float *) add->src[0]->data, (const float *) add->src[1]->data, residual_out,
+                h_a_data, kind, a_dim, b_dim, (const float *) norm_w->data, eps,
+                M, K, a_tiled, a_scale, cuda_ctx->stream(), y_out);
     } else {
-        ok = rdna4_ml8_qrot_tiled(
-            (const float *) rms->src[0]->data, h_a_data, kind, a_dim, b_dim,
-            (const float *) norm_w->data, eps, M, K, a_tiled, a_scale, cuda_ctx->stream(), y_out);
+        ok = bf16_chain
+            ? rdna4_ml8_qrot_tiled_bf16(
+                rms->src[0]->data, h_a_data, kind, a_dim, b_dim,
+                (const float *) norm_w->data, eps, M, K, a_tiled, a_scale, cuda_ctx->stream(),
+                y_out_cast ? y_out_cast : y_out, /*y_out_bf16=*/y_out_cast == nullptr)
+            : rdna4_ml8_qrot_tiled(
+                (const float *) rms->src[0]->data, h_a_data, kind, a_dim, b_dim,
+                (const float *) norm_w->data, eps, M, K, a_tiled, a_scale, cuda_ctx->stream(), y_out);
     }
     if (!ok) {
         if (slot >= 0) {

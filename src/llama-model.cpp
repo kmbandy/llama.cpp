@@ -2380,10 +2380,14 @@ static void llama_model_build_ssm_ba_merged(llama_model & model) {
         LLAMA_LOG_WARN("%s: failed to allocate the merged ssm_beta/alpha context; keeping the Q8_0 projections\n", __func__);
         return;
     }
+    // LLAMA_RESID_BF16=1 (bf16 residual stream): BF16, so the projection reads the bf16 normed row
+    // as-is (cuBLAS compute type == src1 type: no activation cast or convert); F16 otherwise.
+    const char *    resid_env = std::getenv("LLAMA_RESID_BF16");
+    const ggml_type ba_type   = resid_env != nullptr && resid_env[0] == '1' ? GGML_TYPE_BF16 : GGML_TYPE_F16;
     std::vector<ggml_tensor *> merged;
     for (uint32_t il : layers) {
         const ggml_tensor * a = model.layers[il].ssm_alpha;
-        ggml_tensor * t = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, a->ne[0], 2 * a->ne[1]);
+        ggml_tensor * t = ggml_new_tensor_2d(ctx, ba_type, a->ne[0], 2 * a->ne[1]);
         const std::string name = "blk." + std::to_string(il) + ".ssm_ba_merged";
         ggml_set_name(t, name.c_str());
         merged.push_back(t);
@@ -2417,13 +2421,18 @@ static void llama_model_build_ssm_ba_merged(llama_model & model) {
         to_f32(l.ssm_beta,  rows.data());
         to_f32(l.ssm_alpha, rows.data() + n);
         rows16.resize(rows.size());
-        ggml_fp32_to_fp16_row(rows.data(), rows16.data(), (int64_t) rows.size());
+        if (ba_type == GGML_TYPE_BF16) {
+            ggml_fp32_to_bf16_row(rows.data(), (ggml_bf16_t *) rows16.data(), (int64_t) rows.size());
+        } else {
+            ggml_fp32_to_fp16_row(rows.data(), rows16.data(), (int64_t) rows.size());
+        }
         ggml_backend_tensor_set(merged[i], rows16.data(), 0, rows16.size() * sizeof(ggml_fp16_t));
         l.ssm_ba_merged = merged[i];
     }
     model.ssm_ba_ctx = ctx;
     model.ssm_ba_buf = buf;
-    LLAMA_LOG_INFO("%s: merged ssm_beta/ssm_alpha into one F16 projection for %zu GDN layer(s)\n", __func__, layers.size());
+    LLAMA_LOG_INFO("%s: merged ssm_beta/ssm_alpha into one %s projection for %zu GDN layer(s)\n", __func__,
+                   ggml_type_name(ba_type), layers.size());
 }
 
 bool llama_model_base::load_tensors(llama_model_loader & ml) {

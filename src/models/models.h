@@ -2740,6 +2740,11 @@ struct llama_model_qwen35 : public llama_model_base {
                     ggml_tensor * input,
                             int   il);
 
+        // bf16 residual stream for this (prefill-size) graph -- see the constructor
+        bool resid_bf16 = false;
+        // bf16 dst for a residual-stream projection when the stream is bf16 and the GEMM can emit it
+        enum ggml_type proj_out_type(const ggml_tensor * w, const ggml_tensor * x) const;
+
         const llama_model & model;
     };
 

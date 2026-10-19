@@ -394,6 +394,21 @@ std::unique_ptr<llm_graph_context> llama_model_qwen35::build_arch_graph(const ll
     return std::make_unique<graph>(*this, params);
 }
 
+// ML8_4 bf16-dst GEMM availability (mirrors ggml_cuda_ml8_4_mul_mat_supports_bf16_out and the
+// CUDA supports_op for ML8_MUL_MAT with a bf16 dst): RDNA4_TRFEED layout (N % 128 == 0, not
+// MT_ML8_4_LAYOUT=triton), more than 32 rows.
+static bool qwen35_ml8_bf16_out_ok(const ggml_tensor * w, int64_t rows) {
+    static const bool ml8_layout_triton = [] {
+        const char * e = std::getenv("MT_ML8_4_LAYOUT");
+        return e != nullptr && std::strcmp(e, "triton") == 0;
+    }();
+    return w != nullptr && w->type == GGML_TYPE_ML8_4 && w->ne[1] % 128 == 0 && rows > 32 && !ml8_layout_triton;
+}
+
+enum ggml_type llama_model_qwen35::graph::proj_out_type(const ggml_tensor * w, const ggml_tensor * x) const {
+    return resid_bf16 && qwen35_ml8_bf16_out_ok(w, x->ne[1] * x->ne[2] * x->ne[3]) ? GGML_TYPE_BF16 : GGML_TYPE_F32;
+}
+
 llama_model_qwen35::graph::graph(const llama_model & model, const llm_graph_params & params) :
     llm_build_delta_net_base(params), model(model) {
     const int64_t n_embd_head = hparams.n_embd_head_v();
@@ -412,6 +427,32 @@ llama_model_qwen35::graph::graph(const llama_model & model, const llm_graph_para
 
     cb(inpL, "model.input_embed", -1);
 
+    // bf16 residual stream (prefill-size ubatches; LLAMA_ACT_BF16, default on): the residual adds,
+    // the input norms and the projections that write the stream (wo, ssm_out, ffn_down) run in
+    // bf16, halving that traffic; the fused add+norm+quant kernels read/write it directly. Needs
+    // every residual-writing projection able to emit bf16 (ML8_4, N%128==0). Decode keeps f32.
+    // Opt-in: LLAMA_RESID_BF16=1.
+    {
+        static const bool act_bf16_env = [] {
+            const char * e = std::getenv("LLAMA_ACT_BF16");
+            return e == nullptr || (e[0] != '\0' && e[0] != '0');
+        }();
+        static const bool resid_env = [] {
+            const char * e = std::getenv("LLAMA_RESID_BF16");
+            return e != nullptr && e[0] == '1';
+        }();
+        bool ok = act_bf16_env && resid_env && n_tokens > 32 && model.pipeline_layer_first() == 0;
+        for (int il = model.pipeline_layer_first(); ok && il <= model.pipeline_layer_last(); ++il) {
+            const auto & l = model.layers[il];
+            const ggml_tensor * wout = hparams.is_recr(il) ? l.ssm_out : l.wo;
+            ok = qwen35_ml8_bf16_out_ok(wout, n_tokens) && qwen35_ml8_bf16_out_ok(l.ffn_down, n_tokens);
+        }
+        resid_bf16 = ok;
+    }
+    if (resid_bf16) {
+        inpL = ggml_cast(ctx0, inpL, GGML_TYPE_BF16);
+    }
+
     auto * inp = build_inp_mem_hybrid();
 
     ggml_tensor * inp_pos     = build_inp_pos();
@@ -420,6 +461,13 @@ llama_model_qwen35::graph::graph(const llama_model & model, const llm_graph_para
     // MTP/NextN layers are loaded as extra decoder blocks but not executed in the main pass.
     for (int il = model.pipeline_layer_first(); il <= model.pipeline_layer_last(); ++il) {
         res->t_layer_inp[il] = inpL;
+        if (inpL->type != GGML_TYPE_F32 && (size_t) il < cparams.embeddings_layer_inp.size() &&
+                cparams.embeddings_layer_inp[il]) {
+            // layer-input taps are read back as f32 rows
+            ggml_tensor * tap = ggml_cast(ctx0, inpL, GGML_TYPE_F32);
+            ggml_build_forward_expand(gf, tap);
+            res->t_layer_inp[il] = tap;
+        }
 
         ggml_tensor * inpSA = inpL;
 
@@ -442,7 +490,10 @@ llama_model_qwen35::graph::graph(const llama_model & model, const llm_graph_para
             inpSA = ggml_get_rows(ctx0, inpSA, inp_out_ids);
         }
 
-        // Residual connection
+        // Residual connection (an f32 projection on the cropped last layer joins a bf16 stream)
+        if (cur->type != inpSA->type) {
+            cur = ggml_cast(ctx0, cur, inpSA->type);
+        }
         cur = ggml_add(ctx0, cur, inpSA);
         cb(cur, "attn_residual", il);
 
@@ -458,6 +509,9 @@ llama_model_qwen35::graph::graph(const llama_model & model, const llm_graph_para
         cb(cur, "ffn_out", il);
 
         // Residual connection for FFN - add to the tensor from before post_attention_layernorm
+        if (cur->type != ffn_residual->type) {
+            cur = ggml_cast(ctx0, cur, ffn_residual->type);
+        }
         cur = ggml_add(ctx0, cur, ffn_residual);
         cb(cur, "post_ffn", il);
 
@@ -468,6 +522,9 @@ llama_model_qwen35::graph::graph(const llama_model & model, const llm_graph_para
         inpL = cur;
     }
     cur = inpL;
+    if (cur->type != GGML_TYPE_F32) {
+        cur = ggml_cast(ctx0, cur, GGML_TYPE_F32); // output norm + LM head stay f32
+    }
 
     if (model.pipeline_layer_last() != n_layer - 1) {
         res->t_embd = cur;
@@ -612,7 +669,7 @@ ggml_tensor * llama_model_qwen35::graph::build_layer_attn(
                 Qcur, Kcur, Vcur, nullptr, nullptr, nullptr, kq_scale, il);
     cb(cur, "attn_pregate", il);
 
-    cur = build_lora_mm(model.layers[il].wo, cur, model.layers[il].wo_s, GGML_TYPE_F32, gate);
+    cur = build_lora_mm(model.layers[il].wo, cur, model.layers[il].wo_s, proj_out_type(model.layers[il].wo, cur), gate);
     cb(cur, "attn_output", il);
 
     return cur;
@@ -651,16 +708,21 @@ ggml_tensor * llama_model_qwen35::graph::build_layer_attn_linear(
     // when available -- no activation quantize pass, one launch -- else the two separate projections
     ggml_tensor * beta;
     ggml_tensor * alpha;
+    // the beta/alpha projections take the f32 normed row (the stream may be bf16)
+    // (a BF16 merged weight -- LLAMA_RESID_BF16=1 -- takes the bf16 row directly, no cast)
+    const bool    ba_direct = cur->type == GGML_TYPE_F32 ||
+        (model.layers[il].ssm_ba_merged != nullptr && loras->empty() && model.layers[il].ssm_ba_merged->type == cur->type);
+    ggml_tensor * cur_ba = ba_direct ? cur : ggml_cast(ctx0, cur, GGML_TYPE_F32);
     if (model.layers[il].ssm_ba_merged != nullptr && loras->empty()) {
-        ggml_tensor * ba = ggml_mul_mat(ctx0, model.layers[il].ssm_ba_merged, cur);
+        ggml_tensor * ba = ggml_mul_mat(ctx0, model.layers[il].ssm_ba_merged, cur_ba);
         ba = ggml_reshape_2d(ctx0, ba, 2 * num_v_heads, ggml_nelements(ba) / (2 * num_v_heads));
         cb(ba, "ssm_ba", il);
         beta  = ggml_cont(ctx0, ggml_view_2d(ctx0, ba, num_v_heads, ba->ne[1], ba->nb[1], 0));
         alpha = ggml_cont(ctx0, ggml_view_2d(ctx0, ba, num_v_heads, ba->ne[1], ba->nb[1],
                                              num_v_heads * ggml_element_size(ba)));
     } else {
-        beta  = build_lora_mm(model.layers[il].ssm_beta,  cur, model.layers[il].ssm_beta_s);
-        alpha = build_lora_mm(model.layers[il].ssm_alpha, cur, model.layers[il].ssm_alpha_s);
+        beta  = build_lora_mm(model.layers[il].ssm_beta,  cur_ba, model.layers[il].ssm_beta_s);
+        alpha = build_lora_mm(model.layers[il].ssm_alpha, cur_ba, model.layers[il].ssm_alpha_s);
     }
 
     beta = ggml_reshape_4d(ctx0, beta, 1, num_v_heads, n_seq_tokens, n_seqs);
@@ -776,7 +838,8 @@ ggml_tensor * llama_model_qwen35::graph::build_layer_attn_linear(
     cb(final_output, "final_output", il);
 
     // Output projection
-    cur = build_lora_mm(model.layers[il].ssm_out, final_output, model.layers[il].ssm_out_s);
+    cur = build_lora_mm(model.layers[il].ssm_out, final_output, model.layers[il].ssm_out_s,
+                        proj_out_type(model.layers[il].ssm_out, final_output));
     cb(cur, "linear_attn_out", il);
 
     // Reshape back to original dimensions
@@ -844,7 +907,7 @@ ggml_tensor * llama_model_qwen35::graph::build_layer_ffn(ggml_tensor * cur, cons
         // gate first (silu applied to it), up second.
         ggml_tensor * act = ggml_swiglu_split(ctx0, gate_b, up_b);
         cb(act, "ffn_swiglu", il);
-        cur = build_lora_mm(layer.ffn_down, act);
+        cur = build_lora_mm(layer.ffn_down, act, nullptr, proj_out_type(layer.ffn_down, act));
         cb(cur, "ffn_out", il);
         return cur;
     }
