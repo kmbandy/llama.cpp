@@ -7682,6 +7682,45 @@ static int ggml_cuda_try_ml8_radiance_exec_copy(
             return 0;
         }
     }
+    // y_out plans (the f32 normalized row a GDN in_proj norm also feeds to its non-ml8 ssm_ba
+    // MUL_MAT) are redirected the same way instead of copied: at 4096 tokens that copy is 84 MB per
+    // GDN layer, serialized between the qrot and the z GEMM. Only consumers that will actually be
+    // dispatched count -- the fused qrot (pending plan) and already-skipped nodes never call
+    // ml8_radiance_redirect_note_consumer, and counting them would pin the slot to graph end.
+    // MT_ML8_4_RADIANCE_REDIRECT_YOUT=1 enables it.
+    static const bool redirect_yout = [] {
+        const char * e = std::getenv("MT_ML8_4_RADIANCE_REDIRECT_YOUT");
+        return e != nullptr && std::atoi(e) != 0;
+    }();
+    if (!plan.is_qrot && redirect_yout && cgraph != nullptr && node_idx >= 0 &&
+        ml8_4_radiance_redirect_enabled()) {
+        int  n_consumers = 0;
+        bool viewed      = false;
+        for (int j = node_idx + 1; j < cgraph->n_nodes; ++j) {
+            ggml_tensor * t = cgraph->nodes[j];
+            if (t->view_src == node) {
+                viewed = true;
+                break;
+            }
+            bool reads = false;
+            for (int k = 0; k < GGML_MAX_SRC; ++k) {
+                if (t->src[k] == node) {
+                    reads = true;
+                    break;
+                }
+            }
+            if (!reads || g_fused_qrot_skip.count(t) || g_ml8_radiance_plans.count(t)) {
+                continue;
+            }
+            ++n_consumers;
+        }
+        if (!viewed && n_consumers > 0 && !(node->flags & GGML_TENSOR_FLAG_OUTPUT)) {
+            g_ml8_radiance_redirects[node] = ml8_radiance_redirect{ node->data, plan.slot, n_consumers };
+            node->data = const_cast<uint8_t *>(src);
+            g_fused_qrot_skip.insert(node);
+            return 0;
+        }
+    }
     CUDA_CHECK(cudaMemcpyAsync(node->data, src, plan.bytes, cudaMemcpyDeviceToDevice, cuda_ctx->stream()));
     ml8_radiance_release_scratch_slot(plan.slot);
     if (plan.is_qrot) {
@@ -7702,8 +7741,13 @@ static int ggml_cuda_try_ml8_radiance_exec_copy(
     if (plan.sibling != nullptr) {
         ml8_radiance_force_sibling(cuda_ctx, plan, node);
         // Both halves of this slot's refcount are now accounted for --
-        // either both fired naturally, or the second was just forced above.
-        GGML_ASSERT(g_ml8_radiance_scratch_slots[plan.slot].refcount == 0 &&
+        // either both fired naturally, or the second was just forced above
+        // (or is still held by a y_out redirect, released at its last consumer).
+        int held_by_redirect = 0;
+        for (const auto & [t, r] : g_ml8_radiance_redirects) {
+            held_by_redirect += r.slot == plan.slot;
+        }
+        GGML_ASSERT(g_ml8_radiance_scratch_slots[plan.slot].refcount == held_by_redirect &&
                     "ml8-4 radiance: y_out-sharing slot's refcount did not reach 0 after both plans were consumed");
     }
     return 0;
