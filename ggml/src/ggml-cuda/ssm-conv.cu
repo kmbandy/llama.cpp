@@ -1,6 +1,7 @@
 #include "common.cuh"
 #include "ssm-conv.cuh"
 #include "unary.cuh"
+#include "convert.cuh"
 #include "mt_gdn_r4d.cuh"  // GGML_HIP_R4D-gated R4D conv-side hook (no-op stub otherwise; MAD-406)
 
 #include <unordered_set>
@@ -167,8 +168,8 @@ static void ssm_conv_f32_cuda(const T * src0, const W * src1, const float * bias
 // as ssm_conv_f32, so the output is bit-identical to the CONCAT path.
 static constexpr int64_t ssm_conv_state_tokens = 32; // output tokens per block
 
-template <bool apply_silu, size_t d_conv>
-static __global__ void ssm_conv_state_f32(const float * __restrict__ state, const float * __restrict__ qkv,
+template <bool apply_silu, size_t d_conv, typename Tin>
+static __global__ void ssm_conv_state_f32(const Tin * __restrict__ state, const Tin * __restrict__ qkv,
                                           const float * __restrict__ weight, const float * __restrict__ bias,
                                           float * __restrict__ dst, const int64_t n_t,
                                           const int64_t state_nb1, const int64_t state_nb2,
@@ -179,7 +180,7 @@ static __global__ void ssm_conv_state_f32(const float * __restrict__ state, cons
     const int64_t s  = blockIdx.x;
     const int64_t t0 = (int64_t) blockIdx.z * ssm_conv_state_tokens;
 
-    const float * st = (const float *) ((const char *) state + s * state_nb2 + c * state_nb1);
+    const Tin   * st = (const Tin *) ((const char *) state + s * state_nb2 + c * state_nb1);
     const char  * qk = (const char *) qkv + s * qkv_nb2 + c * qkv_nb1;
     const float * wc = (const float *) ((const char *) weight + c * w_nb1);
     const float   b  = bias != nullptr ? bias[c] : 0.0f;
@@ -197,7 +198,7 @@ static __global__ void ssm_conv_state_f32(const float * __restrict__ state, cons
         for (size_t j = 0; j < d_conv; j++) {
             // combined column t + j: the first d_conv-1 come from the state, the rest from qkv
             const int64_t col = t + j;
-            x[j] = col < (int64_t) (d_conv - 1) ? st[col] : *(const float *) (qk + (col - (d_conv - 1)) * qkv_nb0);
+            x[j] = ggml_cuda_cast<float>(col < (int64_t) (d_conv - 1) ? st[col] : *(const Tin *) (qk + (col - (d_conv - 1)) * qkv_nb0));
         }
 
         float sumf = 0.0f;
@@ -211,15 +212,15 @@ static __global__ void ssm_conv_state_f32(const float * __restrict__ state, cons
     }
 }
 
-template <bool apply_silu>
+template <bool apply_silu, typename Tin>
 static void ssm_conv_state_f32_cuda(const ggml_tensor * st, const ggml_tensor * qk, const ggml_tensor * w,
                                     const float * bias, const ggml_tensor * out, cudaStream_t stream) {
     const dim3 blocks(out->ne[2], out->ne[0] / 128, (out->ne[1] + ssm_conv_state_tokens - 1) / ssm_conv_state_tokens);
 
     auto launch = [&](auto d_conv) {
         constexpr size_t kNC = decltype(d_conv)::value;
-        ssm_conv_state_f32<apply_silu, kNC><<<blocks, 128, 0, stream>>>(
-            (const float *) st->data, (const float *) qk->data, (const float *) w->data, bias, (float *) out->data,
+        ssm_conv_state_f32<apply_silu, kNC, Tin><<<blocks, 128, 0, stream>>>(
+            (const Tin *) st->data, (const Tin *) qk->data, (const float *) w->data, bias, (float *) out->data,
             out->ne[1], st->nb[1], st->nb[2], qk->nb[0], qk->nb[1], qk->nb[2], w->nb[1],
             out->nb[0], out->nb[1], out->nb[2]);
     };
@@ -239,8 +240,8 @@ static void ssm_conv_state_f32_cuda(const ggml_tensor * st, const ggml_tensor * 
 // head; blocks in the q/k channel range [0, 2*qk_ch) reduce each token's sum of squares across the
 // block and write the normalized head straight into qn/kn (the SCALE nodes' dsts), the v range is
 // written to dst as before. The q/k range of dst is left unwritten (its only readers are skipped).
-template <size_t d_conv>
-static __global__ void ssm_conv_state_l2_f32(const float * __restrict__ state, const float * __restrict__ qkv,
+template <size_t d_conv, typename Tin>
+static __global__ void ssm_conv_state_l2_f32(const Tin * __restrict__ state, const Tin * __restrict__ qkv,
                                              const float * __restrict__ weight, float * __restrict__ dst,
                                              float * __restrict__ qn, float * __restrict__ kn, const int64_t n_t,
                                              const int64_t state_nb1, const int64_t state_nb2,
@@ -256,7 +257,7 @@ static __global__ void ssm_conv_state_l2_f32(const float * __restrict__ state, c
     const int64_t s  = blockIdx.x;
     const int64_t t0 = (int64_t) blockIdx.z * NT;
 
-    const float * st = (const float *) ((const char *) state + s * state_nb2 + c * state_nb1);
+    const Tin   * st = (const Tin *) ((const char *) state + s * state_nb2 + c * state_nb1);
     const char  * qk = (const char *) qkv + s * qkv_nb2 + c * qkv_nb1;
     const float * wc = (const float *) ((const char *) weight + c * w_nb1);
 
@@ -271,7 +272,7 @@ static __global__ void ssm_conv_state_l2_f32(const float * __restrict__ state, c
 #pragma unroll
         for (size_t j = 0; j < d_conv; j++) {
             const int64_t col = t + j;
-            const float   x   = col < (int64_t) (d_conv - 1) ? st[col] : *(const float *) (qk + (col - (d_conv - 1)) * qkv_nb0);
+            const float   x   = ggml_cuda_cast<float>(col < (int64_t) (d_conv - 1) ? st[col] : *(const Tin *) (qk + (col - (d_conv - 1)) * qkv_nb0));
             sumf += x * w[j];
         }
         return ggml_cuda_op_silu_single(sumf);
@@ -366,12 +367,20 @@ bool ggml_cuda_op_ssm_conv_silu_l2(ggml_backend_cuda_context & ctx, const ggml_t
     const ggml_tensor * qk = cat->src[1];
     const dim3 blocks(silu->ne[2], silu->ne[0] / 128, (silu->ne[1] + ssm_conv_state_tokens - 1) / ssm_conv_state_tokens);
 
-    auto launch = [&](auto d_conv) {
+    auto launch_t = [&](auto d_conv, auto tin) {
         constexpr size_t kNC = decltype(d_conv)::value;
-        ssm_conv_state_l2_f32<kNC><<<blocks, 128, 0, ctx.stream()>>>(
-            (const float *) st->data, (const float *) qk->data, (const float *) w->data, (float *) silu->data,
+        using Tin            = decltype(tin);
+        ssm_conv_state_l2_f32<kNC, Tin><<<blocks, 128, 0, ctx.stream()>>>(
+            (const Tin *) st->data, (const Tin *) qk->data, (const float *) w->data, (float *) silu->data,
             (float *) qn->data, (float *) kn->data, silu->ne[1], st->nb[1], st->nb[2], qk->nb[0], qk->nb[1], qk->nb[2],
             w->nb[1], silu->nb[1], silu->nb[2], qk_ch, qn->nb[1], qn->nb[2], qn->nb[3], eps, post_scale);
+    };
+    auto launch = [&](auto d_conv) {
+        if (cat->type == GGML_TYPE_BF16) {
+            launch_t(d_conv, nv_bfloat16{});
+        } else {
+            launch_t(d_conv, float{});
+        }
     };
 
     switch (w->ne[0]) {
@@ -400,7 +409,7 @@ bool ggml_cuda_ssm_conv_try_elide_concat(ggml_backend_cuda_context & ctx, const 
 
     const ggml_tensor * st = cat->src[0]; // conv state [K-1, C, S]
     const ggml_tensor * qk = cat->src[1]; // qkv_mixed transposed [T, C, S]
-    if (cat->type != GGML_TYPE_F32 || st->type != GGML_TYPE_F32 || qk->type != GGML_TYPE_F32 ||
+    if ((cat->type != GGML_TYPE_F32 && cat->type != GGML_TYPE_BF16) || st->type != cat->type || qk->type != cat->type ||
         !ggml_is_contiguous(st) || cat->ne[0] != st->ne[0] + qk->ne[0] ||
         st->ne[1] != cat->ne[1] || qk->ne[1] != cat->ne[1] || cat->ne[1] % 128 != 0 ||
         st->ne[2] != cat->ne[2] || qk->ne[2] != cat->ne[2] || cat->ne[2] > 65535) {
@@ -514,10 +523,17 @@ void ggml_cuda_op_ssm_conv(ggml_backend_cuda_context & ctx, ggml_tensor * dst, g
     }
 
     if (g_ssm_conv_elided_concat.count(src0) != 0) {
-        if (fuse_silu) {
-            ssm_conv_state_f32_cuda<true>(src0->src[0], src0->src[1], src1, bias_d, out, stream);
+        GGML_ASSERT(out->type == GGML_TYPE_F32);
+        if (src0->type == GGML_TYPE_BF16) {
+            if (fuse_silu) {
+                ssm_conv_state_f32_cuda<true, nv_bfloat16>(src0->src[0], src0->src[1], src1, bias_d, out, stream);
+            } else {
+                ssm_conv_state_f32_cuda<false, nv_bfloat16>(src0->src[0], src0->src[1], src1, bias_d, out, stream);
+            }
+        } else if (fuse_silu) {
+            ssm_conv_state_f32_cuda<true, float>(src0->src[0], src0->src[1], src1, bias_d, out, stream);
         } else {
-            ssm_conv_state_f32_cuda<false>(src0->src[0], src0->src[1], src1, bias_d, out, stream);
+            ssm_conv_state_f32_cuda<false, float>(src0->src[0], src0->src[1], src1, bias_d, out, stream);
         }
         return;
     }

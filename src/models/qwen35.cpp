@@ -578,7 +578,11 @@ std::pair<ggml_tensor *, ggml_tensor *> llama_model_qwen35::graph::build_qkvz(
     const int64_t n_seqs       = ubatch.n_seqs;
     const int64_t n_seq_tokens = ubatch.n_seq_tokens;
 
-    ggml_tensor * qkv_mixed = build_lora_mm(model.layers[il].wqkv, input, model.layers[il].wqkv_s);
+    // bf16 qkv (with the bf16 residual stream): halves the GEMM write and the conv read; the conv reads
+    // bf16 natively and its output stays f32. LLAMA_GDN_QKV_BF16=0 keeps f32.
+    static const bool qkv_bf16 = [] { const char * e = std::getenv("LLAMA_GDN_QKV_BF16"); return !(e && e[0] == '0'); }();
+    ggml_tensor * qkv_mixed = build_lora_mm(model.layers[il].wqkv, input, model.layers[il].wqkv_s,
+                                            qkv_bf16 ? proj_out_type(model.layers[il].wqkv, input) : GGML_TYPE_F32);
     qkv_mixed = ggml_reshape_3d(ctx0, qkv_mixed, qkv_mixed->ne[0], n_seq_tokens, n_seqs);
     cb(qkv_mixed, "linear_attn_qkv_mixed", il);
 

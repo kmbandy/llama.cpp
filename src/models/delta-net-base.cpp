@@ -463,6 +463,12 @@ ggml_tensor * llm_build_delta_net_base::build_conv_state(
     conv_states = ggml_reshape_3d(ctx0, conv_states, conv_kernel_size - 1, conv_channels, n_seqs);
     cb(conv_states, "conv_states_reshaped", il);
 
+    // a bf16 qkv: the state's columns are earlier qkv columns, so casting it to bf16 loses nothing
+    if (conv_states->type != qkv_mixed->type) {
+        conv_states = ggml_cast(ctx0, conv_states, qkv_mixed->type);
+        cb(conv_states, "conv_states_cast", il);
+    }
+
     // qkv_mixed->ne[1] >= K-1 + n_rs_seq: the new conv state (and every rollback slot) lies entirely
     // in qkv_mixed, so it is read from there and conv_input is only consumed by ssm_conv
     const bool direct = qkv_mixed->ne[1] >= conv_kernel_size - 1 + (int64_t) cparams.n_rs_seq;
