@@ -257,6 +257,11 @@ void ggml_cuda_ml8_4_dequant_f16(
 // can gate the bf16 dst variant without duplicating that logic.
 bool ggml_cuda_ml8_4_mul_mat_supports_bf16_out(int64_t N, int64_t M);
 
+// Largest M that takes the decode band (row-major A, f32 dst, no tiled-A producer or radiance
+// prefill fusion): 64 with MT_ML8_4_DECODE_V2_M64=1 (the M-tile v2 kernel covers 16 < M <= 64),
+// else 32. Every decode/prefill M gate must use this so producer and GEMM agree on the A layout.
+int64_t ggml_cuda_ml8_4_decode_band_max_m();
+
 // MT_ML8_4_RADIANCE_FUSE: pre-quantized-A entry point for the ML8_4 GEMM,
 // used by ggml-cuda.cu's graph fusion (add+rms_norm+quant / silu+mul+quant /
 // gdn_norm+quant, each producing radiance's tiled fp8 activation directly

@@ -8212,7 +8212,7 @@ static int ggml_cuda_try_ml8_radiance_pattern_a(
         return 0;
     }
     const int32_t M = (int32_t) (mul->ne[1] * mul->ne[2] * mul->ne[3]);
-    if (M <= 32) {
+    if (M <= ggml_cuda_ml8_4_decode_band_max_m()) {
         return 0; // decode tile -- not worth logging, this fires every decode step
     }
 
@@ -8831,7 +8831,7 @@ static int ggml_cuda_try_ml8_radiance_pattern_c(
         return 0;
     }
     const int32_t M = (int32_t) (mul_gate->ne[2] * mul_gate->ne[3]);
-    if (M <= 32) {
+    if (M <= ggml_cuda_ml8_4_decode_band_max_m()) {
         return 0; // decode tile
     }
 
@@ -9241,7 +9241,7 @@ static int ggml_cuda_try_ml8_radiance_pattern_b_split(
         return 0;
     }
     const int32_t M = (int32_t) (glu->ne[1] * glu->ne[2] * glu->ne[3]);
-    if (M <= 32) {
+    if (M <= ggml_cuda_ml8_4_decode_band_max_m()) {
         return 0; // decode tile
     }
 

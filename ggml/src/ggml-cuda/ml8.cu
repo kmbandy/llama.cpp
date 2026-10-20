@@ -367,8 +367,16 @@ static int32_t ml8_4_layout_for_tensor(int32_t N) {
 // writes straight to dst — see the M_pad==32 branch of
 // ggml_cuda_op_ml8_mul_mat below, which stays fp32-only (split-K decode
 // kernel, no bf16 output).
+int64_t ggml_cuda_ml8_4_decode_band_max_m() {
+    static const int64_t max_m = [] {
+        const char * e = std::getenv("MT_ML8_4_DECODE_V2_M64");
+        return e != nullptr && std::atoi(e) != 0 ? 64 : 32;
+    }();
+    return max_m;
+}
+
 bool ggml_cuda_ml8_4_mul_mat_supports_bf16_out(int64_t N, int64_t M) {
-    return M > 32 && ml8_4_layout_for_tensor((int32_t) N) == ML8_4_LAYOUT_RDNA4_TRFEED;
+    return M > ggml_cuda_ml8_4_decode_band_max_m() && ml8_4_layout_for_tensor((int32_t) N) == ML8_4_LAYOUT_RDNA4_TRFEED;
 }
 
 // Pack the on-disk ML8_4 blocks into `dst_packed`/`dst_scale` according to
@@ -6118,8 +6126,8 @@ static bool ggml_cuda_ml8_qrot_try_tiled(
             return false;
         }
     }
-    if (n_rows <= 32) {
-        ml8_qrot_tiled_log_decline("decode path (M<=32)");
+    if (n_rows <= ggml_cuda_ml8_4_decode_band_max_m()) {
+        ml8_qrot_tiled_log_decline("decode path (M<=decode band)");
         return false;
     }
     if ((K % 16) != 0) {
@@ -6297,7 +6305,7 @@ void ggml_cuda_op_fp8_quant_rot(
         const int n_heads  = (int) gate->ne[1];
         GGML_ASSERT((int64_t) head_dim * n_heads == K);
         bool tiled_ok = false;
-        if (ggml_cuda_ml8_4_prefill_radiance_mode() != 0 && n_rows > 32 && (K % 16) == 0 &&
+        if (ggml_cuda_ml8_4_prefill_radiance_mode() != 0 && n_rows > ggml_cuda_ml8_4_decode_band_max_m() && (K % 16) == 0 &&
             kind != GGML_FP8_QUANT_ROT_KIND_NONE) {
             static const int tiled_env = [] { const char * e = std::getenv("MT_ML8_4_QROT_TILED"); return e ? std::atoi(e) : 0; }();
             if (tiled_env != 0) {

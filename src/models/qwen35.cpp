@@ -397,12 +397,24 @@ std::unique_ptr<llm_graph_context> llama_model_qwen35::build_arch_graph(const ll
 // ML8_4 bf16-dst GEMM availability (mirrors ggml_cuda_ml8_4_mul_mat_supports_bf16_out and the
 // CUDA supports_op for ML8_MUL_MAT with a bf16 dst): RDNA4_TRFEED layout (N % 128 == 0, not
 // MT_ML8_4_LAYOUT=triton), more than 32 rows.
+// mirrors ggml_cuda_ml8_4_decode_band_max_m(): the decode band (f32 dst) reaches M<=64 with the M-tile
+// v2 kernel (MT_ML8_4_DECODE_V2_M64=1); every bf16-dst decision in this graph must stay above it, or the
+// backend rejects the node and it silently falls back to the CPU
+static int64_t qwen35_ml8_decode_band() {
+    static const int64_t band = [] {
+        const char * e = std::getenv("MT_ML8_4_DECODE_V2_M64");
+        return e != nullptr && std::atoi(e) != 0 ? 64 : 32;
+    }();
+    return band;
+}
+
 static bool qwen35_ml8_bf16_out_ok(const ggml_tensor * w, int64_t rows) {
     static const bool ml8_layout_triton = [] {
         const char * e = std::getenv("MT_ML8_4_LAYOUT");
         return e != nullptr && std::strcmp(e, "triton") == 0;
     }();
-    return w != nullptr && w->type == GGML_TYPE_ML8_4 && w->ne[1] % 128 == 0 && rows > 32 && !ml8_layout_triton;
+    return w != nullptr && w->type == GGML_TYPE_ML8_4 && w->ne[1] % 128 == 0 && rows > qwen35_ml8_decode_band() &&
+           !ml8_layout_triton;
 }
 
 enum ggml_type llama_model_qwen35::graph::proj_out_type(const ggml_tensor * w, const ggml_tensor * x) const {
@@ -441,7 +453,7 @@ llama_model_qwen35::graph::graph(const llama_model & model, const llm_graph_para
             const char * e = std::getenv("LLAMA_RESID_BF16");
             return e != nullptr && e[0] == '1';
         }();
-        bool ok = act_bf16_env && resid_env && n_tokens > 32 && model.pipeline_layer_first() == 0;
+        bool ok = act_bf16_env && resid_env && n_tokens > qwen35_ml8_decode_band() && model.pipeline_layer_first() == 0;
         for (int il = model.pipeline_layer_first(); ok && il <= model.pipeline_layer_last(); ++il) {
             const auto & l = model.layers[il];
             const ggml_tensor * wout = hparams.is_recr(il) ? l.ssm_out : l.wo;
@@ -894,7 +906,7 @@ ggml_tensor * llama_model_qwen35::graph::build_layer_ffn(ggml_tensor * cur, cons
         const char * e = std::getenv("MT_ML8_4_LAYOUT");
         return e != nullptr && std::strcmp(e, "triton") == 0;
     }();
-    const bool use_bf16_ffn = act_bf16_env && n_ffn_rows > 32 && !ml8_layout_triton &&
+    const bool use_bf16_ffn = act_bf16_env && n_ffn_rows > qwen35_ml8_decode_band() && !ml8_layout_triton &&
         layer.ffn_up->type   == GGML_TYPE_ML8_4 &&
         layer.ffn_gate->type == GGML_TYPE_ML8_4 &&
         layer.ffn_down->type == GGML_TYPE_ML8_4 &&
