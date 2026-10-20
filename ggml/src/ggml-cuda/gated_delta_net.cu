@@ -1,4 +1,5 @@
 #include "gated_delta_net.cuh"
+#include "convert.cuh"
 #include "gated-delta-net-mma.cuh"
 #include "ggml-cuda/common.cuh"
 #include "mma.cuh"
@@ -22,16 +23,18 @@ namespace mma = ggml_cuda_mma;
 
 constexpr int gdn_cols_per_warp = 4;
 
-template <int S_v, bool KDA, bool keep_rs_t, int cols_per_warp = gdn_cols_per_warp>
+// TSi/TSo: storage type of the input state and of the state written back (f32, or f16 for a 16-bit
+// recurrent cache -- LLAMA_SSM_STATE_TYPE); the recurrence itself always runs in f32 registers.
+template <int S_v, bool KDA, bool keep_rs_t, int cols_per_warp = gdn_cols_per_warp, typename TSi = float, typename TSo = float>
 __global__ void __launch_bounds__((ggml_cuda_get_physical_warp_size() < S_v ? ggml_cuda_get_physical_warp_size() : S_v) * 4, 2)
 gated_delta_net_cuda(const float * q,
                                      const float * k,
                                      const float * v,
                                      const float * g,
                                      const float * beta,
-                                     const float * curr_state,
+                                     const TSi *   curr_state,
                                      float *       dst,
-                                     float *       state,
+                                     TSo *         state,
                                      int64_t       H,
                                      int64_t       n_tokens,
                                      int64_t       n_seqs,
@@ -90,7 +93,7 @@ gated_delta_net_cuda(const float * q,
 #pragma unroll
     for (int r = 0; r < rows_per_lane; r++) {
         const int i = r * lanes_per_col + lane_in_col;
-        s_shard[r]  = curr_state[i];
+        s_shard[r]  = ggml_cuda_cast<float>(curr_state[i]);
     }
 
     // Software pipeline over the token loop.
@@ -196,11 +199,11 @@ gated_delta_net_cuda(const float * q,
             // When n_tokens < K only slots 0..n_tokens-1 are written; older slots are caller-owned.
             const int target_slot = (int) n_tokens - 1 - t;
             if (target_slot >= 0 && target_slot < K) {
-                float * snap = state + target_slot * state_slot_stride;
+                TSo * snap = state + target_slot * state_slot_stride;
 #pragma unroll
                 for (int r = 0; r < rows_per_lane; r++) {
                     const int i = r * lanes_per_col + lane_in_col;
-                    snap[col * S_v + i] = s_shard[r];
+                    snap[col * S_v + i] = ggml_cuda_cast<TSo>(s_shard[r]);
                 }
             }
         }
@@ -210,7 +213,7 @@ gated_delta_net_cuda(const float * q,
 #pragma unroll
         for (int r = 0; r < rows_per_lane; r++) {
             const int i          = r * lanes_per_col + lane_in_col;
-            state[col * S_v + i] = s_shard[r];
+            state[col * S_v + i] = ggml_cuda_cast<TSo>(s_shard[r]);
         }
     }
 }
@@ -1832,11 +1835,11 @@ static bool ggml_cuda_gdn_chunked_enabled() {
     return enabled;
 }
 
-template <bool KDA, bool keep_rs_t>
+template <bool KDA, bool keep_rs_t, typename TSi = float, typename TSo = float>
 static void launch_gated_delta_net(
         const float * q_d, const float * k_d, const float * v_d,
-        const float * g_d, const float * b_d, const float * s_d,
-        float * dst_d, float * state_d,
+        const float * g_d, const float * b_d, const TSi * s_d,
+        float * dst_d, TSo * state_d,
         int64_t S_v,   int64_t H, int64_t n_tokens, int64_t n_seqs,
         int64_t sq1,   int64_t sq2, int64_t sq3,
         int64_t sv1,   int64_t sv2, int64_t sv3,
@@ -1866,21 +1869,21 @@ static void launch_gated_delta_net(
     const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(grid_dims, block_dims, 0, stream);
     switch (S_v) {
         case 16:
-            ggml_cuda_kernel_launch(gated_delta_net_cuda<16, KDA, keep_rs_t>, launch_params,
+            ggml_cuda_kernel_launch(gated_delta_net_cuda<16, KDA, keep_rs_t, gdn_cols_per_warp, TSi, TSo>, launch_params,
                 q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H,
                 n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
                 sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K,
                 tok_offset, dst_seq_stride);
             break;
         case 32:
-            ggml_cuda_kernel_launch(gated_delta_net_cuda<32, KDA, keep_rs_t>, launch_params,
+            ggml_cuda_kernel_launch(gated_delta_net_cuda<32, KDA, keep_rs_t, gdn_cols_per_warp, TSi, TSo>, launch_params,
                 q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H,
                 n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
                 sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K,
                 tok_offset, dst_seq_stride);
             break;
         case 64: {
-            ggml_cuda_kernel_launch(gated_delta_net_cuda<64, KDA, keep_rs_t>, launch_params,
+            ggml_cuda_kernel_launch(gated_delta_net_cuda<64, KDA, keep_rs_t, gdn_cols_per_warp, TSi, TSo>, launch_params,
                 q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H,
                 n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
                 sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K,
@@ -1888,7 +1891,7 @@ static void launch_gated_delta_net(
             break;
         }
         case 128: {
-            ggml_cuda_kernel_launch(gated_delta_net_cuda<128, KDA, keep_rs_t>, launch_params,
+            ggml_cuda_kernel_launch(gated_delta_net_cuda<128, KDA, keep_rs_t, gdn_cols_per_warp, TSi, TSo>, launch_params,
                 q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H,
                 n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
                 sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K,
@@ -2092,6 +2095,33 @@ static void ggml_cuda_op_gated_delta_net_impl(
     if (cache != nullptr) {
         state_d           = cache->data;
         state_slot_stride = cache->slot_stride;
+    }
+
+    // 16-bit recurrent state (LLAMA_SSM_STATE_TYPE=f16): only the single-token decode step reads or
+    // writes it directly (the in-place cache view as src_state, and/or the fused cache write); every
+    // other path gathers an f32 state and writes f32 that ggml's CPY converts into the cache.
+    const bool s_f16 = src_state->type == GGML_TYPE_F16;
+    const bool c_f16 = cache != nullptr && cache->type == GGML_TYPE_F16;
+    if (s_f16 || c_f16) {
+        GGML_ASSERT(!kda && !keep_rs && n_tokens == 1 && dst->src[6] == nullptr &&
+                    "16-bit recurrent state is supported for single-token decode only");
+        const void * sin = src_state->data;
+        void *       sout = c_f16 ? (void *) cache->data : (void *) state_d;
+        auto go = [&](auto tsi, auto tso) {
+            using TSi = decltype(tsi);
+            using TSo = decltype(tso);
+            launch_gated_delta_net<false, false, TSi, TSo>(q_d, k_d, v_d, g_d, b_d, (const TSi *) sin, dst_d, (TSo *) sout,
+                S_v, H, n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
+                sb1, sb2, sb3, neqk1, rq3, scale, state_slot_stride, K, stream);
+        };
+        if (s_f16 && c_f16) {
+            go(half{}, half{});
+        } else if (s_f16) {
+            go(half{}, float{});
+        } else {
+            go(float{}, half{});
+        }
+        return;
     }
 
     // Chunked (UT-transform) path: short multi-token blocks with a scalar gate. This is the

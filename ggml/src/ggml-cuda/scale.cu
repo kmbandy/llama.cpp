@@ -73,7 +73,7 @@ void ggml_cuda_op_scale(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     cudaStream_t stream = ctx.stream();
 
     // BF16 activation coverage (2026-09-18)
-    GGML_ASSERT(src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_BF16);
+    GGML_ASSERT(src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_BF16 || src0->type == GGML_TYPE_F16);
     GGML_ASSERT(dst->type == src0->type);
 
     float scale;
@@ -83,6 +83,9 @@ void ggml_cuda_op_scale(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
 
     if (src0->type == GGML_TYPE_BF16) {
         scale_f32_cuda<nv_bfloat16>((const nv_bfloat16 *) src0->data, (nv_bfloat16 *) dst->data, scale, bias, ggml_nelements(src0), stream);
+    } else if (src0->type == GGML_TYPE_F16) {
+        // f16 recurrent state (LLAMA_SSM_STATE_TYPE=f16): build_rs zeroes a new sequence's row with scale 0
+        scale_f32_cuda<half>((const half *) src0->data, (half *) dst->data, scale, bias, ggml_nelements(src0), stream);
     } else {
         scale_f32_cuda<float>((const float *) src0->data, (float *) dst->data, scale, bias, ggml_nelements(src0), stream);
     }
