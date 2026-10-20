@@ -9467,6 +9467,131 @@ static int ggml_cuda_try_ml8_group_fuse(ggml_backend_cuda_context * ctx, ggml_cg
     return last - i;
 }
 
+// GDN conv prologue: SSM_CONV -> SILU -> {RMS_NORM -> SCALE} on the q and k head views of the SiLU
+// output (models.h build_gdn_l2_norm) in one kernel (ggml_cuda_op_ssm_conv_silu_l2). Runs at the
+// SSM_CONV's turn and skips the four norm nodes by identity, so it requires that nothing but views
+// and those four nodes sit between the SiLU and the last SCALE (an early write into a SCALE dst could
+// otherwise clobber a still-live tensor the allocator placed there) and that nothing else reads the
+// q/k range of the SiLU output, which the fused kernel leaves unwritten. GGML_CUDA_SSM_CONV_L2=0 disables.
+static bool ggml_cuda_try_ssm_conv_l2_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+    static const bool off = [] { const char * e = getenv("GGML_CUDA_SSM_CONV_L2"); return e && e[0] == '0'; }();
+    if (off || !ggml_cuda_can_fuse(cgraph, i, { GGML_OP_SSM_CONV, GGML_OP_UNARY }, { GGML_UNARY_OP_SILU })) {
+        return false;
+    }
+    const ggml_tensor * conv = cgraph->nodes[i];
+    ggml_tensor *       silu = cgraph->nodes[i + 1];
+
+    ggml_tensor * rms[2] = {};
+    ggml_tensor * scl[2] = {};
+    int           n_found = 0;
+    for (int j = i + 2; j < cgraph->n_nodes && n_found < 4; ++j) {
+        ggml_tensor * n = cgraph->nodes[j];
+        if (ggml_cuda_is_view_or_noop(n)) {
+            continue;
+        }
+        const int k = n_found / 2;
+        if (n_found % 2 == 0 && n->op == GGML_OP_RMS_NORM && n->src[0]->view_src == silu) {
+            rms[k] = n;
+        } else if (n_found % 2 == 1 && n->op == GGML_OP_SCALE && n->src[0] == rms[k]) {
+            scl[k] = n;
+        } else {
+            return false;
+        }
+        n_found++;
+    }
+    if (n_found != 4) {
+        return false;
+    }
+
+    const ggml_tensor * vq = rms[0]->src[0];
+    const ggml_tensor * vk = rms[1]->src[0];
+    const int64_t       qk_ch = vq->ne[0] * vq->ne[1];
+    if (vq->type != GGML_TYPE_F32 || vq->ne[0] != 128 || vq->nb[0] != sizeof(float) || vq->nb[1] != 128 * sizeof(float) ||
+        vq->nb[2] != silu->nb[1] || vq->ne[2] != silu->ne[1] || vq->ne[3] != silu->ne[2] || vq->view_offs != 0 ||
+        vk->type != vq->type || vk->ne[0] != vq->ne[0] || vk->ne[1] != vq->ne[1] || vk->ne[2] != vq->ne[2] ||
+        vk->ne[3] != vq->ne[3] || vk->nb[1] != vq->nb[1] || vk->nb[2] != vq->nb[2] ||
+        vk->view_offs != (size_t) qk_ch * sizeof(float)) {
+        return false;
+    }
+    float eps[2], post[2];
+    for (int k = 0; k < 2; ++k) {
+        float bias = 0.0f;
+        memcpy(&eps[k],  rms[k]->op_params, sizeof(float));
+        memcpy(&post[k], (const float *) scl[k]->op_params + 0, sizeof(float));
+        memcpy(&bias,    (const float *) scl[k]->op_params + 1, sizeof(float));
+        if (bias != 0.0f || ((rms[k]->flags | vq->flags | vk->flags) & GGML_TENSOR_FLAG_OUTPUT)) {
+            return false;
+        }
+    }
+    if (eps[0] != eps[1] || post[0] != post[1]) {
+        return false;
+    }
+
+    // every reader of the norms' inputs/outputs and of the q/k range of the SiLU output is accounted for
+    const size_t qk_end = 2 * (size_t) qk_ch * sizeof(float);
+    for (int j = i + 2; j < cgraph->n_nodes; ++j) {
+        const ggml_tensor * n = cgraph->nodes[j];
+        if (n == scl[0] || n == scl[1]) {
+            continue;
+        }
+        for (int s = 0; s < GGML_MAX_SRC && n->src[s]; ++s) {
+            const ggml_tensor * src = n->src[s];
+            if (src == rms[0] || src == rms[1] || src->view_src == rms[0] || src->view_src == rms[1]) {
+                return false;
+            }
+            if (n == rms[0] || n == rms[1] || ggml_cuda_is_view_or_noop(n)) {
+                continue;
+            }
+            if (src == silu || (src->view_src == silu && src->view_offs < qk_end)) {
+                return false;
+            }
+        }
+    }
+
+    if (!ggml_cuda_op_ssm_conv_silu_l2(*cuda_ctx, conv, silu, scl[0], scl[1], qk_ch, eps[0], post[0])) {
+        return false;
+    }
+    // GGML_CUDA_SSM_CONV_L2_VERIFY=1: rerun the unfused conv+SiLU and both norms over the fused
+    // outputs and log the max abs difference per tensor (diagnostic only; syncs the stream)
+    static const bool verify = [] { const char * e = getenv("GGML_CUDA_SSM_CONV_L2_VERIFY"); return e && e[0] == '1'; }();
+    if (verify) {
+        cudaStream_t      stream = cuda_ctx->stream();
+        std::vector<float> fused[3], ref[3];
+        ggml_tensor *      outs[3] = { scl[0], scl[1], silu };
+        const size_t       v_off   = 2 * (size_t) qk_ch;
+        for (int k = 0; k < 3; ++k) {
+            fused[k].resize(ggml_nelements(outs[k]));
+            CUDA_CHECK(cudaMemcpyAsync(fused[k].data(), outs[k]->data, ggml_nbytes(outs[k]), cudaMemcpyDeviceToHost, stream));
+        }
+        ggml_cuda_op_ssm_conv(*cuda_ctx, const_cast<ggml_tensor *>(conv), nullptr, silu);
+        for (int k = 0; k < 2; ++k) {
+            GGML_ASSERT(ggml_cuda_op_rms_norm_fused_scale(*cuda_ctx, rms[k], scl[k]));
+        }
+        for (int k = 0; k < 3; ++k) {
+            ref[k].resize(ggml_nelements(outs[k]));
+            CUDA_CHECK(cudaMemcpyAsync(ref[k].data(), outs[k]->data, ggml_nbytes(outs[k]), cudaMemcpyDeviceToHost, stream));
+        }
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        float md[3] = {}, mr[3] = {};
+        for (int k = 0; k < 3; ++k) {
+            for (size_t e = 0; e < ref[k].size(); ++e) {
+                if (k == 2 && (e % silu->ne[0]) < v_off) {
+                    continue;
+                }
+                md[k] = std::max(md[k], std::fabs(fused[k][e] - ref[k][e]));
+                mr[k] = std::max(mr[k], std::fabs(ref[k][e]));
+            }
+        }
+        fprintf(stderr, "ssm_conv_l2 verify %s T=%lld: q maxdiff %.3g (max %.3g) k %.3g (%.3g) v %.3g (%.3g)\n",
+                      conv->name, (long long) silu->ne[1], md[0], mr[0], md[1], mr[1], md[2], mr[2]);
+    }
+    for (int k = 0; k < 2; ++k) {
+        g_fused_qrot_skip.insert(rms[k]);
+        g_fused_qrot_skip.insert(scl[k]);
+    }
+    return true;
+}
+
 static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
 
     if (ggml_cuda_fusion_disabled()) {
@@ -10456,6 +10581,10 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
     if (ggml_can_fuse(cgraph, i, { GGML_OP_RMS_NORM, GGML_OP_SCALE }) &&
         cgraph->nodes[i + 1]->src[0] == node &&
         ggml_cuda_op_rms_norm_fused_scale(*cuda_ctx, node, cgraph->nodes[i + 1])) {
+        return 1;
+    }
+
+    if (node->op == GGML_OP_SSM_CONV && ggml_cuda_try_ssm_conv_l2_fuse(cuda_ctx, cgraph, i)) {
         return 1;
     }
 

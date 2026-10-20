@@ -234,8 +234,154 @@ static void ssm_conv_state_f32_cuda(const ggml_tensor * st, const ggml_tensor * 
     }
 }
 
+// Concat-elided conv + SiLU with the delta-net q/k L2-normalize (models.h build_gdn_l2_norm:
+// scale(rms_norm(x, eps), post_scale)) folded into the epilogue. One block = 128 channels = one
+// head; blocks in the q/k channel range [0, 2*qk_ch) reduce each token's sum of squares across the
+// block and write the normalized head straight into qn/kn (the SCALE nodes' dsts), the v range is
+// written to dst as before. The q/k range of dst is left unwritten (its only readers are skipped).
+template <size_t d_conv>
+static __global__ void ssm_conv_state_l2_f32(const float * __restrict__ state, const float * __restrict__ qkv,
+                                             const float * __restrict__ weight, float * __restrict__ dst,
+                                             float * __restrict__ qn, float * __restrict__ kn, const int64_t n_t,
+                                             const int64_t state_nb1, const int64_t state_nb2,
+                                             const int64_t qkv_nb0, const int64_t qkv_nb1, const int64_t qkv_nb2,
+                                             const int64_t w_nb1, const int64_t dst_nb1, const int64_t dst_nb2,
+                                             const int64_t qk_ch, const int64_t n_nb1, const int64_t n_nb2,
+                                             const int64_t n_nb3, const float eps, const float post_scale) {
+    constexpr int NT     = ssm_conv_state_tokens;
+    constexpr int NWARPS = 128 / WARP_SIZE;
+
+    const int64_t c0 = (int64_t) blockIdx.y * 128;
+    const int64_t c  = c0 + threadIdx.x;
+    const int64_t s  = blockIdx.x;
+    const int64_t t0 = (int64_t) blockIdx.z * NT;
+
+    const float * st = (const float *) ((const char *) state + s * state_nb2 + c * state_nb1);
+    const char  * qk = (const char *) qkv + s * qkv_nb2 + c * qkv_nb1;
+    const float * wc = (const float *) ((const char *) weight + c * w_nb1);
+
+    float w[d_conv];
+#pragma unroll
+    for (size_t j = 0; j < d_conv; j++) {
+        w[j] = wc[j];
+    }
+
+    auto conv_at = [&](const int64_t t) {
+        float sumf = 0.0f;
+#pragma unroll
+        for (size_t j = 0; j < d_conv; j++) {
+            const int64_t col = t + j;
+            const float   x   = col < (int64_t) (d_conv - 1) ? st[col] : *(const float *) (qk + (col - (d_conv - 1)) * qkv_nb0);
+            sumf += x * w[j];
+        }
+        return ggml_cuda_op_silu_single(sumf);
+    };
+
+    const int64_t t_end = min(t0 + NT, n_t);
+    if (c0 >= 2 * qk_ch) {
+        for (int64_t t = t0; t < t_end; t++) {
+            *(float *) ((char *) dst + s * dst_nb2 + t * dst_nb1 + c * sizeof(float)) = conv_at(t);
+        }
+        return;
+    }
+
+    __shared__ float part[NWARPS][NT];
+    const int lane = threadIdx.x % WARP_SIZE;
+    const int warp = threadIdx.x / WARP_SIZE;
+
+    float y[NT];
+#pragma unroll
+    for (int i = 0; i < NT; i++) {
+        y[i] = t0 + i < t_end ? conv_at(t0 + i) : 0.0f;
+        const float ss = warp_reduce_sum(y[i] * y[i]);
+        if (lane == 0) {
+            part[warp][i] = ss;
+        }
+    }
+    __syncthreads();
+
+    const bool    is_k = c0 >= qk_ch;
+    const int64_t h    = (c0 - (is_k ? qk_ch : 0)) / 128;
+    char        * out  = (char *) (is_k ? kn : qn) + s * n_nb3 + h * n_nb1 + threadIdx.x * sizeof(float);
+#pragma unroll
+    for (int i = 0; i < NT; i++) {
+        if (t0 + i < t_end) {
+            float ss = 0.0f;
+#pragma unroll
+            for (int k = 0; k < NWARPS; k++) {
+                ss += part[k][i];
+            }
+            const float scale = rsqrtf(ss / 128.0f + eps);
+            *(float *) (out + (t0 + i) * n_nb2) = (scale * y[i]) * post_scale;
+        }
+    }
+}
+
 // CONCAT nodes whose SSM_CONV consumer reads them directly (see ggml_cuda_ssm_conv_try_elide_concat)
 static thread_local std::unordered_set<const ggml_tensor *> g_ssm_conv_elided_concat;
+
+// byte extents of a and b intersect. With the CONCAT elided, the allocator treats the conv state and
+// qkv as dead once the CONCAT has run, so a dst written by the conv kernel may sit on top of them.
+static bool ssm_conv_ranges_overlap(const ggml_tensor * a, const ggml_tensor * b) {
+    const char * a0 = (const char *) a->data;
+    const char * b0 = (const char *) b->data;
+    return a0 < b0 + ggml_nbytes(b) && b0 < a0 + ggml_nbytes(a);
+}
+
+static bool ssm_conv_dst_overlaps_inputs(const ggml_tensor * cat, const ggml_tensor * w, const ggml_tensor * dst, const char * who) {
+    for (const ggml_tensor * in : { (const ggml_tensor *) cat->src[0], (const ggml_tensor *) cat->src[1], w }) {
+        if (ssm_conv_ranges_overlap(dst, in)) {
+            static thread_local int n_logged = 0;
+            if (n_logged++ < 16) {
+                fprintf(stderr, "ssm_conv %s: declined, %s overlaps input %s (T=%lld)\n", who, dst->name, in->name,
+                        (long long) cat->src[1]->ne[0]);
+            }
+            return true;
+        }
+    }
+    return false;
+}
+
+bool ggml_cuda_op_ssm_conv_silu_l2(ggml_backend_cuda_context & ctx, const ggml_tensor * conv, ggml_tensor * silu,
+                                   ggml_tensor * qn, ggml_tensor * kn, int64_t qk_ch, float eps, float post_scale) {
+    const ggml_tensor * cat = conv->src[0];
+    const ggml_tensor * w   = conv->src[1];
+    if (g_ssm_conv_elided_concat.count(cat) == 0 || silu->type != GGML_TYPE_F32 || silu->nb[0] != sizeof(float) ||
+        qk_ch % 128 != 0 || silu->ne[0] < 2 * qk_ch || silu->ne[0] % 128 != 0) {
+        return false;
+    }
+    for (const ggml_tensor * n : { (const ggml_tensor *) qn, (const ggml_tensor *) kn }) {
+        if (n->type != GGML_TYPE_F32 || !ggml_is_contiguous(n) || n->ne[0] != 128 || n->ne[1] != qk_ch / 128 ||
+            n->ne[2] != silu->ne[1] || n->ne[3] != silu->ne[2] || n->nb[1] != qn->nb[1] || n->nb[2] != qn->nb[2] ||
+            n->nb[3] != qn->nb[3]) {
+            return false;
+        }
+    }
+    for (const ggml_tensor * out : { (const ggml_tensor *) silu, (const ggml_tensor *) qn, (const ggml_tensor *) kn }) {
+        if (ssm_conv_dst_overlaps_inputs(cat, w, out, "l2")) {
+            return false;
+        }
+    }
+    const ggml_tensor * st = cat->src[0];
+    const ggml_tensor * qk = cat->src[1];
+    const dim3 blocks(silu->ne[2], silu->ne[0] / 128, (silu->ne[1] + ssm_conv_state_tokens - 1) / ssm_conv_state_tokens);
+
+    auto launch = [&](auto d_conv) {
+        constexpr size_t kNC = decltype(d_conv)::value;
+        ssm_conv_state_l2_f32<kNC><<<blocks, 128, 0, ctx.stream()>>>(
+            (const float *) st->data, (const float *) qk->data, (const float *) w->data, (float *) silu->data,
+            (float *) qn->data, (float *) kn->data, silu->ne[1], st->nb[1], st->nb[2], qk->nb[0], qk->nb[1], qk->nb[2],
+            w->nb[1], silu->nb[1], silu->nb[2], qk_ch, qn->nb[1], qn->nb[2], qn->nb[3], eps, post_scale);
+    };
+
+    switch (w->ne[0]) {
+        case 3:  launch(std::integral_constant<size_t, 3>{}); break;
+        case 4:  launch(std::integral_constant<size_t, 4>{}); break;
+        case 5:  launch(std::integral_constant<size_t, 5>{}); break;
+        default: return false;
+    }
+    return true;
+}
 
 void ggml_cuda_ssm_conv_clear_elided() {
     g_ssm_conv_elided_concat.clear();
@@ -285,6 +431,27 @@ bool ggml_cuda_ssm_conv_try_elide_concat(ggml_backend_cuda_context & ctx, const 
         (nc != 3 && nc != 4 && nc != 5 && nc != 9 && nc != 15) || user->ne[2] > 65535 ||
         (user->ne[1] + ssm_conv_state_tokens - 1) / ssm_conv_state_tokens > 65535 || user->ne[0] != cat->ne[1]) {
         return false;
+    }
+
+    // qkv is freed once the CONCAT has run: nothing but views may run before the SSM_CONV reads it, and
+    // neither the conv dst nor a fused ADD/SiLU dst (the next two compute nodes) may overlap an input
+    auto is_view = [](const ggml_tensor * n) {
+        return n->op == GGML_OP_NONE || n->op == GGML_OP_RESHAPE || n->op == GGML_OP_VIEW ||
+               n->op == GGML_OP_PERMUTE || n->op == GGML_OP_TRANSPOSE;
+    };
+    int j = i + 1;
+    for (; cgraph->nodes[j] != user; ++j) {
+        if (!is_view(cgraph->nodes[j])) {
+            return false;
+        }
+    }
+    for (int n_checked = 0; j < cgraph->n_nodes && n_checked < 3; ++j) {
+        if (!is_view(cgraph->nodes[j])) {
+            if (ssm_conv_dst_overlaps_inputs(cat, w, cgraph->nodes[j], "elide")) {
+                return false;
+            }
+            n_checked++;
+        }
     }
 
     g_ssm_conv_elided_concat.insert(cat);
