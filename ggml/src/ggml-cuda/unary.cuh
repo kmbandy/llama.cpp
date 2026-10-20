@@ -125,3 +125,9 @@ __device__ __forceinline__ float ggml_cuda_op_swiglu_clamp_single(float gate, fl
 
     return ggml_cuda_op_silu_single(gate) * up;
 }
+
+// fused delta-net gate/beta prologue (ADD(dt) -> SOFTPLUS -> MUL(A) and SIGMOID over the two halves of ba)
+// outputs_alias_ba: gate/beta may overlap ba (single-block form, n_rows*H <= 1024); returns false if unsupported
+bool ggml_cuda_gdn_gate_beta(cudaStream_t stream, const void * ba, int64_t ba_nb1, int64_t a_off, int64_t b_off,
+                             const float * dt, const float * A, float * gate, float * beta, int H, int64_t n_rows,
+                             bool outputs_alias_ba);

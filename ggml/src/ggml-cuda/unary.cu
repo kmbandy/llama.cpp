@@ -885,3 +885,53 @@ void ggml_cuda_op_scale_unary_scale(ggml_backend_cuda_context & ctx,
             GGML_ABORT("Unsupported unary op for fused scale+unary[+scale]");
     }
 }
+
+// Delta-net gate/beta prologue in one launch (see ggml_cuda_try_gdn_gate_fuse, ggml-cuda.cu):
+//   gate[r, h] = softplus(ba[r, a_off + h] + dt[h]) * A[h]     (ADD -> SOFTPLUS -> MUL)
+//   beta[r, h] = sigmoid(ba[r, b_off + h])                    (SIGMOID)
+// with the same device functions and operand order as the unfused ops (bit-identical).
+// single_block: the outputs may alias ba (the allocator reuses ba once its last reader ran), so one
+// block loads every input, synchronizes, then writes (n <= blockDim.x)
+template <bool single_block>
+static __global__ void gdn_gate_beta_kernel(const char * ba, const int64_t ba_nb1, const int64_t a_off,
+                                            const int64_t b_off, const float * __restrict__ dt,
+                                            const float * __restrict__ A, float * gate,
+                                            float * beta, const int H, const int64_t n) {
+    const int64_t i  = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    const bool    ok = i < n;
+    float         a  = 0.0f, b = 0.0f;
+    int           h  = 0;
+    if (ok) {
+        const int64_t r   = i / H;
+        h                 = (int) (i - r * H);
+        const char *  row = ba + r * ba_nb1;
+        a                 = *(const float *) (row + a_off + (int64_t) h * sizeof(float));
+        b                 = *(const float *) (row + b_off + (int64_t) h * sizeof(float));
+    }
+    if constexpr (single_block) {
+        __syncthreads();
+    }
+    if (ok) {
+        gate[i] = op_softplus(a + dt[h]) * A[h];
+        beta[i] = op_sigmoid(b);
+    }
+}
+
+bool ggml_cuda_gdn_gate_beta(cudaStream_t stream, const void * ba, int64_t ba_nb1, int64_t a_off, int64_t b_off,
+                             const float * dt, const float * A, float * gate, float * beta, int H, int64_t n_rows,
+                             bool outputs_alias_ba) {
+    const int64_t n = (int64_t) H * n_rows;
+    if (outputs_alias_ba) {
+        if (n > 1024) {
+            return false;
+        }
+        const int block = (int) ((n + 63) / 64 * 64);
+        gdn_gate_beta_kernel<true><<<1, block, 0, stream>>>(
+            (const char *) ba, ba_nb1, a_off, b_off, dt, A, gate, beta, H, n);
+        return true;
+    }
+    const int block = 256;
+    gdn_gate_beta_kernel<false><<<(unsigned) ((n + block - 1) / block), block, 0, stream>>>(
+        (const char *) ba, ba_nb1, a_off, b_off, dt, A, gate, beta, H, n);
+    return true;
+}

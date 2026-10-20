@@ -9601,6 +9601,113 @@ static int ggml_cuda_try_ml8_group_fuse(ggml_backend_cuda_context * ctx, ggml_cg
     return last - i;
 }
 
+// Delta-net gate/beta prologue (qwen35.cpp build_layer_attn_linear): from the merged beta/alpha GEMM
+// output ba, CONT(view alpha) -> ADD(dt) -> SOFTPLUS -> MUL(A) = gate and CONT(view beta) -> SIGMOID = beta,
+// six launches per layer. Matched at the first of them when all six sit in one window with nothing but
+// views between them and every intermediate has exactly one reader; one kernel then writes the MUL and
+// SIGMOID dsts and the window is skipped. GGML_CUDA_GDN_GATE_FUSE=0 disables.
+static int ggml_cuda_try_gdn_gate_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+    static const bool off = [] { const char * e = getenv("GGML_CUDA_GDN_GATE_FUSE"); return e && e[0] == '0'; }();
+    const ggml_tensor * first = cgraph->nodes[i];
+    if (off || first->op != GGML_OP_CONT || first->src[0]->op != GGML_OP_VIEW) {
+        return 0;
+    }
+    // a RESHAPE/VIEW of x has view_src == x (ggml collapses view chains)
+    auto base = [](const ggml_tensor * t) {
+        return (t->op == GGML_OP_RESHAPE || t->op == GGML_OP_VIEW) && t->view_src != nullptr ? t->view_src : t;
+    };
+    const ggml_tensor * ba = first->src[0]->view_src;
+    if (ba == nullptr || ba->type != GGML_TYPE_F32 || ba->nb[0] != sizeof(float) || ba->ne[2] != 1 || ba->ne[3] != 1) {
+        return 0;
+    }
+
+    const ggml_tensor * cont_a = nullptr, * cont_b = nullptr, * add = nullptr, * sp = nullptr, * mul = nullptr, * sig = nullptr;
+    int last = -1;
+    const int W = std::min(cgraph->n_nodes, i + 24);
+    for (int j = i; j < W && last < 0; ++j) {
+        const ggml_tensor * n = cgraph->nodes[j];
+        if (ggml_cuda_is_view_or_noop(n)) {
+            continue;
+        }
+        if (n->op == GGML_OP_CONT && n->src[0]->op == GGML_OP_VIEW && n->src[0]->view_src == ba && (!cont_a || !cont_b)) {
+            // which half is alpha is decided by the ADD that reads it
+            if (cont_a == nullptr && cont_b == nullptr) { cont_a = n; } else if (cont_b == nullptr) { cont_b = n; } else { return 0; }
+        } else if (n->op == GGML_OP_ADD && add == nullptr) {
+            add = n;
+        } else if (n->op == GGML_OP_UNARY && ggml_get_unary_op(n) == GGML_UNARY_OP_SOFTPLUS && sp == nullptr) {
+            sp = n;
+        } else if (n->op == GGML_OP_MUL && mul == nullptr) {
+            mul = n;
+        } else if (n->op == GGML_OP_UNARY && ggml_get_unary_op(n) == GGML_UNARY_OP_SIGMOID && sig == nullptr) {
+            sig = n;
+        } else {
+            return 0;
+        }
+        if (cont_a && cont_b && add && sp && mul && sig) {
+            last = j;
+        }
+    }
+    if (last < 0) {
+        return 0;
+    }
+    // orient: the ADD reads alpha (through reshapes), the SIGMOID reads beta
+    if (base(add->src[0]) == cont_b) {
+        std::swap(cont_a, cont_b);
+    }
+    const ggml_tensor * dt = add->src[1];
+    const ggml_tensor * A  = mul->src[1];
+    const int64_t       H  = cont_a->ne[0];
+    if (base(add->src[0]) != cont_a || base(sig->src[0]) != cont_b || sp->src[0] != add || mul->src[0] != sp ||
+        dt->type != GGML_TYPE_F32 || A->type != GGML_TYPE_F32 || ggml_nelements(dt) != H || ggml_nelements(A) != H ||
+        !ggml_is_contiguous(dt) || !ggml_is_contiguous(A) ||
+        cont_b->ne[0] != H || ggml_nelements(cont_a) != ggml_nelements(cont_b) ||
+        cont_a->src[0]->nb[0] != sizeof(float) || cont_b->src[0]->nb[0] != sizeof(float) ||
+        cont_a->src[0]->nb[1] != ba->nb[1] || cont_b->src[0]->nb[1] != ba->nb[1] ||
+        ggml_nelements(cont_a) != H * ba->ne[1] ||
+        mul->type != GGML_TYPE_F32 || sig->type != GGML_TYPE_F32 || add->type != GGML_TYPE_F32 ||
+        !ggml_is_contiguous(mul) || !ggml_is_contiguous(sig) || ggml_nelements(mul) != ggml_nelements(cont_a) ||
+        ggml_nelements(sig) != ggml_nelements(cont_b) ||
+        (mul->flags | sig->flags | add->flags | sp->flags | cont_a->flags | cont_b->flags) & GGML_TENSOR_FLAG_OUTPUT) {
+        return 0;
+    }
+    // intermediates are read only inside the chain; the outputs may not overlap what the kernel reads
+    for (int j = i; j < cgraph->n_nodes; ++j) {
+        const ggml_tensor * n = cgraph->nodes[j];
+        for (int k = 0; k < GGML_MAX_SRC && n->src[k]; ++k) {
+            const ggml_tensor * src = n->src[k];
+            for (const ggml_tensor * mid : { cont_a, cont_b, (const ggml_tensor *) add, sp }) {
+                if ((src == mid || src->view_src == mid) && n != add && n != sp && n != mul && n != sig &&
+                    !ggml_cuda_is_view_or_noop(n)) {
+                    return 0;
+                }
+            }
+        }
+    }
+    auto overlap = [](const ggml_tensor * a, const ggml_tensor * b) {
+        const char * a0 = (const char *) a->data;
+        const char * b0 = (const char *) b->data;
+        return a0 < b0 + ggml_nbytes(b) && b0 < a0 + ggml_nbytes(a);
+    };
+    bool alias_ba = false;
+    for (const ggml_tensor * out : { mul, sig }) {
+        if (overlap(out, dt) || overlap(out, A)) {
+            return 0;
+        }
+        alias_ba = alias_ba || overlap(out, ba);
+    }
+    if (overlap(mul, sig)) {
+        return 0;
+    }
+    if (!ggml_cuda_gdn_gate_beta(cuda_ctx->stream(), ba->data, (int64_t) ba->nb[1],
+                                 (int64_t) cont_a->src[0]->view_offs, (int64_t) cont_b->src[0]->view_offs,
+                                 (const float *) dt->data, (const float *) A->data, (float *) mul->data, (float *) sig->data,
+                                 (int) H, ggml_nelements(cont_a) / H, alias_ba)) {
+        return 0;
+    }
+    return last - i;
+}
+
+
 // GDN conv prologue: SSM_CONV -> SILU -> {RMS_NORM -> SCALE} on the q and k head views of the SiLU
 // output (models.h build_gdn_l2_norm) in one kernel (ggml_cuda_op_ssm_conv_silu_l2). Runs at the
 // SSM_CONV's turn and skips the four norm nodes by identity, so it requires that nothing but views
@@ -10735,6 +10842,12 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
 
     if (node->op == GGML_OP_SSM_CONV && ggml_cuda_try_ssm_conv_l2_fuse(cuda_ctx, cgraph, i)) {
         return 1;
+    }
+
+    if (node->op == GGML_OP_CONT) {
+        if (const int n_skip = ggml_cuda_try_gdn_gate_fuse(cuda_ctx, cgraph, i)) {
+            return n_skip;
+        }
     }
 
     if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_SSM_CONV, GGML_OP_ADD, GGML_OP_UNARY }, { GGML_UNARY_OP_SILU })) {
