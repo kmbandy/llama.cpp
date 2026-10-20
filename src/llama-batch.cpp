@@ -653,15 +653,14 @@ llama_ubatch llama_batch_allocr::split_equal(uint32_t n_ubatch, bool sequential,
 
     llama_seq_id last_seq_id = -1;
 
-    // a sequential split visits the tokens in seq_id order: in batch order, seq 1's tokens ahead of
-    // seq 0's would end the ubatch at seq 1 and run consecutive seqs as separate ubatches
+    // visit the tokens in seq_id order: in batch order, seq 1's tokens ahead of seq 0's would end a
+    // sequential ubatch at seq 1, and a non-sequential ubatch would hold its seqs out of id order
+    // (kernels that pack per-seq rows by slot, e.g. the r4d paged attention Q expand, assume ascending)
     std::vector<int32_t> order(batch.n_tokens);
     std::iota(order.begin(), order.end(), 0);
-    if (sequential) {
-        std::stable_sort(order.begin(), order.end(), [&](int32_t a, int32_t b) {
-            return batch.seq_id[a][0] < batch.seq_id[b][0];
-        });
-    }
+    std::stable_sort(order.begin(), order.end(), [&](int32_t a, int32_t b) {
+        return batch.seq_id[a][0] < batch.seq_id[b][0];
+    });
 
     // determine the non-overlapping sequence sets participating in this ubatch
     for (const int32_t i : order) {

@@ -125,9 +125,16 @@ llama_memory_context_ptr llama_memory_hybrid::init_batch(llama_batch_allocr & ba
             // tokens stay in one ubatch, so a rollback never reaches into an earlier ubatch of the same
             // batch (whose snapshots / replay log the last ubatch has already replaced)
             const uint32_t n_rs_seq = mem_recr->n_rs_seq;
+            // LLAMA_HYBRID_NONSEQ=1: one ubatch may hold non-consecutive seq ids (slots 0, 2, 5 -- common
+            // once prompt-cache reuse picks slots); find_slot gathers the recurrent cells and the paged pool
+            // has no per-seq streams. Without it every gap in the active slot ids costs a separate forward.
+            static const bool nonseq = [] {
+                const char * e = std::getenv("LLAMA_HYBRID_NONSEQ");
+                return e != nullptr && e[0] == '1';
+            }();
             llama_ubatch ub = embd_all
                 ? balloc.split_seq(n_ubatch)
-                : balloc.split_equal(n_ubatch, /*sequential=*/true, n_rs_seq > 0 ? n_rs_seq + 1 : 0);
+                : balloc.split_equal(n_ubatch, /*sequential=*/!nonseq, n_rs_seq > 0 ? n_rs_seq + 1 : 0);
             if (ub.n_tokens == 0) {
                 break;
             }

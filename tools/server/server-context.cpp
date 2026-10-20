@@ -6614,6 +6614,13 @@ private:
                                            ? (size_t)(paged_admit_rotor % n_generating)
                                            : 0;
         const int32_t spec_const_width = server_spec_const_width();
+        // admission runs in rotated order (fairness when the pool is full), but the admitted slots'
+        // tokens are appended in seq-id order: a rotated batch order makes the sequential ubatch
+        // split regroup the seqs and llama_context::output_reorder() then permute every logits row
+        // back on the host (tens of MB per verify step)
+        std::vector<server_slot *> admitted_gen;
+        admitted_gen.reserve(n_generating);
+        int32_t pending_rows = 0; // rows the admitted slots will append below
         for (size_t _i = 0; _i < n_generating; ++_i) {
             auto & slot = *generating[(admit_rotor_off + _i) % n_generating];
 
@@ -6621,7 +6628,7 @@ private:
                 ? 1
                 : 1 + std::max(spec_const_width, (int32_t) slot.spec_draft.size());
             if (spec_const_width > 0 && !slot.spec_draft.empty() &&
-                    batch.size() + n_verify_tokens > batch.n_tokens_alloc) {
+                    batch.size() + pending_rows + n_verify_tokens > batch.n_tokens_alloc) {
                 SLT_DBG(slot, "deferring constant-shape verify: need %d batch rows, have %d\n",
                         n_verify_tokens, batch.n_tokens_alloc - batch.size());
                 continue;
@@ -6640,8 +6647,15 @@ private:
                 continue;
             }
 
-            slot.handle_last_sampled_token(batch);
+            admitted_gen.push_back(&slot);
             paged_admitted.push_back(slot.stream_slot_idx);
+            pending_rows += n_verify_tokens;
+        }
+        std::sort(admitted_gen.begin(), admitted_gen.end(), [](const server_slot * a, const server_slot * b) {
+            return a->stream_slot_idx < b->stream_slot_idx;
+        });
+        for (server_slot * slot : admitted_gen) {
+            slot->handle_last_sampled_token(batch);
         }
 
         // process in chunks of params.n_batch

@@ -6923,6 +6923,32 @@ static ggml_tensor * ggml_cuda_find_qrot_consumer(const ggml_cgraph * cgraph, in
 // unreachable; the bit is reserved (no-op) for numbering stability. Any
 // nonzero value that only sets bits outside {1,4,8} (e.g. the historical
 // "=1") means pattern A only; use 13 (1|4|8) for everything.
+// true when cgraph's ML8 GEMMs run above the decode band (see ggml_cuda_ml8_4_decode_band_max_m), i.e. the
+// radiance prefill fusions can apply; cached per graph (node array, node count, first node's row count)
+static bool ml8_4_radiance_graph_is_prefill(const ggml_cgraph * cgraph) {
+    thread_local const void * key_nodes = nullptr;
+    thread_local int          key_n     = -1;
+    thread_local int64_t      key_rows  = -1;
+    thread_local bool         res       = true;
+    const int64_t rows0 = cgraph->n_nodes > 0 ? cgraph->nodes[0]->ne[1] : -1;
+    if (key_nodes == (const void *) cgraph->nodes && key_n == cgraph->n_nodes && key_rows == rows0) {
+        return res;
+    }
+    res = true; // no ML8 GEMM found: keep the patterns' own checks
+    for (int j = 0; j < cgraph->n_nodes; ++j) {
+        const ggml_tensor * n = cgraph->nodes[j];
+        if (n->op == GGML_OP_ML8_MUL_MAT && n->src[2] != nullptr) {
+            const int64_t m = n->src[2]->ne[1] * n->src[2]->ne[2] * n->src[2]->ne[3];
+            res = m > ggml_cuda_ml8_4_decode_band_max_m();
+            break;
+        }
+    }
+    key_nodes = (const void *) cgraph->nodes;
+    key_n     = cgraph->n_nodes;
+    key_rows  = rows0;
+    return res;
+}
+
 static int ml8_4_radiance_fuse_mask() {
     static const int mask = [] {
         const char * e = std::getenv("MT_ML8_4_RADIANCE_FUSE");
@@ -9776,7 +9802,10 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
                 return 0;
             }
         }
-        if ((ml8_4_radiance_fuse_mask() & 1) && (node->op == GGML_OP_ADD || node->op == GGML_OP_RMS_NORM)) {
+        // the radiance patterns are prefill-only (each declines for M <= the decode band, but only after
+        // walking the graph for consumers); decide once per graph from its ML8 GEMM row count
+        const bool radiance_prefill_graph = ml8_4_radiance_graph_is_prefill(cgraph);
+        if (radiance_prefill_graph && (ml8_4_radiance_fuse_mask() & 1) && (node->op == GGML_OP_ADD || node->op == GGML_OP_RMS_NORM)) {
             if (ggml_cuda_try_ml8_radiance_pattern_a(cuda_ctx, cgraph, i) != 0) {
                 return 0;
             }
@@ -9786,7 +9815,7 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
         // tried after A declines for it (A's own hop 3 hands off here
         // silently when it detects the gdn gate MUL -- see pattern A's own
         // hop 3 comment -- instead of logging a decline).
-        if ((ml8_4_radiance_fuse_mask() & 8) && node->op == GGML_OP_RMS_NORM) {
+        if (radiance_prefill_graph && (ml8_4_radiance_fuse_mask() & 8) && node->op == GGML_OP_RMS_NORM) {
             if (ggml_cuda_try_ml8_radiance_pattern_c(cuda_ctx, cgraph, i) != 0) {
                 return 0;
             }
@@ -9794,7 +9823,7 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
         // ggml_glu_split form -- no single gate_up ML8_MUL_MAT to anchor on
         // (that's the dead, removed combined form), so this triggers off
         // the GLU node itself; gate/up (earlier indices) run normally.
-        if ((ml8_4_radiance_fuse_mask() & 4) && node->op == GGML_OP_GLU) {
+        if (radiance_prefill_graph && (ml8_4_radiance_fuse_mask() & 4) && node->op == GGML_OP_GLU) {
             if (ggml_cuda_try_ml8_radiance_pattern_b_split(cuda_ctx, cgraph, i) != 0) {
                 return 0;
             }
