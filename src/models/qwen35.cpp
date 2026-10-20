@@ -787,6 +787,14 @@ ggml_tensor * llama_model_qwen35::graph::build_layer_attn_linear(
     // the detector treats a null src[2] as "not available" and declines.
     conv_output_proper->src[2] = model.layers[il].ssm_a_log;
 
+    // liveness only (no kernel reads these): when ggml-cuda elides the conv CONCAT, SSM_CONV reads the
+    // CONCAT's two inputs directly, so they must stay allocated until it has run (ggml-alloc frees a
+    // tensor after its last listed consumer; without this the conv output may be placed on top of them)
+    if (conv_input->op == GGML_OP_CONCAT) {
+        conv_output_proper->src[3] = conv_input->src[0];
+        conv_output_proper->src[4] = conv_input->src[1];
+    }
+
     ggml_tensor * conv_output_silu = ggml_silu(ctx0, conv_output_proper);
     cb(conv_output_silu, "conv_output_silu", il);
 
