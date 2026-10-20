@@ -236,9 +236,12 @@ llama_memory_context_ptr llama_kv_cache_iswa::init_batch(llama_batch_allocr & ba
     do {
         balloc.split_reset();
 
+        // non-causal (embd_all): whole equal-length sequences may share one ubatch
+        const bool pack_seqs = embd_all && !unified && balloc.can_pack_seqs(n_ubatch);
+
         std::vector<llama_ubatch> ubatches;
         while (true) {
-            auto ubatch = embd_all ? balloc.split_seq(n_ubatch) : balloc.split_equal(n_ubatch, !unified, 0);
+            auto ubatch = (embd_all && !pack_seqs) ? balloc.split_seq(n_ubatch) : balloc.split_equal(n_ubatch, !unified, 0);
 
             if (ubatch.n_tokens == 0) {
                 break;

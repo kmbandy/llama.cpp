@@ -854,6 +854,44 @@ llama_ubatch llama_batch_allocr::split_seq(uint32_t n_ubatch) {
     return ubatch_add(idxs, 1, true);
 }
 
+bool llama_batch_allocr::can_pack_seqs(uint32_t n_ubatch) const {
+    static const bool enabled = [] {
+        const char * env = std::getenv("LLAMA_DFLASH_BATCH_SEQS");
+        return env != nullptr && env[0] == '1';
+    }();
+    if (!enabled || has_cpl || batch.n_tokens <= 0 || (uint32_t) batch.n_tokens > n_ubatch) {
+        return false;
+    }
+
+    // one sequence id per token, and every sequence has the same length
+    // (the multi-stream KV cache wants equal token counts per stream)
+    std::vector<uint32_t> n_per_seq(LLAMA_MAX_SEQ, 0);
+    for (int32_t i = 0; i < batch.n_tokens; ++i) {
+        if (batch.n_seq_id[i] != 1) {
+            return false;
+        }
+        const llama_seq_id seq_id = batch.seq_id[i][0];
+        if (seq_id < 0 || seq_id >= LLAMA_MAX_SEQ) {
+            return false;
+        }
+        n_per_seq[seq_id]++;
+    }
+
+    uint32_t n_len = 0;
+    for (uint32_t n : n_per_seq) {
+        if (n == 0) {
+            continue;
+        }
+        if (n_len == 0) {
+            n_len = n;
+        } else if (n != n_len) {
+            return false;
+        }
+    }
+
+    return true;
+}
+
 void llama_batch_allocr::clear() {
     n_outputs = 0;
 

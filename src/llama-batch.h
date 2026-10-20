@@ -195,6 +195,10 @@ public:
     // TODO: extend to support multiple _full_ sequences in the ubatch
     llama_ubatch split_seq(uint32_t n_ubatch);
 
+    // true if the batch is made of whole, equal-length sequences that all fit in one ubatch
+    // (LLAMA_DFLASH_BATCH_SEQS=1); split_equal() then emits them together instead of split_seq()
+    bool can_pack_seqs(uint32_t n_ubatch) const;
+
     // a helper method for creating a well-defined ubatch of tokens
     // TODO: support embeddings if needed in the future
     llama_ubatch ubatch_reserve(uint32_t n_seq_tokens, uint32_t n_seqs);
