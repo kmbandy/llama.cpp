@@ -5274,9 +5274,32 @@ static const void * ggml_cuda_graph_get_key(ggml_cgraph * cgraph) {
         return e != nullptr && e[0] == '1';
     }();
 
+    // WP_HIP_GRAPH_KEYDIFF=1 (diagnostic): for graphs of >= 1000 nodes, print the first nodes whose
+    // key contribution differs from the previous graph with the same node count -- what makes a
+    // recurring step land on a new key every time.
+    static const bool keydiff = [] {
+        const char * e = std::getenv("WP_HIP_GRAPH_KEYDIFF");
+        return e != nullptr && e[0] == '1';
+    }();
+    std::vector<uint64_t> node_h;
+    if (keydiff && cgraph->n_nodes >= 1000) {
+        node_h.reserve(cgraph->n_nodes);
+    }
+
     uint64_t h = 1469598103934665603ULL;
     h = ggml_cuda_graph_fnv1a_mix(h, (uint64_t) (unsigned) cgraph->n_nodes);
     for (int i = 0; i < cgraph->n_nodes; ++i) {
+        if (keydiff && cgraph->n_nodes >= 1000) {
+            uint64_t nh = ggml_cuda_graph_mix_tensor_topo(1469598103934665603ULL, cgraph->nodes[i]);
+            nh = ggml_cuda_graph_mix_rcache_offset(nh, cgraph->nodes[i]);
+            for (int j = 0; j < GGML_MAX_SRC; ++j) {
+                if (cgraph->nodes[i]->src[j]) {
+                    nh = ggml_cuda_graph_mix_tensor_topo(nh, cgraph->nodes[i]->src[j]);
+                    nh = ggml_cuda_graph_mix_rcache_offset(nh, cgraph->nodes[i]->src[j]);
+                }
+            }
+            node_h.push_back(nh);
+        }
         h = ggml_cuda_graph_mix_tensor_topo(h, cgraph->nodes[i]);
         h = ggml_cuda_graph_mix_rcache_offset(h, cgraph->nodes[i]);
         if (key_addrs) {
@@ -5293,6 +5316,39 @@ static const void * ggml_cuda_graph_get_key(ggml_cgraph * cgraph) {
                 h = ggml_cuda_graph_fnv1a_mix(h, 0);
             }
         }
+    }
+    if (!node_h.empty()) {
+        static std::mutex m;
+        static std::map<int, std::vector<uint64_t>> prev;
+        static std::map<int, uint64_t> prev_key;
+        static int n_logged = 0;
+        std::lock_guard<std::mutex> lock(m);
+        auto & pv = prev[cgraph->n_nodes];
+        if (!pv.empty() && prev_key[cgraph->n_nodes] != h && n_logged < 60) {
+            int shown = 0;
+            for (int i = 0; i < cgraph->n_nodes && shown < 3; ++i) {
+                if (pv[i] == node_h[i]) {
+                    continue;
+                }
+                const ggml_tensor * n = cgraph->nodes[i];
+                fprintf(stderr, "wp keydiff n=%d node[%d] op=%s name='%s' ne=[%lld,%lld,%lld,%lld] op_params=[%d,%d,%d,%d,%d,%d,%d,%d]\n",
+                        cgraph->n_nodes, i, ggml_op_name(n->op), n->name,
+                        (long long) n->ne[0], (long long) n->ne[1], (long long) n->ne[2], (long long) n->ne[3],
+                        n->op_params[0], n->op_params[1], n->op_params[2], n->op_params[3],
+                        n->op_params[4], n->op_params[5], n->op_params[6], n->op_params[7]);
+                for (int j = 0; j < GGML_MAX_SRC; ++j) {
+                    const ggml_tensor * sj = n->src[j];
+                    if (sj) {
+                        fprintf(stderr, "    src%d op=%s name='%s' ne=[%lld,%lld,%lld,%lld] nb1=%zu\n", j, ggml_op_name(sj->op), sj->name,
+                                (long long) sj->ne[0], (long long) sj->ne[1], (long long) sj->ne[2], (long long) sj->ne[3], sj->nb[1]);
+                    }
+                }
+                shown++;
+            }
+            n_logged++;
+        }
+        pv = std::move(node_h);
+        prev_key[cgraph->n_nodes] = h;
     }
     return (const void *) (uintptr_t) h;
 }
