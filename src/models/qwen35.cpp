@@ -11,7 +11,20 @@
 // ggml-cuda folds a SwiGLU into the fp8 quant that feeds an ML8 GEMM (it computes silu(a)*b while quantizing,
 // and the GLU itself never runs), so the GLU's two inputs must stay allocated until the quant has read
 // them: list them as liveness-only srcs of the quant (no kernel reads src[3]/src[4] of FP8_QUANT_ROT).
-static void qwen35_keep_glu_inputs_live(ggml_tensor * mm) {
+// LLAMA_QWEN35_LIVENESS bitmask (debug): 1 = conv CONCAT inputs, 2 = folded-GLU quant inputs (default 3)
+static int qwen35_liveness_mask() {
+    static const int m = [] { const char * e = getenv("LLAMA_QWEN35_LIVENESS"); return e == nullptr ? 3 : atoi(e); }();
+    return m;
+}
+static bool qwen35_liveness_on() { return (qwen35_liveness_mask() & 2) != 0; }
+static bool qwen35_conv_liveness_on() { return (qwen35_liveness_mask() & 1) != 0; }
+
+// single-token decode only: the fold is a decode-band fusion, and a multi-token (speculative verify) graph's
+// fusion/placement choices stay exactly as they were
+static void qwen35_keep_glu_inputs_live(ggml_tensor * mm, int64_t n_seq_tokens) {
+    if (!qwen35_liveness_on() || n_seq_tokens != 1) {
+        return;
+    }
     if (mm == nullptr || mm->op != GGML_OP_ML8_MUL_MAT || mm->src[2] == nullptr || mm->src[2]->op != GGML_OP_FP8_QUANT_ROT) {
         return;
     }
@@ -810,7 +823,7 @@ ggml_tensor * llama_model_qwen35::graph::build_layer_attn_linear(
     // liveness only (no kernel reads these): when ggml-cuda elides the conv CONCAT, SSM_CONV reads the
     // CONCAT's two inputs directly, so they must stay allocated until it has run (ggml-alloc frees a
     // tensor after its last listed consumer; without this the conv output may be placed on top of them)
-    if (conv_input->op == GGML_OP_CONCAT) {
+    if (conv_input->op == GGML_OP_CONCAT && qwen35_conv_liveness_on()) {
         conv_output_proper->src[3] = conv_input->src[0];
         conv_output_proper->src[4] = conv_input->src[1];
     }
@@ -884,7 +897,7 @@ ggml_tensor * llama_model_qwen35::graph::build_layer_attn_linear(
     // Output projection
     cur = build_lora_mm(model.layers[il].ssm_out, final_output, model.layers[il].ssm_out_s,
                         proj_out_type(model.layers[il].ssm_out, final_output));
-    qwen35_keep_glu_inputs_live(cur);
+    qwen35_keep_glu_inputs_live(cur, ubatch.n_seq_tokens);
     cb(cur, "linear_attn_out", il);
 
     // Reshape back to original dimensions
@@ -975,7 +988,7 @@ ggml_tensor * llama_model_qwen35::graph::build_layer_ffn(ggml_tensor * cur, cons
         model.layers[il].ffn_down, NULL, model.layers[il].ffn_down_s,
         NULL,
         LLM_FFN_SILU, LLM_FFN_PAR, il);
-    qwen35_keep_glu_inputs_live(cur);
+    qwen35_keep_glu_inputs_live(cur, ubatch.n_seq_tokens);
     cb(cur, "ffn_out", il);
 
     return cur;
