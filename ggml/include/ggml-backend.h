@@ -616,6 +616,43 @@ extern "C" {
     GGML_API ggml_backend_buffer_t      ggml_backend_cpu_buffer_from_ptr(void * ptr, size_t size);
     GGML_API ggml_backend_buffer_type_t ggml_backend_cpu_buffer_type(void);
 
+    // Host-side phase timing, LLAMA_HOST_PHASE=1 (default off). Every LLAMA_HOST_PHASE_EVERY
+    // (default 16) llama_context::decode() calls, one summary line goes to stderr with the mean
+    // ms per decode call of each phase. Phases nest: DECODE > UBATCH > {BUILD, REUSE, SPLIT,
+    // ALLOC, SET_INPUTS, COMPUTE > CUDA_GRAPH > CUDA_NODES > CUDA_FUSE}, plus SYNC and OUTPUT.
+    enum ggml_host_phase {
+        GGML_HOST_PHASE_DECODE,      // llama_context::decode, one per call (drives the summary)
+        GGML_HOST_PHASE_UBATCH,      // llama_context::process_ubatch
+        GGML_HOST_PHASE_BUILD,       // model.build_graph
+        GGML_HOST_PHASE_REUSE,       // graph_params + llm_graph_result::can_reuse
+        GGML_HOST_PHASE_SPLIT,       // ggml_backend_sched_split_graph
+        GGML_HOST_PHASE_ALLOC,       // ggml_backend_sched_alloc_splits
+        GGML_HOST_PHASE_SET_INPUTS,  // llm_graph_result::set_inputs
+        GGML_HOST_PHASE_COMPUTE,     // ggml_backend_sched_compute_splits (backend dispatch loop)
+        GGML_HOST_PHASE_CUDA_GRAPH,  // ggml_backend_cuda_graph_compute, whole call
+        GGML_HOST_PHASE_CUDA_NODES,  // per-node dispatch loop (ggml_cuda_graph_evaluate_and_capture)
+        GGML_HOST_PHASE_CUDA_FUSE,   // ggml_cuda_try_fuse, summed over nodes
+        GGML_HOST_PHASE_SYNC,        // ggml_backend_sched_synchronize (explicit GPU wait)
+        GGML_HOST_PHASE_SPLIT_SYNC,  // waits inside compute_splits (event/backend sync between splits)
+        GGML_HOST_PHASE_OUTPUT,      // decode output readback (extract_ubatch), incl. implicit GPU wait
+        GGML_HOST_PHASE_COUNT,
+    };
+
+    GGML_API bool    ggml_host_phase_enabled(void);
+    GGML_API void    ggml_host_phase_add(enum ggml_host_phase phase, int64_t dur_us);
+
+#ifdef  __cplusplus
+    // RAII timer: adds the scope's wall time to `phase`. Costs one cached bool check when off.
+    struct ggml_host_phase_scope {
+        enum ggml_host_phase phase;
+        int64_t              t0;
+        explicit ggml_host_phase_scope(enum ggml_host_phase p) : phase(p), t0(ggml_host_phase_enabled() ? ggml_time_us() : 0) {}
+        ~ggml_host_phase_scope() { if (t0 != 0) { ggml_host_phase_add(phase, ggml_time_us() - t0); } }
+        ggml_host_phase_scope(const ggml_host_phase_scope &) = delete;
+        ggml_host_phase_scope & operator=(const ggml_host_phase_scope &) = delete;
+    };
+#endif
+
 #ifdef  __cplusplus
 }
 #endif

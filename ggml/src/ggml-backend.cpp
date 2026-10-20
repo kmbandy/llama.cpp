@@ -37,6 +37,49 @@
 extern "C" void ggml_backend_cuda_xdev_batch_flush(void) __attribute__((weak));
 extern "C" bool ggml_backend_cuda_synchronize_compute(ggml_backend_t backend) __attribute__((weak));
 
+// LLAMA_HOST_PHASE: see enum ggml_host_phase in ggml-backend.h. Accumulators are process-wide
+// atomics because the phases run in libggml-cuda and libllama as well as here.
+static const char * const ggml_host_phase_names[GGML_HOST_PHASE_COUNT] = {
+    "decode", "ubatch", "build", "reuse", "split", "alloc", "set_inputs", "compute",
+    "cuda_graph", "cuda_nodes", "cuda_fuse", "sync", "split_sync", "output",
+};
+static std::atomic<int64_t> ggml_host_phase_sum_us[GGML_HOST_PHASE_COUNT];
+static std::atomic<int64_t> ggml_host_phase_calls[GGML_HOST_PHASE_COUNT];
+
+bool ggml_host_phase_enabled(void) {
+    static const bool on = [] {
+        const char * e = getenv("LLAMA_HOST_PHASE");
+        return e != nullptr && e[0] != '\0' && strcmp(e, "0") != 0;
+    }();
+    return on;
+}
+
+static int ggml_host_phase_every(void) {
+    static const int every = [] {
+        const char * e = getenv("LLAMA_HOST_PHASE_EVERY");
+        const int v = e != nullptr ? atoi(e) : 16;
+        return v > 0 ? v : 16;
+    }();
+    return every;
+}
+
+void ggml_host_phase_add(enum ggml_host_phase phase, int64_t dur_us) {
+    ggml_host_phase_sum_us[phase].fetch_add(dur_us, std::memory_order_relaxed);
+    const int64_t n = ggml_host_phase_calls[phase].fetch_add(1, std::memory_order_relaxed) + 1;
+    if (phase != GGML_HOST_PHASE_DECODE || n % ggml_host_phase_every() != 0) {
+        return;
+    }
+    // one line per window: mean ms per decode call for every phase, then reset the window
+    fprintf(stderr, "host-phase n=%d ms/decode:", ggml_host_phase_every());
+    for (int i = 0; i < GGML_HOST_PHASE_COUNT; ++i) {
+        const int64_t sum = ggml_host_phase_sum_us[i].exchange(0, std::memory_order_relaxed);
+        ggml_host_phase_calls[i].store(0, std::memory_order_relaxed);
+        fprintf(stderr, " %s=%.3f", ggml_host_phase_names[i], sum / 1000.0 / ggml_host_phase_every());
+    }
+    fprintf(stderr, "\n");
+    fflush(stderr);
+}
+
 #ifdef __APPLE__
 #include <sys/types.h>
 #include <sys/sysctl.h>
@@ -3115,6 +3158,7 @@ static enum ggml_status ggml_backend_sched_compute_splits_impl(ggml_backend_sche
         if (backend_id < 0) {
             return;
         }
+        const ggml_host_phase_scope host_phase(GGML_HOST_PHASE_SPLIT_SYNC);
         uint64_t sync_start;
         if constexpr (collect_split_stats) {
             sync_start = wp_sched_time_ns();
@@ -3135,6 +3179,7 @@ static enum ggml_status ggml_backend_sched_compute_splits_impl(ggml_backend_sche
     };
 
     auto synchronize_backend = [&](ggml_backend_t backend, uint8_t ev = WP_STE_SYNC_BACKEND) {
+        const ggml_host_phase_scope host_phase(GGML_HOST_PHASE_SPLIT_SYNC);
         uint64_t sync_start;
         if constexpr (collect_split_stats) {
             sync_start = wp_sched_time_ns();
@@ -3151,6 +3196,7 @@ static enum ggml_status ggml_backend_sched_compute_splits_impl(ggml_backend_sche
     };
 
     auto synchronize_compute_stream = [&](ggml_backend_t backend, uint8_t ev = WP_STE_SYNC_STREAM) {
+        const ggml_host_phase_scope host_phase(GGML_HOST_PHASE_SPLIT_SYNC);
         uint64_t sync_start;
         if constexpr (collect_split_stats) {
             sync_start = wp_sched_time_ns();
@@ -3535,6 +3581,7 @@ static enum ggml_status ggml_backend_sched_compute_splits_pair_impl(
 }
 
 static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t sched) {
+    const ggml_host_phase_scope phase(GGML_HOST_PHASE_COMPUTE);
     return wp_sched_split_stats_enabled()
         ? ggml_backend_sched_compute_splits_impl<true>(sched)
         : ggml_backend_sched_compute_splits_impl<false>(sched);
@@ -3702,8 +3749,12 @@ bool ggml_backend_sched_alloc_graph(ggml_backend_sched_t sched, struct ggml_cgra
     sched->cur_copy = sched->next_copy;
     sched->next_copy = (sched->next_copy + 1) % sched->n_copies;
 
-    ggml_backend_sched_split_graph(sched, graph);
+    {
+        const ggml_host_phase_scope phase(GGML_HOST_PHASE_SPLIT);
+        ggml_backend_sched_split_graph(sched, graph);
+    }
 
+    const ggml_host_phase_scope phase(GGML_HOST_PHASE_ALLOC);
     if (!ggml_backend_sched_alloc_splits(sched)) {
         return false;
     }
@@ -3915,6 +3966,7 @@ enum ggml_status ggml_backend_sched_graph_compute_async_meta_end(
 
 void ggml_backend_sched_synchronize(ggml_backend_sched_t sched) {
     GGML_ASSERT(sched);
+    const ggml_host_phase_scope phase(GGML_HOST_PHASE_SYNC);
     for (int i = 0; i < sched->n_backends; i++) {
         ggml_backend_synchronize(sched->backends[i]);
     }

@@ -10866,6 +10866,7 @@ static void ggml_cuda_wp_node_hash_imm(cudaStream_t stream, const ggml_tensor * 
 }
 
 static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, const bool use_cuda_graph, const bool cuda_graph_update_required, const void * graph_key) {
+    const ggml_host_phase_scope host_phase(GGML_HOST_PHASE_CUDA_NODES);
     bool graph_evaluated_or_captured = false;
 
     // flag used to determine whether it is an integrated_gpu
@@ -11122,7 +11123,11 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     wp_node_trace_live_print(i, node);
                 }
 
-                int nodes_to_skip = ggml_cuda_try_fuse(cuda_ctx, cgraph, i);
+                int nodes_to_skip = 0;
+                {
+                    const ggml_host_phase_scope fuse_phase(GGML_HOST_PHASE_CUDA_FUSE);
+                    nodes_to_skip = ggml_cuda_try_fuse(cuda_ctx, cgraph, i);
+                }
 
                 if (nodes_to_skip != 0) {
                     wp_op_profile_end_node(cuda_ctx->device, cuda_ctx->stream(), node, nodes_to_skip + 1, wp_prof_capture);
@@ -11661,6 +11666,7 @@ static void ggml_cuda_wp_node_hash_post(cudaStream_t stream, const ggml_cgraph *
 }
 
 static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, ggml_cgraph * cgraph) {
+    const ggml_host_phase_scope host_phase(GGML_HOST_PHASE_CUDA_GRAPH);
 #if defined(GGML_USE_HIP)
     // Complete any deferred multi-input cross-device stages before kernels run.
     hip_xdev_batch_flush();

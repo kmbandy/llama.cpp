@@ -3997,6 +3997,7 @@ static void wp_input_hash_trace(const void * ctx_id, ggml_cgraph * gf, const lla
 llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, llm_graph_type gtype, llama_memory_context_i * mctx, ggml_status & ret,
                                                  ggml_backend_sched_t sched_override, llm_graph_result * res_override, bool defer_compute,
                                                  bool disable_reuse) {
+    const ggml_host_phase_scope host_phase_ubatch(GGML_HOST_PHASE_UBATCH);
     const int32_t wp_ih_n_reused0 = n_reused;
     if (!sched_override && layer_cut_eligible(ubatch, gtype)) {
         return process_ubatch_staged(ubatch, gtype, mctx, ret);
@@ -4043,7 +4044,13 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     // in order to correctly reuse a graph, it's full topology has to be uniquely determined by these parameters
     const auto gparams = graph_params(res, ubatch, mctx, gtype, sched_active);
 
-    if (!graph_reuse_disable && !disable_reuse && res->can_reuse(gparams)) {
+    bool graph_reusable = false;
+    {
+        const ggml_host_phase_scope host_phase_reuse(GGML_HOST_PHASE_REUSE);
+        graph_reusable = !graph_reuse_disable && !disable_reuse && res->can_reuse(gparams);
+    }
+
+    if (graph_reusable) {
         //LLAMA_LOG_DEBUG("%s: reusing previous graph\n", __func__);
 
         // with pipeline parallelism, the previous graph_compute_async may still be running
@@ -4083,7 +4090,10 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 
         //const auto t_start_us = ggml_time_us();
 
-        gf = model.build_graph(gparams);
+        {
+            const ggml_host_phase_scope host_phase_build(GGML_HOST_PHASE_BUILD);
+            gf = model.build_graph(gparams);
+        }
 
         //LLAMA_LOG_INFO("graph build time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);
 
@@ -4115,6 +4125,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         //const auto t_start_us = ggml_time_us();
 
         // FIXME this call causes a crash if any model inputs were not used in the graph and were therefore not allocated
+        const ggml_host_phase_scope host_phase_inputs(GGML_HOST_PHASE_SET_INPUTS);
         res->set_inputs(&ubatch);
 
         wp_input_hash_trace(this, res->get_gf(), ubatch, n_reused != wp_ih_n_reused0);
@@ -5029,6 +5040,7 @@ static bool needs_raw_logits(const llama_ubatch & ubatch, const std::map<llama_s
 }
 
 int llama_context::decode(const llama_batch_ext & batch_inp) {
+    const ggml_host_phase_scope host_phase_decode(GGML_HOST_PHASE_DECODE);
     // WP_STEP_STATS=1: reset the per-decode-call graph_compute accumulator
     // (see wp_last_graph_compute_ns() in llama-context.h) so process_ubatch()
     // below can SUM across every ubatch this call splits into (a wide
@@ -5490,6 +5502,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         // so its gather is local and yields the full 248320-wide vocab row with zero wire
         // traffic. That is the whole point of pinning the LM head to rank 0.
         const bool tp_skip_output_readback = tp_is_follower();
+        const ggml_host_phase_scope host_phase_output(GGML_HOST_PHASE_OUTPUT);
 
         // extract logits
         if (logits.data && t_logits && n_outputs_ubatch > 0 && !tp_skip_output_readback &&
