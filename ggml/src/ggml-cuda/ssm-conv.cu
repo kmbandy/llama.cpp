@@ -206,10 +206,6 @@ static __global__ void ssm_conv_state_f32(const Tin * __restrict__ state, const 
     const float * wc = (const float *) ((const char *) weight + c * w_nb1);
     const float   b  = bias != nullptr ? bias[c] : 0.0f;
 
-    if (wb.data != nullptr && blockIdx.z == 0) {
-        ssm_conv_write_state<d_conv>(wb, st, qk, qkv_nb0, s, c);
-    }
-
     float w[d_conv];
 #pragma unroll
     for (size_t j = 0; j < d_conv; j++) {
@@ -234,6 +230,10 @@ static __global__ void ssm_conv_state_f32(const Tin * __restrict__ state, const 
         sumf += b;
         *(float *) ((char *) dst + s * dst_nb2 + t * dst_nb1 + c * dst_nb0) =
             apply_silu ? ggml_cuda_op_silu_single(sumf) : sumf;
+    }
+    // after every read of this channel's state: the state may be read in place (wb.data == state rows)
+    if (wb.data != nullptr && blockIdx.z == 0) {
+        ssm_conv_write_state<d_conv>(wb, st, qk, qkv_nb0, s, c);
     }
 }
 
@@ -287,10 +287,6 @@ static __global__ void ssm_conv_state_l2_f32(const Tin * __restrict__ state, con
     const char  * qk = (const char *) qkv + s * qkv_nb2 + c * qkv_nb1;
     const float * wc = (const float *) ((const char *) weight + c * w_nb1);
 
-    if (wb.data != nullptr && blockIdx.z == 0) {
-        ssm_conv_write_state<d_conv>(wb, st, qk, qkv_nb0, s, c);
-    }
-
     float w[d_conv];
 #pragma unroll
     for (size_t j = 0; j < d_conv; j++) {
@@ -313,6 +309,9 @@ static __global__ void ssm_conv_state_l2_f32(const Tin * __restrict__ state, con
         for (int64_t t = t0; t < t_end; t++) {
             *(float *) ((char *) dst + s * dst_nb2 + t * dst_nb1 + c * sizeof(float)) = conv_at(t);
         }
+        if (wb.data != nullptr && blockIdx.z == 0) {
+            ssm_conv_write_state<d_conv>(wb, st, qk, qkv_nb0, s, c);
+        }
         return;
     }
 
@@ -328,6 +327,9 @@ static __global__ void ssm_conv_state_l2_f32(const Tin * __restrict__ state, con
         if (lane == 0) {
             part[warp][i] = ss;
         }
+    }
+    if (wb.data != nullptr && blockIdx.z == 0) {
+        ssm_conv_write_state<d_conv>(wb, st, qk, qkv_nb0, s, c);
     }
     __syncthreads();
 
@@ -511,7 +513,14 @@ bool ggml_cuda_ssm_conv_try_elide_concat(ggml_backend_cuda_context & ctx, const 
             wdst->ne[0] != st->ne[0] * cat->ne[1] || wdst->ne[1] != cat->ne[2] || ggml_nelements(wdst) != ggml_nelements(wview)) {
             return false;
         }
+        // the state itself may be the written rows (read in place: each thread reads its channel's window
+        // before writing that channel's new state); anything else overlapping is refused
+        const bool in_place = st->data == wdst->data && st->type == GGML_TYPE_F32 &&
+                              (int64_t) st->nb[2] == (int64_t) wdst->nb[1] && st->nb[1] == st->ne[0] * sizeof(float);
         for (const ggml_tensor * in : { st, qk, (const ggml_tensor *) user->src[1], (const ggml_tensor *) user }) {
+            if (in == st && in_place) {
+                continue;
+            }
             if (ssm_conv_ranges_overlap(wdst, in)) {
                 return false;
             }

@@ -457,7 +457,7 @@ static void llm_graph_rs_trace(const llm_graph_input_rs * inp_rs,
     // recurrent state and nothing on the wire would say so.
     const int64_t n_rs = rctx->get_n_rs();
     std::string s_copy_str;
-    if (inp_rs->s_copy) {
+    if (inp_rs->s_copy && inp_rs->s_copy->data) {
         const int32_t * data = (const int32_t *) inp_rs->s_copy->data;
         for (int64_t i = 0; i < n_rs && i < 16; ++i) {
             s_copy_str += (i ? "," : "") + std::to_string(data[i]);
@@ -503,7 +503,9 @@ static void llm_graph_rs_fill_copies(llm_graph_input_rs * inp, const llama_memor
             }
         }
     }
-    if (inp->s_copy) {
+    // with every recurrent state read in place nothing reads s_copy, so the allocator gives it no buffer
+    // (s_copy(i) has no side effect then: in place requires n_rs_seq == 0)
+    if (inp->s_copy && inp->s_copy->buffer) {
         GGML_ASSERT(ggml_backend_buffer_is_host(inp->s_copy->buffer));
         int32_t * data = (int32_t *) inp->s_copy->data;
         // assuming copy destinations ALWAYS happen ONLY on the cells between head and head+n
@@ -5216,6 +5218,15 @@ llm_graph_input_rs * llm_graph_context::build_rs_inp() const {
     return (llm_graph_input_rs *) res->add_input(std::move(inp));
 }
 
+// LLAMA_RS_IN_PLACE_CONV=0: keep gathering the conv state (the delta-net state stays in place)
+static bool in_place_conv_enabled() {
+    static const bool on = [] {
+        const char * e = getenv("LLAMA_RS_IN_PLACE_CONV");
+        return e == nullptr || atoi(e) != 0;
+    }();
+    return on;
+}
+
 ggml_tensor * llm_graph_context::build_rs(
         llm_graph_input_rs * inp,
         ggml_tensor * s,
@@ -5232,7 +5243,10 @@ ggml_tensor * llm_graph_context::build_rs(
     // every ubatch seq already sits in its own cell: hand the delta-net kernel the cache rows directly
     // instead of gathering n_seqs full states into a temporary (the kernel reads each state element
     // before writing it back to the same place). The zero row is still cleared first, in graph order.
-    if (inp->s_in_place && !get_state_rows && strncmp(s->name, "cache_s_l", 9) == 0) {
+    // the conv state (cache_r_l*) too: ggml-cuda's concat-elided conv reads each channel's window before it
+    // writes that channel's new state back to the same row (the fused decode conv-state write)
+    if (inp->s_in_place && !get_state_rows &&
+        (strncmp(s->name, "cache_s_l", 9) == 0 || (strncmp(s->name, "cache_r_l", 9) == 0 && in_place_conv_enabled()))) {
         ggml_tensor * states = ggml_reshape_2d(ctx0, s, state_size, s->ne[1]);
         const int32_t rs_zero = kv_state->get_rs_z();
         ggml_tensor * state_zero = ggml_view_1d(ctx0, states, state_size*(rs_zero >= 0), rs_zero*states->nb[1]*(rs_zero >= 0));
