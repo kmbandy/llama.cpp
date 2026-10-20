@@ -5,7 +5,9 @@
 // command in the header comment below). Compares the existing production
 // decode launcher (rdna4_gemm_ml84_trfeed_decode_splitk, gemm_ml84_prod.hip)
 // against the new v2 launcher (rdna4_gemm_ml84_decode_v2,
-// gemm_ml84_decode_v2.hip) at every M in {1,4,8,16,32} x (N,K) in
+// gemm_ml84_decode_v2.hip) at every M in {1,4,8,16,24,32,48,64} x (N,K) in
+// (M>16 goes to rdna4_gemm_ml84_decode_v2_m64; the OLD launcher is M<=32 only,
+// so its columns read NO for M>32) in
 // {(5120,5120),(34816,5120),(5120,17408),(248320,5120)} (gate_up's fused N,
 // K=5120 -- so (34816,5120), and (5120,17408) for the "N=5120,K=17408"
 // workgroup-starved shape referenced by the existing decode split heuristic's
@@ -79,7 +81,7 @@ static double bytes_per_launch(int M, int M_pad, int N, int K) {
 // gemm_ml84_decode_v2.hip's ml84_v2_group comment).
 //
 // `dtm`/`dbk`/`ks` here mirror rdna4_gemm_ml84_decode_v2's OWN internal
-// shape decision (gemm_ml84_decode_v2.hip: dtm = M<=16?1:2, dbk =
+// shape decision (gemm_ml84_decode_v2.hip: dtm = ceil(M/16), dbk =
 // K%128==0?128:64, ks = MT_ML8_4_DECODE_V2_KS env override else the
 // split_k_for fill law) -- duplicated here rather than queried from the
 // launcher because none of those are exported; if that heuristic ever
@@ -95,7 +97,7 @@ static bool ml84_v2_selfcheck(int M, int N, int K,
                               size_t B_nib_bytes, size_t lut_bytes, size_t A_bytes, size_t P_bytes) {
     if (!std::getenv("ML84_V2_SELFCHECK")) return true;
     constexpr int V2_BN = 128;   // must match gemm_ml84_decode_v2.hip's V2_DWN(8)*16
-    const int dtm = (M <= 16) ? 1 : 2;
+    const int dtm = (M + 15) / 16;
     const int dbk = (K % 128 == 0) ? 128 : 64;
     const int nblk = (N + V2_BN - 1) / V2_BN;
     const char* env_ks = std::getenv("MT_ML8_4_DECODE_V2_KS");
@@ -160,7 +162,7 @@ static bool ml84_v2_selfcheck(int M, int N, int K,
                 const int nhi = std::min(n0 + V2_BN, N);
                 for (int m : {0, std::max(0, M - 1)}) {
                     for (int nn : {n0, std::max(n0, nhi - 1)}) {
-                        const size_t p_off = ((size_t) bz * 32 + m) * N + nn;
+                        const size_t p_off = ((size_t) bz * 64 + m) * N + nn;
                         const size_t p_need = (p_off + 1) * sizeof(float);
                         printf("    P  bx=%d bz=%d m=%d n=%d off=%zu need<=%zu\n", bx, bz, m, nn, p_off, p_need);
                         if (p_need > P_bytes) { printf("      *** P OOB ***\n"); ok = false; }
@@ -173,6 +175,16 @@ static bool ml84_v2_selfcheck(int M, int N, int K,
     return ok;
 }
 
+// M<=16 -> the shipped v2 band; 16<M<=64 -> the M-tile band (ml8.cu's
+// MT_ML8_4_DECODE_V2_M64 routing).
+static bool v2_launch(int M, const void* A, const uint8_t* B_nib, const uint8_t* lut,
+                      float* C_f32, const float* a_scale, const float* b_scale_g,
+                      int M_pad, int N, int K, int n_splits, hipStream_t stream) {
+    return (M <= 16)
+        ? rdna4_gemm_ml84_decode_v2(M, A, B_nib, lut, C_f32, a_scale, b_scale_g, M_pad, N, K, n_splits, stream)
+        : rdna4_gemm_ml84_decode_v2_m64(M, A, B_nib, lut, C_f32, a_scale, b_scale_g, M_pad, N, K, n_splits, stream);
+}
+
 static int run_shape(int M, int N, int K, int iters, ShapeStat* out) {
     out->M = M; out->N = N; out->K = K;
     if (K % QK_ML8 != 0 || N % 16 != 0) {
@@ -180,7 +192,7 @@ static int run_shape(int M, int N, int K, int iters, ShapeStat* out) {
         return 3;
     }
     const int n_groups_k = K / QK_ML8;
-    const int M_pad = 32;   // the OLD launcher's fixed decode tile requires exactly 32
+    const int M_pad = (M <= 32) ? 32 : ((M + 15) / 16) * 16;   // OLD launcher: M<=32 only, 32-row tile
 
     std::mt19937 rng(0x4D4C5632u ^ (uint32_t) (M * 1000003 + N * 7919 + K));
     std::uniform_real_distribution<float> scale_dist(0.5f, 1.5f);
@@ -270,8 +282,9 @@ static int run_shape(int M, int N, int K, int iters, ShapeStat* out) {
     // (ml8.cu:~3360); reproduce that here with a 32-row scratch of our own.
     float* d_C_old_pad = nullptr;
     HCK(hipMalloc(&d_C_old_pad, (size_t) M_pad * N * sizeof(float)));
-    const hipError_t rc_old = rdna4_gemm_ml84_trfeed_decode_splitk(
-        d_A, d_B_nib, d_lut, d_C_old_pad, d_a_scale, d_b_scale_g, M_pad, N, K, n_splits_old, stream);
+    const hipError_t rc_old = (M > 32) ? hipErrorNotSupported
+        : rdna4_gemm_ml84_trfeed_decode_splitk(
+              d_A, d_B_nib, d_lut, d_C_old_pad, d_a_scale, d_b_scale_g, M_pad, N, K, n_splits_old, stream);
     out->old_ok = (rc_old == hipSuccess);
     if (out->old_ok) {
         HCK(hipMemcpy(d_C_old, d_C_old_pad, (size_t) M * N * sizeof(float), hipMemcpyDeviceToDevice));
@@ -286,7 +299,7 @@ static int run_shape(int M, int N, int K, int iters, ShapeStat* out) {
     // 4 bytes), not this shape's own N -- that is what the persistent
     // allocator actually sized, per gemm_ml84_decode_v2.hip's
     // ml84_v2_scratch_get.
-    const size_t v2_p_scratch_bytes = (size_t) 4 * 32 * (size_t) ml84_decode_v2_max_n() * sizeof(float);
+    const size_t v2_p_scratch_bytes = (size_t) 4 * 64 * (size_t) ml84_decode_v2_max_n() * sizeof(float);
     if (!ml84_v2_selfcheck(M, N, K, B_nib_h.size(), lut.size(), Ah.size(), v2_p_scratch_bytes)) {
         fprintf(stderr, "  ML84_V2_SELFCHECK failed at M=%d N=%d K=%d -- refusing to launch v2\n", M, N, K);
         hipFree(d_lut); hipFree(d_B_nib); hipFree(d_b_scale_g); hipFree(d_A); hipFree(d_a_scale);
@@ -294,7 +307,7 @@ static int run_shape(int M, int N, int K, int iters, ShapeStat* out) {
         return 3;
     }
 
-    out->v2_ok = rdna4_gemm_ml84_decode_v2(M, d_A, d_B_nib, d_lut, d_C_v2, d_a_scale, d_b_scale_g,
+    out->v2_ok = v2_launch(M, d_A, d_B_nib, d_lut, d_C_v2, d_a_scale, d_b_scale_g,
                                            M_pad, N, K, /*n_splits=*/0, stream);
     if (out->v2_ok) {
         HCK(hipGetLastError());
@@ -346,11 +359,11 @@ static int run_shape(int M, int N, int K, int iters, ShapeStat* out) {
         hipFree(d_C_pad);
     }
     if (out->v2_ok) {
-        for (int i = 0; i < 5; i++) rdna4_gemm_ml84_decode_v2(M, d_A, d_B_nib, d_lut, d_C_v2, d_a_scale, d_b_scale_g, M_pad, N, K, 0, stream);
+        for (int i = 0; i < 5; i++) v2_launch(M, d_A, d_B_nib, d_lut, d_C_v2, d_a_scale, d_b_scale_g, M_pad, N, K, 0, stream);
         HCK(hipDeviceSynchronize());
         hipEvent_t s1, e1; hipEventCreate(&s1); hipEventCreate(&e1);
         hipEventRecord(s1, stream);
-        for (int i = 0; i < iters; i++) rdna4_gemm_ml84_decode_v2(M, d_A, d_B_nib, d_lut, d_C_v2, d_a_scale, d_b_scale_g, M_pad, N, K, 0, stream);
+        for (int i = 0; i < iters; i++) v2_launch(M, d_A, d_B_nib, d_lut, d_C_v2, d_a_scale, d_b_scale_g, M_pad, N, K, 0, stream);
         hipEventRecord(e1, stream); hipEventSynchronize(e1);
         float ms = 0; hipEventElapsedTime(&ms, s1, e1);
         hipEventDestroy(s1); hipEventDestroy(e1);
@@ -365,7 +378,7 @@ static int run_shape(int M, int N, int K, int iters, ShapeStat* out) {
 
 int main(int argc, char** argv) {
     const int iters = (argc > 1) ? std::atoi(argv[1]) : 50;
-    const int Ms[] = {1, 4, 8, 16, 32};
+    const int Ms[] = {1, 4, 8, 16, 24, 32, 48, 64};
     struct NK { int N, K; };
     const NK nks[] = {
         {5120, 5120},     // representative decode GEMM

@@ -1,6 +1,6 @@
 // gemm_ml84_decode_v2.h — MAD-305 ML8_4 (4.5 bpw) decode-band GEMM v2.
 //
-// Radiance-style decode kernel for real M<=32 (typically 1..8, K7 DFlash
+// Radiance-style decode kernel for real M<=64 (typically 1..8, K7 DFlash
 // verify) replacing gemm_ml84_trfeed_splitk<32,1,*>'s fixed 32-row tile.
 // Ported from ~/GitHub/ggz14-vllm-mxfp4/radiance_mxfp4_fp8.hip's
 // radiance_mxfp4_fp8_gemm_decode STRUCTURE (tile shape, split-K fill law,
@@ -39,7 +39,7 @@ extern "C" {
 // Returns false (no kernel launched, no allocation, no side effects) if
 // the shape is unsupported and the caller must fall back to
 // rdna4_gemm_ml84_trfeed_decode_splitk:
-//   - M <= 0 or M > 32
+//   - M <= 0 or M > 16 (rdna4_gemm_ml84_decode_v2_m64 below takes M <= 64)
 //   - M_pad < M, M_pad <= 0
 //   - N <= 0, N % 16 != 0, or N exceeds the persistent scratch's compiled
 //     ceiling (ml84_decode_v2_max_n(), currently 248320 — the largest
@@ -54,6 +54,15 @@ extern "C" {
 bool rdna4_gemm_ml84_decode_v2(int M, const void* A, const uint8_t* B_nib, const uint8_t* lut,
                                 float* C_f32, const float* a_scale, const float* b_scale_g,
                                 int M_pad, int N, int K, int n_splits, hipStream_t stream);
+
+// M-tile band (speculative-verify batches): same arguments and decline rules
+// as rdna4_gemm_ml84_decode_v2, but accepts 16 < M <= 64. Each 16-row M-tile
+// (DTM = ceil(M/16), 1..4) shares one weight fragment per WMMA step, so B_nib
+// is still read once per launch. Scratch sizing is unchanged (the 64-row
+// partial stride covers this band).
+bool rdna4_gemm_ml84_decode_v2_m64(int M, const void* A, const uint8_t* B_nib, const uint8_t* lut,
+                                   float* C_f32, const float* a_scale, const float* b_scale_g,
+                                   int M_pad, int N, int K, int n_splits, hipStream_t stream);
 
 // Grouped decode GEMM: G (<= 8) independent GEMMs in one launch, each with
 // its own B_nib/lut/b_scale_g. Group g reads A rows at A + g*K with row

@@ -88,6 +88,12 @@ static inline bool rdna4_gemm_ml84_decode_v2(
     int /*M_pad*/, int /*N*/, int /*K*/, int /*n_splits*/, hipStream_t /*stream*/) {
     return false;
 }
+static inline bool rdna4_gemm_ml84_decode_v2_m64(
+    int /*M*/, const void * /*A*/, const uint8_t * /*B_nib*/, const uint8_t * /*lut*/,
+    float * /*C_f32*/, const float * /*a_scale*/, const float * /*b_scale_g*/,
+    int /*M_pad*/, int /*N*/, int /*K*/, int /*n_splits*/, hipStream_t /*stream*/) {
+    return false;
+}
 #endif
 
 // MT_ML8_4_PREFILL_RADIANCE: ported radiance prefill GEMM
@@ -519,8 +525,9 @@ static const ml8_weight_repack_t * ml8_repack_ephemeral_get(
 void ggml_cuda_ml8_prewarm_for_capture(int device, cudaStream_t stream) {
 #if defined(GGML_HIP_AITER) && ML8_4_DECODE_V2_AVAILABLE
     static const bool v2_enabled = [] {
-        const char * e = std::getenv("MT_ML8_4_DECODE_V2");
-        return e != nullptr && std::atoi(e) != 0;
+        const char * e  = std::getenv("MT_ML8_4_DECODE_V2");
+        const char * e2 = std::getenv("MT_ML8_4_DECODE_V2_M64");
+        return (e != nullptr && std::atoi(e) != 0) || (e2 != nullptr && std::atoi(e2) != 0);
     }();
     if (v2_enabled) {
         (void) rdna4_gemm_ml84_decode_v2_prewarm(device, stream);
@@ -3844,6 +3851,28 @@ static void ml8_mul_mat_core(
             }
             return;
         }
+        // MT_ML8_4_DECODE_V2_M64=1 (default 0): speculative-verify band
+        // 16 < M <= 64 through the M-tile v2 kernel (rdna4_gemm_ml84_decode_v2_m64).
+        // M 17..32 pads to M_pad==32 and M 33..64 to M_pad==128 (prefill tile),
+        // so this must sit ahead of both branches. The kernel reads only rows
+        // < M of A and a_scale and writes only M rows of dst, so the M_pad
+        // padding is irrelevant to it. n_splits=0 takes its own fill-law split.
+        // A decline (false) falls through to the branches below unchanged.
+        static const bool decode_v2_m64_enabled = [] {
+            const char * e = std::getenv("MT_ML8_4_DECODE_V2_M64");
+            return e != nullptr && std::atoi(e) != 0;
+        }();
+        if (decode_v2_m64_enabled && M > 16 && M <= 64 && dst->type == GGML_TYPE_F32) {
+            if (rdna4_gemm_ml84_decode_v2_m64((int) M, a_fp8_ptr, (const uint8_t *) repack->b_packed, cent_data,
+                                              (float *) dst->data, a_scale_ptr, (const float *) repack->b_scale,
+                                              M_pad, N, K, /*n_splits=*/0, stream)) {
+                const hipError_t rc_m64 = cudaGetLastError();
+                GGML_ASSERT(rc_m64 == hipSuccess && "rdna4_gemm_ml84_decode_v2_m64 dispatch failed");
+                ml8_gemm_log_once("decode-v2-m64", M, N, K, 0);
+                return;
+            }
+        }
+
         if (M_pad == 32) {
             // Decode/verify: fp32 output straight from the split-K kernel, no
             // bf16 intermediate (see rdna4_gemm_ml84_trfeed_decode_splitk's
