@@ -331,6 +331,7 @@ public:
     ggml_tensor * s_copy_s      = nullptr; // I32 [n_rs]
     ggml_tensor * s_copy_s_main = nullptr; // I32 [n_seqs]
     ggml_tensor * n_replay      = nullptr; // I32 [n_seqs]
+    ggml_tensor * gdn_log_idx   = nullptr; // I32 [n_seqs * (1 + n_rs_seq)]: log rows of each seq's source cell
 
     const llama_memory_recurrent_context * mctx;
 

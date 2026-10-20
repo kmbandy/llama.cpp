@@ -12,6 +12,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <algorithm>
+#include <numeric>
 #include <sstream>
 
 // MAD-LAB 2026-10-19: embd batches are read in place rather than copied, both when the allocator
@@ -652,8 +653,18 @@ llama_ubatch llama_batch_allocr::split_equal(uint32_t n_ubatch, bool sequential,
 
     llama_seq_id last_seq_id = -1;
 
+    // a sequential split visits the tokens in seq_id order: in batch order, seq 1's tokens ahead of
+    // seq 0's would end the ubatch at seq 1 and run consecutive seqs as separate ubatches
+    std::vector<int32_t> order(batch.n_tokens);
+    std::iota(order.begin(), order.end(), 0);
+    if (sequential) {
+        std::stable_sort(order.begin(), order.end(), [&](int32_t a, int32_t b) {
+            return batch.seq_id[a][0] < batch.seq_id[b][0];
+        });
+    }
+
     // determine the non-overlapping sequence sets participating in this ubatch
-    for (int32_t i = 0; i < batch.n_tokens; ++i) {
+    for (const int32_t i : order) {
         if (used[i]) {
             continue;
         }

@@ -636,7 +636,9 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn_replay(
 
     ggml_tensor * gdn_out = ggml_gated_delta_net(ctx0, q, k, v, g, b, s, K_op);
     const size_t log_nb = log_all->nb[1];
-    gdn_out->src[6] = ggml_view_2d(ctx0, log_all, row, K_log * n_seqs, log_nb, (size_t) kv_head * K_log * log_nb);
+    // the previous ubatch's log of each seq lives at its source cell (src0), which differs from
+    // kv_head + s when find_slot moved the seq to gather a non-consecutive ubatch
+    gdn_out->src[6] = ggml_get_rows(ctx0, log_all, inp->gdn_log_idx);
     gdn_out->src[7] = inp->n_replay;
     if (n_seq_tokens > 1) {
         res->add_fused_node({LLM_FUSED_OP_GDN_CH, gdn_out, il});

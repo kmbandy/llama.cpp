@@ -226,6 +226,7 @@ public:
     bool    gdn_replay() const;
     int32_t s_copy_s(int i) const;
     int32_t n_replay(int i) const;
+    int32_t gdn_log_cell(int i) const; // cell whose log rows hold seq i's last ubatch (its src0 after a move)
     uint32_t get_n_rs_seq() const;
     ggml_tensor * get_l_l(int32_t il) const;
 

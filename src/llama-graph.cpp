@@ -492,6 +492,17 @@ static void llm_graph_rs_fill_copies(llm_graph_input_rs * inp, const llama_memor
             data[i] = mctx->n_replay(i);
         }
     }
+    if (inp->gdn_log_idx) {
+        GGML_ASSERT(ggml_backend_buffer_is_host(inp->gdn_log_idx->buffer));
+        int32_t *     data  = (int32_t *) inp->gdn_log_idx->data;
+        const int64_t K_log = mctx->get_n_rs_seq() + 1;
+        for (int64_t i = 0; i < inp->n_replay->ne[0]; ++i) {
+            const int64_t cell = mctx->gdn_log_cell(i);
+            for (int64_t t = 0; t < K_log; ++t) {
+                data[i * K_log + t] = (int32_t) (cell * K_log + t);
+            }
+        }
+    }
     if (inp->s_copy) {
         GGML_ASSERT(ggml_backend_buffer_is_host(inp->s_copy->buffer));
         int32_t * data = (int32_t *) inp->s_copy->data;
@@ -5180,6 +5191,10 @@ static std::unique_ptr<llm_graph_input_rs> build_rs_inp_impl(
         inp->n_replay = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_seqs);
         ggml_set_input(inp->n_replay);
         ggml_set_name(inp->n_replay, "rs_gdn_n_replay");
+
+        inp->gdn_log_idx = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_seqs * (mctx_cur->get_n_rs_seq() + 1));
+        ggml_set_input(inp->gdn_log_idx);
+        ggml_set_name(inp->gdn_log_idx, "rs_gdn_log_idx");
     }
 
     inp->head = mctx_cur->get_head();

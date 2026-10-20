@@ -3929,7 +3929,30 @@ private:
         if (ret == nullptr) {
             const auto free_slots = get_free_slots(1, -1);
 
-            if (!free_slots.empty()) {
+            // LLAMA_SLOT_LOWEST_FREE=1: take the lowest-id idle slot instead of the LRU one, so concurrent
+            // requests occupy consecutive seq ids -- a hybrid recurrent model only batches consecutive seqs
+            // into one ubatch (split_equal sequential), so slots 0 and 2 would run as two forwards
+            static const bool lowest_free = [] {
+                const char * e = std::getenv("LLAMA_SLOT_LOWEST_FREE");
+                return e != nullptr && e[0] == '1';
+            }();
+            server_slot * lowest = nullptr;
+            if (lowest_free && !free_slots.empty()) {
+                for (server_slot & slot : slots) {
+                    if (!slot.is_processing() && (task.id_slot == -1 || slot.id == task.id_slot)) {
+                        lowest = &slot;
+                        break;
+                    }
+                }
+            }
+
+            if (lowest != nullptr) {
+                ret = lowest;
+
+                SLT_INF(*ret, "selected lowest free slot, n_tokens = %d\n", ret->prompt.n_tokens());
+
+                update_cache = true;
+            } else if (!free_slots.empty()) {
                 ret = free_slots[0];
 
                 SLT_INF(*ret, "selected slot by LRU, n_tokens = %d, t_last = %" PRId64 "\n", ret->prompt.n_tokens(), ret->t_last_used);

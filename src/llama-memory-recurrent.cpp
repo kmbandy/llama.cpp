@@ -1565,6 +1565,12 @@ int32_t llama_memory_recurrent_context::s_copy_s(int i) const {
     return (int32_t)((rollback ? 1 : 0) * mem->size) + src0;
 }
 
+int32_t llama_memory_recurrent_context::gdn_log_cell(int i) const {
+    const uint32_t cell_idx = i + mem->head;
+    const int32_t  src0     = mem->cells[cell_idx].src0;
+    return src0 >= 0 ? src0 : (int32_t) cell_idx;
+}
+
 int32_t llama_memory_recurrent_context::n_replay(int i) const {
     const uint32_t cell_idx = i + mem->head;
     if (!mem->gdn_replay || mem->cells[cell_idx].seq_id.empty()) {
