@@ -6792,11 +6792,54 @@ static int ggml_cuda_try_fuse_bcast_mul_add(ggml_backend_cuda_context * cuda_ctx
 // can evaluate on two host threads.
 static thread_local std::unordered_set<const ggml_tensor *> g_fused_qrot_skip;
 
+// Per-walk index for ggml_cuda_find_qrot_consumer: (src[0], node index) of every FP8_QUANT_ROT
+// node, sorted by src[0] then index. Built once before the host node loop of
+// ggml_cuda_graph_evaluate_and_capture. The walk never reorders nodes or rewrites src pointers
+// (ml8 radiance redirects only change tensor->data), so the index is exact for the whole loop.
+static thread_local const ggml_cgraph *                                g_qrot_index_graph = nullptr;
+static thread_local std::vector<std::pair<const ggml_tensor *, int>> g_qrot_index;
+
+static bool ggml_cuda_qrot_index_less(const std::pair<const ggml_tensor *, int> & a,
+                                      const std::pair<const ggml_tensor *, int> & b) {
+    if (a.first != b.first) {
+        return std::less<const ggml_tensor *>()(a.first, b.first);
+    }
+    return a.second < b.second;
+}
+
+struct ggml_cuda_qrot_index_scope {
+    explicit ggml_cuda_qrot_index_scope(const ggml_cgraph * cgraph) {
+        g_qrot_index.clear();
+        for (int j = 0; j < cgraph->n_nodes; ++j) {
+            const ggml_tensor * n = cgraph->nodes[j];
+            if (n->op == GGML_OP_FP8_QUANT_ROT && n->src[0] != nullptr) {
+                g_qrot_index.emplace_back(n->src[0], j);
+            }
+        }
+        std::sort(g_qrot_index.begin(), g_qrot_index.end(), ggml_cuda_qrot_index_less);
+        g_qrot_index_graph = cgraph;
+    }
+
+    ~ggml_cuda_qrot_index_scope() {
+        g_qrot_index_graph = nullptr;
+        g_qrot_index.clear();
+    }
+
+    ggml_cuda_qrot_index_scope(const ggml_cuda_qrot_index_scope &) = delete;
+    ggml_cuda_qrot_index_scope & operator=(const ggml_cuda_qrot_index_scope &) = delete;
+};
+
 static ggml_tensor * ggml_cuda_find_qrot_consumer(const ggml_cgraph * cgraph, int mul_idx) {
     if (!ggml_node_has_n_uses(cgraph, mul_idx, 1)) {
         return nullptr;
     }
     const ggml_tensor * mul = cgraph->nodes[mul_idx];
+    if (g_qrot_index_graph == cgraph) {
+        // first FP8_QUANT_ROT after mul_idx reading mul -- the same node the scan below returns
+        const auto it = std::lower_bound(g_qrot_index.begin(), g_qrot_index.end(),
+                                         std::make_pair(mul, mul_idx + 1), ggml_cuda_qrot_index_less);
+        return it != g_qrot_index.end() && it->first == mul ? cgraph->nodes[it->second] : nullptr;
+    }
     for (int j = mul_idx + 1; j < cgraph->n_nodes; ++j) {
         ggml_tensor * cand = cgraph->nodes[j];
         if (cand->op == GGML_OP_FP8_QUANT_ROT && cand->src[0] == mul) {
@@ -11108,6 +11151,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 stream_ctx.concurrent_events.clear();
             }
 
+            const ggml_cuda_qrot_index_scope qrot_index_scope(cgraph);
             for (int i = g_wp_prefix_start; i < cgraph->n_nodes; i++) {
                 // WP_HIP_GRAPH_CAPTURE_PREFIX: stop capturing at a fusion-group
                 // boundary (top of iteration) at or after k; the tail runs eager.
