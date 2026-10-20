@@ -485,6 +485,11 @@ void ggml_cuda_op_ml8_ffn_gate_up_swiglu(
 // as the ML8_FP8/ML8_4 rotation path; only the final per-128-group e4m3
 // quantize + packed-row layout is new.
 // RMS_NORM -> MUL -> FP8_QUANT_ROT fused launch; false = not eligible, run the ops separately.
+// ADD -> RMS_NORM -> MUL(w) -> FP8_QUANT_ROT in one launch (decode-sized f32 residual rows); false = not fused
+bool ggml_cuda_op_fp8_quant_rot_fused_add_norm(
+    ggml_backend_cuda_context & ctx,
+    ggml_tensor * add, const ggml_tensor * rms_norm, const ggml_tensor * mul, ggml_tensor * dst);
+
 bool ggml_cuda_op_fp8_quant_rot_fused_norm(
     ggml_backend_cuda_context & ctx,
     const ggml_tensor * rms_norm, const ggml_tensor * mul, ggml_tensor * dst);

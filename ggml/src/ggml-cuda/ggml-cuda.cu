@@ -10810,6 +10810,24 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
         return 2;
     }
 
+    // residual ADD -> RMS_NORM -> MUL -> FP8_QUANT_ROT: the ADD (whose sum other nodes still read) is folded
+    // into the fused-norm quant kernel
+    if (node->op == GGML_OP_ADD && i + 2 < cgraph->n_nodes && cgraph->nodes[i + 1]->op == GGML_OP_RMS_NORM &&
+        cgraph->nodes[i + 1]->src[0] == node && ggml_can_fuse(cgraph, i + 1, { GGML_OP_RMS_NORM, GGML_OP_MUL }) &&
+        ggml_node_has_n_uses(cgraph, i + 2, 1)) {  // the normed row must have no reader but the quant
+        ggml_tensor * qrot = (i + 3 < cgraph->n_nodes && cgraph->nodes[i + 3]->op == GGML_OP_FP8_QUANT_ROT &&
+                              cgraph->nodes[i + 3]->src[0] == cgraph->nodes[i + 2])
+                                 ? cgraph->nodes[i + 3]
+                                 : ggml_cuda_find_qrot_consumer(cgraph, i + 2);
+        if (qrot && ggml_cuda_op_fp8_quant_rot_fused_add_norm(*cuda_ctx, node, cgraph->nodes[i + 1], cgraph->nodes[i + 2], qrot)) {
+            if (qrot == cgraph->nodes[i + 3]) {
+                return 3;
+            }
+            g_fused_qrot_skip.insert(qrot);
+            return 2;
+        }
+    }
+
     if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_FP8_QUANT_ROT }, {}) &&
         ggml_cuda_op_fp8_quant_rot_fused_norm(*cuda_ctx, node, cgraph->nodes[i + 1], cgraph->nodes[i + 2])) {
         return 2;

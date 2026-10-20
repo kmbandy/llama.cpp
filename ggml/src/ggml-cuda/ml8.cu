@@ -5765,13 +5765,16 @@ static __global__ void ml8_fp8_qrot_v3_kernel(
 // tensor (x_norm = x * rsqrt(mean(x^2) + eps) * w), same math as
 // rms_norm_f32 + the MUL it fuses.
 // ---------------------------------------------------------------------------
-template <int B, int MAXA, bool HAS_HA, bool FUSE_NORM, typename Tin = float>
+// ADD_RES (f32 only): the row is x + x2 (an ADD fused in front, ADD's own operand order), and that sum
+// is also written to sum_out (the ADD's dst, read later as the residual) before the norm.
+template <int B, int MAXA, bool HAS_HA, bool FUSE_NORM, typename Tin = float, bool ADD_RES = false>
 __launch_bounds__(128)
 static __global__ void ml8_fp8_qrot_v4_kernel(
     const Tin   * __restrict__ x, const float * __restrict__ h_a,
     const float * __restrict__ norm_w, float norm_eps,
     uint8_t * __restrict__ a_fp8, float * __restrict__ a_scale,
-    int K, int a_dim, int n_rows) {
+    int K, int a_dim, int n_rows,
+    const float * __restrict__ x2 = nullptr, float * __restrict__ sum_out = nullptr) {
     constexpr int NT = 128;              // threads per row
     constexpr int E  = B / NT;           // contiguous elements per lane per slice
     static_assert(E >= 4 && (E & (E - 1)) == 0, "b_dim must be 512 or 1024 here");
@@ -5802,6 +5805,17 @@ static __global__ void ml8_fp8_qrot_v4_kernel(
                 for (int e = 0; e < E; e += 4) {
                     const float4 t = *reinterpret_cast<const float4 *>(blk + e);
                     v[a][e] = t.x; v[a][e + 1] = t.y; v[a][e + 2] = t.z; v[a][e + 3] = t.w;
+                }
+                if constexpr (ADD_RES) {
+                    const size_t off = (size_t) row * (size_t) K + (size_t) a * B + L * E;
+                    #pragma unroll
+                    for (int e = 0; e < E; e += 4) {
+                        const float4 u = *reinterpret_cast<const float4 *>(x2 + off + e);
+                        float4 r;
+                        r.x = v[a][e] + u.x; r.y = v[a][e + 1] + u.y; r.z = v[a][e + 2] + u.z; r.w = v[a][e + 3] + u.w;
+                        v[a][e] = r.x; v[a][e + 1] = r.y; v[a][e + 2] = r.z; v[a][e + 3] = r.w;
+                        *reinterpret_cast<float4 *>(sum_out + off + e) = r;
+                    }
                 }
             } else {
                 // Tin != float (bf16): scalar per-element convert -- see
@@ -5975,6 +5989,28 @@ static bool ml8_launch_qrot_v4(
         if (!kronecker && a_dim <= 16) { ML8_QROT_V4(512, 16, false) }
     }
 #undef ML8_QROT_V4
+    return false;
+}
+
+// ADD -> RMS_NORM -> MUL -> FP8_QUANT_ROT (f32 residual): see ml8_fp8_qrot_v4_kernel's ADD_RES
+static bool ml8_launch_qrot_v4_add(
+    cudaStream_t stream, bool kronecker,
+    const float * x, const float * x2, float * sum_out, const float * h_a, const float * norm_w, float norm_eps,
+    uint8_t * a_fp8, float * a_scale, int K, int a_dim, int b_dim, int n_rows) {
+    const dim3 grid((unsigned) n_rows);
+#define ML8_QROT_V4_ADD(B_, MAXA_, HA_) \
+    { ml8_fp8_qrot_v4_kernel<B_, MAXA_, HA_, true, float, true><<<grid, 128, 0, stream>>>(x, h_a, norm_w, norm_eps, a_fp8, a_scale, K, a_dim, n_rows, x2, sum_out); \
+      return true; }
+    if (b_dim == 1024) {
+        if (kronecker  && a_dim <= 5) { ML8_QROT_V4_ADD(1024, 5, true)  }
+        if (kronecker  && a_dim <= 8) { ML8_QROT_V4_ADD(1024, 8, true)  }
+        if (!kronecker && a_dim <= 8) { ML8_QROT_V4_ADD(1024, 8, false) }
+    }
+    if (b_dim == 512) {
+        if (kronecker  && a_dim <= 8)  { ML8_QROT_V4_ADD(512, 8, true)   }
+        if (!kronecker && a_dim <= 16) { ML8_QROT_V4_ADD(512, 16, false) }
+    }
+#undef ML8_QROT_V4_ADD
     return false;
 }
 
@@ -6235,6 +6271,66 @@ bool ggml_cuda_op_fp8_quant_rot_fused_norm(
         CUDA_CHECK(cudaGetLastError());
     }
     return ok;
+}
+
+// ADD -> RMS_NORM -> MUL(w) -> FP8_QUANT_ROT: the residual ADD folded into the fused-norm V4 kernel, which
+// writes the sum to the ADD's dst (its other readers) and normalizes + quantizes it. f32 residual, plain
+// same-shape ADD, decode-sized row counts only (prefill keeps the tiled path). MT_FP8_QROT_ADD_FUSE=0 disables.
+bool ggml_cuda_op_fp8_quant_rot_fused_add_norm(
+    ggml_backend_cuda_context & ctx,
+    ggml_tensor * add, const ggml_tensor * rms_norm, const ggml_tensor * mul, ggml_tensor * dst) {
+    static const bool off = [] {
+        const char * e = std::getenv("MT_FP8_QROT_ADD_FUSE");
+        return e != nullptr && std::strcmp(e, "0") == 0;
+    }();
+    if (off || ggml_cuda_fp8_qrot_v3_disabled() || rms_norm->src[0] != add || dst->src[0] != mul || mul->src[0] != rms_norm) {
+        return false;
+    }
+    const ggml_tensor * a = add->src[0];
+    const ggml_tensor * b = add->src[1];
+    const ggml_tensor * w = mul->src[1];
+    if (add->type != GGML_TYPE_F32 || a->type != GGML_TYPE_F32 || b->type != GGML_TYPE_F32 ||
+        rms_norm->type != GGML_TYPE_F32 || mul->type != GGML_TYPE_F32 || w->type != GGML_TYPE_F32 ||
+        !ggml_are_same_shape(a, b) || !ggml_are_same_shape(a, add) ||
+        !ggml_is_contiguous(a) || !ggml_is_contiguous(b) || !ggml_is_contiguous(add) || !ggml_is_contiguous(w) ||
+        w->ne[0] != add->ne[0] || ggml_nelements(w) != w->ne[0]) {
+        return false;
+    }
+    const int32_t * pp    = (const int32_t *) dst->op_params;
+    const int32_t   a_dim = pp[0], b_dim = pp[1], kind = pp[2], G_raw = pp[3];
+    const int64_t   K      = add->ne[0];
+    const int64_t   n_rows = add->ne[1] * add->ne[2] * add->ne[3];
+    if (G_raw != 0 || kind == GGML_FP8_QUANT_ROT_KIND_NONE || (int64_t) a_dim * b_dim != K ||
+        dst->ne[0] != K + (int64_t) sizeof(float) || n_rows > ggml_cuda_ml8_4_decode_band_max_m()) {
+        return false;
+    }
+    const ggml_tensor * h_a  = dst->src[1];
+    const bool          kron = kind == GGML_FP8_QUANT_ROT_KIND_KRONECKER;
+    if (kron && (h_a == nullptr || h_a->type != GGML_TYPE_F32 || !ggml_is_contiguous(h_a))) {
+        return false;
+    }
+    // other rows' blocks still read a/b while this row's block writes dst: they may not share memory
+    // (the sum itself is written in place per element, so add's dst may alias a or b)
+    auto overlaps = [](const ggml_tensor * p, const ggml_tensor * q) {
+        const char * p0 = (const char *) p->data;
+        const char * q0 = (const char *) q->data;
+        return p0 < q0 + ggml_nbytes(q) && q0 < p0 + ggml_nbytes(p);
+    };
+    if (overlaps(dst, a) || overlaps(dst, b) || overlaps(dst, add)) {
+        return false;
+    }
+    float eps = 0.0f;
+    memcpy(&eps, rms_norm->op_params, sizeof(float));
+    uint8_t * out_qs    = (uint8_t *) dst->data;
+    float   * out_scale = (float *) ((uint8_t *) dst->data + (size_t) n_rows * (size_t) K);
+    ggml_set_op_params_i32(dst, ML8_QROT_OP_PARAM_FLAGS, 0);
+    if (!ml8_launch_qrot_v4_add(ctx.stream(), kron, (const float *) a->data, (const float *) b->data, (float *) add->data,
+                                h_a ? (const float *) h_a->data : nullptr, (const float *) w->data, eps,
+                                out_qs, out_scale, (int) K, a_dim, b_dim, (int) n_rows)) {
+        return false;
+    }
+    CUDA_CHECK(cudaGetLastError());
+    return true;
 }
 
 // ggml_fp8_quant_rot_gated fallback: y[row, h*hd+d] = x * sigmoid(gate[row*nb2 + h*nb1 + d*4])
