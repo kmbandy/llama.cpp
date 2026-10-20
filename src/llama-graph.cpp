@@ -473,18 +473,37 @@ static void llm_graph_rs_trace(const llm_graph_input_rs * inp_rs,
             (long long) n_rs, rctx->get_head(), rctx->get_rs_z(), s_copy_str.c_str());
 }
 
-void llm_graph_input_rs::set_input(const llama_ubatch * ubatch) {
+// fill an rs input's state-copy rows from its recurrent context. The LLAMA_GDN_REPLAY inputs read the
+// rollback index first: s_copy() consumes it.
+static void llm_graph_rs_fill_copies(llm_graph_input_rs * inp, const llama_memory_recurrent_context * mctx) {
     const int64_t n_rs = mctx->get_n_rs();
 
-    if (s_copy) {
-        GGML_ASSERT(ggml_backend_buffer_is_host(s_copy->buffer));
-        int32_t * data = (int32_t *) s_copy->data;
-
+    if (inp->s_copy_s) {
+        GGML_ASSERT(ggml_backend_buffer_is_host(inp->s_copy_s->buffer));
+        int32_t * data = (int32_t *) inp->s_copy_s->data;
+        for (int64_t i = 0; i < n_rs; ++i) {
+            data[i] = mctx->s_copy_s(i);
+        }
+    }
+    if (inp->n_replay) {
+        GGML_ASSERT(ggml_backend_buffer_is_host(inp->n_replay->buffer));
+        int32_t * data = (int32_t *) inp->n_replay->data;
+        for (int64_t i = 0; i < inp->n_replay->ne[0]; ++i) {
+            data[i] = mctx->n_replay(i);
+        }
+    }
+    if (inp->s_copy) {
+        GGML_ASSERT(ggml_backend_buffer_is_host(inp->s_copy->buffer));
+        int32_t * data = (int32_t *) inp->s_copy->data;
         // assuming copy destinations ALWAYS happen ONLY on the cells between head and head+n
-        for (uint32_t i = 0; i < n_rs; ++i) {
+        for (int64_t i = 0; i < n_rs; ++i) {
             data[i] = mctx->s_copy(i);
         }
     }
+}
+
+void llm_graph_input_rs::set_input(const llama_ubatch * ubatch) {
+    llm_graph_rs_fill_copies(this, mctx);
 
     llm_graph_rs_trace(this, mctx, ubatch);
 }
@@ -499,6 +518,11 @@ bool llm_graph_input_rs::can_reuse(const llm_graph_params & params) {
     res &= s_copy->ne[0] == mctx->get_n_rs();
 
     res &= s_copy_main->ne[0] == params.ubatch.n_seqs;
+
+    res &= (s_copy_s != nullptr) == mctx->gdn_replay();
+    if (n_replay) {
+        res &= n_replay->ne[0] == params.ubatch.n_seqs;
+    }
 
     res &= head == mctx->get_head();
     res &= rs_z == mctx->get_rs_z();
@@ -691,7 +715,23 @@ int32_t llm_graph_input_attn_kv::paged_max_ctx_len() const {
 }
 
 void llm_graph_input_attn_kv::update_paged_attn_max_ctx_len() {
-    const int32_t max_ctx_len = paged_max_ctx_len();
+    // LLAMA_PAGED_MAX_CTX_BUCKET=N: round the max context up to a multiple of N (capped at the
+    // op's block-table capacity). op_params are part of the HIP-graph replay compare, so the exact
+    // value forces a recapture every decode step; the kernels read the per-seq lengths on device
+    // and only size splits/scratch from this, so a larger bound is safe.
+    static const int32_t bucket = [] {
+        const char * e = std::getenv("LLAMA_PAGED_MAX_CTX_BUCKET");
+        return e != nullptr ? std::max(0, std::atoi(e)) : 0;
+    }();
+    int32_t max_ctx_len = paged_max_ctx_len();
+    if (bucket > 0 && max_ctx_len > 0 && !paged_attn_ops.empty()) {
+        const int32_t * p   = (const int32_t *) paged_attn_ops[0]->op_params;
+        const int32_t   cap = p[1] * p[2]; // block_size * max_blocks_per_seq
+        max_ctx_len = (max_ctx_len + bucket - 1) / bucket * bucket;
+        if (cap > 0) {
+            max_ctx_len = std::min(max_ctx_len, cap);
+        }
+    }
     for (ggml_tensor * op : paged_attn_ops) {
         // MAD-378 / predequant-sync-fix-0912: plain `op->op_params[5] = max_ctx_len`
         // only updates the meta (unsplit) tensor. Under tensor-split-attn the meta
@@ -1731,17 +1771,7 @@ void llm_graph_input_mem_hybrid::set_input(const llama_ubatch * ubatch) {
         }
     }
 
-    const int64_t n_rs = mctx->get_recr()->get_n_rs();
-
-    if (inp_rs->s_copy) {
-        GGML_ASSERT(ggml_backend_buffer_is_host(inp_rs->s_copy->buffer));
-        int32_t * data = (int32_t *) inp_rs->s_copy->data;
-
-        // assuming copy destinations ALWAYS happen ONLY on the cells between head and head+n
-        for (uint32_t i = 0; i < n_rs; ++i) {
-            data[i] = mctx->get_recr()->s_copy(i);
-        }
-    }
+    llm_graph_rs_fill_copies(inp_rs.get(), mctx->get_recr());
 
     llm_graph_rs_trace(inp_rs.get(), mctx->get_recr(), ubatch);
 }
@@ -1789,17 +1819,7 @@ void llm_graph_input_mem_hybrid_k::set_input(const llama_ubatch * ubatch) {
 
     mctx->get_attn()->set_input_kq_mask(inp_attn->self_kq_mask, ubatch, cparams.causal_attn);
 
-    const int64_t n_rs = mctx->get_recr()->get_n_rs();
-
-    if (inp_rs->s_copy) {
-        GGML_ASSERT(ggml_backend_buffer_is_host(inp_rs->s_copy->buffer));
-        int32_t * data = (int32_t *) inp_rs->s_copy->data;
-
-        // assuming copy destinations ALWAYS happen ONLY on the cells between head and head+n
-        for (uint32_t i = 0; i < n_rs; ++i) {
-            data[i] = mctx->get_recr()->s_copy(i);
-        }
-    }
+    llm_graph_rs_fill_copies(inp_rs.get(), mctx->get_recr());
 
     llm_graph_rs_trace(inp_rs.get(), mctx->get_recr(), ubatch);
 }
@@ -1864,17 +1884,7 @@ void llm_graph_input_mem_hybrid_iswa::set_input(const llama_ubatch * ubatch) {
         attn_ctx->get_swa()->set_input_v_rot(inp_attn->self_v_rot_swa);
     }
 
-    const int64_t n_rs = mctx->get_recr()->get_n_rs();
-
-    if (inp_rs->s_copy) {
-        GGML_ASSERT(ggml_backend_buffer_is_host(inp_rs->s_copy->buffer));
-        int32_t * data = (int32_t *) inp_rs->s_copy->data;
-
-        // assuming copy destinations ALWAYS happen ONLY on the cells between head and head+n
-        for (uint32_t i = 0; i < n_rs; ++i) {
-            data[i] = mctx->get_recr()->s_copy(i);
-        }
-    }
+    llm_graph_rs_fill_copies(inp_rs.get(), mctx->get_recr());
 
     llm_graph_rs_trace(inp_rs.get(), mctx->get_recr(), ubatch);
 }
@@ -5161,6 +5171,17 @@ static std::unique_ptr<llm_graph_input_rs> build_rs_inp_impl(
     inp->s_copy_main = ggml_view_1d(ctx0, inp->s_copy, n_seqs, 0);
     inp->s_copy_tail = ggml_view_1d(ctx0, inp->s_copy, n_rs - 1, inp->s_copy->nb[0]);
 
+    if (mctx_cur->gdn_replay()) {
+        inp->s_copy_s = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_rs);
+        ggml_set_input(inp->s_copy_s);
+        ggml_set_name(inp->s_copy_s, "rs_s_copy_gdn");
+        inp->s_copy_s_main = ggml_view_1d(ctx0, inp->s_copy_s, n_seqs, 0);
+
+        inp->n_replay = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_seqs);
+        ggml_set_input(inp->n_replay);
+        ggml_set_name(inp->n_replay, "rs_gdn_n_replay");
+    }
+
     inp->head = mctx_cur->get_head();
     inp->rs_z = mctx_cur->get_rs_z();
 
@@ -5183,6 +5204,11 @@ ggml_tensor * llm_graph_context::build_rs(
         const llm_graph_get_rows_fn & get_state_rows) const {
     const auto * kv_state = inp->mctx;
 
+    // LLAMA_GDN_REPLAY: the delta-net state cache (cache_s_l*) is gathered through its own rows
+    if (inp->s_copy_s != nullptr && !get_state_rows && strncmp(s->name, "cache_s_l", 9) == 0) {
+        return build_rs_gdn_state(inp, s, state_size, n_seqs);
+    }
+
     // a custom getter reads the states of the ubatch straight from the cache, so the gather skips the first
     // state: it still holds the n_rs - n_seqs extra states and copies no state of a single sequence ubatch
     ggml_tensor * state_copy = get_state_rows ? inp->s_copy_tail : inp->s_copy;
@@ -5190,6 +5216,19 @@ ggml_tensor * llm_graph_context::build_rs(
     return build_rs(s, state_copy, inp->s_copy_main, state_size, n_seqs,
                     kv_state->get_n_rs(), kv_state->get_head(), kv_state->get_size(), kv_state->get_rs_z(),
                     get_state_rows);
+}
+
+ggml_tensor * llm_graph_context::build_rs_gdn_state(
+        llm_graph_input_rs * inp,
+        ggml_tensor * s,
+            int32_t   state_size,
+            int32_t   n_seqs) const {
+    GGML_ASSERT(inp->s_copy_s != nullptr);
+    const auto * kv_state = inp->mctx;
+
+    return build_rs(s, inp->s_copy_s, inp->s_copy_s_main, state_size, n_seqs,
+                    kv_state->get_n_rs(), kv_state->get_head(), kv_state->get_size(), kv_state->get_rs_z(),
+                    nullptr);
 }
 
 ggml_tensor * llm_graph_context::build_rwkv_token_shift_load(

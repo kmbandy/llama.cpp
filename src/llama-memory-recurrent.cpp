@@ -35,6 +35,18 @@ llama_memory_recurrent::llama_memory_recurrent(
     this->n_rs_seq = n_rs_seq;
     rs_idx.assign(n_seq_max, 0);
 
+    {
+        const char * e = std::getenv("LLAMA_GDN_REPLAY");
+        gdn_replay = e != nullptr && e[0] == '1' && n_rs_seq > 0 && hparams.ssm_n_group > 0 && hparams.ssm_dt_rank > 0 &&
+                     hparams.n_embd_s() == hparams.ssm_d_state * hparams.ssm_d_state * hparams.ssm_dt_rank;
+        if (gdn_replay) {
+            gdn_log_row = hparams.ssm_d_state * hparams.ssm_n_group + hparams.ssm_d_state * hparams.ssm_dt_rank +
+                          2 * hparams.ssm_dt_rank;
+        }
+        gdn_n_logged.assign(n_seq_max, 0);
+        gdn_n_replay.assign(n_seq_max, 0);
+    }
+
     cells.clear();
     cells.resize(mem_size);
 
@@ -52,7 +64,7 @@ llama_memory_recurrent::llama_memory_recurrent(
         if (it == ctx_map.end()) {
             ggml_init_params params = {
                 // r and s per layer, plus the separate PLE conv row where the model has one
-                /*.mem_size   =*/ size_t((hparams.ple_conv_state() > 0 ? 3u : 2u)*n_layer*ggml_tensor_overhead()),
+                /*.mem_size   =*/ size_t((hparams.ple_conv_state() > 0 ? 4u : 3u)*n_layer*ggml_tensor_overhead()),
                 /*.mem_buffer =*/ NULL,
                 /*.no_alloc   =*/ true,
             };
@@ -73,6 +85,7 @@ llama_memory_recurrent::llama_memory_recurrent(
     r_l.resize(n_layer);
     s_l.resize(n_layer);
     p_l.resize(n_layer);
+    l_l.resize(n_layer, nullptr);
 
     for (int i = 0; i < n_layer; i++) {
         if (filter && !filter(i)) {
@@ -100,11 +113,17 @@ llama_memory_recurrent::llama_memory_recurrent(
 
         const uint32_t n_rows = mem_size * (1 + n_rs_seq);
         ggml_tensor * r = ggml_new_tensor_2d(ctx, type_r, hparams.n_embd_r(), n_rows);
-        ggml_tensor * s = ggml_new_tensor_2d(ctx, type_s, hparams.n_embd_s(), n_rows);
+        ggml_tensor * s = ggml_new_tensor_2d(ctx, type_s, hparams.n_embd_s(), gdn_replay ? mem_size * 2 : n_rows);
         ggml_format_name(r, "cache_r_l%d", i);
         ggml_format_name(s, "cache_s_l%d", i);
         r_l[i] = r;
         s_l[i] = s;
+
+        if (gdn_replay) {
+            ggml_tensor * l = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, gdn_log_row, n_rows);
+            ggml_format_name(l, "cache_gdnlog_l%d", i);
+            l_l[i] = l;
+        }
 
         // the PLE history needs its own row: Meta must mirror it while the delta-net conv state next door stays split
         if (hparams.ple_conv_state() > 0 && hparams.is_ple(i)) {
@@ -211,7 +230,8 @@ bool llama_memory_recurrent::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos
                 const llama_pos rollback = cell.pos - (p0 - 1);
                 // pending rollback is single-use
                 const bool pending = rs_idx[seq_id] != 0;
-                if (!pending && rollback >= 1 && rollback <= (llama_pos) n_rs_seq) {
+                if (!pending && rollback >= 1 && rollback <= (llama_pos) n_rs_seq &&
+                    (!gdn_replay || rollback <= (llama_pos) gdn_n_logged[seq_id])) {
                     set_rs_idx(seq_id, (uint32_t) rollback);
                     cell.pos = p0 - 1;
                     return true;
@@ -434,6 +454,10 @@ void llama_memory_recurrent::set_rs_idx(llama_seq_id seq_id, uint32_t idx) {
 }
 
 bool llama_memory_recurrent::rs_view_set(llama_seq_id seq_id, uint32_t rollback) {
+    // the base group holds the state before the logged tokens, not a snapshot that can be serialized
+    if (gdn_replay) {
+        return false;
+    }
     if (seq_id < 0 || (uint32_t) seq_id >= n_seq_max || (uint32_t) seq_id >= size || rollback == 0 || rollback > n_rs_seq) {
         return false;
     }
@@ -602,6 +626,8 @@ bool llama_memory_recurrent::prepare(const std::vector<llama_ubatch> & ubatches)
     auto org_cells = cells;
     auto org_used = used;
     auto org_head = head;
+    auto org_n_logged = gdn_n_logged;
+    auto org_n_replay = gdn_n_replay;
 
     bool success = true;
 
@@ -616,6 +642,8 @@ bool llama_memory_recurrent::prepare(const std::vector<llama_ubatch> & ubatches)
     cells = std::move(org_cells);
     used = org_used;
     head = org_head;
+    gdn_n_logged = std::move(org_n_logged);
+    gdn_n_replay = std::move(org_n_replay);
 
     return success;
 }
@@ -786,6 +814,12 @@ bool llama_memory_recurrent::find_slot(const llama_ubatch & ubatch) {
             const llama_seq_id seq_id = ubatch.seq_id[i][j];
             cell.seq_id.insert(seq_id);
             cells[seq_id].tail = cell_id;
+            if (gdn_replay && (uint32_t) seq_id < n_seq_max) {
+                // the pending rollback (consumed by this ubatch's graph) refers to the previous log
+                const uint32_t r = rs_idx[seq_id];
+                gdn_n_replay[seq_id] = r > 0 ? gdn_n_logged[seq_id] - r : 0;
+                gdn_n_logged[seq_id] = std::min<uint32_t>(n_seq_tokens, 1 + n_rs_seq);
+            }
         }
     }
 
@@ -908,6 +942,7 @@ void llama_memory_recurrent::state_write(llama_io_write_i & io, llama_seq_id seq
                 if (seq_id != -1) {
                     GGML_ASSERT(seq_id >= 0 && (size_t) seq_id < rs_idx.size());
                     rs_idx_cur = rs_idx[seq_id];
+                    GGML_ASSERT((!gdn_replay || rs_idx_cur == 0) && "LLAMA_GDN_REPLAY: state save with a pending rollback");
                 } else {
                     bool has_rs_idx = false;
                     for (const llama_seq_id cell_seq_id : cell.seq_id) {
@@ -1497,9 +1532,47 @@ int32_t llama_memory_recurrent_context::s_copy(int i) const {
         const llama_seq_id seq = *mem->cells[cell_idx].seq_id.begin();
         if (seq >= 0 && (size_t) seq < mem->rs_idx.size()) {
             idx = mem->rs_idx[seq];
-            // reset rollback idx
-            mem->rs_idx[seq] = 0;
+            // reset rollback idx -- except, under LLAMA_GDN_REPLAY, for a cell outside this ubatch:
+            // its delta-net state is not replayed here, so the rollback stays pending for its own ubatch
+            if (!mem->gdn_replay || i < (int) (ubatches.empty() ? 0 : get_ubatch().n_seqs)) {
+                mem->rs_idx[seq] = 0;
+            }
         }
     }
     return (int32_t)(idx * mem->size) + src0;
+}
+
+bool llama_memory_recurrent_context::gdn_replay() const {
+    return mem->gdn_replay;
+}
+
+uint32_t llama_memory_recurrent_context::get_n_rs_seq() const {
+    return mem->n_rs_seq;
+}
+
+ggml_tensor * llama_memory_recurrent_context::get_l_l(int32_t il) const {
+    return mem->l_l[il];
+}
+
+int32_t llama_memory_recurrent_context::s_copy_s(int i) const {
+    const uint32_t cell_idx = i + mem->head;
+    const int32_t  src0     = mem->cells[cell_idx].src0;
+    if (!mem->gdn_replay || i >= (int) (ubatches.empty() ? 0 : get_ubatch().n_seqs) || mem->cells[cell_idx].seq_id.empty()) {
+        return src0;
+    }
+    const llama_seq_id seq = *mem->cells[cell_idx].seq_id.begin();
+    const bool rollback = seq >= 0 && (size_t) seq < mem->rs_idx.size() && mem->rs_idx[seq] != 0;
+    return (int32_t)((rollback ? 1 : 0) * mem->size) + src0;
+}
+
+int32_t llama_memory_recurrent_context::n_replay(int i) const {
+    const uint32_t cell_idx = i + mem->head;
+    if (!mem->gdn_replay || mem->cells[cell_idx].seq_id.empty()) {
+        return 0;
+    }
+    const llama_seq_id seq = *mem->cells[cell_idx].seq_id.begin();
+    if (seq < 0 || (size_t) seq >= mem->rs_idx.size() || mem->rs_idx[seq] == 0) {
+        return 0;
+    }
+    return (int32_t) mem->gdn_n_replay[seq];
 }

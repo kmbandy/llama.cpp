@@ -594,6 +594,102 @@ void llm_build_delta_net_base::flush_pending_conv_state_writes() {
     pending_conv_state_writes.clear();
 }
 
+// LLAMA_GDN_REPLAY (see llama_memory_recurrent::gdn_replay): the cache keeps the current state (group 0),
+// the base state before this ubatch's logged tokens (group 1) and the last L = min(T, 1 + n_rs_seq) tokens'
+// delta-net inputs. The op first re-applies each seq's n_replay logged tokens of the PREVIOUS ubatch to its
+// input state in place (a rollback read the base group), then runs as usual; the log and the base are written
+// after it, so the replay reads the old log.
+ggml_tensor * llm_build_delta_net_base::build_recurrent_attn_replay(
+        llm_graph_input_rs * inp,
+        ggml_tensor *        ssm_states_all,
+        ggml_tensor *        q,
+        ggml_tensor *        k,
+        ggml_tensor *        v,
+        ggml_tensor *        g,
+        ggml_tensor *        b,
+        ggml_tensor *        s,
+        int                  il) {
+    const auto * mctx_cur   = inp->mctx;
+    const auto   kv_head    = mctx_cur->get_head();
+    const uint32_t mem_size = mctx_cur->get_size();
+
+    const int64_t S_v          = s->ne[0];
+    const int64_t H_v          = s->ne[2];
+    const int64_t n_seqs       = s->ne[3];
+    const int64_t n_seq_tokens = q->ne[2];
+    const int64_t S_k          = k->ne[0];
+    const int64_t H_k          = hparams.ssm_n_group;
+    const int64_t D            = S_v * S_v * H_v;
+    const int64_t K_log        = mctx_cur->get_n_rs_seq() + 1;
+    const int64_t L            = std::min<int64_t>(n_seq_tokens, K_log);
+    const int64_t t0           = n_seq_tokens - L;
+
+    ggml_tensor * log_all = mctx_cur->get_l_l(il);
+    const int64_t row     = log_all->ne[0];
+    GGML_ASSERT(g->ne[0] == 1 && "LLAMA_GDN_REPLAY: scalar-gate delta net only");
+    GGML_ASSERT(k->ne[1] % H_k == 0 && row == S_k * H_k + S_v * H_v + 2 * H_v);
+    GGML_ASSERT(inp->n_replay != nullptr && inp->n_replay->ne[0] == n_seqs);
+
+    // a ubatch longer than the log also emits the state before its last K_log tokens (snapshot K_log)
+    const bool    long_ubatch = n_seq_tokens > K_log;
+    const int64_t K_op        = long_ubatch ? K_log + 1 : 1;
+
+    ggml_tensor * gdn_out = ggml_gated_delta_net(ctx0, q, k, v, g, b, s, K_op);
+    const size_t log_nb = log_all->nb[1];
+    gdn_out->src[6] = ggml_view_2d(ctx0, log_all, row, K_log * n_seqs, log_nb, (size_t) kv_head * K_log * log_nb);
+    gdn_out->src[7] = inp->n_replay;
+    if (n_seq_tokens > 1) {
+        res->add_fused_node({LLM_FUSED_OP_GDN_CH, gdn_out, il});
+    } else {
+        res->add_fused_node({LLM_FUSED_OP_GDN_AR, gdn_out, il});
+    }
+
+    const int64_t attn_score_elems    = S_v * H_v * n_seq_tokens * n_seqs;
+    const int64_t state_size_per_snap = D * n_seqs;
+
+    ggml_tensor * output = ggml_view_4d(ctx0, gdn_out,
+        S_v, H_v, n_seq_tokens, n_seqs,
+        ggml_row_size(gdn_out->type, S_v),
+        ggml_row_size(gdn_out->type, S_v * H_v),
+        ggml_row_size(gdn_out->type, S_v * H_v * n_seq_tokens),
+        0);
+    cb(output, "attn_output", il);
+
+    const size_t row_size = hparams.n_embd_s() * ggml_element_size(ssm_states_all);
+
+    // group 0 <- newest state (the first cpy after the op, so the cache fusion can write it directly)
+    ggml_build_forward_expand(gf, ggml_cpy(ctx0,
+        ggml_view_2d(ctx0, gdn_out, D, n_seqs, ggml_row_size(gdn_out->type, D),
+                     ggml_row_size(gdn_out->type, attn_score_elems)),
+        ggml_view_2d(ctx0, ssm_states_all, D, n_seqs, ssm_states_all->nb[1], (size_t) kv_head * row_size)));
+
+    // group 1 <- the state before the first logged token: the replayed input state, or snapshot K_log
+    ggml_tensor * base = long_ubatch
+        ? ggml_view_2d(ctx0, gdn_out, D, n_seqs, ggml_row_size(gdn_out->type, D),
+                       ggml_row_size(gdn_out->type, attn_score_elems + K_log * state_size_per_snap))
+        : ggml_reshape_2d(ctx0, s, D, n_seqs);
+    ggml_build_forward_expand(gf, ggml_cpy(ctx0, base,
+        ggml_view_2d(ctx0, ssm_states_all, D, n_seqs, ssm_states_all->nb[1], (size_t) (mem_size + kv_head) * row_size)));
+
+    // log the last L tokens' k (first H_k heads; a repeated k tiles them), v, g, beta: row (cell, j)
+    const size_t f   = sizeof(float);
+    const size_t off = (size_t) kv_head * K_log * log_nb;
+    auto log_put = [&](ggml_tensor * src, int64_t ne0, int64_t ne1, size_t col_off) {
+        ggml_tensor * sv = ggml_view_4d(ctx0, src, ne0, ne1, L, n_seqs, src->nb[1], src->nb[2], src->nb[3],
+                                        (size_t) t0 * src->nb[2]);
+        ggml_tensor * dv = ggml_view_4d(ctx0, log_all, ne0, ne1, L, n_seqs, ne0 * f, log_nb, K_log * log_nb,
+                                        off + col_off * f);
+        ggml_build_forward_expand(gf, ggml_cpy(ctx0, sv, dv));
+    };
+    log_put(k, S_k, H_k, 0);
+    log_put(v, S_v, H_v, S_k * H_k);
+    log_put(g, 1, H_v, S_k * H_k + S_v * H_v);
+    log_put(b, 1, H_v, S_k * H_k + S_v * H_v + H_v);
+
+    flush_pending_conv_state_writes();
+    return output;
+}
+
 ggml_tensor * llm_build_delta_net_base::build_recurrent_attn(
         llm_graph_input_rs * inp,
         ggml_tensor *        ssm_states_all,
@@ -633,6 +729,10 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn(
 
     const int64_t D = S_v * S_v * H_v;
     const int64_t K = cparams.n_rs_seq + 1;
+
+    if (mctx_cur->gdn_replay()) {
+        return build_recurrent_attn_replay(inp, ssm_states_all, q, k, v, g, b, s, il);
+    }
 
     // state s is 4D [S_v, S_v, H_v, n_seqs]; K snapshot slots are written into the output.
     ggml_tensor * gdn_out = ggml_gated_delta_net(ctx0, q, k, v, g, b, s, K);

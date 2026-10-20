@@ -1938,8 +1938,88 @@ static ggml_cuda_gdn_mma_args ggml_cuda_gdn_mma_args_from_tensor(const ggml_tens
     };
 }
 
+// LLAMA_GDN_REPLAY (llama_memory_recurrent::gdn_replay): before the op runs, re-apply each seq's first
+// n_replay[seq] logged tokens of its previous ubatch to its input state, in place. The input state of a
+// rolled-back seq is the base (state before those tokens); n_replay = 0 leaves a seq untouched. Log row
+// (seq, t) = [k (S * Hk) | v (S * H) | g (H) | beta (H)], k/v/g/beta exactly as the op received them, and
+// the update is the scalar-gate (GDA) step of gated_delta_net_cuda: S = exp(g) S + k ((v - exp(g) S^T k) beta).
+// One block per (head, seq); thread `col` holds column col of the transposed state M[col][i] = S[i][col].
+template <int S>
+static __global__ void gdn_replay_kernel(float * __restrict__ state, const float * __restrict__ log,
+                                         const int32_t * __restrict__ n_replay, const int H, const int Hk,
+                                         const int64_t row, const int K_log) {
+    const int h   = blockIdx.x;
+    const int seq = blockIdx.y;
+    const int col = threadIdx.x;
+    const int nr  = n_replay[seq];
+    if (nr <= 0) {
+        return; // block-uniform
+    }
+
+    float * st = state + ((int64_t) seq * H + h) * S * S + (int64_t) col * S;
+    float   m[S];
+#pragma unroll
+    for (int i = 0; i < S; ++i) {
+        m[i] = st[i];
+    }
+
+    __shared__ float ks[S];
+    const int hk = h % Hk;
+    for (int t = 0; t < nr; ++t) {
+        const float * r = log + ((int64_t) seq * K_log + t) * row;
+        __syncthreads();
+        ks[col] = r[(int64_t) hk * S + col];
+        __syncthreads();
+
+        const float v  = r[(int64_t) Hk * S + (int64_t) h * S + col];
+        const float gs = expf(r[(int64_t) Hk * S + (int64_t) H * S + h]);
+        const float bt = r[(int64_t) Hk * S + (int64_t) H * S + H + h];
+
+        float kv = 0.0f;
+#pragma unroll
+        for (int i = 0; i < S; ++i) {
+            kv += m[i] * ks[i];
+        }
+        const float delta = (v - gs * kv) * bt;
+#pragma unroll
+        for (int i = 0; i < S; ++i) {
+            m[i] = gs * m[i] + ks[i] * delta;
+        }
+    }
+
+#pragma unroll
+    for (int i = 0; i < S; ++i) {
+        st[i] = m[i];
+    }
+}
+
+static void ggml_cuda_gdn_replay(ggml_backend_cuda_context & ctx, const ggml_tensor * dst) {
+    const ggml_tensor * state = dst->src[5];
+    const ggml_tensor * log   = dst->src[6];
+    const ggml_tensor * nrep  = dst->src[7];
+    const int64_t S      = state->ne[0];
+    const int64_t H      = state->ne[2];
+    const int64_t n_seqs = state->ne[3];
+    const int64_t row    = log->ne[0];
+    const int64_t Hk     = (row - S * H - 2 * H) / S;
+    GGML_ASSERT(S == 128 && dst->src[1]->ne[0] == S && dst->src[3]->ne[0] == 1 && "gdn replay: S=128, scalar gate");
+    GGML_ASSERT(Hk > 0 && H % Hk == 0 && row == Hk * S + S * H + 2 * H);
+    GGML_ASSERT(log->type == GGML_TYPE_F32 && nrep->type == GGML_TYPE_I32 && nrep->ne[0] == n_seqs);
+    GGML_ASSERT(ggml_is_contiguous(state) && log->nb[0] == sizeof(float) && log->nb[1] == (size_t) row * sizeof(float));
+    GGML_ASSERT(log->ne[1] % n_seqs == 0);
+    const int K_log = (int) (log->ne[1] / n_seqs);
+
+    gdn_replay_kernel<128><<<dim3((unsigned) H, (unsigned) n_seqs), 128, 0, ctx.stream()>>>(
+        (float *) state->data, (const float *) log->data, (const int32_t *) nrep->data, (int) H, (int) Hk, row, K_log);
+    CUDA_CHECK(cudaGetLastError());
+}
+
 static void ggml_cuda_op_gated_delta_net_impl(
         ggml_backend_cuda_context & ctx, ggml_tensor * dst, const ggml_cuda_gated_delta_net_fused_cache * cache) {
+    if (dst->src[6] != nullptr) {
+        ggml_cuda_gdn_replay(ctx, dst);
+    }
+
     ggml_tensor * src_q     = dst->src[0];
     ggml_tensor * src_k     = dst->src[1];
     ggml_tensor * src_v     = dst->src[2];

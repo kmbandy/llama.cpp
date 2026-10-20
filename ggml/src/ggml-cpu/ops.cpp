@@ -11529,6 +11529,9 @@ static void ggml_compute_forward_gated_delta_net_f32(
         const ggml_compute_params * params,
         ggml_tensor * dst) {
 
+    // the LLAMA_GDN_REPLAY prologue (src[6] log, src[7] counts) is implemented on the CUDA/HIP backend only
+    GGML_ASSERT(dst->src[6] == nullptr && "gated_delta_net replay inputs are not supported on CPU");
+
     ggml_tensor * V = dst->src[2];
     int64_t nr = V->ne[1] * V->ne[3];
 

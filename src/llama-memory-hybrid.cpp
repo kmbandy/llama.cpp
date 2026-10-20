@@ -121,9 +121,13 @@ llama_memory_context_ptr llama_memory_hybrid::init_batch(llama_batch_allocr & ba
         balloc.split_reset();
         std::vector<llama_ubatch> ubatches;
         while (true) {
+            // [TAG_RECURRENT_ROLLBACK_SPLITS] as in the regular path below: a seq's trailing (1 + n_rs_seq)
+            // tokens stay in one ubatch, so a rollback never reaches into an earlier ubatch of the same
+            // batch (whose snapshots / replay log the last ubatch has already replaced)
+            const uint32_t n_rs_seq = mem_recr->n_rs_seq;
             llama_ubatch ub = embd_all
                 ? balloc.split_seq(n_ubatch)
-                : balloc.split_equal(n_ubatch, /*sequential=*/true, /*n_keep_tail=*/0);
+                : balloc.split_equal(n_ubatch, /*sequential=*/true, n_rs_seq > 0 ? n_rs_seq + 1 : 0);
             if (ub.n_tokens == 0) {
                 break;
             }

@@ -96,6 +96,17 @@ public:
     // per-seq rollback index
     std::vector<uint32_t> rs_idx;
 
+    // LLAMA_GDN_REPLAY=1 (delta-net models with n_rs_seq > 0): instead of (1 + n_rs_seq) full-state
+    // snapshots per seq, keep two state groups (0 = current, 1 = base: the state before the tokens
+    // logged by the seq's last ubatch) and a per-token log of the delta-net inputs (k, v, g, beta).
+    // A rollback by r tokens re-applies the first (logged - r) logged tokens to the base inside the
+    // next graph's GATED_DELTA_NET (see ggml_cuda_gdn_replay). The conv state keeps its snapshots.
+    bool gdn_replay = false;
+    uint32_t gdn_log_row = 0;          // floats per logged token: k + v + g + beta
+    std::vector<ggml_tensor *> l_l;    // per layer [gdn_log_row, size * (1 + n_rs_seq)]
+    std::vector<uint32_t> gdn_n_logged; // per seq: tokens its last ubatch logged (<= 1 + n_rs_seq)
+    std::vector<uint32_t> gdn_n_replay; // per seq: tokens to replay from the base in the current ubatch
+
     void set_rs_idx(llama_seq_id seq_id, uint32_t idx);
 
     // serialize the state `rollback` tokens back (snapshot slot) without touching the live state
@@ -209,6 +220,14 @@ public:
     ggml_tensor * get_p_l(int32_t il) const;
 
     int32_t s_copy(int i) const;
+
+    // LLAMA_GDN_REPLAY: delta-net state row (group 0 or the base group 1) and tokens to replay for
+    // cell i of the batch range; must be read before s_copy(i), which consumes the rollback index
+    bool    gdn_replay() const;
+    int32_t s_copy_s(int i) const;
+    int32_t n_replay(int i) const;
+    uint32_t get_n_rs_seq() const;
+    ggml_tensor * get_l_l(int32_t il) const;
 
 private:
     const llama_memory_status status;

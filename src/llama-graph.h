@@ -326,6 +326,12 @@ public:
     ggml_tensor * s_copy_main; // I32 [n_seqs]
     ggml_tensor * s_copy_tail; // I32 [n_rs - 1]
 
+    // LLAMA_GDN_REPLAY: delta-net state rows (group 0, or the base group for a pending rollback)
+    // and the tokens each ubatch seq replays from its log (nullptr otherwise)
+    ggml_tensor * s_copy_s      = nullptr; // I32 [n_rs]
+    ggml_tensor * s_copy_s_main = nullptr; // I32 [n_seqs]
+    ggml_tensor * n_replay      = nullptr; // I32 [n_seqs]
+
     const llama_memory_recurrent_context * mctx;
 
     // used in view offsets, need to match for valid graph reuse
@@ -1879,6 +1885,13 @@ struct llm_graph_context {
                 int32_t   state_size,
                 int32_t   n_seqs,
             const llm_graph_get_rows_fn & get_state_rows = nullptr) const;
+
+    // LLAMA_GDN_REPLAY: gather the delta-net state rows through inp->s_copy_s (see llm_graph_input_rs)
+    ggml_tensor * build_rs_gdn_state(
+            llm_graph_input_rs * inp,
+            ggml_tensor * s,
+                int32_t   state_size,
+                int32_t   n_seqs) const;
 
     ggml_tensor * build_rwkv_token_shift_load(
         llm_graph_input_rs * inp,
