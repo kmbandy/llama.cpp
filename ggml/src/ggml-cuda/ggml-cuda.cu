@@ -5281,6 +5281,21 @@ static const void * ggml_cuda_graph_get_key(ggml_cgraph * cgraph) {
         const char * e = std::getenv("WP_HIP_GRAPH_KEYDIFF");
         return e != nullptr && e[0] == '1';
     }();
+    // The scheduler gives every split graph a fresh uid when it (re)builds it, and a reused graph keeps its
+    // uid -- the same invariant ggml_cuda_graph_update_required's uid shortcut relies on. A uid seen before
+    // for this cgraph object therefore has the key computed then. WP_HIP_GRAPH_KEY_UID_CACHE=0 disables.
+    static const bool uid_cache = [] {
+        const char * e = std::getenv("WP_HIP_GRAPH_KEY_UID_CACHE");
+        return e == nullptr || e[0] != '0';
+    }();
+    thread_local std::unordered_map<const ggml_cgraph *, std::pair<uint64_t, uint64_t>> key_by_graph;
+    if (uid_cache && !keydiff && cgraph->uid != 0) {
+        const auto it = key_by_graph.find(cgraph);
+        if (it != key_by_graph.end() && it->second.first == cgraph->uid) {
+            return (const void *) (uintptr_t) it->second.second;
+        }
+    }
+
     std::vector<uint64_t> node_h;
     if (keydiff && cgraph->n_nodes >= 1000) {
         node_h.reserve(cgraph->n_nodes);
@@ -5349,6 +5364,12 @@ static const void * ggml_cuda_graph_get_key(ggml_cgraph * cgraph) {
         }
         pv = std::move(node_h);
         prev_key[cgraph->n_nodes] = h;
+    }
+    if (uid_cache && cgraph->uid != 0) {
+        if (key_by_graph.size() > 256) {
+            key_by_graph.clear();
+        }
+        key_by_graph[cgraph] = { cgraph->uid, h };
     }
     return (const void *) (uintptr_t) h;
 }
