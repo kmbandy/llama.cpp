@@ -338,6 +338,9 @@ public:
     // used in view offsets, need to match for valid graph reuse
     uint32_t head;
     int32_t rs_z;
+
+    // delta-net state read in place from the cache (no gather), see states_in_place()
+    bool s_in_place = false;
 };
 
 class llm_graph_input_cross_embd : public llm_graph_input_i {

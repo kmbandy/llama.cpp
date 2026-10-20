@@ -537,6 +537,7 @@ bool llm_graph_input_rs::can_reuse(const llm_graph_params & params) {
 
     res &= head == mctx->get_head();
     res &= rs_z == mctx->get_rs_z();
+    res &= s_in_place == mctx->states_in_place(params.ubatch.n_seqs, params.ubatch.n_seq_tokens);
 
     return res;
 }
@@ -1818,6 +1819,7 @@ bool llm_graph_input_mem_hybrid::can_reuse(const llm_graph_params & params) {
 
     res &= inp_rs->head == mctx->get_recr()->get_head();
     res &= inp_rs->rs_z == mctx->get_recr()->get_rs_z();
+    res &= inp_rs->s_in_place == mctx->get_recr()->states_in_place(params.ubatch.n_seqs, params.ubatch.n_seq_tokens);
 
     return res;
 }
@@ -1852,6 +1854,7 @@ bool llm_graph_input_mem_hybrid_k::can_reuse(const llm_graph_params & params) {
 
     res &= inp_rs->head == mctx->get_recr()->get_head();
     res &= inp_rs->rs_z == mctx->get_recr()->get_rs_z();
+    res &= inp_rs->s_in_place == mctx->get_recr()->states_in_place(params.ubatch.n_seqs, params.ubatch.n_seq_tokens);
 
     return res;
 }
@@ -1931,6 +1934,7 @@ bool llm_graph_input_mem_hybrid_iswa::can_reuse(const llm_graph_params & params)
 
     res &= inp_rs->head == mctx->get_recr()->get_head();
     res &= inp_rs->rs_z == mctx->get_recr()->get_rs_z();
+    res &= inp_rs->s_in_place == mctx->get_recr()->states_in_place(params.ubatch.n_seqs, params.ubatch.n_seq_tokens);
 
     return res;
 }
@@ -5199,6 +5203,7 @@ static std::unique_ptr<llm_graph_input_rs> build_rs_inp_impl(
 
     inp->head = mctx_cur->get_head();
     inp->rs_z = mctx_cur->get_rs_z();
+    inp->s_in_place = mctx_cur->states_in_place(n_seqs, ubatch.n_seq_tokens);
 
     return inp;
 }
@@ -5222,6 +5227,17 @@ ggml_tensor * llm_graph_context::build_rs(
     // LLAMA_GDN_REPLAY: the delta-net state cache (cache_s_l*) is gathered through its own rows
     if (inp->s_copy_s != nullptr && !get_state_rows && strncmp(s->name, "cache_s_l", 9) == 0) {
         return build_rs_gdn_state(inp, s, state_size, n_seqs);
+    }
+
+    // every ubatch seq already sits in its own cell: hand the delta-net kernel the cache rows directly
+    // instead of gathering n_seqs full states into a temporary (the kernel reads each state element
+    // before writing it back to the same place). The zero row is still cleared first, in graph order.
+    if (inp->s_in_place && !get_state_rows && strncmp(s->name, "cache_s_l", 9) == 0) {
+        ggml_tensor * states = ggml_reshape_2d(ctx0, s, state_size, s->ne[1]);
+        const int32_t rs_zero = kv_state->get_rs_z();
+        ggml_tensor * state_zero = ggml_view_1d(ctx0, states, state_size*(rs_zero >= 0), rs_zero*states->nb[1]*(rs_zero >= 0));
+        ggml_build_forward_expand(gf, ggml_scale_inplace(ctx0, state_zero, 0));
+        return ggml_view_2d(ctx0, states, state_size, n_seqs, states->nb[1], kv_state->get_head()*states->nb[1]);
     }
 
     // a custom getter reads the states of the ubatch straight from the cache, so the gather skips the first

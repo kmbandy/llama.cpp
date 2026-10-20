@@ -221,6 +221,10 @@ public:
 
     int32_t s_copy(int i) const;
 
+    // every state of the n_seqs ubatch rows is already in its own cell (src0 == cell, no extra states,
+    // no rollback indexing): the delta-net state can be read in place instead of gathered
+    bool states_in_place(uint32_t n_seqs, uint32_t n_seq_tokens) const;
+
     // LLAMA_GDN_REPLAY: delta-net state row (group 0 or the base group 1) and tokens to replay for
     // cell i of the batch range; must be read before s_copy(i), which consumes the rollback index
     bool    gdn_replay() const;
