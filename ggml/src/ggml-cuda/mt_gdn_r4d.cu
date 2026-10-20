@@ -260,6 +260,7 @@
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <map>
 #include <mutex>
 #include <set>
@@ -376,6 +377,18 @@ enum r4d_gdn_persist_slot {
     // variant (rdna4_ml8_qrot_gated_norm_tiled_r4d) to read directly -- rebuilt (cheap, H<=~64
     // ints) every call that publishes a raw-output record; not persisted across calls.
     R4D_GDN_HEAD_SRC,      // int32, [H]
+    // MAD_USE_R4D_GDN_DECODE=1 (decode / speculative-verify route, ggml_cuda_gdn_r4d_decode below).
+    R4D_GDN_DEC_Q_BF16,    // bf16, [T_total, H, K] -- q broadcast Hg -> H (ggml head mapping h % Hg)
+    R4D_GDN_DEC_K_BF16,    // bf16, [T_total, H, K] -- k broadcast Hg -> H
+    R4D_GDN_DEC_V_BF16,    // bf16, [T_total, H, V] -- v, ggml head order
+    R4D_GDN_DEC_O_BF16,    // bf16, [T_total, H, V] -- recurrent_update output, ggml head order
+    R4D_GDN_DEC_A_F32,     // f32,  [T_total, H]    -- a = -g (kernel's gate reduces to g, see below)
+    R4D_GDN_DEC_B_F32,     // f32,  [T_total, H]    -- b = logit(beta) (kernel's sigmoid gives beta)
+    R4D_GDN_DEC_ZERO_F32,  // f32,  [H] zeros       -- A_log and dt_bias (exp(0)=1, +0)
+    R4D_GDN_DEC_SIDX_I32,  // int32, [N, T+1]       -- per-token snapshot slot index, then init slot
+    R4D_GDN_DEC_NACC_I32,  // int32, [N]            -- naccept = T+1 (init read index = T)
+    R4D_GDN_DEC_CU_I32,    // int32, [N+1]          -- cu[n] = n*T
+    R4D_GDN_DEC_CMP_U32,   // uint32, [4]           -- verify-mode reduction counters
     R4D_GDN_PERSIST_COUNT
 };
 static std::mutex g_r4d_gdn_persist_mutex;
@@ -3406,6 +3419,389 @@ int ggml_cuda_try_gdn_conv_prep_fusion(
         return 0;
     }
     return have_direct_producers ? 2 : 1; // fired iff nodes were actually skipped; skip itself is via g_fused_qrot_skip
+}
+
+// ─────────────────────────────────────────────────────────────────────────────────────────────
+// Decode / speculative-verify route (MAD_USE_R4D_GDN_DECODE=1; MAD_USE_R4D_GDN_DECODE_VERIFY=1).
+//
+// Replaces ggml's gated_delta_net_chunked_cuda / gated_delta_net_cuda for the scalar-gate (GDA),
+// S_v=128, 1 <= T <= 8 regime with libr4d's r4d_gdn_recurrent_update_k128_v128_bf16_fp32state,
+// which is the decode-step kernel libr4d ships for exactly this shape (see r4d.h). The kernel is
+// one launch over (N sequences, H heads) and walks the T tokens sequentially in registers.
+//
+// ── Convention mapping (every claim below is checked against the kernel body in
+// r4d/r4d_gdn_recurrent_update_k128_v128_bf16_fp32state.hip) ─────────────────────────────────
+//
+// * GQA head mapping: the kernel reads key/query head hk = hv / (H/Hg) (its line ~"hk ="), and
+//   ggml uses h % Hg (gated_delta_net.cu AR kernel: iq1 = h_idx % neqk1). These only agree
+//   when the q/k tensors are indexed by value head. So q and k are BROADCAST here from Hg to H
+//   heads during the f32->bf16 staging (q_bf[tok,h,:] = q[tok, h % Hg, :]) and the kernel is called
+//   with Hg = H (R = 1, hk = hv). Consequence: v, a, b, state and output all keep ggml's head
+//   order, so NO head permutation is needed anywhere on this path (unlike mt_gdn_r4d's prefill
+//   path, which permutes by R*(h%Hg)+h/Hg because it cannot broadcast). The extra cost is 3x
+//   bf16 q/k staging bytes, which is small next to the state traffic.
+// * L2 norm: the kernel L2-normalises q and k INTERNALLY (qs = rsqrt(|q|^2+1e-6)*scale,
+//   ks = rsqrt(|k|^2+1e-6)). ggml has already normalised q/k before this op (qwen35.cpp
+//   build_gdn_l2_norm, eps = hparams f_norm_rms_eps), so this is a second normalisation. For a
+//   unit-norm input the extra factor is 1 + O(eps) = 1 + ~1e-6, far below bf16 input rounding
+//   (2^-8). Inferred from the formula, not measured; the verify mode quantifies it.
+// * scale: ggml applies 1/sqrt(S_v) to the OUTPUT (o*scale, gated_delta_net.cu). The kernel applies
+//   it to q instead (qs includes scale). Mathematically identical since o = S^T q is linear in q.
+// * gate g: ggml's g is the LOG decay; the state is multiplied by expf(g) (AR kernel:
+//   g_scalar = expf(*g_t)). The kernel computes g = -exp(A_log[hv]) * softplus(a + dt_bias[hv])
+//   with softplus(x) = x whenever x > thr. Passing A_log = 0 (exp -> 1), dt_bias = 0,
+//   thr = -1e30 (so softplus is the identity for every finite input) and a = -g_ggml makes the
+//   kernel's g equal g_ggml exactly (no transcendental on the gate path). Its decay is then
+//   __expf(g) instead of expf(g): a fast-math ulp-level difference.
+// * beta: ggml's beta is already sigmoid(b). The kernel computes beta = sigmoid(b_in). Passing
+//   b_in = logit(beta_ggml) reproduces beta to fp32 rounding (the logit is computed in f32; this
+//   is the one non-bit-exact gate input, and it is exact for beta in (0,1) up to rounding).
+// * state: ggml state is [S_v(K), S_v(V), H, N] with K contiguous (gated_delta_net.cu comment,
+//   "state is stored transposed"). The kernel's state element for (hv, row=v, k) is at
+//   hv*S*S + row*S + k, and the sequence/slot stride is a separate argument. So the state is used
+//   in place with state_head_stride = S*S and state_slot_stride = H*S*S = D (the per-sequence block).
+//   The kernel addresses slot index si at state + si*slot_stride; see the slot mapping below.
+// * q/k/v/o layouts: tokens are dense, cu[n] = n*T (libr4d tok = n*T + t), i.e. [T_total, H, K] for
+//   q/k (after broadcast), [T_total, H, V] for v and o. The o buffer is converted to f32 in one
+//   flat pass into dst's attention rows, which are [V, H, T, N] contiguous, identical to o.
+//
+// ── Rollback snapshots (speculative verify) ─────────────────────────────────────────────────
+//
+// ggml's contract (gated_delta_net.cu, chunked and autoregressive kernels): with K snapshot
+// slots, the state after token t is written to slot target = T-1-t, slot 0 is the newest state,
+// and only slots s < min(T, K) are written. The kernel's write rule is "write token t's state to
+// index sidx[n, t] if that index is > 0" and its initial state is read from index
+// sidx[n, naccept[n]-1]. We pass:
+//   * slot index for sequence n, ggml slot s:  idx(n, s) = s*M + n + 1 (1-based, never 0), where
+//     M = slot_stride / D (number of sequence-blocks per slot; M = N for the dst-tail state, the
+//     cache's own slot_stride/D for the fused-cache state). With state base = state_d - D, idx
+//     lands on state_d + (s*M + n)*D, which is exactly ggml's slot-s, sequence-n block.
+//   * sidx row (length T+1) per sequence: entry t < T is idx(n, T-1-t) if T-1-t < K, else 0 (no
+//     write); entry T is idx(n, 0), the init read slot.
+//   * the initial state s_d[n] is copied into slot 0 of sequence n before the launch. Slot 0 is
+//     the initial-read slot AND is always written by token T-1, and the read happens at the start
+//     of each (sequence, head) block before any write to it, so the copy is safe.
+// The set of physical bytes written and their values match gated_delta_net.cu's K-snapshot
+// contract, token by token. For K<=1 only slot 0 (the final state) is written, as in the existing
+// path.
+//
+// ── Eligibility (decline = clean false, nothing launched) ───────────────────────────────────
+//
+// S_v == K == 128 (q->ne[0], v->ne[0]); H % Hg == 0; 1 <= T <= 8; N >= 1; q, k, g, beta share
+// n_tokens/n_seqs (rq3 == 1); element stride 1 on q/k/v; state is [S,S,H,N]; K>1 requires
+// slot_stride to be a whole multiple of D with M >= N (both hold for the dst-tail state and for the
+// fused cache's [D, n_seqs, K] view in ggml-cuda.cu's ggml_cuda_try_gdn_cache_fusion).
+
+namespace {
+
+constexpr int R4D_GDN_DEC_MAX_T  = 8;
+constexpr int R4D_GDN_DEC_THREADS = 256;
+
+// q and k (in one launch): broadcast Hg -> H by h % Hg, f32 -> bf16. Destination is dense
+// [T_total, H, K]. Strides are in floats, as in ggml_cuda_op_gated_delta_net_impl.
+__global__ void r4d_gdn_dec_stage_qk_kernel(const float * __restrict__ q, const float * __restrict__ k,
+                                            int64_t sq1, int64_t sq2, int64_t sq3,
+                                            int T, int H, int Hg, int K, int64_t n_per,
+                                            nv_bfloat16 * __restrict__ q_dst, nv_bfloat16 * __restrict__ k_dst) {
+    const int64_t e = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (e >= 2 * n_per) {
+        return;
+    }
+    const bool    is_k = e >= n_per;
+    const int64_t d    = is_k ? e - n_per : e;          // (tok*H + h)*K + i
+    const int     i    = (int) (d % K);
+    const int64_t th   = d / K;
+    const int     h    = (int) (th % H);
+    const int64_t tok  = th / H;
+    const int     n    = (int) (tok / T);
+    const int     t    = (int) (tok - (int64_t) n * T);
+    const float * src  = is_k ? k : q;
+    const float   val  = src[(int64_t) n * sq3 + (int64_t) t * sq2 + (int64_t) (h % Hg) * sq1 + i];
+    (is_k ? k_dst : q_dst)[d] = __float2bfloat16(val);
+}
+
+// v: f32 -> bf16, ggml head order, dense [T_total, H, V].
+__global__ void r4d_gdn_dec_stage_v_kernel(const float * __restrict__ v, int64_t sv1, int64_t sv2, int64_t sv3,
+                                           int T, int H, int V, int64_t n_elem,
+                                           nv_bfloat16 * __restrict__ dst) {
+    const int64_t e = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (e >= n_elem) {
+        return;
+    }
+    const int     i   = (int) (e % V);
+    const int64_t th  = e / V;
+    const int     h   = (int) (th % H);
+    const int64_t tok = th / H;
+    const int     n   = (int) (tok / T);
+    const int     t   = (int) (tok - (int64_t) n * T);
+    dst[e] = __float2bfloat16(v[(int64_t) n * sv3 + (int64_t) t * sv2 + (int64_t) h * sv1 + i]);
+}
+
+// g / beta -> a = -g and b = logit(beta), dense [T_total, H] (see the gate notes above).
+__global__ void r4d_gdn_dec_stage_gb_kernel(const float * __restrict__ g, const float * __restrict__ beta,
+                                            int64_t sb1, int64_t sb2, int64_t sb3,
+                                            int T, int H, int64_t n_elem,
+                                            float * __restrict__ a_dst, float * __restrict__ b_dst) {
+    const int64_t e = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (e >= n_elem) {
+        return;
+    }
+    const int64_t tok = e / H;
+    const int     h   = (int) (e - tok * H);
+    const int     n   = (int) (tok / T);
+    const int     t   = (int) (tok - (int64_t) n * T);
+    const int64_t off = (int64_t) n * sb3 + (int64_t) t * sb2 + (int64_t) h * sb1;
+    a_dst[e] = -g[off];
+    const float bt = beta[off];
+    b_dst[e] = logf(bt) - log1pf(-bt);
+}
+
+// Slot indices and per-sequence tables (see the snapshot notes above). One block.
+__global__ void r4d_gdn_dec_index_kernel(int * __restrict__ sidx, int * __restrict__ naccept,
+                                         int * __restrict__ cu, int N, int T, int Kw, int64_t M) {
+    for (int e = threadIdx.x; e < N * (T + 1); e += blockDim.x) {
+        const int n = e / (T + 1);
+        const int t = e - n * (T + 1);
+        int v;
+        if (t == T) {
+            v = n + 1;                                   // init: ggml slot 0 of sequence n
+        } else {
+            const int s = T - 1 - t;                     // ggml slot the state after token t lands in
+            v = s < Kw ? (int) (s * M + n + 1) : 0;      // 0 = no write
+        }
+        sidx[e] = v;
+    }
+    for (int n = threadIdx.x; n < N; n += blockDim.x) {
+        naccept[n] = T + 1;
+    }
+    for (int n = threadIdx.x; n <= N; n += blockDim.x) {
+        cu[n] = n * T;
+    }
+}
+
+// libr4d o (bf16, dense [T_total, H, V]) -> dst f32, same flat layout.
+__global__ void r4d_gdn_dec_o_kernel(const nv_bfloat16 * __restrict__ src, float * __restrict__ dst, int64_t n_elem) {
+    const int64_t e = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (e < n_elem) {
+        dst[e] = __bfloat162float(src[e]);
+    }
+}
+
+// Verify mode: max |a-b| over n elements (non-negative floats order as their bit patterns, so
+// atomicMax on the bits is a valid float max) and a count of NaN-vs-finite mismatches.
+__global__ void r4d_gdn_dec_maxdiff_kernel(const float * __restrict__ a, const float * __restrict__ b,
+                                           int64_t n, unsigned int * __restrict__ out) {
+    float m = 0.0f;
+    unsigned int nan_mis = 0;
+    for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n;
+         i += (int64_t) gridDim.x * blockDim.x) {
+        const float x = a[i], y = b[i];
+        if (isnan(x) != isnan(y)) {
+            nan_mis++;
+            continue;
+        }
+        const float d = fabsf(x - y);
+        if (d == d && d > m) {
+            m = d;                                         // d == d excludes NaN (both NaN)
+        }
+    }
+    atomicMax(out, __float_as_uint(m));
+    if (nan_mis) {
+        atomicAdd(out + 1, nan_mis);
+    }
+}
+
+// Process-wide mode: 0 off, 1 decode route, 2 verify (route runs into scratch and is compared
+// against the ggml result, which is what the model keeps).
+int r4d_gdn_dec_mode_impl() {
+    static const int mode = [] {
+        const char * ve = std::getenv("MAD_USE_R4D_GDN_DECODE_VERIFY");
+        const char * de = std::getenv("MAD_USE_R4D_GDN_DECODE");
+        const bool verify = ve && ve[0] == '1';
+        const bool decode = de && de[0] == '1';
+        if (!verify && !decode) {
+            return 0;
+        }
+        if (!ggml_cuda_r4d_available()) {
+            return 0;
+        }
+        return verify ? 2 : 1;
+    }();
+    return mode;
+}
+
+} // namespace
+
+int ggml_cuda_gdn_r4d_decode_mode() {
+    return r4d_gdn_dec_mode_impl();
+}
+
+bool ggml_cuda_gdn_r4d_decode(const ggml_tensor * dst, float * out_d, float * state_d,
+                              int64_t state_slot_stride, int K, cudaStream_t stream) {
+    const ggml_tensor * q    = dst->src[0];
+    const ggml_tensor * k    = dst->src[1];
+    const ggml_tensor * v    = dst->src[2];
+    const ggml_tensor * g    = dst->src[3];
+    const ggml_tensor * beta = dst->src[4];
+    const ggml_tensor * s    = dst->src[5];
+
+    const int64_t S  = v->ne[0];
+    const int64_t H  = v->ne[1];
+    const int64_t T  = v->ne[2];
+    const int64_t N  = v->ne[3];
+    const int64_t Hg = q->ne[1];
+
+    // ── eligibility: every check before any launch ──
+    if (S != 128 || q->ne[0] != 128 || k->ne[0] != 128) {
+        return false;
+    }
+    if (H <= 0 || Hg <= 0 || H % Hg != 0 || T < 1 || T > R4D_GDN_DEC_MAX_T || N < 1) {
+        return false;
+    }
+    if (q->ne[2] != T || q->ne[3] != N || k->ne[1] != Hg || k->ne[2] != T || k->ne[3] != N) {
+        return false;
+    }
+    if (g->ne[0] != 1 || g->ne[1] != H || g->ne[2] != T || g->ne[3] != N ||
+        beta->ne[0] != 1 || beta->ne[1] != H || beta->ne[2] != T || beta->ne[3] != N) {
+        return false;
+    }
+    if (s->ne[0] != S || s->ne[1] != S || s->ne[2] != H || s->ne[3] != N) {
+        return false;
+    }
+    if (q->nb[0] != sizeof(float) || k->nb[0] != sizeof(float) || v->nb[0] != sizeof(float)) {
+        return false;
+    }
+    if (!out_d || !state_d || !s->data) {
+        return false;
+    }
+
+    const int64_t D  = S * S * H;                 // one sequence's state block
+    const int64_t Kw = K > 1 ? K : 1;             // slots written: 1 for K<=1, else K
+    int64_t M = N;
+    if (Kw > 1) {
+        if (state_slot_stride <= 0 || state_slot_stride % D != 0) {
+            return false;
+        }
+        M = state_slot_stride / D;
+        if (M < N) {
+            return false;
+        }
+    }
+
+    const int dev = ggml_cuda_get_device();
+    const int64_t Ttot = N * T;
+    const float scale  = 1.0f / sqrtf((float) S);
+
+    nv_bfloat16 * q_bf = r4d_gdn_persist_get<nv_bfloat16>(dev, stream, R4D_GDN_DEC_Q_BF16, (size_t) Ttot * H * S);
+    nv_bfloat16 * k_bf = r4d_gdn_persist_get<nv_bfloat16>(dev, stream, R4D_GDN_DEC_K_BF16, (size_t) Ttot * H * S);
+    nv_bfloat16 * v_bf = r4d_gdn_persist_get<nv_bfloat16>(dev, stream, R4D_GDN_DEC_V_BF16, (size_t) Ttot * H * S);
+    nv_bfloat16 * o_bf = r4d_gdn_persist_get<nv_bfloat16>(dev, stream, R4D_GDN_DEC_O_BF16, (size_t) Ttot * H * S);
+    float *       a_f  = r4d_gdn_persist_get<float>(dev, stream, R4D_GDN_DEC_A_F32, (size_t) Ttot * H);
+    float *       b_f  = r4d_gdn_persist_get<float>(dev, stream, R4D_GDN_DEC_B_F32, (size_t) Ttot * H);
+    float *       zero = r4d_gdn_persist_get<float>(dev, stream, R4D_GDN_DEC_ZERO_F32, (size_t) H);
+    int32_t *     sidx = r4d_gdn_persist_get<int32_t>(dev, stream, R4D_GDN_DEC_SIDX_I32, (size_t) N * (T + 1));
+    int32_t *     nacc = r4d_gdn_persist_get<int32_t>(dev, stream, R4D_GDN_DEC_NACC_I32, (size_t) N);
+    int32_t *     cu   = r4d_gdn_persist_get<int32_t>(dev, stream, R4D_GDN_DEC_CU_I32, (size_t) N + 1);
+
+    CUDA_CHECK(cudaMemsetAsync(zero, 0, (size_t) H * sizeof(float), stream));
+
+    const int64_t n_qk = Ttot * H * S;
+    r4d_gdn_dec_stage_qk_kernel<<<(unsigned) ((2 * n_qk + R4D_GDN_DEC_THREADS - 1) / R4D_GDN_DEC_THREADS),
+                                  R4D_GDN_DEC_THREADS, 0, stream>>>(
+        (const float *) q->data, (const float *) k->data,
+        (int64_t) (q->nb[1] / sizeof(float)), (int64_t) (q->nb[2] / sizeof(float)), (int64_t) (q->nb[3] / sizeof(float)),
+        (int) T, (int) H, (int) Hg, (int) S, n_qk, q_bf, k_bf);
+    const int64_t n_v = Ttot * H * S;
+    r4d_gdn_dec_stage_v_kernel<<<(unsigned) ((n_v + R4D_GDN_DEC_THREADS - 1) / R4D_GDN_DEC_THREADS),
+                                 R4D_GDN_DEC_THREADS, 0, stream>>>(
+        (const float *) v->data,
+        (int64_t) (v->nb[1] / sizeof(float)), (int64_t) (v->nb[2] / sizeof(float)), (int64_t) (v->nb[3] / sizeof(float)),
+        (int) T, (int) H, (int) S, n_v, v_bf);
+    const int64_t n_gb = Ttot * H;
+    r4d_gdn_dec_stage_gb_kernel<<<(unsigned) ((n_gb + R4D_GDN_DEC_THREADS - 1) / R4D_GDN_DEC_THREADS),
+                                  R4D_GDN_DEC_THREADS, 0, stream>>>(
+        (const float *) g->data, (const float *) beta->data,
+        (int64_t) (beta->nb[1] / sizeof(float)), (int64_t) (beta->nb[2] / sizeof(float)), (int64_t) (beta->nb[3] / sizeof(float)),
+        (int) T, (int) H, n_gb, a_f, b_f);
+    r4d_gdn_dec_index_kernel<<<1, R4D_GDN_DEC_THREADS, 0, stream>>>(
+        sidx, nacc, cu, (int) N, (int) T, (int) Kw, M);
+
+    // Initial state: ggml slot 0 of every sequence is contiguous (block n at n*D), so one copy.
+    CUDA_CHECK(cudaMemcpyAsync(state_d, s->data, (size_t) N * D * sizeof(float), cudaMemcpyDeviceToDevice, stream));
+
+    // libr4d addresses slot si at state + si*slot_stride; si = s*M + n + 1 lands on state_d + (s*M+n)*D.
+    float * state_base = state_d - D;
+    const int rc = r4d_gdn_recurrent_update_k128_v128_bf16_fp32state(
+        q_bf, k_bf, v_bf, a_f, b_f, /*ab_stride=*/H, /*ab_is_bf16=*/0,
+        zero, zero,
+        state_base, /*state_slot_stride=*/D, /*state_head_stride=*/S * S,
+        o_bf, cu, sidx, /*indices_stride=*/T + 1, /*num_accepted=*/nacc,
+        /*z_gate=*/nullptr, /*norm_weight=*/nullptr, /*norm_eps=*/0.0f, /*norm_act=*/0,
+        (int) N, (int) H, (int) H, (int) S, (int) S, scale, /*softplus_thr=*/-1e30f, stream);
+    if (rc != 0) {
+        GGML_ABORT("mt_gdn_r4d: r4d_gdn_recurrent_update_k128_v128_bf16_fp32state (decode) rejected "
+                   "shape (rc=%d, N=%lld H=%lld T=%lld)", rc, (long long) N, (long long) H, (long long) T);
+    }
+
+    r4d_gdn_dec_o_kernel<<<(unsigned) ((n_v + R4D_GDN_DEC_THREADS - 1) / R4D_GDN_DEC_THREADS),
+                           R4D_GDN_DEC_THREADS, 0, stream>>>(o_bf, out_d, n_v);
+    return true;
+}
+
+void ggml_cuda_gdn_r4d_decode_verify(ggml_backend_cuda_context & ctx, const ggml_tensor * dst,
+                                     float * ref_out_d, float * ref_state_d, int64_t state_slot_stride,
+                                     int K, cudaStream_t stream) {
+    const int64_t S = dst->src[2]->ne[0];
+    const int64_t H = dst->src[2]->ne[1];
+    const int64_t T = dst->src[2]->ne[2];
+    const int64_t N = dst->src[2]->ne[3];
+    const int64_t D = S * S * H;
+    const int64_t Kw = K > 1 ? K : 1;
+    const int64_t n_out = S * H * T * N;
+    const int64_t n_state_cmp = std::min<int64_t>(T, Kw);
+    // scratch addressed exactly like the real state: slot s at s*slot_stride, block n at n*D
+    const int64_t state_n = (n_state_cmp - 1) * (Kw > 1 ? state_slot_stride : 0) + N * D;
+
+    ggml_cuda_pool_alloc<float> tmp_out(ctx.pool(), n_out);
+    ggml_cuda_pool_alloc<float> tmp_state(ctx.pool(), state_n);
+
+    if (!ggml_cuda_gdn_r4d_decode(dst, tmp_out.get(), tmp_state.get(), state_slot_stride, K, stream)) {
+        fprintf(stderr, "[r4d-gdn-decode-verify] %s: route declined (shape/stride), nothing compared\n",
+                dst->name);
+        return;
+    }
+
+    const int dev = ggml_cuda_get_device();
+    unsigned int * cnt = r4d_gdn_persist_get<unsigned int>(dev, stream, R4D_GDN_DEC_CMP_U32, 4);
+    unsigned int   zero4[4] = {0, 0, 0, 0};
+    CUDA_CHECK(cudaMemcpyAsync(cnt, zero4, sizeof(zero4), cudaMemcpyHostToDevice, stream));
+
+    const int grid = 256;
+    r4d_gdn_dec_maxdiff_kernel<<<grid, R4D_GDN_DEC_THREADS, 0, stream>>>(ref_out_d, tmp_out.get(), n_out, cnt);
+    unsigned int out_bits[2] = {0, 0};
+    CUDA_CHECK(cudaMemcpyAsync(out_bits, cnt, sizeof(out_bits), cudaMemcpyDeviceToHost, stream));
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    float out_max = 0.0f;
+    std::memcpy(&out_max, &out_bits[0], sizeof(float));
+    const unsigned int out_nan = out_bits[1];
+
+    // state: reset counters, then compare each written slot (ref slot s vs scratch slot s)
+    CUDA_CHECK(cudaMemcpyAsync(cnt, zero4, sizeof(zero4), cudaMemcpyHostToDevice, stream));
+    for (int64_t s = 0; s < n_state_cmp; ++s) {
+        const int64_t off = (Kw > 1 ? s * state_slot_stride : 0);
+        r4d_gdn_dec_maxdiff_kernel<<<grid, R4D_GDN_DEC_THREADS, 0, stream>>>(
+            ref_state_d + off, tmp_state.get() + off, N * D, cnt);
+    }
+    unsigned int st_bits[2] = {0, 0};
+    CUDA_CHECK(cudaMemcpyAsync(st_bits, cnt, sizeof(st_bits), cudaMemcpyDeviceToHost, stream));
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    float st_max = 0.0f;
+    std::memcpy(&st_max, &st_bits[0], sizeof(float));
+    const unsigned int st_nan = st_bits[1];
+
+    fprintf(stderr, "[r4d-gdn-decode-verify] %s T=%lld N=%lld H=%lld K=%d out_max_abs_diff=%.6g "
+            "out_nan_mismatch=%u state_max_abs_diff=%.6g state_nan_mismatch=%u\n",
+            dst->name, (long long) T, (long long) N, (long long) H, K, out_max, out_nan, st_max, st_nan);
 }
 
 #endif  // GGML_HIP_R4D

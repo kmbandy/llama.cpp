@@ -2040,7 +2040,16 @@ static void ggml_cuda_op_gated_delta_net_impl(
                              (n_tokens - (keep_rs ? (int64_t) K : 0)) > 0 &&
                              (wmma_ok || ggml_cuda_gdn_prefill_scalar_chunked_enabled());
 
-    if (use_chunked) {
+    // R4D decode / speculative-verify route (mt_gdn_r4d.cu; MAD_USE_R4D_GDN_DECODE=1, or
+    // MAD_USE_R4D_GDN_DECODE_VERIFY=1 to run it beside this kernel and compare). Covers T=1 too,
+    // which the chunked branch below does not. Declines (false) on any ineligibility, and then the
+    // chain below runs unchanged.
+    const int  r4d_dec_mode = (!kda && n_tokens <= 8) ? ggml_cuda_gdn_r4d_decode_mode() : 0;
+    const bool r4d_dec_done = r4d_dec_mode == 1 &&
+                              ggml_cuda_gdn_r4d_decode(dst, dst_d, state_d, state_slot_stride, K, stream);
+    if (r4d_dec_done) {
+        // handled
+    } else if (use_chunked) {
         if (keep_rs) {
             launch_gated_delta_net_chunked<true>(q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d,
                 S_v, H, n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
@@ -2367,6 +2376,11 @@ static void ggml_cuda_op_gated_delta_net_impl(
                 S_v, H, n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
                 sb1, sb2, sb3, neqk1, rq3, scale, state_slot_stride, K, stream);
         }
+    }
+
+    if (r4d_dec_mode == 2) {
+        // verify: dst_d / state_d now hold this kernel's result; compare the libr4d route against it.
+        ggml_cuda_gdn_r4d_decode_verify(ctx, dst, dst_d, state_d, state_slot_stride, K, stream);
     }
 }
 

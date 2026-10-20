@@ -197,6 +197,24 @@ bool r4d_gdn_conv_prep_query_primed(int device, cudaStream_t stream, const ggml_
 // ran) of one primed GATED_DELTA_NET call are done. A no-op if nothing is primed.
 void r4d_gdn_conv_prep_release_primed(int device, cudaStream_t stream);
 
+// Decode / speculative-verify route (mt_gdn_r4d.cu, header comment there has the full convention
+// mapping). Replaces ggml's chunked / autoregressive GDN kernels for scalar-gate, S_v=128,
+// 1 <= n_tokens <= 8 with libr4d's recurrent_update kernel. Gated by MAD_USE_R4D_GDN_DECODE=1
+// (or MAD_USE_R4D_GDN_DECODE_VERIFY=1, see the mode below); default OFF.
+//
+// ggml_cuda_gdn_r4d_decode_mode(): 0 = off, 1 = route decode through libr4d, 2 = verify: the
+// ggml kernel's output stays the production result, and the libr4d route is run into scratch and
+// compared (ggml_cuda_gdn_r4d_decode_verify prints max abs diffs to stderr).
+// ggml_cuda_gdn_r4d_decode(): returns true iff it fully wrote out_d[0, S*H*T*N) and the K written
+// state slots at state_d (slot stride state_slot_stride); false (nothing launched) on any
+// ineligibility. K is the GATED_DELTA_NET snapshot-slot op param.
+int  ggml_cuda_gdn_r4d_decode_mode();
+bool ggml_cuda_gdn_r4d_decode(const ggml_tensor * dst, float * out_d, float * state_d,
+                              int64_t state_slot_stride, int K, cudaStream_t stream);
+void ggml_cuda_gdn_r4d_decode_verify(ggml_backend_cuda_context & ctx, const ggml_tensor * dst,
+                                     float * ref_out_d, float * ref_state_d, int64_t state_slot_stride,
+                                     int K, cudaStream_t stream);
+
 // Logs (MAD_R4D_LOG=1, once per distinct (P, n_tokens, K)) which composition
 // ggml_cuda_op_gated_delta_net_impl's use_prefill_chunked branch took: r4d handled [0,P) or not.
 void r4d_gdn_prefix_log(int64_t P, int64_t n_tokens, int K, bool handled);
@@ -457,6 +475,12 @@ inline void r4d_gdn_verify_compare(
         int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t,
         bool, int64_t, cudaStream_t) {}
 inline void r4d_gdn_prefix_log(int64_t, int64_t, int, bool) {}
+inline int ggml_cuda_gdn_r4d_decode_mode() { return 0; }
+inline bool ggml_cuda_gdn_r4d_decode(const ggml_tensor *, float *, float *, int64_t, int, cudaStream_t) {
+    return false;
+}
+inline void ggml_cuda_gdn_r4d_decode_verify(ggml_backend_cuda_context &, const ggml_tensor *,
+                                            float *, float *, int64_t, int, cudaStream_t) {}
 inline void r4d_gdn_remainder_log(int64_t, int64_t, bool, int64_t) {}
 
 #endif
