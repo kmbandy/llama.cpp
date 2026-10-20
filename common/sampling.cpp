@@ -9,6 +9,9 @@
 #include "ggml.h"
 
 #include <algorithm>
+#include <condition_variable>
+#include <mutex>
+#include <thread>
 #include <cctype>
 #include <climits>
 #include <cmath>
@@ -646,6 +649,127 @@ struct llama_sampler * common_sampler_get(const struct common_sampler * gsmpl) {
     return gsmpl->chain;
 }
 
+// Row argmax for the greedy fast path. A freshly downloaded logits row (n_vocab floats, ~1 MB) is not in
+// cache, so a single thread is DRAM-bound (~60 us at 248k); the row is split over a small persistent pool.
+// Returns the first index of the maximum (same token as a strict-'>' scan).
+struct common_argmax_pool {
+    static constexpr int N = 4;
+    std::mutex m;
+    std::condition_variable cv, cv_done;
+    std::vector<std::thread> threads;
+    const float * x = nullptr;
+    int n = 0, gen = 0, done = 0;
+    float part[N];
+    bool stop = false;
+
+    static float max_range(const float * x, int i0, int i1) {
+        constexpr int L = 16;
+        float lane[L];
+        for (int j = 0; j < L; ++j) {
+            lane[j] = -INFINITY;
+        }
+        int i = i0;
+        for (; i + L <= i1; i += L) {
+            for (int j = 0; j < L; ++j) {
+                lane[j] = x[i + j] > lane[j] ? x[i + j] : lane[j];
+            }
+        }
+        float m = -INFINITY;
+        for (int j = 0; j < L; ++j) {
+            m = lane[j] > m ? lane[j] : m;
+        }
+        for (; i < i1; ++i) {
+            m = x[i] > m ? x[i] : m;
+        }
+        return m;
+    }
+    void range(int t, int & i0, int & i1) const {
+        const int chunk = (n / N + 15) & ~15;
+        i0 = std::min(n, t * chunk);
+        i1 = t == N - 1 ? n : std::min(n, (t + 1) * chunk);
+    }
+    common_argmax_pool() {
+        for (int t = 1; t < N; ++t) {
+            threads.emplace_back([this, t] {
+                int seen = 0;
+                for (;;) {
+                    std::unique_lock<std::mutex> lk(m);
+                    cv.wait(lk, [&] { return stop || gen != seen; });
+                    if (stop) {
+                        return;
+                    }
+                    seen = gen;
+                    const float * xx = x;
+                    int i0, i1;
+                    range(t, i0, i1);
+                    lk.unlock();
+                    const float r = max_range(xx, i0, i1);
+                    lk.lock();
+                    part[t] = r;
+                    if (++done == N - 1) {
+                        cv_done.notify_one();
+                    }
+                }
+            });
+        }
+    }
+    ~common_argmax_pool() {
+        {
+            std::lock_guard<std::mutex> lk(m);
+            stop = true;
+        }
+        cv.notify_all();
+        for (auto & th : threads) {
+            th.join();
+        }
+    }
+    int argmax(const float * xx, int nn, float & best) {
+        {
+            std::lock_guard<std::mutex> lk(m);
+            x = xx;
+            n = nn;
+            done = 0;
+            ++gen;
+        }
+        cv.notify_all();
+        int i0, i1;
+        range(0, i0, i1);
+        part[0] = max_range(xx, i0, i1);
+        {
+            std::unique_lock<std::mutex> lk(m);
+            cv_done.wait(lk, [&] { return done == N - 1; });
+        }
+        best = part[0];
+        for (int t = 1; t < N; ++t) {
+            best = part[t] > best ? part[t] : best;
+        }
+        int b = 0;
+        while (b < nn - 1 && !(xx[b] == best)) {
+            ++b;
+        }
+        return b;
+    }
+};
+
+static int common_argmax_row(const float * x, int n, float & best) {
+    static const bool pool_on = [] {
+        const char * e = getenv("LLAMA_SAMPLER_ARGMAX_THREADS");
+        return e == nullptr || atoi(e) != 0;
+    }();
+    if (pool_on && n >= 65536) {
+        static common_argmax_pool pool;
+        static std::mutex use;  // one row at a time through the shared pool
+        std::lock_guard<std::mutex> lk(use);
+        return pool.argmax(x, n, best);
+    }
+    best = common_argmax_pool::max_range(x, 0, n);
+    int b = 0;
+    while (b < n - 1 && !(x[b] == best)) {
+        ++b;
+    }
+    return b;
+}
+
 llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_context * ctx, int idx, bool grammar_first) {
     llama_synchronize(ctx);
 
@@ -664,30 +788,8 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
         const float * logits = llama_get_logits_ith(ctx, idx);
         GGML_ASSERT(logits != nullptr);
         const int n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(ctx)));
-        // two passes so the max reduction vectorizes (lane-wise select, no index dependency), then the
-        // first index holding it -- the same token the strict-'>' scalar scan picks
-        constexpr int L = 16;
-        float lane_max[L];
-        for (int j = 0; j < L; ++j) {
-            lane_max[j] = -INFINITY;
-        }
-        int i = 0;
-        for (; i + L <= n_vocab; i += L) {
-            for (int j = 0; j < L; ++j) {
-                lane_max[j] = logits[i + j] > lane_max[j] ? logits[i + j] : lane_max[j];
-            }
-        }
         float best_l = -INFINITY;
-        for (int j = 0; j < L; ++j) {
-            best_l = lane_max[j] > best_l ? lane_max[j] : best_l;
-        }
-        for (; i < n_vocab; ++i) {
-            best_l = logits[i] > best_l ? logits[i] : best_l;
-        }
-        int best = 0;
-        while (best < n_vocab - 1 && !(logits[best] == best_l)) {
-            ++best;
-        }
+        int   best   = common_argmax_row(logits, n_vocab, best_l);
         // the logit-bias sampler only moves the biased tokens: an unbiased raw argmax stays the
         // argmax unless a biased token's adjusted logit beats it. A biased raw argmax takes the full chain.
         bool exact = true;

@@ -490,6 +490,9 @@ bool ggml_cuda_op_fp8_quant_rot_fused_add_norm(
     ggml_backend_cuda_context & ctx,
     ggml_tensor * add, const ggml_tensor * rms_norm, const ggml_tensor * mul, ggml_tensor * dst);
 
+// GLU(SwiGLU split) -> FP8_QUANT_ROT in one launch (decode-sized f32 rows, block Hadamard b 128)
+bool ggml_cuda_op_fp8_quant_rot_fused_glu(ggml_backend_cuda_context & ctx, const ggml_tensor * glu, ggml_tensor * dst);
+
 bool ggml_cuda_op_fp8_quant_rot_fused_norm(
     ggml_backend_cuda_context & ctx,
     const ggml_tensor * rms_norm, const ggml_tensor * mul, ggml_tensor * dst);

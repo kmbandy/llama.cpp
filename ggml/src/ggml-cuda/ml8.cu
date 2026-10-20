@@ -2,6 +2,7 @@
 // See ml8.cuh for the contract and motivation. MAD-223 Phase G.4.d.
 
 #include "ml8.cuh"
+#include "unary.cuh"
 
 #define GGML_COMMON_DECL_CUDA
 #include "ggml-common.h"
@@ -5561,7 +5562,9 @@ static __device__ __forceinline__ uint32_t fp8_quant_rot_pack4_hw(float a, float
 // parameters) so the arrays stay in VGPRs; the dispatcher picks the
 // instantiation and falls through to V2 for shapes without one.
 // ---------------------------------------------------------------------------
-template <int B, int NW, int MAXAW, bool HAS_HA, typename Tin = float>
+// GLU (f32 only): the row is silu(x) * g elementwise (a SwiGLU split node fused in front, its own formula
+// and operand order), x and g read with their own row strides x_rs / g_rs (elements).
+template <int B, int NW, int MAXAW, bool HAS_HA, typename Tin = float, bool GLU = false>
 __launch_bounds__(32 * NW)
 static __global__ void ml8_fp8_qrot_v3_kernel(
     const Tin   * __restrict__ x,        // [n_rows, K]
@@ -5570,7 +5573,8 @@ static __global__ void ml8_fp8_qrot_v3_kernel(
     float                      norm_eps,
     uint8_t     * __restrict__ a_fp8,    // [n_rows, K]
     float       * __restrict__ a_scale,  // [n_rows]
-    int K, int a_dim, int n_rows) {
+    int K, int a_dim, int n_rows,
+    const float * __restrict__ g = nullptr, int64_t x_rs = 0, int64_t g_rs = 0) {
 
     constexpr int E = B / 32;            // elements per lane per block
     static_assert(E >= 1 && (E & (E - 1)) == 0, "b_dim must be a power of two >= 32");
@@ -5585,7 +5589,7 @@ static __global__ void ml8_fp8_qrot_v3_kernel(
     if (row >= n_rows) {
         return;
     }
-    const Tin * xrow = x + (size_t) row * (size_t) K;
+    const Tin * xrow = x + (size_t) row * (size_t) (GLU ? x_rs : K);
 
     float v[MAXAW][E];
     float local_max = 0.0f;
@@ -5597,7 +5601,16 @@ static __global__ void ml8_fp8_qrot_v3_kernel(
             const Tin * blk = xrow + (size_t) a * B + lane * E;
             #pragma unroll
             for (int e = 0; e < E; e += 4) {
-                if constexpr (std::is_same<Tin, float>::value && E >= 4) {
+                if constexpr (GLU) {
+                    static_assert(std::is_same<Tin, float>::value && E >= 4, "GLU qrot is f32 only");
+                    const float * gblk = g + (size_t) row * (size_t) g_rs + (size_t) a * B + lane * E;
+                    const float4 t = *reinterpret_cast<const float4 *>(blk + e);
+                    const float4 u = *reinterpret_cast<const float4 *>(gblk + e);
+                    v[j][e]     = ggml_cuda_op_silu_single(t.x) * u.x;
+                    v[j][e + 1] = ggml_cuda_op_silu_single(t.y) * u.y;
+                    v[j][e + 2] = ggml_cuda_op_silu_single(t.z) * u.z;
+                    v[j][e + 3] = ggml_cuda_op_silu_single(t.w) * u.w;
+                } else if constexpr (std::is_same<Tin, float>::value && E >= 4) {
                     const float4 t = *reinterpret_cast<const float4 *>(blk + e);
                     v[j][e] = t.x; v[j][e + 1] = t.y; v[j][e + 2] = t.z; v[j][e + 3] = t.w;
                 } else {
@@ -6083,6 +6096,27 @@ static bool ml8_launch_qrot_v3(
     return false;
 }
 
+// SwiGLU-split -> FP8_QUANT_ROT (block Hadamard, b_dim 128): see ml8_fp8_qrot_v3_kernel's GLU
+static bool ml8_launch_qrot_v3_glu(cudaStream_t stream, const float * x, int64_t x_rs, const float * g, int64_t g_rs,
+                                   uint8_t * a_fp8, float * a_scale, int K, int a_dim, int b_dim, int n_rows) {
+    if (b_dim != 128) {
+        return false;
+    }
+    const dim3 grid((unsigned) n_rows);
+#define ML8_QROT_V3_GLU(NW_, MAXAW_) \
+    { ml8_fp8_qrot_v3_kernel<128, NW_, MAXAW_, false, float, true><<<grid, 32 * NW_, 0, stream>>>( \
+          x, nullptr, nullptr, 0.0f, a_fp8, a_scale, K, a_dim, n_rows, g, x_rs, g_rs); \
+      return true; }
+    // same tile choice as ml8_launch_qrot_v3's b_dim 128 path (default MT_FP8_QROT_V3_NW)
+    if (a_dim <= 16) { ML8_QROT_V3_GLU(4, 4) }
+    const int per_wave = (a_dim + 15) / 16;
+    if (per_wave <= 4)  { ML8_QROT_V3_GLU(16, 4) }
+    if (per_wave <= 12) { ML8_QROT_V3_GLU(16, 12) }
+    if (per_wave <= 34) { ML8_QROT_V3_GLU(16, 34) }
+#undef ML8_QROT_V3_GLU
+    return false;
+}
+
 // MT_FP8_QROT_V3=0 forces V2 (then V2's own switch applies) for A/B.
 static bool ggml_cuda_fp8_qrot_v3_disabled() {
     static const bool off = [] {
@@ -6326,6 +6360,85 @@ bool ggml_cuda_op_fp8_quant_rot_fused_add_norm(
     ggml_set_op_params_i32(dst, ML8_QROT_OP_PARAM_FLAGS, 0);
     if (!ml8_launch_qrot_v4_add(ctx.stream(), kron, (const float *) a->data, (const float *) b->data, (float *) add->data,
                                 h_a ? (const float *) h_a->data : nullptr, (const float *) w->data, eps,
+                                out_qs, out_scale, (int) K, a_dim, b_dim, (int) n_rows)) {
+        return false;
+    }
+    CUDA_CHECK(cudaGetLastError());
+    return true;
+}
+
+// GLU(SwiGLU split) -> FP8_QUANT_ROT: the GLU folded into the block-Hadamard V3 quant (f32, b_dim 128), which
+// computes silu(x) * g per element exactly as the GLU kernel does. The GLU output must have no other reader
+// (checked by the caller). Declines if the quant output overlaps the GLU inputs. MT_FP8_QROT_GLU_FUSE=0 disables.
+bool ggml_cuda_op_fp8_quant_rot_fused_glu(ggml_backend_cuda_context & ctx, const ggml_tensor * glu, ggml_tensor * dst) {
+    static const bool off = [] {
+        const char * e = std::getenv("MT_FP8_QROT_GLU_FUSE");
+        return e != nullptr && std::strcmp(e, "0") == 0;
+    }();
+    const ggml_tensor * x0 = dst->src[0];
+    const bool via_view = x0 != glu && (x0->op == GGML_OP_RESHAPE || x0->op == GGML_OP_VIEW) && x0->view_src == glu &&
+                          ggml_is_contiguous(x0) && x0->view_offs == 0;
+    if (off || ggml_cuda_fp8_qrot_v3_disabled() || (x0 != glu && !via_view) || glu->op != GGML_OP_GLU ||
+        ggml_get_glu_op(glu) != GGML_GLU_OP_SWIGLU || glu->src[1] == nullptr) {
+        return false;
+    }
+    const bool          swapped = ggml_get_op_params_i32(glu, 1) != 0;
+    const ggml_tensor * xa      = swapped ? glu->src[1] : glu->src[0]; // silu operand
+    const ggml_tensor * xg      = swapped ? glu->src[0] : glu->src[1]; // multiplier
+    const int64_t       K       = x0->ne[0];   // the quant's row (a reshape may merge the GLU's head rows)
+    const int64_t       n_rows  = ggml_nrows(x0);
+    // each operand as n_rows rows of K floats: either its own rows (possibly strided) or contiguous
+    auto row_stride = [&](const ggml_tensor * t, int64_t & rs) -> bool {
+        if (t->type != GGML_TYPE_F32 || t->nb[0] != sizeof(float) || ggml_nelements(t) != K * n_rows ||
+            ((uintptr_t) t->data) % 16 != 0) {
+            return false;
+        }
+        if (t->ne[0] == K) {
+            if ((t->ne[2] > 1 && t->nb[2] != t->nb[1] * t->ne[1]) || (t->ne[3] > 1 && t->nb[3] != t->nb[2] * t->ne[2]) ||
+                t->nb[1] % 16 != 0) {
+                return false;
+            }
+            rs = (int64_t) (t->nb[1] / sizeof(float));
+            return true;
+        }
+        if (ggml_is_contiguous(t)) {
+            rs = K;
+            return true;
+        }
+        // [head, n_head, rows...] with the heads of a row contiguous and rows strided (a view into a wider
+        // projection output, e.g. the GDN output gate z)
+        if (t->ne[0] * t->ne[1] == K && t->nb[1] == t->ne[0] * sizeof(float) &&
+            (t->ne[3] == 1 || t->nb[3] == t->nb[2] * t->ne[2]) && t->nb[2] % 16 == 0) {
+            rs = (int64_t) (t->nb[2] / sizeof(float));
+            return true;
+        }
+        return false;
+    };
+    int64_t xa_rs = 0, xg_rs = 0;
+    if (glu->type != GGML_TYPE_F32 || !ggml_are_same_shape(xa, xg) || !row_stride(xa, xa_rs) || !row_stride(xg, xg_rs) ||
+        K % 4 != 0 || n_rows > ggml_cuda_ml8_4_decode_band_max_m()) {
+        return false;
+    }
+    const int32_t * pp    = (const int32_t *) dst->op_params;
+    const int32_t   a_dim = pp[0], b_dim = pp[1], kind = pp[2], G_raw = pp[3];
+    if (G_raw != 0 || kind != GGML_FP8_QUANT_ROT_KIND_BLOCK_HADAMARD || (int64_t) a_dim * b_dim != K ||
+        dst->ne[0] != K + (int64_t) sizeof(float)) {
+        return false;
+    }
+    auto overlaps = [](const ggml_tensor * p, const ggml_tensor * q) {
+        const char * p0 = (const char *) p->data;
+        const char * q0 = (const char *) q->data;
+        return p0 < q0 + ggml_nbytes(q) && q0 < p0 + ggml_nbytes(p);
+    };
+    // a single row is one block that loads everything before its row-max barrier and stores after it, so
+    // the output may alias the inputs; with more rows another row's block could still be reading them
+    if (n_rows > 1 && (overlaps(dst, xa) || overlaps(dst, xg))) {
+        return false;
+    }
+    uint8_t * out_qs    = (uint8_t *) dst->data;
+    float   * out_scale = (float *) ((uint8_t *) dst->data + (size_t) n_rows * (size_t) K);
+    ggml_set_op_params_i32(dst, ML8_QROT_OP_PARAM_FLAGS, 0);
+    if (!ml8_launch_qrot_v3_glu(ctx.stream(), (const float *) xa->data, xa_rs, (const float *) xg->data, xg_rs,
                                 out_qs, out_scale, (int) K, a_dim, b_dim, (int) n_rows)) {
         return false;
     }

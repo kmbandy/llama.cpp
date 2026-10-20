@@ -8,6 +8,26 @@
 
 #include "ggml-ml8.h"
 
+// ggml-cuda folds a SwiGLU into the fp8 quant that feeds an ML8 GEMM (it computes silu(a)*b while quantizing,
+// and the GLU itself never runs), so the GLU's two inputs must stay allocated until the quant has read
+// them: list them as liveness-only srcs of the quant (no kernel reads src[3]/src[4] of FP8_QUANT_ROT).
+static void qwen35_keep_glu_inputs_live(ggml_tensor * mm) {
+    if (mm == nullptr || mm->op != GGML_OP_ML8_MUL_MAT || mm->src[2] == nullptr || mm->src[2]->op != GGML_OP_FP8_QUANT_ROT) {
+        return;
+    }
+    ggml_tensor *       qrot = mm->src[2];
+    const ggml_tensor * x    = qrot->src[0];
+    if (x != nullptr && (x->op == GGML_OP_RESHAPE || x->op == GGML_OP_VIEW) && x->view_src != nullptr) {
+        x = x->view_src;
+    }
+    if (x == nullptr || x->op != GGML_OP_GLU || x->src[1] == nullptr || qrot->src[3] != nullptr || qrot->src[4] != nullptr) {
+        return;
+    }
+    qrot->src[3] = x->src[0];
+    qrot->src[4] = x->src[1];
+}
+
+
 void llama_model_qwen35::load_arch_hparams(llama_model_loader & ml) {
     ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS,       hparams.f_norm_rms_eps);
     ml.get_key_or_arr(LLM_KV_ROPE_DIMENSION_SECTIONS,    hparams.rope_sections, 4, true);
@@ -864,6 +884,7 @@ ggml_tensor * llama_model_qwen35::graph::build_layer_attn_linear(
     // Output projection
     cur = build_lora_mm(model.layers[il].ssm_out, final_output, model.layers[il].ssm_out_s,
                         proj_out_type(model.layers[il].ssm_out, final_output));
+    qwen35_keep_glu_inputs_live(cur);
     cb(cur, "linear_attn_out", il);
 
     // Reshape back to original dimensions
@@ -871,6 +892,7 @@ ggml_tensor * llama_model_qwen35::graph::build_layer_attn_linear(
 
     return cur;
 }
+
 
 ggml_tensor * llama_model_qwen35::graph::build_layer_ffn(ggml_tensor * cur, const int il) {
     // Qwen3.5 does not use MoE FFN
@@ -953,6 +975,7 @@ ggml_tensor * llama_model_qwen35::graph::build_layer_ffn(ggml_tensor * cur, cons
         model.layers[il].ffn_down, NULL, model.layers[il].ffn_down_s,
         NULL,
         LLM_FFN_SILU, LLM_FFN_PAR, il);
+    qwen35_keep_glu_inputs_live(cur);
     cb(cur, "ffn_out", il);
 
     return cur;

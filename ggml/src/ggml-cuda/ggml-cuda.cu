@@ -9723,7 +9723,8 @@ static bool ggml_cuda_try_ssm_conv_l2_fuse(ggml_backend_cuda_context * cuda_ctx,
     ggml_tensor *       silu = cgraph->nodes[i + 1];
     // single-token decode gains nothing from the fused norm (measured) and its reduction order differs
     // from RMS_NORM's: keep decode bit-identical to the unfused graph
-    if (conv->ne[1] < 2) {
+    static const bool l2_decode = [] { const char * e = getenv("GGML_CUDA_SSM_CONV_L2_DECODE"); return e && e[0] == '1'; }();
+    if (conv->ne[1] < 2 && !l2_decode) {
         return false;
     }
 
@@ -10825,6 +10826,32 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
             }
             g_fused_qrot_skip.insert(qrot);
             return 2;
+        }
+    }
+
+    // SwiGLU split -> FP8_QUANT_ROT (FFN down input, GDN output gate): the GLU folded into the quant
+    if (node->op == GGML_OP_GLU) {
+        ggml_tensor * qrot = ggml_cuda_find_qrot_consumer(cgraph, i);  // requires the GLU's single reader
+        if (qrot == nullptr && ggml_node_has_n_uses(cgraph, i, 1)) {
+            // or through one single-reader RESHAPE/VIEW (the GDN output gate: [head, n_head] -> [n_embd_v])
+            for (int j = i + 1; j < cgraph->n_nodes && qrot == nullptr; ++j) {
+                ggml_tensor * v = cgraph->nodes[j];
+                if ((v->op == GGML_OP_RESHAPE || v->op == GGML_OP_VIEW) && v->src[0] == node) {
+                    ggml_tensor * q = ggml_node_has_n_uses(cgraph, j, 1) ? ggml_cuda_find_qrot_consumer(cgraph, j) : nullptr;
+                    if (q != nullptr) {
+                        qrot = q;
+                    }
+                    break;
+                }
+            }
+        }
+        if (qrot && ggml_cuda_op_fp8_quant_rot_fused_glu(*cuda_ctx, node, qrot)) {
+            if (i + 1 < cgraph->n_nodes && qrot == cgraph->nodes[i + 1]) {
+                return 1;
+            }
+            g_fused_qrot_skip.insert(qrot);
+            g_fused_qrot_skip.insert(node);
+            return 0;
         }
     }
 
