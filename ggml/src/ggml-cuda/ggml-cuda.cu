@@ -9610,6 +9610,11 @@ static bool ggml_cuda_try_ssm_conv_l2_fuse(ggml_backend_cuda_context * cuda_ctx,
     }
     const ggml_tensor * conv = cgraph->nodes[i];
     ggml_tensor *       silu = cgraph->nodes[i + 1];
+    // single-token decode gains nothing from the fused norm (measured) and its reduction order differs
+    // from RMS_NORM's: keep decode bit-identical to the unfused graph
+    if (conv->ne[1] < 2) {
+        return false;
+    }
 
     ggml_tensor * rms[2] = {};
     ggml_tensor * scl[2] = {};
@@ -9844,6 +9849,10 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
     // GDN conv input: a CONCAT read only by its SSM_CONV is skipped here and read by that SSM_CONV
     if (node->op == GGML_OP_CONCAT && ggml_cuda_ssm_conv_try_elide_concat(*cuda_ctx, cgraph, i)) {
         g_fused_qrot_skip.insert(node);
+        // decode: the conv kernel also writes the new conv state, so its deferred CPY is skipped too
+        if (const ggml_tensor * wcpy = ggml_cuda_ssm_conv_wb_cpy(node)) {
+            g_fused_qrot_skip.insert(wcpy);
+        }
         return 0;
     }
 

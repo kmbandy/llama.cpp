@@ -4,6 +4,7 @@
 #include "convert.cuh"
 #include "mt_gdn_r4d.cuh"  // GGML_HIP_R4D-gated R4D conv-side hook (no-op stub otherwise; MAD-406)
 
+#include <unordered_map>
 #include <unordered_set>
 
 // BF16 activation coverage (2026-09-18): src0 (conv_x), the conv weight (src1) and dst
@@ -163,6 +164,26 @@ static void ssm_conv_f32_cuda(const T * src0, const W * src1, const float * bias
     }
 }
 
+// Decode conv-state writeback folded into the concat-elided conv kernels: the new state of seq s is the
+// d_conv-1 combined columns [wb_col, wb_col + d_conv-1) of [state | qkv], written as row
+// wb + s*wb_nb2 + c*(d_conv-1) + j of the f32 conv cache (the layout of build_conv_state's deferred CPY).
+struct ssm_conv_wb {
+    float * data   = nullptr; // nullptr: no writeback
+    int64_t nb2    = 0;       // bytes between sequences
+    int64_t col    = 0;       // first combined column of the new state
+};
+
+template <size_t d_conv, typename Tin>
+static __device__ __forceinline__ void ssm_conv_write_state(const ssm_conv_wb & wb, const Tin * st, const char * qk,
+                                                            const int64_t qkv_nb0, const int64_t s, const int64_t c) {
+#pragma unroll
+    for (size_t j = 0; j < d_conv - 1; j++) {
+        const int64_t col = wb.col + j;
+        const float   x   = ggml_cuda_cast<float>(col < (int64_t) (d_conv - 1) ? st[col] : *(const Tin *) (qk + (col - (d_conv - 1)) * qkv_nb0));
+        *(float *) ((char *) wb.data + s * wb.nb2 + (c * (int64_t) (d_conv - 1) + (int64_t) j) * sizeof(float)) = x;
+    }
+}
+
 // Concat-elided form: SSM_CONV reads the conv state (src[0]) and the transposed qkv (src[1]) of the
 // CONCAT that feeds it, instead of the materialized [K-1+T] tensor. Taps are summed in the same order
 // as ssm_conv_f32, so the output is bit-identical to the CONCAT path.
@@ -175,7 +196,7 @@ static __global__ void ssm_conv_state_f32(const Tin * __restrict__ state, const 
                                           const int64_t state_nb1, const int64_t state_nb2,
                                           const int64_t qkv_nb0, const int64_t qkv_nb1, const int64_t qkv_nb2,
                                           const int64_t w_nb1, const int64_t dst_nb0, const int64_t dst_nb1,
-                                          const int64_t dst_nb2) {
+                                          const int64_t dst_nb2, const ssm_conv_wb wb) {
     const int64_t c  = (int64_t) blockIdx.y * blockDim.x + threadIdx.x;
     const int64_t s  = blockIdx.x;
     const int64_t t0 = (int64_t) blockIdx.z * ssm_conv_state_tokens;
@@ -184,6 +205,10 @@ static __global__ void ssm_conv_state_f32(const Tin * __restrict__ state, const 
     const char  * qk = (const char *) qkv + s * qkv_nb2 + c * qkv_nb1;
     const float * wc = (const float *) ((const char *) weight + c * w_nb1);
     const float   b  = bias != nullptr ? bias[c] : 0.0f;
+
+    if (wb.data != nullptr && blockIdx.z == 0) {
+        ssm_conv_write_state<d_conv>(wb, st, qk, qkv_nb0, s, c);
+    }
 
     float w[d_conv];
 #pragma unroll
@@ -214,7 +239,7 @@ static __global__ void ssm_conv_state_f32(const Tin * __restrict__ state, const 
 
 template <bool apply_silu, typename Tin>
 static void ssm_conv_state_f32_cuda(const ggml_tensor * st, const ggml_tensor * qk, const ggml_tensor * w,
-                                    const float * bias, const ggml_tensor * out, cudaStream_t stream) {
+                                    const float * bias, const ggml_tensor * out, const ssm_conv_wb & wb, cudaStream_t stream) {
     const dim3 blocks(out->ne[2], out->ne[0] / 128, (out->ne[1] + ssm_conv_state_tokens - 1) / ssm_conv_state_tokens);
 
     auto launch = [&](auto d_conv) {
@@ -222,7 +247,7 @@ static void ssm_conv_state_f32_cuda(const ggml_tensor * st, const ggml_tensor * 
         ssm_conv_state_f32<apply_silu, kNC, Tin><<<blocks, 128, 0, stream>>>(
             (const Tin *) st->data, (const Tin *) qk->data, (const float *) w->data, bias, (float *) out->data,
             out->ne[1], st->nb[1], st->nb[2], qk->nb[0], qk->nb[1], qk->nb[2], w->nb[1],
-            out->nb[0], out->nb[1], out->nb[2]);
+            out->nb[0], out->nb[1], out->nb[2], wb);
     };
 
     switch (w->ne[0]) {
@@ -248,7 +273,8 @@ static __global__ void ssm_conv_state_l2_f32(const Tin * __restrict__ state, con
                                              const int64_t qkv_nb0, const int64_t qkv_nb1, const int64_t qkv_nb2,
                                              const int64_t w_nb1, const int64_t dst_nb1, const int64_t dst_nb2,
                                              const int64_t qk_ch, const int64_t n_nb1, const int64_t n_nb2,
-                                             const int64_t n_nb3, const float eps, const float post_scale) {
+                                             const int64_t n_nb3, const float eps, const float post_scale,
+                                             const ssm_conv_wb wb) {
     constexpr int NT     = ssm_conv_state_tokens;
     constexpr int NWARPS = 128 / WARP_SIZE;
 
@@ -260,6 +286,10 @@ static __global__ void ssm_conv_state_l2_f32(const Tin * __restrict__ state, con
     const Tin   * st = (const Tin *) ((const char *) state + s * state_nb2 + c * state_nb1);
     const char  * qk = (const char *) qkv + s * qkv_nb2 + c * qkv_nb1;
     const float * wc = (const float *) ((const char *) weight + c * w_nb1);
+
+    if (wb.data != nullptr && blockIdx.z == 0) {
+        ssm_conv_write_state<d_conv>(wb, st, qk, qkv_nb0, s, c);
+    }
 
     float w[d_conv];
 #pragma unroll
@@ -320,6 +350,19 @@ static __global__ void ssm_conv_state_l2_f32(const Tin * __restrict__ state, con
 
 // CONCAT nodes whose SSM_CONV consumer reads them directly (see ggml_cuda_ssm_conv_try_elide_concat)
 static thread_local std::unordered_set<const ggml_tensor *> g_ssm_conv_elided_concat;
+// elided CONCATs whose deferred conv-state CPY the conv kernel performs instead, and those CPYs
+static thread_local std::unordered_map<const ggml_tensor *, ssm_conv_wb> g_ssm_conv_wb;
+static thread_local std::unordered_map<const ggml_tensor *, const ggml_tensor *> g_ssm_conv_wb_cpy;
+
+static ssm_conv_wb ssm_conv_wb_for(const ggml_tensor * cat) {
+    const auto it = g_ssm_conv_wb.find(cat);
+    return it != g_ssm_conv_wb.end() ? it->second : ssm_conv_wb{};
+}
+
+const ggml_tensor * ggml_cuda_ssm_conv_wb_cpy(const ggml_tensor * cat) {
+    const auto it = g_ssm_conv_wb_cpy.find(cat);
+    return it != g_ssm_conv_wb_cpy.end() ? it->second : nullptr;
+}
 
 // byte extents of a and b intersect. With the CONCAT elided, the allocator treats the conv state and
 // qkv as dead once the CONCAT has run, so a dst written by the conv kernel may sit on top of them.
@@ -373,7 +416,8 @@ bool ggml_cuda_op_ssm_conv_silu_l2(ggml_backend_cuda_context & ctx, const ggml_t
         ssm_conv_state_l2_f32<kNC, Tin><<<blocks, 128, 0, ctx.stream()>>>(
             (const Tin *) st->data, (const Tin *) qk->data, (const float *) w->data, (float *) silu->data,
             (float *) qn->data, (float *) kn->data, silu->ne[1], st->nb[1], st->nb[2], qk->nb[0], qk->nb[1], qk->nb[2],
-            w->nb[1], silu->nb[1], silu->nb[2], qk_ch, qn->nb[1], qn->nb[2], qn->nb[3], eps, post_scale);
+            w->nb[1], silu->nb[1], silu->nb[2], qk_ch, qn->nb[1], qn->nb[2], qn->nb[3], eps, post_scale,
+            ssm_conv_wb_for(cat));
     };
     auto launch = [&](auto d_conv) {
         if (cat->type == GGML_TYPE_BF16) {
@@ -394,6 +438,8 @@ bool ggml_cuda_op_ssm_conv_silu_l2(ggml_backend_cuda_context & ctx, const ggml_t
 
 void ggml_cuda_ssm_conv_clear_elided() {
     g_ssm_conv_elided_concat.clear();
+    g_ssm_conv_wb.clear();
+    g_ssm_conv_wb_cpy.clear();
 }
 
 bool ggml_cuda_ssm_conv_try_elide_concat(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i) {
@@ -416,22 +462,60 @@ bool ggml_cuda_ssm_conv_try_elide_concat(ggml_backend_cuda_context & ctx, const 
         return false;
     }
 
-    // the CONCAT must have exactly one consumer, and it must be the SSM_CONV that reads it as src[0]
-    int                  n_users = 0;
-    const ggml_tensor * user    = nullptr;
+    // the CONCAT's consumers: the SSM_CONV that reads it as src[0], and at most one VIEW of it (the decode
+    // conv-state window, read only by build_conv_state's deferred CPY into the conv cache)
+    const ggml_tensor * user  = nullptr;
+    const ggml_tensor * wview = nullptr;
     for (int j = i + 1; j < cgraph->n_nodes; ++j) {
         const ggml_tensor * n    = cgraph->nodes[j];
         bool                uses = n->view_src == cat;
         for (int s = 0; s < GGML_MAX_SRC; ++s) {
             uses = uses || n->src[s] == cat;
         }
-        if (uses) {
-            n_users++;
+        if (!uses) {
+            continue;
+        }
+        if (n->op == GGML_OP_SSM_CONV && n->src[0] == cat && user == nullptr) {
             user = n;
+        } else if (n->op == GGML_OP_VIEW && n->view_src == cat && n->src[0] == cat && wview == nullptr) {
+            wview = n;
+        } else {
+            return false;
         }
     }
-    if (n_users != 1 || user->op != GGML_OP_SSM_CONV || user->src[0] != cat) {
+    if (user == nullptr) {
         return false;
+    }
+
+    // the window VIEW must feed exactly one CPY into an f32 [(K-1)*C, S] conv-cache row block
+    const ggml_tensor * wcpy = nullptr;
+    if (wview != nullptr) {
+        for (int j = i + 1; j < cgraph->n_nodes; ++j) {
+            const ggml_tensor * n = cgraph->nodes[j];
+            for (int s = 0; s < GGML_MAX_SRC; ++s) {
+                if (n->src[s] == wview) {
+                    if (wcpy != nullptr || n->op != GGML_OP_CPY || s != 0) {
+                        return false;
+                    }
+                    wcpy = n;
+                }
+            }
+        }
+        const ggml_tensor * wdst = wcpy != nullptr ? wcpy->src[1] : nullptr;
+        const size_t        es   = ggml_element_size(cat);
+        if (wdst == nullptr || (wcpy->flags & GGML_TENSOR_FLAG_OUTPUT) || wdst->type != GGML_TYPE_F32 ||
+            wdst->data == nullptr || wdst->nb[0] != sizeof(float) ||
+            wview->ne[0] != st->ne[0] || wview->ne[1] != cat->ne[1] || wview->ne[2] != cat->ne[2] || wview->ne[3] != 1 ||
+            wview->nb[1] != cat->nb[1] || wview->nb[2] != cat->nb[2] || wview->view_offs % es != 0 ||
+            (int64_t) (wview->view_offs / es) + wview->ne[0] > cat->ne[0] ||
+            wdst->ne[0] != st->ne[0] * cat->ne[1] || wdst->ne[1] != cat->ne[2] || ggml_nelements(wdst) != ggml_nelements(wview)) {
+            return false;
+        }
+        for (const ggml_tensor * in : { st, qk, (const ggml_tensor *) user->src[1], (const ggml_tensor *) user }) {
+            if (ssm_conv_ranges_overlap(wdst, in)) {
+                return false;
+            }
+        }
     }
 
     const ggml_tensor * w = user->src[1];
@@ -464,6 +548,14 @@ bool ggml_cuda_ssm_conv_try_elide_concat(ggml_backend_cuda_context & ctx, const 
     }
 
     g_ssm_conv_elided_concat.insert(cat);
+    if (wcpy != nullptr) {
+        ssm_conv_wb wb;
+        wb.data = (float *) wcpy->src[1]->data;
+        wb.nb2  = (int64_t) wcpy->src[1]->nb[1];
+        wb.col  = (int64_t) (wview->view_offs / ggml_element_size(cat));
+        g_ssm_conv_wb[cat] = wb;
+        g_ssm_conv_wb_cpy[cat] = wcpy;
+    }
     return true;
 }
 
@@ -526,14 +618,14 @@ void ggml_cuda_op_ssm_conv(ggml_backend_cuda_context & ctx, ggml_tensor * dst, g
         GGML_ASSERT(out->type == GGML_TYPE_F32);
         if (src0->type == GGML_TYPE_BF16) {
             if (fuse_silu) {
-                ssm_conv_state_f32_cuda<true, nv_bfloat16>(src0->src[0], src0->src[1], src1, bias_d, out, stream);
+                ssm_conv_state_f32_cuda<true, nv_bfloat16>(src0->src[0], src0->src[1], src1, bias_d, out, ssm_conv_wb_for(src0), stream);
             } else {
-                ssm_conv_state_f32_cuda<false, nv_bfloat16>(src0->src[0], src0->src[1], src1, bias_d, out, stream);
+                ssm_conv_state_f32_cuda<false, nv_bfloat16>(src0->src[0], src0->src[1], src1, bias_d, out, ssm_conv_wb_for(src0), stream);
             }
         } else if (fuse_silu) {
-            ssm_conv_state_f32_cuda<true, float>(src0->src[0], src0->src[1], src1, bias_d, out, stream);
+            ssm_conv_state_f32_cuda<true, float>(src0->src[0], src0->src[1], src1, bias_d, out, ssm_conv_wb_for(src0), stream);
         } else {
-            ssm_conv_state_f32_cuda<false, float>(src0->src[0], src0->src[1], src1, bias_d, out, stream);
+            ssm_conv_state_f32_cuda<false, float>(src0->src[0], src0->src[1], src1, bias_d, out, ssm_conv_wb_for(src0), stream);
         }
         return;
     }
