@@ -64,6 +64,32 @@ bool rdna4_gemm_ml84_decode_v2_m64(int M, const void* A, const uint8_t* B_nib, c
                                    float* C_f32, const float* a_scale, const float* b_scale_g,
                                    int M_pad, int N, int K, int n_splits, hipStream_t stream);
 
+// Tuning knobs for the launch. All-zero = built-in default (the shipped kernel).
+//   dwn     waves per block; N strip per block = 16*dwn: 8 (BN=128, default), 4, 2.
+//           env MT_ML8_4_V2_DWN
+//   ks      forced split-K in {1,2,4,8}; 0 = fill law. env MT_ML8_4_DECODE_V2_KS
+//   ks_max  split-K ceiling for the fill law; 0 = 4. env MT_ML8_4_V2_KS_MAX
+//           (ks > 4 needs the scratch sized for 8, read once at first scratch alloc)
+//   fill    fill-law block target; 0 = 110 at M<=24, 78 above. env MT_ML8_4_V2_FILL
+//   pipe    1 = software-pipelined slab loop. env MT_ML8_4_V2_VARIANT=1
+// Non-tuned entry points read the env vars once per process into this struct.
+typedef struct ml84_v2_tune {
+    int dwn;
+    int ks;
+    int ks_max;
+    int fill;
+    int pipe;
+} ml84_v2_tune;
+
+// Same contract as rdna4_gemm_ml84_decode_v2_m64, with explicit tuning
+// (tune == NULL uses the env-derived struct).
+bool rdna4_gemm_ml84_decode_v2_m64_tuned(int M, const void* A, const uint8_t* B_nib, const uint8_t* lut,
+                                         float* C_f32, const float* a_scale, const float* b_scale_g,
+                                         int M_pad, int N, int K, const ml84_v2_tune* tune, hipStream_t stream);
+
+// Split-K the launcher picks for (N, M, tune) at G=1; 0 if tune is not launchable.
+int ml84_decode_v2_split_k(int N, int M, const ml84_v2_tune* tune);
+
 // Grouped decode GEMM: G (<= 8) independent GEMMs in one launch, each with
 // its own B_nib/lut/b_scale_g. Group g reads A rows at A + g*K with row
 // stride lda bytes, its per-row scale at a_scale[m*sa + g], and writes rows

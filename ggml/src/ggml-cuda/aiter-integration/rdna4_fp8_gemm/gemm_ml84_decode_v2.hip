@@ -152,13 +152,14 @@
 // nothing here needs a second instantiation at a different wave count);
 // distinct name from trfeed_kernels.h's own WAVES_M/WAVES_N/BN globals
 // (pulled in transitively above) so there is no redefinition.
-static constexpr int V2_DWN  = 8;                 // waves/block
-static constexpr int V2_BN   = V2_DWN * 16;        // 128: N covered per block
+static constexpr int V2_DWN  = 8;                 // default waves/block (tune.dwn: 8, 4, 2; kernel templated on it)
+static constexpr int V2_BN   = V2_DWN * 16;        // 128: default N covered per block
 static constexpr int V2_PAD  = 8;                  // LDS stride pad (bank-conflict avoidance, matches radiance's DEC_PAD)
 static constexpr int V2_MSTRIDE = 64;              // fixed partial-buffer row stride (== the scratch's compiled row ceiling, M<=64)
 static constexpr int V2_MAX_M = 64;                // largest real M this kernel's M-tile band serves
 static constexpr int V2_MAX_N = 248320;            // Qwen3.8-27B output head — the largest production N
-static constexpr int V2_MAX_KS = 4;
+static constexpr int V2_MAX_KS = 8;                // largest split-K the launcher can issue
+static constexpr int V2_DEF_KS_MAX = 4;            // default split-K ceiling (partial scratch holds this many unless env says 8)
 
 // Grouped launch (rdna4_gemm_ml84_decode_v2_grouped): blockIdx.y selects one
 // of up to V2_MAX_GROUPS independent GEMMs that share one A/a_scale buffer
@@ -253,17 +254,20 @@ __device__ __forceinline__ void ml84_v2_group(
 }
 
 // ─────────────────────────────────────────────────────────────────────────
-// The decode-v2 kernel. Grid: (N/V2_BN, 1, DKS). Block: V2_DWN*32 threads.
+// The decode-v2 kernel. Grid: (N/(16*DWN), 1, dks). Block: DWN*32 threads.
 // DBK in {64,128} (K-slab width, in units of one or two 64-wide ml8-4
-// groups); DKS in {1,2,4} (split-K); DTM in {1..4} (16-row M-tiles, covers
-// real M<=64; one wave's weight fragment feeds all DTM WMMAs); NT toggles
-// __builtin_nontemporal_load on the B_nib stream.
+// groups); DTM in {1..4} (16-row M-tiles, covers real M<=64; one wave's
+// weight fragment feeds all DTM WMMAs); NT toggles
+// __builtin_nontemporal_load on the B_nib stream; DWN in {8,4,2} waves per
+// block; PIPE=1 selects the software-pipelined slab loop (same math order).
+// dks is the runtime split-K count; p_kcap is the scratch's per-group split
+// stride (partial layout P[g][ks][m][n]).
 // ─────────────────────────────────────────────────────────────────────────
-template <int DBK, int DKS, int DTM, bool NT>
-__global__ __launch_bounds__(V2_DWN * 32) void ml84_decode_v2_kernel(
+template <int DBK, int DTM, bool NT, int DWN, int PIPE>
+__global__ __launch_bounds__(DWN * 32) void ml84_decode_v2_kernel(
     const float8_t* __restrict__ A_base, const ml84_v2_grp grp,
     const float* __restrict__ a_scale_base, float* __restrict__ P_base, int* __restrict__ cnt_base,
-    float* __restrict__ C_base, int M, int N, int K, int lda, int sa, int ldc) {
+    float* __restrict__ C_base, int M, int N, int K, int lda, int sa, int ldc, int dks, int p_kcap) {
     // Group g reads A rows at A_base + g*K with row stride lda, its per-row
     // scale at a_scale_base[m*sa + g], and writes C at C_base + g*N with row
     // stride ldc; split-K scratch and counters are private per group.
@@ -273,11 +277,14 @@ __global__ __launch_bounds__(V2_DWN * 32) void ml84_decode_v2_kernel(
     const float* __restrict__ b_scale_g  = grp.b_scale_g[grp_i];
     const float8_t* __restrict__ A       = A_base + (size_t) grp_i * K;
     const float* __restrict__ a_scale    = a_scale_base + grp_i;
-    float* __restrict__ P                = P_base + (size_t) grp_i * V2_MAX_KS * V2_MSTRIDE * N;
+    float* __restrict__ P                = P_base + (size_t) grp_i * p_kcap * V2_MSTRIDE * N;
     int* __restrict__ cnt                = cnt_base + (size_t) grp_i * gridDim.x;
     float* __restrict__ C_f32            = C_base + (size_t) grp_i * N;
+    constexpr int BN = DWN * 16;
+    constexpr int TBLOCK = DWN * 32;
     constexpr int ASTRIDE = DBK + V2_PAD;
     constexpr int GROUPS_PER_SLAB = DBK / QK_ML8;
+    constexpr int ABUF = DTM * 16 * ASTRIDE;   // one A LDS buffer (PIPE=1 uses two)
     // NOTE (flagged, same spirit as trfeed_ml84_kernels.h's unverified
     // perm-selector-order comment): ASTRIDE = DBK+V2_PAD is not itself a
     // multiple of 16, so row r>0's `int4` fill write below lands at an
@@ -292,24 +299,126 @@ __global__ __launch_bounds__(V2_DWN * 32) void ml84_decode_v2_kernel(
     // silent correctness gap on gfx1201 specifically, drop V2_PAD to 0 (or
     // round ASTRIDE up to a multiple of 16) as the fix -- isolated to this
     // one constant, not spread through the kernel.
-    alignas(16) __shared__ uint8_t sA[DTM * 16 * ASTRIDE];
+    alignas(16) __shared__ uint8_t sA[(PIPE ? 2 : 1) * ABUF];
     __shared__ int s_last;
 
     const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5;
-    constexpr int TBLOCK = V2_DWN * 32;
-    const int n0 = blockIdx.x * V2_BN;
+    const int n0 = blockIdx.x * BN;
     const int ks = blockIdx.z;
     const int NT_tiles = N / 16;
     const uint8_t* Ab = reinterpret_cast<const uint8_t*>(A);
 
     const int slabs = K / DBK;
-    const int spb = (slabs + DKS - 1) / DKS;
+    const int spb = (slabs + dks - 1) / dks;
     const int s_lo = ks * spb, s_hi = min(slabs, s_lo + spb);
 
     v8f32 acc[DTM];
     #pragma unroll
     for (int mi = 0; mi < DTM; ++mi) acc[mi] = v8f32{0,0,0,0,0,0,0,0};
 
+    constexpr int ATOTAL = DTM * 16 * DBK;
+    if constexpr (PIPE) {
+        // Software pipeline: slab s+1's A (global -> regs, stored to the other
+        // LDS buffer after slab s's MMAs) and its B words, LUT and scales are
+        // loaded before slab s computes, so their latency overlaps the MMAs.
+        // One barrier per slab. The MMA and fold order is the same as below.
+        constexpr int NCH = (ATOTAL + TBLOCK * 16 - 1) / (TBLOCK * 16);
+        int4 aR[NCH], aN[NCH];
+        uint32_t wR[GROUPS_PER_SLAB][4], wN[GROUPS_PER_SLAB][4];
+        uint32_t lR[GROUPS_PER_SLAB][4], lN[GROUPS_PER_SLAB][4];
+        float scR[GROUPS_PER_SLAB], scN[GROUPS_PER_SLAB];
+        const int nt = n0 / 16 + wave;
+        const int gcol = n0 + wave * 16 + (lane & 0xF);
+
+        auto fetch = [&](int s_, int4 (&a)[NCH], uint32_t (&w)[GROUPS_PER_SLAB][4],
+                         uint32_t (&l)[GROUPS_PER_SLAB][4], float (&sc)[GROUPS_PER_SLAB]) {
+            const int kb = s_ * DBK;
+            #pragma unroll
+            for (int c = 0; c < NCH; ++c) {
+                const int idx = c * TBLOCK * 16 + tid * 16;
+                if (idx < ATOTAL) {
+                    const int r = idx / DBK, cc = idx % DBK;
+                    a[c] = r < M ? *reinterpret_cast<const int4*>(Ab + (size_t) r * lda + kb + cc)
+                                 : int4{0, 0, 0, 0};
+                }
+            }
+            #pragma unroll
+            for (int gl = 0; gl < GROUPS_PER_SLAB; ++gl) {
+                const int k_abs0 = kb + gl * QK_ML8;
+                const int g = k_abs0 / QK_ML8;
+                const uint8_t* lut_g = lut + (size_t) g * 16;
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) l[gl][j] = *reinterpret_cast<const uint32_t*>(lut_g + 4 * j);
+                sc[gl] = b_scale_g[(size_t) g * (size_t) (NT_tiles * 16) + gcol];
+                #pragma unroll
+                for (int step = 0; step < 4; ++step) {
+                    const int kt = (k_abs0 + step * 16) / 16;
+                    const uint8_t* tile_base = B_nib + ml84_tile_nib_base(kt, nt, NT_tiles);
+                    const uint32_t* wp = reinterpret_cast<const uint32_t*>(tile_base + (size_t) lane * 4);
+                    w[gl][step] = NT ? __builtin_nontemporal_load(wp) : *wp;
+                }
+            }
+        };
+        auto store_a = [&](const int4 (&a)[NCH], uint8_t* dst) {
+            #pragma unroll
+            for (int c = 0; c < NCH; ++c) {
+                const int idx = c * TBLOCK * 16 + tid * 16;
+                if (idx < ATOTAL) {
+                    const int r = idx / DBK, cc = idx % DBK;
+                    *reinterpret_cast<int4*>(&dst[r * ASTRIDE + cc]) = a[c];
+                }
+            }
+        };
+        auto compute = [&](const uint8_t* Asb, const uint32_t (&w)[GROUPS_PER_SLAB][4],
+                           const uint32_t (&l)[GROUPS_PER_SLAB][4], const float (&sc)[GROUPS_PER_SLAB]) {
+            const int row_a = lane & 0xF, colhi = (lane >> 4) & 1;
+            #pragma unroll
+            for (int gl = 0; gl < GROUPS_PER_SLAB; ++gl) {
+                v8f32 acc_g[DTM];
+                #pragma unroll
+                for (int mi = 0; mi < DTM; ++mi) acc_g[mi] = v8f32{0,0,0,0,0,0,0,0};
+                #pragma unroll
+                for (int step = 0; step < 4; ++step) {
+                    const int kk = gl * QK_ML8 + step * 16;
+                    v2i32 fa[DTM];
+                    #pragma unroll
+                    for (int mi = 0; mi < DTM; ++mi)
+                        fa[mi] = *reinterpret_cast<const v2i32*>(&Asb[(mi * 16 + row_a) * ASTRIDE + kk + colhi * 8]);
+                    const v2i32 fb = ml84_expand_frag(w[gl][step], l[gl][0], l[gl][1], l[gl][2], l[gl][3]);
+                    #pragma unroll
+                    for (int mi = 0; mi < DTM; ++mi)
+                        acc_g[mi] = __builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12(fa[mi], fb, acc_g[mi]);
+                }
+                #pragma unroll
+                for (int mi = 0; mi < DTM; ++mi) acc[mi] = acc[mi] + sc[gl] * acc_g[mi];
+            }
+        };
+
+        if (s_lo < s_hi) {
+            fetch(s_lo, aR, wR, lR, scR);
+            store_a(aR, sA);
+            __syncthreads();
+            for (int s = s_lo; s < s_hi; ++s) {
+                const int buf = (s - s_lo) & 1;
+                const bool more = s + 1 < s_hi;
+                if (more) fetch(s + 1, aN, wN, lN, scN);
+                compute(sA + buf * ABUF, wR, lR, scR);
+                if (more) {
+                    store_a(aN, sA + (buf ^ 1) * ABUF);
+                    #pragma unroll
+                    for (int gl = 0; gl < GROUPS_PER_SLAB; ++gl) {
+                        scR[gl] = scN[gl];
+                        #pragma unroll
+                        for (int j = 0; j < 4; ++j) {
+                            wR[gl][j] = wN[gl][j];
+                            lR[gl][j] = lN[gl][j];
+                        }
+                    }
+                }
+                __syncthreads();
+            }
+        }
+    } else {
     for (int s = s_lo; s < s_hi; ++s) {
         const int k0 = s * DBK;
         // ---- A fill: BYTE-FOR-BYTE the same fp8 bytes / stride-K
@@ -319,7 +428,6 @@ __global__ __launch_bounds__(V2_DWN * 32) void ml84_decode_v2_kernel(
         // Rows >= M are zero-filled, so this is never out of bounds even when
         // real M < DTM*16. DTM*16*DBK bytes take several passes of TBLOCK*16
         // bytes once DTM>2 (DTM=2 at DBK=128 is exactly one pass).
-        constexpr int ATOTAL = DTM * 16 * DBK;
         for (int off = 0; off < ATOTAL; off += TBLOCK * 16) {
             const int idx = off + tid * 16;
             if (idx < ATOTAL) {
@@ -343,12 +451,13 @@ __global__ __launch_bounds__(V2_DWN * 32) void ml84_decode_v2_kernel(
         }
         __syncthreads();   // LDS reuse barrier, same placement as the frozen kernel
     }
+    }
 
     // ---- epilogue ----
     const int e_col = lane & 0xF, e_rowbase = ((lane >> 4) & 1) * 8;
     const int n = n0 + wave * 16 + e_col;
 
-    if constexpr (DKS == 1) {
+    if (dks == 1) {
         // No scratch, no atomics -- writes C_f32 directly (radiance's
         // DIRECT/DKS==1 fast path).
         if (n < N) {
@@ -388,29 +497,28 @@ __global__ __launch_bounds__(V2_DWN * 32) void ml84_decode_v2_kernel(
     __syncthreads();
     if (tid == 0) {
         __threadfence();
-        s_last = (atomicAdd(&cnt[blockIdx.x], 1) == DKS - 1);
+        s_last = (atomicAdd(&cnt[blockIdx.x], 1) == dks - 1);
     }
     __syncthreads();
     if (!s_last) return;
     if (tid == 0) cnt[blockIdx.x] = 0;
 
-    const int nhi = min(n0 + V2_BN, N);
+    const int nhi = min(n0 + BN, N);
     for (int nn = n0 + tid; nn < nhi; nn += TBLOCK) {
         for (int m = 0; m < M; ++m) {
             float sum = 0.f;
-            #pragma unroll
-            for (int k = 0; k < DKS; ++k) sum += P[((size_t) k * V2_MSTRIDE + m) * N + nn];
+            for (int k = 0; k < dks; ++k) sum += P[((size_t) k * V2_MSTRIDE + m) * N + nn];
             C_f32[(size_t) m * ldc + nn] = sum;
         }
     }
 }
 
 #else
-template <int DBK, int DKS, int DTM, bool NT>
-__global__ __launch_bounds__(V2_DWN * 32) void ml84_decode_v2_kernel(
+template <int DBK, int DTM, bool NT, int DWN, int PIPE>
+__global__ __launch_bounds__(DWN * 32) void ml84_decode_v2_kernel(
     const float8_t* __restrict__ A_base, const ml84_v2_grp grp,
     const float* __restrict__ a_scale_base, float* __restrict__ P_base, int* __restrict__ cnt_base,
-    float* __restrict__ C_base, int M, int N, int K, int lda, int sa, int ldc);
+    float* __restrict__ C_base, int M, int N, int K, int lda, int sa, int ldc, int dks, int p_kcap);
 #endif
 
 // ─────────────────────────────────────────────────────────────────────────
@@ -429,9 +537,35 @@ struct ml84_v2_scratch {
     int*   cnt     = nullptr;
     size_t partial_bytes = 0;
     int    cnt_n = 0;
+    int    kcap  = 0;      // split-K partials per group this scratch holds
 };
 std::mutex g_ml84_v2_mu;
 std::map<std::pair<int, hipStream_t>, ml84_v2_scratch> g_ml84_v2_scratch;
+
+int v2_env_int(const char* name) {
+    const char* e = std::getenv(name);
+    return e ? std::atoi(e) : 0;
+}
+
+// Partial-scratch split capacity: 4 unless MT_ML8_4_V2_KS_MAX=8 (8 doubles
+// the buffer). Read at first allocation, so it must be set before any launch.
+int ml84_v2_scratch_kcap(void) {
+    return v2_env_int("MT_ML8_4_V2_KS_MAX") >= 8 ? V2_MAX_KS : V2_DEF_KS_MAX;
+}
+
+// Env-derived tuning, read once per process (see ml84_v2_tune in the header).
+const ml84_v2_tune& ml84_v2_env_tune() {
+    static const ml84_v2_tune t = [] {
+        ml84_v2_tune r = {};
+        r.dwn = v2_env_int("MT_ML8_4_V2_DWN");
+        r.ks = v2_env_int("MT_ML8_4_DECODE_V2_KS");
+        r.ks_max = v2_env_int("MT_ML8_4_V2_KS_MAX");
+        r.fill = v2_env_int("MT_ML8_4_V2_FILL");
+        r.pipe = v2_env_int("MT_ML8_4_V2_VARIANT") == 1;
+        return r;
+    }();
+    return t;
+}
 }  // namespace
 
 int ml84_decode_v2_max_n(void) { return V2_MAX_N; }
@@ -465,8 +599,10 @@ static ml84_v2_scratch* ml84_v2_scratch_get(int device, hipStream_t stream) {
         return nullptr;   // no allocation inside capture -- see comment above
     }
     ml84_v2_scratch s;
-    s.partial_bytes = (size_t) V2_MAX_KS * (size_t) V2_MSTRIDE * (size_t) V2_MAX_N * sizeof(float);
-    s.cnt_n = (V2_MAX_N + V2_BN - 1) / V2_BN;
+    s.kcap = ml84_v2_scratch_kcap();
+    s.partial_bytes = (size_t) s.kcap * (size_t) V2_MSTRIDE * (size_t) V2_MAX_N * sizeof(float);
+    // Counters: one per N-block of the narrowest strip (BN=32), per group.
+    s.cnt_n = (V2_MAX_N + 15) / 16 + V2_MAX_GROUPS;
     int prev_dev = 0;
     hipGetDevice(&prev_dev);
     hipSetDevice(device);
@@ -494,20 +630,29 @@ extern "C" bool rdna4_gemm_ml84_decode_v2_prewarm(int device, hipStream_t stream
     return ml84_v2_scratch_get(device, stream) != nullptr;
 }
 
-// Split-K fill law -- radiance_mxfp4_fp8.hip:1099-1112, verbatim constants
-// (fill=110 at M<=24 else 78; narrowest ks in {1,2,4} clearing nblk*ks>=fill).
-static int ml84_decode_v2_split_k_for(int nblk, int M) {
-    const int fill = (M <= 24) ? 110 : 78;
-    for (int ks = 1; ks < V2_MAX_KS; ks <<= 1) {
-        if (nblk * ks >= fill) return ks;
+// Split-K pick -- radiance_mxfp4_fp8.hip:1099-1112 fill law. Default fill=110
+// at M<=24 else 78; narrowest ks (1,2,4,... up to the ceiling) clearing
+// nblk*ks>=fill. A forced ks wins over the law. Result is floored to a power
+// of two and clamped to the ceiling (tune.ks_max, default 4).
+static int ml84_decode_v2_pick_ks(int nblk, int M, int forced, const ml84_v2_tune& t) {
+    const int cap = t.ks_max >= 8 ? 8 : t.ks_max >= 4 ? 4 : t.ks_max >= 2 ? 2 : V2_DEF_KS_MAX;
+    int ks = cap;
+    if (forced > 0) {
+        ks = forced;
+    } else {
+        const int fill = t.fill > 0 ? t.fill : ((M <= 24) ? 110 : 78);
+        for (int k = 1; k < cap; k <<= 1) {
+            if (nblk * k >= fill) { ks = k; break; }
+        }
     }
-    return V2_MAX_KS;
+    ks = (ks >= 8) ? 8 : (ks >= 4) ? 4 : (ks >= 2) ? 2 : 1;
+    return ks < cap ? ks : cap;
 }
 
 static bool ml84_decode_v2_launch(int G, int M, const void* A, const ml84_v2_grp& grp,
                                   float* C_f32, const float* a_scale,
                                   int M_pad, int N, int K, int n_splits, int lda, int sa, int ldc,
-                                  int max_m, hipStream_t stream) {
+                                  int max_m, const ml84_v2_tune& tune, hipStream_t stream) {
     if (G <= 0 || G > V2_MAX_GROUPS) return false;
     // max_m is the caller's M band: 16 for rdna4_gemm_ml84_decode_v2 (its
     // shipped routing, see below), V2_MAX_M for the M-tile band entry point.
@@ -517,6 +662,8 @@ static bool ml84_decode_v2_launch(int G, int M, const void* A, const ml84_v2_grp
     // Per-group split-K scratch slices must fit the one persistent buffer.
     if ((size_t) G * (size_t) N > (size_t) V2_MAX_N) return false;
     if (K <= 0 || (K % QK_ML8) != 0) return false;
+    const int dwn = tune.dwn > 0 ? tune.dwn : V2_DWN;
+    if (dwn != 8 && dwn != 4 && dwn != 2) return false;
 
     // Measured 2026-09-19 (bench/gemm_ml84_decode_v2_bench, R9700 DPM auto):
     // M<=16 wins 1.2-4.4x over the old split-K on every production shape;
@@ -528,12 +675,8 @@ static bool ml84_decode_v2_launch(int G, int M, const void* A, const ml84_v2_grp
     // on those two shapes.
     const int dtm = (M + 15) / 16;   // smallest 16-row M-tile covering real M (1..4)
     const int dbk = (K % 128 == 0) ? 128 : 64;
-    const int nblk = (N + V2_BN - 1) / V2_BN;
+    const int nblk = (N + 16 * dwn - 1) / (16 * dwn);
 
-    static const int env_ks = [] {
-        const char* e = std::getenv("MT_ML8_4_DECODE_V2_KS");
-        return e ? std::atoi(e) : 0;
-    }();
     // Non-temporal weight loads measured SLOWER on RDNA4 (M=1 5120x5120:
     // 63 us NT vs 30 us plain; every shape agrees) -- default off,
     // MT_ML8_4_DECODE_V2_NT=1 opts in.
@@ -541,50 +684,54 @@ static bool ml84_decode_v2_launch(int G, int M, const void* A, const ml84_v2_grp
         const char* e = std::getenv("MT_ML8_4_DECODE_V2_NT");
         return !(e && std::atoi(e) != 0);
     }();
-    // Split-K width: the fill law (split_k_for) picks it unless forced. Its
-    // partial-buffer cost is linear in M, so it is the only knob that moves
-    // with the M-tile band.
-    int ks = env_ks > 0 ? env_ks : (n_splits > 0 ? n_splits : ml84_decode_v2_split_k_for(nblk * G, M));
-    ks = (ks >= 4) ? 4 : (ks >= 2) ? 2 : 1;
+    // Split-K width: tune.ks (env MT_ML8_4_DECODE_V2_KS) > explicit n_splits > fill law.
+    const int ks = ml84_decode_v2_pick_ks(nblk * G, M, tune.ks > 0 ? tune.ks : n_splits, tune);
     const bool use_nt = !env_nt_off;
+    const int pipe = tune.pipe ? 1 : 0;
 
     float* P = nullptr;
     int* cnt = nullptr;
+    int kcap = V2_DEF_KS_MAX;
     if (ks > 1) {
         int device = 0;
         hipGetDevice(&device);
         ml84_v2_scratch* scr = ml84_v2_scratch_get(device, stream);
         if (scr == nullptr) return false;   // capturing with no warm scratch yet, or OOM -- caller falls back
+        if (ks > scr->kcap) return false;   // split wider than the scratch (MT_ML8_4_V2_KS_MAX)
         P = scr->partial;
         cnt = scr->cnt;
+        kcap = scr->kcap;
     }
 
     const dim3 grid(nblk, G, ks);
-    const dim3 block(V2_DWN * 32);
+    const dim3 block(dwn * 32);
 
-#define V2_LAUNCH(DBK_, KS_, DTM_, NT_)                                                       \
-    ml84_decode_v2_kernel<DBK_, KS_, DTM_, NT_><<<grid, block, 0, stream>>>(                   \
-        (const float8_t*) A, grp, a_scale, P, cnt, C_f32, M, N, K, lda, sa, ldc)
-#define V2_BY_DTM(DBK_, KS_, NT_)                                                             \
+#define V2_LAUNCH(DBK_, DTM_, NT_, DWN_, PIPE_)                                               \
+    ml84_decode_v2_kernel<DBK_, DTM_, NT_, DWN_, PIPE_><<<grid, block, 0, stream>>>(          \
+        (const float8_t*) A, grp, a_scale, P, cnt, C_f32, M, N, K, lda, sa, ldc, ks, kcap)
+#define V2_BY_DTM(DBK_, NT_, DWN_, PIPE_)                                                     \
     do {                                                                                       \
-        if (dtm == 1)      { V2_LAUNCH(DBK_, KS_, 1, NT_); }                                   \
-        else if (dtm == 2) { V2_LAUNCH(DBK_, KS_, 2, NT_); }                                   \
-        else if (dtm == 3) { V2_LAUNCH(DBK_, KS_, 3, NT_); }                                   \
-        else               { V2_LAUNCH(DBK_, KS_, 4, NT_); }                                   \
+        if (dtm == 1)      { V2_LAUNCH(DBK_, 1, NT_, DWN_, PIPE_); }                           \
+        else if (dtm == 2) { V2_LAUNCH(DBK_, 2, NT_, DWN_, PIPE_); }                           \
+        else if (dtm == 3) { V2_LAUNCH(DBK_, 3, NT_, DWN_, PIPE_); }                           \
+        else               { V2_LAUNCH(DBK_, 4, NT_, DWN_, PIPE_); }                           \
     } while (0)
-#define V2_BY_KS(DBK_, NT_)                                                                   \
+#define V2_BY_PIPE(DBK_, NT_, DWN_)                                                           \
+    do { if (pipe) { V2_BY_DTM(DBK_, NT_, DWN_, 1); } else { V2_BY_DTM(DBK_, NT_, DWN_, 0); } } while (0)
+#define V2_BY_DWN(DBK_, NT_)                                                                  \
     do {                                                                                       \
-        if (ks == 1)      { V2_BY_DTM(DBK_, 1, NT_); }                                         \
-        else if (ks == 2) { V2_BY_DTM(DBK_, 2, NT_); }                                         \
-        else              { V2_BY_DTM(DBK_, 4, NT_); }                                         \
+        if (dwn == 8)      { V2_BY_PIPE(DBK_, NT_, 8); }                                       \
+        else if (dwn == 4) { V2_BY_PIPE(DBK_, NT_, 4); }                                       \
+        else               { V2_BY_PIPE(DBK_, NT_, 2); }                                       \
     } while (0)
 #define V2_BY_DBK(NT_)                                                                        \
-    do { if (dbk == 128) { V2_BY_KS(128, NT_); } else { V2_BY_KS(64, NT_); } } while (0)
+    do { if (dbk == 128) { V2_BY_DWN(128, NT_); } else { V2_BY_DWN(64, NT_); } } while (0)
 
     if (use_nt) { V2_BY_DBK(true); } else { V2_BY_DBK(false); }
 
 #undef V2_BY_DBK
-#undef V2_BY_KS
+#undef V2_BY_DWN
+#undef V2_BY_PIPE
 #undef V2_BY_DTM
 #undef V2_LAUNCH
 
@@ -593,20 +740,21 @@ static bool ml84_decode_v2_launch(int G, int M, const void* A, const ml84_v2_grp
 
 static bool ml84_decode_v2_single(int max_m, int M, const void* A, const uint8_t* B_nib, const uint8_t* lut,
                                   float* C_f32, const float* a_scale, const float* b_scale_g,
-                                  int M_pad, int N, int K, int n_splits, hipStream_t stream) {
+                                  int M_pad, int N, int K, int n_splits, const ml84_v2_tune& tune,
+                                  hipStream_t stream) {
     ml84_v2_grp grp = {};
     grp.B_nib[0] = B_nib;
     grp.lut[0] = lut;
     grp.b_scale_g[0] = b_scale_g;
     return ml84_decode_v2_launch(1, M, A, grp, C_f32, a_scale, M_pad, N, K, n_splits,
-                                 /*lda=*/K, /*sa=*/1, /*ldc=*/N, max_m, stream);
+                                 /*lda=*/K, /*sa=*/1, /*ldc=*/N, max_m, tune, stream);
 }
 
 extern "C" bool rdna4_gemm_ml84_decode_v2(int M, const void* A, const uint8_t* B_nib, const uint8_t* lut,
                                           float* C_f32, const float* a_scale, const float* b_scale_g,
                                           int M_pad, int N, int K, int n_splits, hipStream_t stream) {
     return ml84_decode_v2_single(/*max_m=*/16, M, A, B_nib, lut, C_f32, a_scale, b_scale_g,
-                                 M_pad, N, K, n_splits, stream);
+                                 M_pad, N, K, n_splits, ml84_v2_env_tune(), stream);
 }
 
 // M-tile band entry point: 16 < M <= V2_MAX_M (64). Same arguments and
@@ -615,7 +763,23 @@ extern "C" bool rdna4_gemm_ml84_decode_v2_m64(int M, const void* A, const uint8_
                                               float* C_f32, const float* a_scale, const float* b_scale_g,
                                               int M_pad, int N, int K, int n_splits, hipStream_t stream) {
     return ml84_decode_v2_single(/*max_m=*/V2_MAX_M, M, A, B_nib, lut, C_f32, a_scale, b_scale_g,
-                                 M_pad, N, K, n_splits, stream);
+                                 M_pad, N, K, n_splits, ml84_v2_env_tune(), stream);
+}
+
+extern "C" bool rdna4_gemm_ml84_decode_v2_m64_tuned(int M, const void* A, const uint8_t* B_nib, const uint8_t* lut,
+                                                    float* C_f32, const float* a_scale, const float* b_scale_g,
+                                                    int M_pad, int N, int K, const ml84_v2_tune* tune,
+                                                    hipStream_t stream) {
+    const ml84_v2_tune& t = tune ? *tune : ml84_v2_env_tune();
+    return ml84_decode_v2_single(/*max_m=*/V2_MAX_M, M, A, B_nib, lut, C_f32, a_scale, b_scale_g,
+                                 M_pad, N, K, /*n_splits=*/0, t, stream);
+}
+
+extern "C" int ml84_decode_v2_split_k(int N, int M, const ml84_v2_tune* tune) {
+    const ml84_v2_tune& t = tune ? *tune : ml84_v2_env_tune();
+    const int dwn = t.dwn > 0 ? t.dwn : V2_DWN;
+    if (dwn != 8 && dwn != 4 && dwn != 2) return 0;
+    return ml84_decode_v2_pick_ks((N + 16 * dwn - 1) / (16 * dwn), M, t.ks, t);
 }
 
 extern "C" bool rdna4_gemm_ml84_decode_v2_grouped(int G, int M, const void* A,
@@ -632,5 +796,5 @@ extern "C" bool rdna4_gemm_ml84_decode_v2_grouped(int G, int M, const void* A,
         grp.b_scale_g[g] = b_scale_g[g];
     }
     return ml84_decode_v2_launch(G, M, A, grp, C_f32, a_scale, M_pad, N, K, /*n_splits=*/0,
-                                 lda, sa, ldc, /*max_m=*/16, stream);
+                                 lda, sa, ldc, /*max_m=*/16, ml84_v2_env_tune(), stream);
 }
