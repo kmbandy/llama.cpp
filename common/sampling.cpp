@@ -127,6 +127,11 @@ struct common_sampler {
     // for rejection sampling; independent of the draft, or the target distribution is not preserved
     std::mt19937 rng;
 
+    // greedy chain in which no sampler can move the argmax: sample() takes the argmax of the raw
+    // logits instead of materializing and filtering an n_vocab candidate array
+    bool fast_greedy = false;
+    std::vector<llama_logit_bias> biases; // user logit biases + model suppress tokens (-INFINITY)
+
     void reset() {
         prev.clear();
 
@@ -445,6 +450,42 @@ struct common_sampler * common_sampler_init(
         /* .rng     = */ std::mt19937(llama_sampler_get_seed(chain) ^ 0x9e3779b9u),
     };
 
+    // exact greedy fast path: the chain ends in greedy and every sampler before it either keeps the
+    // argmax (top-k/p, min-p, typical, top-n-sigma, temperature) or is a no-op at these params.
+    // LLAMA_SAMPLER_FAST_GREEDY=0 disables.
+    {
+        static const bool enabled = [] {
+            const char * e = getenv("LLAMA_SAMPLER_FAST_GREEDY");
+            return e == nullptr || atoi(e) != 0;
+        }();
+        const bool greedy_tail = params.n_probs == 0 && !params.samplers.empty() &&
+            ((params.samplers.back() == COMMON_SAMPLER_TYPE_TEMPERATURE && params.temp == 0.0f && params.dynatemp_range == 0.0f) ||
+             (params.samplers.back() == COMMON_SAMPLER_TYPE_TOP_K && params.top_k == 1));
+        bool ok = enabled && greedy_tail && params.mirostat == 0 && !grmr && !rbudget &&
+                  !params.backend_sampling;
+        for (const auto & cnstr : params.samplers) {
+            switch (cnstr) {
+                case COMMON_SAMPLER_TYPE_DRY:         ok = ok && params.dry_multiplier == 0.0f; break;
+                case COMMON_SAMPLER_TYPE_XTC:         ok = ok && params.xtc_probability <= 0.0f; break;
+                case COMMON_SAMPLER_TYPE_PENALTIES:   ok = ok && (params.penalty_last_n == 0 ||
+                                                                  (params.penalty_repeat == 1.0f && params.penalty_freq == 0.0f &&
+                                                                   params.penalty_present == 0.0f)); break;
+                case COMMON_SAMPLER_TYPE_INFILL:
+                case COMMON_SAMPLER_TYPE_ADAPTIVE_P:  ok = false; break;
+                default: break;
+            }
+        }
+        result->fast_greedy = ok;
+        if (ok) {
+            result->biases = params.logit_bias;
+            int32_t n_suppress = 0;
+            const llama_token * sup = llama_vocab_get_suppress_tokens(vocab, &n_suppress);
+            for (int32_t i = 0; i < n_suppress; ++i) {
+                result->biases.push_back({ sup[i], -INFINITY });
+            }
+        }
+    }
+
     return result;
 }
 
@@ -617,6 +658,45 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
     auto & rbudget = gsmpl->rbudget;
     auto & chain = gsmpl->chain;
     auto & cur_p = gsmpl->cur_p; // initialized by set_logits
+
+    if (gsmpl->fast_greedy && llama_get_sampled_token_ith(ctx, idx) == LLAMA_TOKEN_NULL &&
+        llama_get_sampled_logits_ith(ctx, idx) == nullptr && llama_get_sampled_probs_ith(ctx, idx) == nullptr) {
+        const float * logits = llama_get_logits_ith(ctx, idx);
+        GGML_ASSERT(logits != nullptr);
+        const int n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(ctx)));
+        int   best   = 0;
+        float best_l = logits[0];
+        for (int i = 1; i < n_vocab; ++i) {
+            if (logits[i] > best_l) {
+                best_l = logits[i];
+                best   = i;
+            }
+        }
+        // the logit-bias sampler only moves the biased tokens: an unbiased raw argmax stays the
+        // argmax unless a biased token's adjusted logit beats it. A biased raw argmax takes the full chain.
+        bool exact = true;
+        for (const auto & lb : gsmpl->biases) {
+            if (lb.token == best) {
+                exact = false;
+                break;
+            }
+        }
+        if (exact) {
+            for (const auto & lb : gsmpl->biases) {
+                const float l = logits[lb.token] + lb.bias;
+                if (l > best_l) {
+                    best_l = l;
+                    best   = lb.token;
+                }
+            }
+        }
+        if (exact) {
+            gsmpl->cur.resize(1);
+            gsmpl->cur[0] = llama_token_data{ best, best_l, 0.0f };
+            cur_p = { gsmpl->cur.data(), 1, 0, true };
+            return best;
+        }
+    }
 
     gsmpl->set_logits(ctx, idx);
 
