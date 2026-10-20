@@ -664,13 +664,29 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
         const float * logits = llama_get_logits_ith(ctx, idx);
         GGML_ASSERT(logits != nullptr);
         const int n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(ctx)));
-        int   best   = 0;
-        float best_l = logits[0];
-        for (int i = 1; i < n_vocab; ++i) {
-            if (logits[i] > best_l) {
-                best_l = logits[i];
-                best   = i;
+        // two passes so the max reduction vectorizes (lane-wise select, no index dependency), then the
+        // first index holding it -- the same token the strict-'>' scalar scan picks
+        constexpr int L = 16;
+        float lane_max[L];
+        for (int j = 0; j < L; ++j) {
+            lane_max[j] = -INFINITY;
+        }
+        int i = 0;
+        for (; i + L <= n_vocab; i += L) {
+            for (int j = 0; j < L; ++j) {
+                lane_max[j] = logits[i + j] > lane_max[j] ? logits[i + j] : lane_max[j];
             }
+        }
+        float best_l = -INFINITY;
+        for (int j = 0; j < L; ++j) {
+            best_l = lane_max[j] > best_l ? lane_max[j] : best_l;
+        }
+        for (; i < n_vocab; ++i) {
+            best_l = logits[i] > best_l ? logits[i] : best_l;
+        }
+        int best = 0;
+        while (best < n_vocab - 1 && !(logits[best] == best_l)) {
+            ++best;
         }
         // the logit-bias sampler only moves the biased tokens: an unbiased raw argmax stays the
         // argmax unless a biased token's adjusted logit beats it. A biased raw argmax takes the full chain.
