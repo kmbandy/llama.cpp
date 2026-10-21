@@ -785,6 +785,17 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
 
     if (gsmpl->fast_greedy && llama_get_sampled_token_ith(ctx, idx) == LLAMA_TOKEN_NULL &&
         llama_get_sampled_logits_ith(ctx, idx) == nullptr && llama_get_sampled_probs_ith(ctx, idx) == nullptr) {
+        // LLAMA_GPU_ARGMAX: the graph's own argmax (same first-index tie rule); without logit biases it is
+        // the answer, and the logits are never read back. The candidate logit is unknown (n_probs == 0 here).
+        if (gsmpl->biases.empty()) {
+            const llama_token am = llama_get_argmax_ith(ctx, idx);
+            if (am != LLAMA_TOKEN_NULL) {
+                gsmpl->cur.resize(1);
+                gsmpl->cur[0] = llama_token_data{ am, 0.0f, 0.0f };
+                cur_p = { gsmpl->cur.data(), 1, 0, true };
+                return am;
+            }
+        }
         const float * logits = llama_get_logits_ith(ctx, idx);
         GGML_ASSERT(logits != nullptr);
         const int n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(ctx)));

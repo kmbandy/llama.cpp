@@ -5369,6 +5369,9 @@ ggml_cgraph * llama_model::build_graph(const llm_graph_params & params) const {
     // add backend sampling layers (if any)
     llm->build_sampling();
 
+    // LLAMA_GPU_ARGMAX: in-graph argmax of the logits
+    llm->build_argmax();
+
     if (!is_staged_non_terminal) {
         // if the gguf model was converted with --sentence-transformers-dense-modules
         // there will be two additional dense projection layers

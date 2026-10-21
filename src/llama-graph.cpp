@@ -2099,6 +2099,8 @@ void llm_graph_result::reset() {
     std::fill(t_layer_inp.begin(), t_layer_inp.end(), nullptr);
     layer_inp_skipped = false;
 
+    t_argmax = nullptr;
+
     t_sampled.clear();
     t_sampled_probs.clear();
     t_sampled_logits.clear();
@@ -5618,6 +5620,27 @@ void llm_graph_context::build_logits() const {
     if (res->t_logits != nullptr) {
         ggml_build_forward_expand(gf, res->t_logits);
     }
+}
+
+bool llama_gpu_argmax_enabled() {
+    static const bool on = [] {
+        const char * e = getenv("LLAMA_GPU_ARGMAX");
+        return e != nullptr && atoi(e) != 0;
+    }();
+    return on;
+}
+
+void llm_graph_context::build_argmax() const {
+    // the target context only (a draft context's "logits" are its own head/selector output), and not
+    // alongside backend sampling, which has its own sampled-token outputs
+    if (!llama_gpu_argmax_enabled() || cparams.ctx_other != nullptr || !samplers.empty() || !res->t_logits ||
+            res->t_logits->type != GGML_TYPE_F32 || !ggml_is_matrix(res->t_logits)) {
+        return;
+    }
+    res->t_argmax = ggml_argmax(ctx0, res->t_logits);
+    ggml_set_name(res->t_argmax, "result_argmax");
+    ggml_set_output(res->t_argmax);
+    ggml_build_forward_expand(gf, res->t_argmax);
 }
 
 void llm_graph_context::build_sampling() const {

@@ -14,6 +14,9 @@
 #include <functional>
 #include <map>
 
+// LLAMA_GPU_ARGMAX=1 (see llm_graph_context::build_argmax)
+bool llama_gpu_argmax_enabled();
+
 struct ggml_cgraph;
 struct ggml_context;
 struct ggml_tensor;
@@ -1235,6 +1238,7 @@ public:
 
     ggml_tensor * get_inp_tokens()  const { return t_inp_tokens; }
     ggml_tensor * get_logits()      const { return t_logits; }
+    ggml_tensor * get_argmax()      const { return t_argmax; }
     ggml_tensor * get_embd()        const { return t_embd; }
     ggml_tensor * get_embd_pooled() const { return t_embd_pooled; }
     ggml_tensor * get_h_nextn()     const { return t_h_nextn; }
@@ -1299,6 +1303,8 @@ public:
     // this ubatch (DS4.1 CED skip-nonfinal: no decoder, nothing downstream reads its rows).
     // The taps stay null and extract_layer_inputs zero-fills their rows.
     bool layer_inp_skipped = false;
+
+    ggml_tensor * t_argmax = nullptr; // LLAMA_GPU_ARGMAX: I32 [n_outputs]
 
     std::vector<ggml_tensor *> t_sampled;
     std::vector<ggml_tensor *> t_sampled_probs;
@@ -1945,6 +1951,9 @@ struct llm_graph_context {
     //
 
     void build_sampling() const;
+
+    // LLAMA_GPU_ARGMAX=1: per-output argmax of the logits, computed in the graph (see llama_get_argmax_ith)
+    void build_argmax() const;
 
     //
     // dense (out)

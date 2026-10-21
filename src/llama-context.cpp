@@ -2619,6 +2619,7 @@ enum llama_pooling_type llama_context::pooling_type() const {
 }
 
 float * llama_context::get_logits() {
+    wp_materialize_logits();
     output_reorder();
 
     return logits.data;
@@ -2690,6 +2691,10 @@ bool llama_context::output_project(const float * hidden, int32_t n_tokens, float
                 __func__, logits.size, (int64_t) n_tokens * n_vocab);
         return false;
     }
+
+    // these logits replace whatever a decode left (deferred or not)
+    wp_lazy_logits.pending = false;
+    wp_argmax_valid        = false;
 
     if (!sched_proj) {
         // input leaf + mul_mat (+ optional output_s scale); the meta backend may
@@ -2864,6 +2869,9 @@ bool llama_context::dspark_markov_head(const float * base,
         return false;
     }
 
+    wp_lazy_logits.pending = false;
+    wp_argmax_valid        = false;
+
     output_reorder();
 
     // The head builds ~10 nodes per block position plus the trailing permutes; block_size
@@ -2983,7 +2991,38 @@ int64_t llama_context::output_resolve_row(int32_t i) const {
     return j;
 }
 
+void llama_context::wp_materialize_logits() {
+    if (!wp_lazy_logits.pending) {
+        return;
+    }
+    wp_lazy_logits.pending = false;
+    const int64_t n_vocab = model.vocab.n_tokens();
+    ggml_backend_tensor_get(wp_lazy_logits.t, logits.data + wp_lazy_logits.dst_row*n_vocab, 0,
+            wp_lazy_logits.n_copy*n_vocab*sizeof(float));
+}
+
+llama_token llama_context::get_argmax_ith(int32_t i) {
+    if (!wp_argmax_valid) {
+        return LLAMA_TOKEN_NULL;
+    }
+    output_reorder();
+    try {
+        const int64_t j = output_resolve_row(i);
+        const int64_t n_vocab = model.vocab.n_tokens();
+        const int64_t n_logit_rows = n_vocab > 0 ? (int64_t) (logits.size / (size_t) n_vocab) : 0;
+        const int64_t first_logit = std::max<int64_t>(0, (int64_t) n_outputs - n_logit_rows);
+        const int64_t r = j - first_logit;
+        if (r < 0 || r >= (int64_t) wp_argmax.size()) {
+            return LLAMA_TOKEN_NULL;
+        }
+        return wp_argmax[r];
+    } catch (const std::exception &) {
+        return LLAMA_TOKEN_NULL;
+    }
+}
+
 float * llama_context::get_logits_ith(int32_t i) {
+    wp_materialize_logits();
     output_reorder();
 
     try {
@@ -4789,6 +4828,8 @@ static size_t llama_batch_fork_n_embd(const llama_context & ctx, const llama_bat
 }
 
 int llama_context::encode(const llama_batch_ext & batch_inp, bool sparse_outputs) {
+    wp_argmax_valid        = false;
+    wp_lazy_logits.pending = false;
     if (batch_inp.tokens.empty()) {
         LLAMA_LOG_ERROR("%s: n_tokens == 0\n", __func__);
         return -1;
@@ -5077,6 +5118,8 @@ static bool needs_raw_logits(const llama_ubatch & ubatch, const std::map<llama_s
 
 int llama_context::decode(const llama_batch_ext & batch_inp) {
     const ggml_host_phase_scope host_phase_decode(GGML_HOST_PHASE_DECODE);
+    wp_argmax_valid        = false;
+    wp_lazy_logits.pending = false;
     // WP_STEP_STATS=1: reset the per-decode-call graph_compute accumulator
     // (see wp_last_graph_compute_ns() in llama-context.h) so process_ubatch()
     // below can SUM across every ubatch this call splits into (a wide
@@ -5556,7 +5599,24 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                 GGML_ASSERT( output_prev + n_outputs_ubatch <= n_outputs_all);
                 GGML_ASSERT((dst_row + n_copy)*n_vocab <= (int64_t) logits.size);
                 float * logits_out = logits.data + dst_row*n_vocab;
-                ggml_backend_tensor_get_async(backend_res, t_logits, logits_out, 0, n_copy*n_vocab*sizeof(float));
+                // LLAMA_GPU_ARGMAX: this ubatch holds every output of the call and its argmax is read back,
+                // so a greedy reader needs no logits -- defer the copy until something reads them
+                // (wp_materialize_logits; t_logits stays valid until this context's next graph compute)
+                if (res->get_argmax() != nullptr && n_outputs_ubatch == n_outputs_all && n_copy == n_outputs_ubatch) {
+                    wp_lazy_logits.pending = true;
+                    wp_lazy_logits.t       = t_logits;
+                    wp_lazy_logits.dst_row = dst_row;
+                    wp_lazy_logits.n_copy  = n_copy;
+                } else {
+                    ggml_backend_tensor_get_async(backend_res, t_logits, logits_out, 0, n_copy*n_vocab*sizeof(float));
+                }
+            }
+            if (ggml_tensor * t_argmax = res->get_argmax(); t_argmax != nullptr && n_copy > 0) {
+                if ((int64_t) wp_argmax.size() < dst_row + n_copy) {
+                    wp_argmax.resize(std::max<int64_t>(dst_row + n_copy, n_outputs_all));
+                }
+                ggml_backend_tensor_get_async(backend_res, t_argmax, wp_argmax.data() + dst_row, 0, n_copy*sizeof(int32_t));
+                wp_argmax_valid = true;
             }
         }
 
@@ -6558,11 +6618,17 @@ void llama_context::output_reorder() {
     const uint64_t n_embd_layer_inp = llama_context_layer_inp_size(model);
     GGML_UNUSED(n_embd);
 
+    if (!output_swaps.empty()) {
+        wp_materialize_logits(); // the swaps permute logits rows
+    }
     for (size_t s = 0; s < output_swaps.size(); ++s) {
         const uint64_t i0 = output_swaps[s].i0;
         const uint64_t i1 = output_swaps[s].i1;
 
         const uint64_t n_logit_rows = n_vocab > 0 ? (uint64_t) (logits.size / n_vocab) : 0;
+        if (wp_argmax_valid && i0 < wp_argmax.size() && i1 < wp_argmax.size()) {
+            std::swap(wp_argmax[i0], wp_argmax[i1]);
+        }
         if (logits.size > 0 && i0 < n_logit_rows && i1 < n_logit_rows) {
             for (uint64_t k = 0; k < n_vocab; k++) {
                 std::swap(logits.data[i0*n_vocab + k], logits.data[i1*n_vocab + k]);
@@ -8334,6 +8400,7 @@ size_t llama_context::state_seq_save_file(llama_seq_id seq_id, const char * file
 
 size_t llama_context::state_write_data(llama_io_write_i & io) {
     LLAMA_LOG_DEBUG("%s: writing state\n", __func__);
+    wp_materialize_logits();
 
     // write model info
     {
@@ -9175,6 +9242,12 @@ float * llama_get_embeddings_layer_inp(llama_context * ctx, uint32_t lid) {
 
 bool llama_set_sampler(llama_context * ctx, llama_seq_id seq_id, llama_sampler * smpl) {
     return ctx->set_sampler(seq_id, smpl);
+}
+
+llama_token llama_get_argmax_ith(llama_context * ctx, int32_t i) {
+    ctx->synchronize();
+
+    return ctx->get_argmax_ith(i);
 }
 
 llama_token llama_get_sampled_token_ith(llama_context * ctx, int32_t i) {

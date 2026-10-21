@@ -421,6 +421,23 @@ private:
 
     void output_reorder();
 
+    // LLAMA_GPU_ARGMAX: per-output argmax read back from the graph (rows match the logits rows), and the
+    // logits readback of a single-ubatch decode deferred until something reads the logits
+    std::vector<int32_t> wp_argmax;
+    bool                 wp_argmax_valid = false;
+    struct {
+        bool           pending = false;
+        ggml_tensor *  t       = nullptr;
+        int64_t        dst_row = 0;
+        int64_t        n_copy  = 0;
+    } wp_lazy_logits;
+    void wp_materialize_logits();
+
+public:
+    llama_token get_argmax_ith(int32_t i);
+
+private:
+
     // map the output row index `i` to batch index
     int64_t output_resolve_row(int32_t i) const;
 

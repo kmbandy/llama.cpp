@@ -1416,6 +1416,10 @@ extern "C" {
     // Returns LLAMA_TOKEN_NULL if no token was sampled.
     LLAMA_API llama_token llama_get_sampled_token_ith(struct llama_context * ctx, int32_t i);
 
+    // LLAMA_GPU_ARGMAX=1: argmax of output i's logits, computed in the graph (no logits readback needed;
+    // first index on ties). LLAMA_TOKEN_NULL when not available for this output.
+    LLAMA_API llama_token llama_get_argmax_ith(struct llama_context * ctx, int32_t i);
+
     // Get the backend sampled probabilities for the ith token
     // The index matches llama_get_sampled_token_ith().
     // Returns NULL if no probabilities were generated.
