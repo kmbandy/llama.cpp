@@ -9860,10 +9860,141 @@ static bool ggml_cuda_try_ssm_conv_l2_fuse(ggml_backend_cuda_context * cuda_ctx,
     return true;
 }
 
+// Batched CPY: a run of consecutive same-shape CPY nodes whose source and destination
+// pointers each advance by a constant (possibly negative) byte step becomes one launch.
+// The recurrent rollback writes K conv-state snapshots per layer this way (a sliding
+// window of conv_input into K cache groups in REVERSED order, see build_conv_state),
+// K tiny launches per layer otherwise. GGML_CUDA_CPY_BATCH=0 disables.
+template <typename T>
+static __global__ void k_cpy_batched(const char * __restrict__ src, char * __restrict__ dst, const int64_t ne,
+        const int64_t sne0, const int64_t sne1, const int64_t sne2,
+        const int64_t snb0, const int64_t snb1, const int64_t snb2, const int64_t snb3,
+        const int64_t dne0, const int64_t dne1, const int64_t dne2,
+        const int64_t dnb0, const int64_t dnb1, const int64_t dnb2, const int64_t dnb3,
+        const int64_t src_step, const int64_t dst_step) {
+    const int64_t j = blockIdx.y;
+    for (int64_t e = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; e < ne; e += (int64_t) gridDim.x * blockDim.x) {
+        int64_t r = e;
+        const int64_t s0 = r % sne0; r /= sne0;
+        const int64_t s1 = r % sne1; r /= sne1;
+        const int64_t s2 = r % sne2; const int64_t s3 = r / sne2;
+        r = e;
+        const int64_t d0 = r % dne0; r /= dne0;
+        const int64_t d1 = r % dne1; r /= dne1;
+        const int64_t d2 = r % dne2; const int64_t d3 = r / dne2;
+        *(T *) (dst + j * dst_step + d0 * dnb0 + d1 * dnb1 + d2 * dnb2 + d3 * dnb3) =
+            *(const T *) (src + j * src_step + s0 * snb0 + s1 * snb1 + s2 * snb2 + s3 * snb3);
+    }
+}
+
+// byte extent [lo, hi) a strided view touches, relative to its data pointer
+static int64_t ggml_cuda_view_extent(const ggml_tensor * t) {
+    int64_t hi = ggml_type_size(t->type);
+    for (int d = 0; d < GGML_MAX_DIMS; ++d) {
+        hi += (t->ne[d] - 1) * (int64_t) t->nb[d];
+    }
+    return hi;
+}
+
+static int ggml_cuda_try_cpy_batch(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+    static const bool enabled = [] {
+        const char * e = getenv("GGML_CUDA_CPY_BATCH");
+        return e == nullptr || atoi(e) != 0;
+    }();
+    const ggml_tensor * c0 = cgraph->nodes[i];
+    if (!enabled || c0->op != GGML_OP_CPY) {
+        return 0;
+    }
+    const ggml_tensor * s0 = c0->src[0];
+    const ggml_tensor * d0 = c0->src[1];
+    if (s0->type != d0->type || ggml_blck_size(s0->type) != 1 ||
+        (ggml_type_size(s0->type) != 4 && ggml_type_size(s0->type) != 2) ||
+        ggml_nelements(s0) != ggml_nelements(d0) || s0->ne[0] == 0) {
+        return 0;
+    }
+    const int64_t s_ext = ggml_cuda_view_extent(s0);
+    const int64_t d_ext = ggml_cuda_view_extent(d0);
+
+    int     n_cpy    = 1;
+    int     last     = i;
+    int64_t src_step = 0;
+    int64_t dst_step = 0;
+    const ggml_tensor * ps = s0;
+    const ggml_tensor * pd = d0;
+    for (int k = i + 1; k < cgraph->n_nodes && n_cpy < 65535; ++k) {
+        const ggml_tensor * n = cgraph->nodes[k];
+        if (n->op != GGML_OP_CPY) {
+            if (ggml_cuda_is_view_or_noop(n)) {
+                continue;
+            }
+            break;
+        }
+        const ggml_tensor * s = n->src[0];
+        const ggml_tensor * d = n->src[1];
+        if (s->type != s0->type || d->type != d0->type ||
+            memcmp(s->ne, s0->ne, sizeof(s->ne)) != 0 || memcmp(s->nb, s0->nb, sizeof(s->nb)) != 0 ||
+            memcmp(d->ne, d0->ne, sizeof(d->ne)) != 0 || memcmp(d->nb, d0->nb, sizeof(d->nb)) != 0) {
+            break;
+        }
+        const int64_t ss = (const char *) s->data - (const char *) ps->data;
+        const int64_t ds = (const char *) d->data - (const char *) pd->data;
+        if (n_cpy == 1) {
+            // distinct destinations that never overlap each other
+            if (ds == 0 || (ds > 0 ? ds : -ds) < d_ext) {
+                break;
+            }
+            src_step = ss;
+            dst_step = ds;
+        } else if (ss != src_step || ds != dst_step) {
+            break;
+        }
+        ps = s;
+        pd = d;
+        ++n_cpy;
+        last = k;
+    }
+    if (n_cpy < 2) {
+        return 0;
+    }
+
+    // no copy may read bytes another copy of the batch writes
+    const char * s_base = (const char *) s0->data;
+    const char * d_base = (const char *) d0->data;
+    const int64_t s_lo = std::min<int64_t>(0, src_step * (n_cpy - 1));
+    const int64_t s_hi = std::max<int64_t>(0, src_step * (n_cpy - 1)) + s_ext;
+    const int64_t d_lo = std::min<int64_t>(0, dst_step * (n_cpy - 1));
+    const int64_t d_hi = std::max<int64_t>(0, dst_step * (n_cpy - 1)) + d_ext;
+    if (s_base + s_lo < d_base + d_hi && d_base + d_lo < s_base + s_hi) {
+        return 0;
+    }
+
+    const int64_t ne = ggml_nelements(s0);
+    const int block = 256;
+    const int64_t gx = std::min<int64_t>((ne + block - 1) / block, 4096);
+    const dim3 grid((unsigned) gx, (unsigned) n_cpy, 1);
+#define GGML_CPY_BATCH_ARGS \
+        (const char *) s0->data, (char *) d0->data, ne, \
+        s0->ne[0], s0->ne[1], s0->ne[2], (int64_t) s0->nb[0], (int64_t) s0->nb[1], (int64_t) s0->nb[2], (int64_t) s0->nb[3], \
+        d0->ne[0], d0->ne[1], d0->ne[2], (int64_t) d0->nb[0], (int64_t) d0->nb[1], (int64_t) d0->nb[2], (int64_t) d0->nb[3], \
+        src_step, dst_step
+    if (ggml_type_size(s0->type) == 4) {
+        k_cpy_batched<float><<<grid, block, 0, cuda_ctx->stream()>>>(GGML_CPY_BATCH_ARGS);
+    } else {
+        k_cpy_batched<half><<<grid, block, 0, cuda_ctx->stream()>>>(GGML_CPY_BATCH_ARGS);
+    }
+#undef GGML_CPY_BATCH_ARGS
+    CUDA_CHECK(cudaGetLastError());
+    return last - i;
+}
+
 static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
 
     if (ggml_cuda_fusion_disabled()) {
         return 0;
+    }
+
+    if (const int n_skip = ggml_cuda_try_cpy_batch(cuda_ctx, cgraph, i)) {
+        return n_skip;
     }
 
     // escape hatch for the scale + unary [+ scale] fusion only, for A/B without a rebuild
