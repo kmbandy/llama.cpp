@@ -5936,6 +5936,59 @@ static int ggml_cuda_try_gdn_cache_fusion(
             break;
         }
     }
+
+    // ... and then the four log puts (k, v, g, beta of the last L tokens into the log rows): the kernel
+    // writes them as it reads each token (the replay reads a gathered copy of the old log, src[6], so
+    // nothing reads the rows it overwrites). GGML_GDN_LOG_FUSE=0 keeps the CPYs.
+    static const bool log_fuse = [] { const char * e = getenv("GGML_GDN_LOG_FUSE"); return e == nullptr || atoi(e) != 0; }();
+    if (log_fuse && fused_state_cpy.base != nullptr && ggml_cuda_gdn_replay_foldable(gdn)) {
+        float * ptr[4] = {};
+        int64_t nb2 = -1, nb3 = -1, L = -1;
+        int     last = -1;
+        int     n_found = 0;
+        for (int j = node_idx + skip + 1; j < cgraph->n_nodes && n_found < 4; ++j) {
+            const ggml_tensor * n = cgraph->nodes[j];
+            if (ggml_cuda_is_view_or_noop(n)) {
+                continue;
+            }
+            if (n->op != GGML_OP_CPY || (n->flags & GGML_TENSOR_FLAG_OUTPUT)) {
+                break;
+            }
+            const ggml_tensor * ls = n->src[0];
+            const ggml_tensor * ld = n->src[1];
+            const ggml_tensor * want = gdn->src[1 + n_found]; // k, v, g, beta
+            // ls: [ne0, ne1, L, n_seqs] view of `want` starting at token n_tokens - L
+            const int64_t Lc = ls->ne[2];
+            const bool ok = ls->type == GGML_TYPE_F32 && ld->type == GGML_TYPE_F32 && ld->data != nullptr &&
+                            Lc > 0 && Lc <= n_tokens && ls->ne[3] == n_seqs &&
+                            ls->nb[0] == sizeof(float) && ls->nb[1] == want->nb[1] && ls->nb[2] == want->nb[2] &&
+                            ls->nb[3] == want->nb[3] &&
+                            ls->data == (const char *) want->data + (n_tokens - Lc) * want->nb[2] &&
+                            ggml_are_same_shape(ls, ld) && ld->nb[0] == sizeof(float) &&
+                            ld->nb[1] == (size_t) ld->ne[0] * sizeof(float) &&
+                            (n_found == 0 ? (ls->ne[0] == S_v && ls->ne[1] <= H) :
+                             n_found == 1 ? (ls->ne[0] == S_v && ls->ne[1] == H) : (ls->ne[0] == 1 && ls->ne[1] == H)) &&
+                            (nb2 < 0 || ((int64_t) ld->nb[2] == nb2 && (int64_t) ld->nb[3] == nb3 && Lc == L));
+            if (!ok) {
+                break;
+            }
+            nb2 = (int64_t) ld->nb[2];
+            nb3 = (int64_t) ld->nb[3];
+            L   = Lc;
+            ptr[n_found++] = (float *) ld->data;
+            last = j;
+        }
+        if (n_found == 4) {
+            fused_state_cpy.log_k   = ptr[0];
+            fused_state_cpy.log_v   = ptr[1];
+            fused_state_cpy.log_g   = ptr[2];
+            fused_state_cpy.log_b   = ptr[3];
+            fused_state_cpy.log_nb2 = nb2;
+            fused_state_cpy.log_nb3 = nb3;
+            fused_state_cpy.log_L   = (int) L;
+            skip = last - node_idx;
+        }
+    }
     return skip;
 }
 

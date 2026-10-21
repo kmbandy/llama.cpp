@@ -37,6 +37,14 @@ struct gdn_replay_args {
     const float *   s_cache     = nullptr;
     const int32_t * s_rows      = nullptr;
     int64_t         s_row_elems = 0;
+    // log puts folded in (see ggml_cuda_gated_delta_net_fused_cache::log_*)
+    float *         log_k   = nullptr;
+    float *         log_v   = nullptr;
+    float *         log_g   = nullptr;
+    float *         log_b   = nullptr;
+    int64_t         log_nb2 = 0;
+    int64_t         log_nb3 = 0;
+    int             log_L   = 0;
 };
 
 // TSi/TSo: storage type of the input state and of the state written back (f32, or f16 for a 16-bit
@@ -270,6 +278,43 @@ gated_delta_net_cuda(const float * q,
         for (int r = 0; r < rows_per_lane; r++) {
             const int i          = r * lanes_per_col + lane_in_col;
             state[col * S_v + i] = ggml_cuda_cast<TSo>(s_shard[r]);
+        }
+    }
+
+    // LLAMA_GDN_REPLAY log puts (k, v, g, beta of the last log_L tokens), off the recurrence's
+    // critical path: each block copies its own v columns; the z == 0 block of head h also copies
+    // g/beta and, for h < Hk, the k head.
+    if constexpr (!KDA) {
+        if (ra.log_v != nullptr) {
+            const int     tid   = threadIdx.y * blockDim.x + threadIdx.x;
+            const int     nthr  = blockDim.x * blockDim.y;
+            const int     ncols = blockDim.y * cols_per_warp;
+            const int     col0  = blockIdx.z * ncols;
+            const int64_t tl0   = n_tokens - ra.log_L;
+            char * lv = (char *) ra.log_v + (int64_t) sequence * ra.log_nb3;
+            for (int e = tid; e < ra.log_L * ncols; e += nthr) {
+                const int j = e / ncols;
+                const int c = col0 + e % ncols;
+                const float * v_t = v + sequence * sv3 + (tok_offset + tl0 + j) * sv2 + h_idx * sv1;
+                *(float *) (lv + j * ra.log_nb2 + ((int64_t) h_idx * S_v + c) * sizeof(float)) = v_t[c];
+            }
+            if (blockIdx.z == 0) {
+                for (int j = tid; j < ra.log_L; j += nthr) {
+                    const int64_t gb_offset = sequence * sb3 + (tok_offset + tl0 + j) * sb2 + h_idx * sb1;
+                    const int64_t lo        = j * ra.log_nb2 + (int64_t) sequence * ra.log_nb3 + (int64_t) h_idx * sizeof(float);
+                    *(float *) ((char *) ra.log_g + lo) = g[gb_offset];
+                    *(float *) ((char *) ra.log_b + lo) = beta[gb_offset];
+                }
+                if ((int) h_idx < ra.Hk) {
+                    char * lk = (char *) ra.log_k + (int64_t) sequence * ra.log_nb3;
+                    for (int e = tid; e < ra.log_L * S_v; e += nthr) {
+                        const int j = e / S_v;
+                        const int i = e % S_v;
+                        const float * k_t = k + iq3 * sq3 + (tok_offset + tl0 + j) * sq2 + iq1 * sq1;
+                        *(float *) (lk + j * ra.log_nb2 + ((int64_t) h_idx * S_v + i) * sizeof(float)) = k_t[i];
+                    }
+                }
+            }
         }
     }
 }
@@ -2152,6 +2197,29 @@ static void ggml_cuda_gdn_replay(ggml_backend_cuda_context & ctx, const ggml_ten
     CUDA_CHECK(cudaGetLastError());
 }
 
+// the LLAMA_GDN_REPLAY op runs the autoregressive kernel with the replay folded in (see the impl below);
+// mirrors the impl's path choice (chunked / prefill-chunked / r4d decode take other kernels)
+bool ggml_cuda_gdn_replay_foldable(const ggml_tensor * dst) {
+    static const bool fold_env = [] { const char * e = std::getenv("GGML_GDN_REPLAY_FOLD"); return e == nullptr || std::atoi(e) != 0; }();
+    if (dst->src[6] == nullptr || !fold_env || ggml_cuda_gdn_replay_v1()) {
+        return false;
+    }
+    const int64_t S_v      = dst->src[2]->ne[0];
+    const int64_t n_tokens = dst->src[2]->ne[2];
+    const bool    kda      = dst->src[3]->ne[0] == S_v;
+    const int     K        = ggml_get_op_params_i32(dst, 0);
+    if (kda || K > 1 || S_v != 128 || n_tokens > GGML_CUDA_GDN_CHUNK_MAX) {
+        return false;
+    }
+    if (n_tokens >= 2 && ggml_cuda_gdn_chunked_enabled()) {
+        return false;
+    }
+    if (n_tokens <= 8 && ggml_cuda_gdn_r4d_decode_mode() != 0) {
+        return false;
+    }
+    return dst->src[1]->type == GGML_TYPE_F32 && dst->src[5]->type == GGML_TYPE_F32;
+}
+
 static void ggml_cuda_op_gated_delta_net_impl(
         ggml_backend_cuda_context & ctx, ggml_tensor * dst, const ggml_cuda_gated_delta_net_fused_cache * cache) {
     ggml_tensor * src_q     = dst->src[0];
@@ -2288,10 +2356,9 @@ static void ggml_cuda_op_gated_delta_net_impl(
     const int  r4d_dec_mode = (!kda && n_tokens <= 8) ? ggml_cuda_gdn_r4d_decode_mode() : 0;
     // LLAMA_GDN_REPLAY: fold the replay (and the fused base write) into the autoregressive kernel when
     // that is the path below; otherwise run the standalone replay first (and the base copy, if fused).
-    static const bool fold_env = [] { const char * e = std::getenv("GGML_GDN_REPLAY_FOLD"); return e == nullptr || std::atoi(e) != 0; }();
-    const bool fold_replay = dst->src[6] != nullptr && fold_env && !kda && !keep_rs && !use_chunked &&
-                             !use_prefill_chunked && r4d_dec_mode == 0 && S_v == 128 && !ggml_cuda_gdn_replay_v1() &&
+    const bool fold_replay = ggml_cuda_gdn_replay_foldable(dst) &&
                              cache != nullptr && cache->base != nullptr; // the base cpy reads the replayed s otherwise
+    GGML_ASSERT((fold_replay || cache == nullptr || cache->log_k == nullptr) && "gdn: log puts fused without the replay fold");
     gdn_replay_args ra;
     if (fold_replay) {
         const ggml_tensor * log  = dst->src[6];
@@ -2307,6 +2374,15 @@ static void ggml_cuda_op_gated_delta_net_impl(
         ra.Hk    = (int) Hk;
         ra.row   = row;
         ra.K_log = (int) (log->ne[1] / n_seqs);
+        if (cache->log_k != nullptr) {
+            ra.log_k   = cache->log_k;
+            ra.log_v   = cache->log_v;
+            ra.log_g   = cache->log_g;
+            ra.log_b   = cache->log_b;
+            ra.log_nb2 = cache->log_nb2;
+            ra.log_nb3 = cache->log_nb3;
+            ra.log_L   = cache->log_L;
+        }
         if (dst->src[8] != nullptr) {
             const ggml_tensor * rows  = dst->src[8];
             const ggml_tensor * cache_all = dst->src[9];
