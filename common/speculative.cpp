@@ -1913,6 +1913,38 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             }
         }
 
+        // WP_DFLASH_INJECT_BATCH=1: gather every sequence's injection rows into one draft decode instead of
+        // one decode per sequence (8 at par 8). Rows of different sequences are independent; the fused-encoder
+        // path only (features go straight into batch_inject.embd), no M-RoPE, no per-chunk debug capture.
+        static const bool inj_batch_env = [] {
+            const char * e = std::getenv("WP_DFLASH_INJECT_BATCH");
+            return e != nullptr && std::atoi(e) != 0;
+        }();
+        const bool inj_batch = inj_batch_env && fused_enc && !wp_dsph_on();
+        int32_t inj_n = 0;
+        std::vector<llama_pos> inj_pos; // M-RoPE: the 4 position sections are laid out per batch size at flush
+        auto inj_flush = [&]() -> bool {
+            if (inj_n == 0) {
+                return true;
+            }
+            batch_inject.n_tokens = inj_n;
+            if (is_mrope) {
+                for (int32_t i = 0; i < inj_n; ++i) {
+                    batch_inject.pos[0 * inj_n + i] = inj_pos[i];
+                    batch_inject.pos[1 * inj_n + i] = inj_pos[i];
+                    batch_inject.pos[2 * inj_n + i] = inj_pos[i];
+                    batch_inject.pos[3 * inj_n + i] = 0;
+                }
+            }
+            const int32_t rc = llama_decode(ctx_dft, batch_inject);
+            if (rc != 0) {
+                LOG_ERR("%s: batched llama_decode(ctx_dft) failed rc=%d (n_tokens=%d)\n", __func__, rc, (int) inj_n);
+                return false;
+            }
+            inj_n = 0;
+            return true;
+        };
+
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
             if (i_batch_beg[seq_id] < 0) {
                 continue;
@@ -2000,9 +2032,14 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                 // row width and row ORDER are re-derived per graph. On the DS4 SPLIT path
                 // (graph_dsv4) they are staged in features_buf and encoded separately,
                 // exactly as before.
-                batch_inject.n_tokens = n_chunk;
+                // batched: append this chunk after the rows already gathered (flush when it would not fit)
+                if (inj_batch && inj_n + n_chunk > n_ubatch && !inj_flush()) {
+                    return false;
+                }
+                const int32_t base = inj_batch ? inj_n : 0;
+                batch_inject.n_tokens = base + n_chunk;
 
-                float * features = batch_inject.embd;
+                float * features = batch_inject.embd + (size_t) base * n_embd_enc;
                 if (!fused_enc) {
                     features_buf.resize((size_t) n_chunk * n_embd_enc);
                     features = features_buf.data();
@@ -2066,15 +2103,24 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
 
                 for (int32_t i = 0; i < n_chunk; ++i) {
                     const llama_pos p = batch_in.pos[i_batch_beg[seq_id] + offset + i];
-                    batch_inject.pos[i] = p;
-                    if (is_mrope) {
+                    batch_inject.pos[base + i] = p;
+                    if (inj_batch) {
+                        if ((int32_t) inj_pos.size() < base + n_chunk) {
+                            inj_pos.resize(base + n_chunk);
+                        }
+                        inj_pos[base + i] = p;
+                    } else if (is_mrope) {
                         batch_inject.pos[1 * n_chunk + i] = p;
                         batch_inject.pos[2 * n_chunk + i] = p;
                         batch_inject.pos[3 * n_chunk + i] = 0;
                     }
-                    batch_inject.n_seq_id[i]  = 1;
-                    batch_inject.seq_id[i][0] = seq_id;
-                    batch_inject.logits[i]    = false;
+                    batch_inject.n_seq_id[base + i]  = 1;
+                    batch_inject.seq_id[base + i][0] = seq_id;
+                    batch_inject.logits[base + i]    = false;
+                }
+                if (inj_batch) {
+                    inj_n += n_chunk;
+                    continue;
                 }
                 // WP_DSPARK_HASH_TRACE (2/4): the feature rows actually injected (post
                 // gather, fused layout [n_chunk][n_embd_enc]) and the draft cache census.
@@ -2105,6 +2151,10 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                     return false;
                 }
             }
+        }
+
+        if (inj_batch && !inj_flush()) {
+            return false;
         }
 
         return true;

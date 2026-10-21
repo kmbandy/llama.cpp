@@ -412,21 +412,33 @@ inline bool ggml_cuda_graph_tensor_topo_equal(const ggml_tensor & a, const ggml_
 // eager on the spine (~110 eager launches/layer, ~4 ms/layer at 6 tokens).
 inline std::atomic<int32_t> g_ggml_cuda_wp_ubatch_width_hint{0};
 
+// WP_HIP_GRAPHS_MAX_WIDTH=N: widest token count still treated as decode/spec (default 32). A K7
+// verify of 8 sequences is 64 tokens wide; each distinct width <= N parks its own graph.
+inline int64_t ggml_cuda_graph_max_decode_width() {
+    static const int64_t w = [] {
+        const char * e = std::getenv("WP_HIP_GRAPHS_MAX_WIDTH");
+        const long v = e ? std::strtol(e, nullptr, 10) : 32;
+        return (int64_t) (v > 0 ? v : 32);
+    }();
+    return w;
+}
+
 inline const ggml_tensor * ggml_cuda_graph_prefill_shaped_node(const ggml_cgraph * cgraph) {
+    const int64_t max_w = ggml_cuda_graph_max_decode_width();
     const int32_t hint = g_ggml_cuda_wp_ubatch_width_hint.load(std::memory_order_relaxed);
     if (hint > 0) {
-        return hint > 32 && cgraph->n_nodes > 0 ? cgraph->nodes[0] : nullptr;
+        return hint > max_w && cgraph->n_nodes > 0 ? cgraph->nodes[0] : nullptr;
     }
     for (int i = 0; i < cgraph->n_nodes; ++i) {
         const ggml_tensor * node = cgraph->nodes[i];
         if (node->op == GGML_OP_MUL_MAT && node->src[1] != nullptr) {
             const int64_t n_act = node->src[1]->ne[1];
-            if (n_act > 32 && node->src[1]->ne[0] <= 16384) {
+            if (n_act > max_w && node->src[1]->ne[0] <= 16384) {
                 return node;
             }
         }
         if (node->op == GGML_OP_MUL_MAT_ID && node->src[1] != nullptr) {
-            if (node->src[1]->ne[2] > 32) {
+            if (node->src[1]->ne[2] > max_w) {
                 return node;
             }
         }
@@ -435,7 +447,7 @@ inline const ggml_tensor * ggml_cuda_graph_prefill_shaped_node(const ggml_cgraph
         // tacked on the end make dst->ne[1] useless as a token count. Read the
         // true per-call token count from src[2] (v: [S_v, H, n_tokens, n_seqs]).
         if (node->op == GGML_OP_GATED_DELTA_NET && node->src[2] != nullptr) {
-            if (node->src[2]->ne[2] > 32) {
+            if (node->src[2]->ne[2] > max_w) {
                 return node;
             }
         }
@@ -443,7 +455,7 @@ inline const ggml_tensor * ggml_cuda_graph_prefill_shaped_node(const ggml_cgraph
         // (ggml_ssm_scan, ggml.c) for the same reason -- read the token count
         // from src[1] (x: [head_dim, n_head, n_seq_tokens, n_seqs]).
         if (node->op == GGML_OP_SSM_SCAN && node->src[1] != nullptr) {
-            if (node->src[1]->ne[2] > 32) {
+            if (node->src[1]->ne[2] > max_w) {
                 return node;
             }
         }
@@ -459,17 +471,17 @@ inline const ggml_tensor * ggml_cuda_graph_prefill_shaped_node(const ggml_cgraph
             case GGML_OP_ADD:
             case GGML_OP_MUL:
             case GGML_OP_SCALE:
-                if (node->ne[2] == 1 && node->ne[3] == 1 && node->ne[1] > 32) {
+                if (node->ne[2] == 1 && node->ne[3] == 1 && node->ne[1] > max_w) {
                     return node;
                 }
                 break;
             case GGML_OP_ROPE:
-                if (node->ne[2] > 32) {
+                if (node->ne[2] > max_w) {
                     return node;
                 }
                 break;
             case GGML_OP_SSM_CONV:
-                if (node->ne[1] > 32) {
+                if (node->ne[1] > max_w) {
                     return node;
                 }
                 break;
@@ -477,14 +489,14 @@ inline const ggml_tensor * ggml_cuda_graph_prefill_shaped_node(const ggml_cgraph
             // (ggml_paged_attn_mt, ggml.c) -- token count is ne[2], same
             // convention as ROPE above.
             case GGML_OP_PAGED_ATTN_MT:
-                if (node->ne[2] > 32) {
+                if (node->ne[2] > max_w) {
                     return node;
                 }
                 break;
             // dst is [n_embd, n_tokens] (ggml_dsv4_hc_pre, ggml.c) -- fits the
             // plain 2-D convention above but the op isn't in that op list.
             case GGML_OP_DSV4_HC_PRE:
-                if (node->ne[2] == 1 && node->ne[3] == 1 && node->ne[1] > 32) {
+                if (node->ne[2] == 1 && node->ne[3] == 1 && node->ne[1] > max_w) {
                     return node;
                 }
                 break;
@@ -493,7 +505,7 @@ inline const ggml_tensor * ggml_cuda_graph_prefill_shaped_node(const ggml_cgraph
             // is ne[2], same convention as ROPE.
             case GGML_OP_DSV4_HC_COMB:
             case GGML_OP_DSV4_HC_POST:
-                if (node->ne[2] > 32) {
+                if (node->ne[2] > max_w) {
                     return node;
                 }
                 break;
@@ -502,7 +514,7 @@ inline const ggml_tensor * ggml_cuda_graph_prefill_shaped_node(const ggml_cgraph
             // so this can't share the plain-2-D case above; token count is
             // ne[1].
             case GGML_OP_LIGHTNING_INDEXER:
-                if (node->ne[1] > 32) {
+                if (node->ne[1] > max_w) {
                     return node;
                 }
                 break;
@@ -513,7 +525,7 @@ inline const ggml_tensor * ggml_cuda_graph_prefill_shaped_node(const ggml_cgraph
             // in the former, ne[1] in the latter (ne[2]==1 there).
             case GGML_OP_TURBO_WHT: {
                 const int64_t width = node->ne[2] > 1 ? node->ne[2] : node->ne[1];
-                if (width > 32) {
+                if (width > max_w) {
                     return node;
                 }
                 break;
