@@ -1995,6 +1995,14 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
                             for (int c = 0; c < sched->n_copies; c++) {
                                 struct ggml_tensor * parent_cpy =
                                     tensor_id_copy(root_id, cur_backend_id, c);
+                                // Pin the parent, whether staged just above or reused from an earlier
+                                // split: consumers reference only the #v view copies, which are not
+                                // graph nodes, so ggml-alloc never counts a use of the parent and would
+                                // hand its memory to a later node while a view is still to be read (a
+                                // DFlash draft's token ids overwritten by an FP8_QUANT_ROT output).
+                                // Bounded by GGML_SCHED_VIEW_COALESCE_MAX per parent.
+                                ggml_set_input(parent_cpy);
+                                ggml_set_output(parent_cpy);
                                 struct ggml_tensor * view_cpy =
                                     ggml_dup_tensor_layout(sched->ctx, src);
                                 // Real view into the staged parent (no second xdev copy).
