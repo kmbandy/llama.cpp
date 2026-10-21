@@ -3731,6 +3731,31 @@ static void ml8_mul_mat_core(
             a_fp8_ptr   = qs_base;
             a_scale_ptr = scale_base;
         } else {
+            // MT_ML8_4_V2_NOCOPY (default 1; 0 = old path): the M-tile band
+            // 16 < M <= 64 (rdna4_gemm_ml84_decode_v2_m64) reads only rows < M of A
+            // and a_scale (A fill and epilogue are predicated on m < M), so it takes
+            // the unpadded qrot output directly and the pad copies below are skipped.
+            // Same bytes feed the WMMA, so the result is bit-identical. A decline
+            // falls through to the padded path.
+            static const bool v2_m64_nocopy = [] {
+                const char * e = std::getenv("MT_ML8_4_V2_NOCOPY");
+                return e == nullptr || e[0] != '0';
+            }();
+            static const bool v2_m64_on = [] {
+                const char * e = std::getenv("MT_ML8_4_DECODE_V2_M64");
+                return e != nullptr && std::atoi(e) != 0;
+            }();
+            if (v2_m64_nocopy && v2_m64_on && M > 16 && M <= 64 && dst->type == GGML_TYPE_F32 &&
+                    repack->layout == ML8_4_LAYOUT_RDNA4_TRFEED) {
+                if (rdna4_gemm_ml84_decode_v2_m64((int) M, qs_base, (const uint8_t *) repack->b_packed, cent_data,
+                                                  (float *) dst->data, scale_base, (const float *) repack->b_scale,
+                                                  M_pad, N, K, /*n_splits=*/0, stream)) {
+                    const hipError_t rc_nc = cudaGetLastError();
+                    GGML_ASSERT(rc_nc == hipSuccess && "rdna4_gemm_ml84_decode_v2_m64 (nocopy) dispatch failed");
+                    ml8_gemm_log_once("decode-v2-m64-nocopy", M, N, K, 0);
+                    return;
+                }
+            }
 #if ML8_4_DECODE_V2_AVAILABLE
             // With MT_ML8_4_DECODE_V2=1, decode-v2 zero-fills A rows >= M itself,
             // so hand it the unpadded pre-quantized activation and skip the 2
