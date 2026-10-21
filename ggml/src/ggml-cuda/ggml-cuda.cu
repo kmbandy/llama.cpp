@@ -10068,6 +10068,17 @@ static __global__ void k_cpy_batched(const char * __restrict__ src, char * __res
     }
 }
 
+// contiguous src and dst: a flat copy, no per-element index decomposition
+template <typename T>
+static __global__ void k_cpy_batched_contig(const char * __restrict__ src, char * __restrict__ dst, const int64_t ne,
+        const int64_t src_step, const int64_t dst_step) {
+    const T * s = (const T *) (src + (int64_t) blockIdx.y * src_step);
+    T *       d = (T *)       (dst + (int64_t) blockIdx.y * dst_step);
+    for (int64_t e = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; e < ne; e += (int64_t) gridDim.x * blockDim.x) {
+        d[e] = s[e];
+    }
+}
+
 // byte extent [lo, hi) a strided view touches, relative to its data pointer
 static int64_t ggml_cuda_view_extent(const ggml_tensor * t) {
     int64_t hi = ggml_type_size(t->type);
@@ -10158,7 +10169,14 @@ static int ggml_cuda_try_cpy_batch(ggml_backend_cuda_context * cuda_ctx, ggml_cg
         s0->ne[0], s0->ne[1], s0->ne[2], (int64_t) s0->nb[0], (int64_t) s0->nb[1], (int64_t) s0->nb[2], (int64_t) s0->nb[3], \
         d0->ne[0], d0->ne[1], d0->ne[2], (int64_t) d0->nb[0], (int64_t) d0->nb[1], (int64_t) d0->nb[2], (int64_t) d0->nb[3], \
         src_step, dst_step
-    if (ggml_type_size(s0->type) == 4) {
+    const bool contig = ggml_is_contiguous(s0) && ggml_is_contiguous(d0);
+    if (contig && ggml_type_size(s0->type) == 4) {
+        k_cpy_batched_contig<float><<<grid, block, 0, cuda_ctx->stream()>>>(
+            (const char *) s0->data, (char *) d0->data, ne, src_step, dst_step);
+    } else if (contig) {
+        k_cpy_batched_contig<half><<<grid, block, 0, cuda_ctx->stream()>>>(
+            (const char *) s0->data, (char *) d0->data, ne, src_step, dst_step);
+    } else if (ggml_type_size(s0->type) == 4) {
         k_cpy_batched<float><<<grid, block, 0, cuda_ctx->stream()>>>(GGML_CPY_BATCH_ARGS);
     } else {
         k_cpy_batched<half><<<grid, block, 0, cuda_ctx->stream()>>>(GGML_CPY_BATCH_ARGS);
