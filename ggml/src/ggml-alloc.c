@@ -535,9 +535,50 @@ ggml_gallocr_t ggml_gallocr_new(ggml_backend_buffer_type_t buft) {
     return ggml_gallocr_new_n(&buft, 1);
 }
 
+// WP_GALLOCR_TOP diagnostics: the tensors live when a buffer's high-water mark was last
+// raised, i.e. what the buffer size is actually made of (see ggml_gallocr_log_top_tensors)
+static int ggml_gallocr_top_env(void);
+
+#define GGML_GALLOCR_PEAK_SLOTS 8
+#define GGML_GALLOCR_PEAK_MAX   4096
+static struct ggml_gallocr_peak {
+    const void * galloc;
+    int buffer_id;
+    size_t peak;
+    int n;
+    struct ggml_tensor * t[GGML_GALLOCR_PEAK_MAX];
+    size_t addr[GGML_GALLOCR_PEAK_MAX];
+} g_gallocr_peak[GGML_GALLOCR_PEAK_SLOTS];
+
+static struct ggml_gallocr_peak * ggml_gallocr_peak_slot(const void * galloc, int buffer_id, bool create) {
+    for (int i = 0; i < GGML_GALLOCR_PEAK_SLOTS; i++) {
+        if (g_gallocr_peak[i].galloc == galloc && g_gallocr_peak[i].buffer_id == buffer_id) {
+            return &g_gallocr_peak[i];
+        }
+    }
+    if (!create) {
+        return NULL;
+    }
+    for (int i = 0; i < GGML_GALLOCR_PEAK_SLOTS; i++) {
+        if (g_gallocr_peak[i].galloc == NULL) {
+            g_gallocr_peak[i].galloc = galloc;
+            g_gallocr_peak[i].buffer_id = buffer_id;
+            return &g_gallocr_peak[i];
+        }
+    }
+    return NULL;
+}
+
 void ggml_gallocr_free(ggml_gallocr_t galloc) {
     if (galloc == NULL) {
         return;
+    }
+
+    for (int i = 0; i < GGML_GALLOCR_PEAK_SLOTS; i++) {
+        if (g_gallocr_peak[i].galloc == galloc) {
+            g_gallocr_peak[i].galloc = NULL;
+            g_gallocr_peak[i].n = 0;
+        }
     }
 
     for (int i = 0; i < galloc->n_buffers; i++) {
@@ -620,6 +661,36 @@ static void ggml_gallocr_free_extra_space(ggml_gallocr_t galloc, struct ggml_ten
     }
 }
 
+static size_t ggml_gallocr_buf_max(struct ggml_dyn_tallocr * alloc) {
+    size_t m = 0;
+    for (int c = 0; c < alloc->n_chunks; c++) {
+        m += alloc->chunks[c]->max_size;
+    }
+    return m;
+}
+
+static void ggml_gallocr_peak_capture(ggml_gallocr_t galloc, int buffer_id, size_t peak) {
+    struct ggml_gallocr_peak * pk = ggml_gallocr_peak_slot(galloc, buffer_id, true);
+    if (pk == NULL) {
+        return;
+    }
+    pk->peak = peak;
+    pk->n = 0;
+    for (size_t i = 0; i < galloc->hash_set.size && pk->n < GGML_GALLOCR_PEAK_MAX; i++) {
+        if (!ggml_bitset_get(galloc->hash_set.used, i)) {
+            continue;
+        }
+        const struct hash_node * hn = &galloc->hash_values[i];
+        struct ggml_tensor * t = galloc->hash_set.keys[i];
+        if (!hn->allocated || hn->buffer_id != buffer_id || t->view_src != NULL || t->data != NULL) {
+            continue;
+        }
+        pk->t[pk->n] = t;
+        pk->addr[pk->n] = hn->addr.offset;
+        pk->n++;
+    }
+}
+
 static void ggml_gallocr_allocate_node(ggml_gallocr_t galloc, struct ggml_tensor * node, int buffer_id) {
     GGML_ASSERT(buffer_id >= 0);
     struct hash_node * hn = ggml_gallocr_hash_get(galloc, node);
@@ -684,7 +755,14 @@ static void ggml_gallocr_allocate_node(ggml_gallocr_t galloc, struct ggml_tensor
         ggml_backend_buffer_type_t buft = galloc->bufts[buffer_id];
         size_t size = ggml_backend_buft_get_alloc_size(buft, node);
         hn->buffer_id = buffer_id;
+        const size_t max_before = ggml_gallocr_top_env() > 0 ? ggml_gallocr_buf_max(alloc) : 0;
         hn->addr = ggml_dyn_tallocr_alloc(alloc, size, node);
+        if (ggml_gallocr_top_env() > 0) {
+            const size_t max_after = ggml_gallocr_buf_max(alloc);
+            if (max_after > max_before) {
+                ggml_gallocr_peak_capture(galloc, buffer_id, max_after);
+            }
+        }
     }
 }
 
@@ -822,6 +900,52 @@ static void ggml_gallocr_alloc_graph_impl(ggml_gallocr_t galloc, struct ggml_cgr
     }
 }
 
+// The tensors live at buffer `buffer_id`'s high-water mark, largest first. Logged when
+// a buffer fails to allocate and on every buffer growth; recorded only with
+// WP_GALLOCR_TOP=N (N = rows to print).
+static void ggml_gallocr_log_top_tensors(ggml_gallocr_t galloc, struct ggml_cgraph * graph, int buffer_id, int n_top) {
+    const struct ggml_gallocr_peak * pk = ggml_gallocr_peak_slot(galloc, buffer_id, false);
+    if (pk == NULL || pk->n == 0) {
+        GGML_LOG_WARN("%s: %s: no peak snapshot (set WP_GALLOCR_TOP=N to record one)\n", __func__,
+                ggml_backend_buft_name(galloc->bufts[buffer_id]));
+        GGML_UNUSED(graph);
+        return;
+    }
+    // order the live set by size, largest first (insertion sort over indices, n <= 4096, rare path)
+    int idx[GGML_GALLOCR_PEAK_MAX];
+    size_t sz[GGML_GALLOCR_PEAK_MAX];
+    size_t total = 0;
+    for (int i = 0; i < pk->n; i++) {
+        sz[i] = ggml_backend_buft_get_alloc_size(galloc->bufts[buffer_id], pk->t[i]);
+        total += sz[i];
+        int j = i;
+        while (j > 0 && sz[idx[j - 1]] < sz[i]) {
+            idx[j] = idx[j - 1];
+            j--;
+        }
+        idx[j] = i;
+    }
+    GGML_LOG_WARN("%s: %s peak %.2f MiB: %d tensors live at the peak, %.2f MiB (rest is fragmentation); graph %d nodes; largest:\n",
+            __func__, ggml_backend_buft_name(galloc->bufts[buffer_id]), pk->peak / 1048576.0, pk->n, total / 1048576.0,
+            graph->n_nodes);
+    for (int k = 0; k < pk->n && k < n_top; k++) {
+        const struct ggml_tensor * t = pk->t[idx[k]];
+        GGML_LOG_WARN("%s:   %9.2f MiB @%9.2f  %-14s %-4s ne=[%lld,%lld,%lld,%lld] %s\n", __func__,
+                sz[idx[k]] / 1048576.0, pk->addr[idx[k]] / 1048576.0, ggml_op_desc(t), ggml_type_name(t->type),
+                (long long) t->ne[0], (long long) t->ne[1], (long long) t->ne[2], (long long) t->ne[3], t->name);
+    }
+}
+
+static int ggml_gallocr_top_env(void) {
+    static int n = -1;
+    if (n < 0) {
+        const char * e = getenv("WP_GALLOCR_TOP");
+        n = e != NULL ? atoi(e) : 0;
+        n = n < 0 ? 0 : n;
+    }
+    return n;
+}
+
 static bool ggml_gallocr_reserve_n_impl(
         ggml_gallocr_t galloc, struct ggml_cgraph * graph, const int * node_buffer_ids, const int * leaf_buffer_ids, bool no_alloc) {
     size_t min_hash_size = graph->n_nodes + graph->n_leafs;
@@ -842,6 +966,13 @@ static bool ggml_gallocr_reserve_n_impl(
     // reset allocators
     for (int i = 0; i < galloc->n_buffers; i++) {
         ggml_dyn_tallocr_reset(galloc->buf_tallocs[i]);
+    }
+    for (int i = 0; i < galloc->n_buffers; i++) {
+        struct ggml_gallocr_peak * pk = ggml_gallocr_peak_slot(galloc, i, false);
+        if (pk != NULL) {
+            pk->n = 0;
+            pk->peak = 0;
+        }
     }
 
     // allocate in hash table
@@ -932,6 +1063,11 @@ static bool ggml_gallocr_reserve_n_impl(
                 }
             }
 #endif
+            if (!no_alloc && ggml_gallocr_top_env() > 0 && galloc->buffers[i] != NULL) {
+                GGML_LOG_WARN("%s: growing %s buffer %.2f -> %.2f MiB\n", __func__, ggml_backend_buft_name(galloc->bufts[i]),
+                        ggml_vbuffer_size(galloc->buffers[i]) / 1048576.0, new_size / 1048576.0);
+                ggml_gallocr_log_top_tensors(galloc, graph, i, ggml_gallocr_top_env());
+            }
             ggml_vbuffer_free(galloc->buffers[i]);
             if (no_alloc) {
                 galloc->buffers[i] = NULL;
@@ -939,6 +1075,11 @@ static bool ggml_gallocr_reserve_n_impl(
                 galloc->buffers[i] = ggml_vbuffer_alloc(galloc->bufts[i], galloc->buf_tallocs[i], GGML_BACKEND_BUFFER_USAGE_COMPUTE);
                 if (galloc->buffers[i] == NULL) {
                     GGML_LOG_ERROR("%s: failed to allocate %s buffer of size %zu\n", __func__, ggml_backend_buft_name(galloc->bufts[i]), new_size);
+                    ggml_gallocr_log_top_tensors(galloc, graph, i, ggml_gallocr_top_env() > 0 ? ggml_gallocr_top_env() : 24);
+                    // the plan above now describes buffers that do not exist: drop it so the next
+                    // alloc_graph re-reserves instead of placing tensors into a NULL buffer
+                    galloc->n_nodes = 0;
+                    galloc->n_leafs = 0;
                     return false;
                 }
             }
