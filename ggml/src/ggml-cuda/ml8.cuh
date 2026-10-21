@@ -468,6 +468,14 @@ void ggml_cuda_op_ml8_ffn_gate_up_swiglu(
     const ggml_tensor *         mm_up,
     ggml_tensor *               glu_dst);
 
+// LLAMA_ML8_PAIR_GEMM: two ML8_MUL_MAT nodes sharing src[2] (same N, K, M in
+// 17..64, TRFEED) as one decode-v2 m64 launch. true = both dst written; false =
+// nothing launched, run the nodes normally. See ml8.cu for the exact checks.
+bool ggml_cuda_ml8_mul_mat_pair_m64(
+    ggml_backend_cuda_context & ctx,
+    ggml_tensor *               dst0,
+    ggml_tensor *               dst1);
+
 // ─────────────────────────────────────────────────────────────────────
 // FP8_B128 phase 2 (design doc section 4). GGML_TYPE_FP8_B128 rides the
 // SAME in-place registry as ML8_FP8/ML8_4 above (ggml_cuda_ml8_inplace_*):

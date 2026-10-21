@@ -110,6 +110,13 @@ static inline bool rdna4_gemm_ml84_decode_v2_m64(
     int /*M_pad*/, int /*N*/, int /*K*/, int /*n_splits*/, hipStream_t /*stream*/) {
     return false;
 }
+static inline bool rdna4_gemm_ml84_decode_v2_pair_m64(
+    int /*M*/, const void * /*A*/,
+    const uint8_t * /*B_nib0*/, const uint8_t * /*lut0*/, float * /*C0*/, const float * /*b_scale0*/,
+    const uint8_t * /*B_nib1*/, const uint8_t * /*lut1*/, float * /*C1*/, const float * /*b_scale1*/,
+    const float * /*a_scale*/, int /*M_pad*/, int /*N*/, int /*K*/, hipStream_t /*stream*/) {
+    return false;
+}
 #endif
 
 // MT_ML8_4_PREFILL_RADIANCE: ported radiance prefill GEMM
@@ -4326,6 +4333,84 @@ void ggml_cuda_op_ml8_mul_mat(
 #else
     ml8_mul_mat_core(ctx, dst, dst->src[2], /*h_a=*/nullptr, 0, 0);
 #endif // GGML_HIP_AITER
+}
+
+// LLAMA_ML8_PAIR_GEMM: one launch for two ML8_MUL_MAT nodes (dst0 first, then
+// dst1) that read the same quantized activation x (dst->src[2]) and have the
+// same N and K, e.g. FFN gate and up. Returns true only if BOTH outputs were
+// written; on false nothing was launched and the caller must run the nodes
+// one by one. Mirrors the single-node decode-v2 M-tile route exactly
+// (ml8_mul_mat_core: x_prequant, not x_tiled, TRFEED, F32 dst, 16 < M <= 64,
+// MT_ML8_4_DECODE_V2_M64 on). Each set's split-K/partials/counters are its own
+// (see rdna4_gemm_ml84_decode_v2_pair_m64).
+bool ggml_cuda_ml8_mul_mat_pair_m64(
+    ggml_backend_cuda_context & ctx,
+    ggml_tensor *               dst0,
+    ggml_tensor *               dst1) {
+#if defined(GGML_HIP_AITER) && ML8_4_DECODE_V2_AVAILABLE
+    static const bool m64_on = [] {
+        const char * e = std::getenv("MT_ML8_4_DECODE_V2_M64");
+        return e != nullptr && std::atoi(e) != 0;
+    }();
+    if (!m64_on || dst0 == nullptr || dst1 == nullptr) return false;
+    if (dst0->op != GGML_OP_ML8_MUL_MAT || dst1->op != GGML_OP_ML8_MUL_MAT) return false;
+
+    const ggml_tensor * x = dst0->src[2];
+    if (x == nullptr || dst1->src[2] != x || x->type != GGML_TYPE_I8 || !ggml_is_contiguous(x)) return false;
+    if (ggml_get_op_params_i32(x, ML8_QROT_OP_PARAM_FLAGS) & ML8_QROT_FLAG_TILED) return false;
+    const int32_t M = (int32_t) (x->ne[1] * x->ne[2] * x->ne[3]);
+    if (M <= 16 || M > 64) return false;
+
+    ggml_tensor * const dsts[2] = { dst0, dst1 };
+    const ml8_weight_repack_t * repack[2] = { nullptr, nullptr };
+    const uint8_t * cent_data[2] = { nullptr, nullptr };
+    const ggml_tensor * ws[2] = { nullptr, nullptr };
+    int32_t N = -1, K = -1;
+    for (int k = 0; k < 2; ++k) {
+        const ggml_tensor * dst = dsts[k];
+        const ggml_tensor * w    = dst->src[0];
+        const ggml_tensor * cent = dst->src[1];
+        if (w == nullptr || cent == nullptr || w->type != GGML_TYPE_ML8_4 || cent->type != GGML_TYPE_F8_E4M3) return false;
+        if (!ggml_is_contiguous(w) || !ggml_is_contiguous(cent) || !ggml_is_contiguous(dst)) return false;
+        if (dst->type != GGML_TYPE_F32 || dst->src[2] != x) return false;
+        const int32_t n_k = (int32_t) w->ne[0];
+        const int32_t n_n = (int32_t) w->ne[1];
+        if (k == 0) { K = n_k; N = n_n; } else if (n_k != K || n_n != N) return false;
+        if (dst->ne[0] != N || (int64_t) dst->ne[1] * dst->ne[2] * dst->ne[3] != (int64_t) M) return false;
+        if (x->ne[0] != K + 4 || K % QK_ML8 != 0 || N % MT_ML8_BLOCK_SIZE_N != 0) return false;
+        if (N % 128 != 0) return false;   // TRFEED layout requirement (as in ml8_mul_mat_core)
+        const int32_t lut_group_off = ggml_get_op_params_i32(dst, 0);
+        if (cent->ne[0] != 16 || lut_group_off < 0 || (int64_t) lut_group_off + K / QK_ML8 > cent->ne[1]) return false;
+        cent_data[k] = (const uint8_t *) cent->data + (size_t) lut_group_off * 16;
+        ws[k] = w;
+    }
+    if (dst0->data == dst1->data) return false;
+
+    cudaStream_t stream = ctx.stream();
+    repack[0] = ggml_cuda_ml8_get_or_repack(stream, ws[0]);
+    repack[1] = ggml_cuda_ml8_get_or_repack(stream, ws[1]);
+    if (repack[0] == nullptr || repack[1] == nullptr) return false;
+    if (repack[0]->layout != ML8_4_LAYOUT_RDNA4_TRFEED || repack[1]->layout != ML8_4_LAYOUT_RDNA4_TRFEED) return false;
+
+    const int32_t M_pad = (M <= 32) ? 32 : ((M + 127) / 128) * 128;
+    // Same A/scale addressing as the single m64 call in ml8_mul_mat_core (non-tiled x).
+    const uint8_t * qs_base    = (const uint8_t *) x->data;
+    const float   * scale_base = (const float *) ((const uint8_t *) x->data + (size_t) M * (size_t) K);
+
+    const bool ok = rdna4_gemm_ml84_decode_v2_pair_m64(
+        (int) M, qs_base,
+        (const uint8_t *) repack[0]->b_packed, cent_data[0], (float *) dst0->data, (const float *) repack[0]->b_scale,
+        (const uint8_t *) repack[1]->b_packed, cent_data[1], (float *) dst1->data, (const float *) repack[1]->b_scale,
+        scale_base, M_pad, N, K, stream);
+    if (!ok) return false;
+    const hipError_t rc = cudaGetLastError();
+    GGML_ASSERT(rc == hipSuccess && "rdna4_gemm_ml84_decode_v2_pair_m64 dispatch failed");
+    ml8_gemm_log_once("decode-v2-m64-pair", M, N, K, 0);
+    return true;
+#else
+    GGML_UNUSED(ctx); GGML_UNUSED(dst0); GGML_UNUSED(dst1);
+    return false;
+#endif
 }
 
 // MT_ML8_4_RADIANCE_FUSE: pre-quantized-A entry point for ggml-cuda.cu's

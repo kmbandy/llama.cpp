@@ -9679,6 +9679,46 @@ static int ggml_cuda_try_ml8_radiance_pattern_b_split(
     return 1; // internal "detected" signal only -- see ml8_radiance_mark_chain_skipped's comment
 }
 
+// LLAMA_ML8_PAIR_GEMM (default 1; 0 disables): two ML8_MUL_MAT nodes that are
+// ADJACENT in the graph (node i and node i+1) and share the same quantized
+// activation (src[2]) -- e.g. FFN gate and up -- are launched as one decode-v2
+// m64 kernel (ggml_cuda_ml8_mul_mat_pair_m64) which writes both dsts; node i+1
+// is then skipped. Safety: node i+1 must not read node i's dst or alias its
+// memory, and the pair entry itself declines (no launch, no skip) on any shape,
+// layout, or env it cannot reproduce exactly. Only adjacency is matched (no
+// lookahead). The gate/up swiglu fusion runs first in ggml_cuda_try_fuse and
+// keeps precedence; this only sees pairs that fusion did not take.
+static int ggml_cuda_try_ml8_pair_gemm(ggml_backend_cuda_context * ctx, ggml_cgraph * cgraph, int i) {
+    static const bool enabled = [] {
+        const char * e = getenv("LLAMA_ML8_PAIR_GEMM");
+        return e == nullptr || e[0] != '0';
+    }();
+    if (!enabled || i + 1 >= cgraph->n_nodes) {
+        return 0;
+    }
+    ggml_tensor * d0 = cgraph->nodes[i];
+    ggml_tensor * d1 = cgraph->nodes[i + 1];
+    if (d0->op != GGML_OP_ML8_MUL_MAT || d1->op != GGML_OP_ML8_MUL_MAT) {
+        return 0;
+    }
+    const ggml_tensor * x = d0->src[2];
+    if (x == nullptr || d1->src[2] != x) {
+        return 0;
+    }
+    for (int s = 0; s < GGML_MAX_SRC; ++s) {
+        if (d1->src[s] == d0) {
+            return 0;   // node i+1 consumes node i's output
+        }
+    }
+    if (d0->data == d1->data || d0->data == x->data || d1->data == x->data) {
+        return 0;
+    }
+    if (ggml_cuda_ml8_mul_mat_pair_m64(*ctx, d0, d1)) {
+        return 1;
+    }
+    return 0;
+}
+
 // try and fuse nodes and return the number of nodes to skip
 // WP_ML8_GROUP_FUSE=1: DS4.1's split wo_a (src/models/deepseek41.cpp
 // build_attention_tail) emits, per group g of G on attn_derope [K, G, M]:
@@ -10532,6 +10572,15 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
         if (ggml_cuda_ml8_can_fuse_ffn_swiglu(mm_gate, mm_up, glu)) {
             ggml_cuda_op_ml8_ffn_gate_up_swiglu(*cuda_ctx, mm_gate, mm_up, glu);
             return 2;
+        }
+    }
+
+    // ml8: two adjacent ML8_MUL_MAT nodes on the same quantized activation
+    // (e.g. FFN gate/up when the swiglu fusion above did not take them) as one
+    // decode-v2 m64 launch. See ggml_cuda_try_ml8_pair_gemm.
+    if (ml8_rdna4 && node->op == GGML_OP_ML8_MUL_MAT) {
+        if (const int pair_skip = ggml_cuda_try_ml8_pair_gemm(cuda_ctx, cgraph, i)) {
+            return pair_skip;
         }
     }
 

@@ -170,6 +170,13 @@ struct ml84_v2_grp {
     const uint8_t * B_nib[V2_MAX_GROUPS];
     const uint8_t * lut[V2_MAX_GROUPS];
     const float   * b_scale_g[V2_MAX_GROUPS];
+    // Pair launch (rdna4_gemm_ml84_decode_v2_pair_m64): per-group output
+    // pointers (row stride ldc) and a shared A. nullptr C[g] = the grouped
+    // layout C_base + g*N. ag/as are the A and a_scale group strides:
+    // grouped = K / 1, pair = 0 / 0 (both groups read the same A and scale).
+    float         * C[V2_MAX_GROUPS];
+    int             ag;
+    int             as;
 };
 
 #if defined(__gfx1201__) || !defined(__HIP_DEVICE_COMPILE__)
@@ -275,11 +282,11 @@ __global__ __launch_bounds__(DWN * 32) void ml84_decode_v2_kernel(
     const uint8_t* __restrict__ B_nib    = grp.B_nib[grp_i];
     const uint8_t* __restrict__ lut      = grp.lut[grp_i];
     const float* __restrict__ b_scale_g  = grp.b_scale_g[grp_i];
-    const float8_t* __restrict__ A       = A_base + (size_t) grp_i * K;
-    const float* __restrict__ a_scale    = a_scale_base + grp_i;
+    const float8_t* __restrict__ A       = A_base + (size_t) grp_i * grp.ag;
+    const float* __restrict__ a_scale    = a_scale_base + (size_t) grp_i * grp.as;
     float* __restrict__ P                = P_base + (size_t) grp_i * p_kcap * V2_MSTRIDE * N;
     int* __restrict__ cnt                = cnt_base + (size_t) grp_i * gridDim.x;
-    float* __restrict__ C_f32            = C_base + (size_t) grp_i * N;
+    float* __restrict__ C_f32            = grp.C[grp_i] != nullptr ? grp.C[grp_i] : C_base + (size_t) grp_i * N;
     constexpr int BN = DWN * 16;
     constexpr int TBLOCK = DWN * 32;
     constexpr int ASTRIDE = DBK + V2_PAD;
@@ -673,7 +680,8 @@ static int ml84_decode_v2_pick_ks(int nblk, int M, int forced, const ml84_v2_tun
 static bool ml84_decode_v2_launch(int G, int M, const void* A, const ml84_v2_grp& grp,
                                   float* C_f32, const float* a_scale,
                                   int M_pad, int N, int K, int n_splits, int lda, int sa, int ldc,
-                                  int max_m, const ml84_v2_tune& tune, hipStream_t stream) {
+                                  int max_m, const ml84_v2_tune& tune, hipStream_t stream,
+                                  bool per_set_ks = false) {
     if (G <= 0 || G > V2_MAX_GROUPS) return false;
     // max_m is the caller's M band: 16 for rdna4_gemm_ml84_decode_v2 (its
     // shipped routing, see below), V2_MAX_M for the M-tile band entry point.
@@ -706,7 +714,12 @@ static bool ml84_decode_v2_launch(int G, int M, const void* A, const ml84_v2_grp
         return !(e && std::atoi(e) != 0);
     }();
     // Split-K width: tune.ks (env MT_ML8_4_DECODE_V2_KS) > explicit n_splits > fill law.
-    const int ks = ml84_decode_v2_pick_ks(nblk * G, M, tune.ks > 0 ? tune.ks : n_splits, tune, G, N, K);
+    // per_set_ks (pair launch): every group is an independent single launch of
+    // the same N, so the split-K is the single-GEMM choice (G=1, nblk), not the
+    // grouped fill law over nblk*G. Keeps the pair bit-identical to two launches.
+    const int ks_nblk = per_set_ks ? nblk : nblk * G;
+    const int ks_G    = per_set_ks ? 1 : G;
+    const int ks = ml84_decode_v2_pick_ks(ks_nblk, M, tune.ks > 0 ? tune.ks : n_splits, tune, ks_G, N, K);
     const bool use_nt = !env_nt_off;
     const int pipe = tune.pipe ? 1 : 0;
 
@@ -803,6 +816,28 @@ extern "C" int ml84_decode_v2_split_k(int N, int M, const ml84_v2_tune* tune) {
     return ml84_decode_v2_pick_ks((N + 16 * dwn - 1) / (16 * dwn), M, t.ks, t);
 }
 
+// Pair entry (LLAMA_ML8_PAIR_GEMM): two GEMMs of identical N and K that read the
+// SAME quantized A (fp8 rows at stride K, per-row scale a_scale) with their own
+// weights, centroid LUTs, b_scale and output. One launch, grid.y = 2. Each set's
+// split-K, partials, and counters are its own; the result of each set equals the
+// single rdna4_gemm_ml84_decode_v2_m64 call for that set with n_splits=0.
+extern "C" bool rdna4_gemm_ml84_decode_v2_pair_m64(int M, const void* A,
+                                                   const uint8_t* B_nib0, const uint8_t* lut0,
+                                                   float* C0, const float* b_scale0,
+                                                   const uint8_t* B_nib1, const uint8_t* lut1,
+                                                   float* C1, const float* b_scale1,
+                                                   const float* a_scale, int M_pad, int N, int K,
+                                                   hipStream_t stream) {
+    ml84_v2_grp grp = {};
+    grp.B_nib[0] = B_nib0; grp.lut[0] = lut0; grp.b_scale_g[0] = b_scale0; grp.C[0] = C0;
+    grp.B_nib[1] = B_nib1; grp.lut[1] = lut1; grp.b_scale_g[1] = b_scale1; grp.C[1] = C1;
+    grp.ag = 0;   // shared A
+    grp.as = 0;   // shared a_scale
+    return ml84_decode_v2_launch(2, M, A, grp, nullptr, a_scale, M_pad, N, K, /*n_splits=*/0,
+                                 /*lda=*/K, /*sa=*/1, /*ldc=*/N, /*max_m=*/V2_MAX_M,
+                                 ml84_v2_env_tune(), stream, /*per_set_ks=*/true);
+}
+
 extern "C" bool rdna4_gemm_ml84_decode_v2_grouped(int G, int M, const void* A,
                                                   const uint8_t* const* B_nib, const uint8_t* const* lut,
                                                   const float* const* b_scale_g,
@@ -816,6 +851,8 @@ extern "C" bool rdna4_gemm_ml84_decode_v2_grouped(int G, int M, const void* A,
         grp.lut[g] = lut[g];
         grp.b_scale_g[g] = b_scale_g[g];
     }
+    grp.ag = K;   // group g reads A + g*K and a_scale + g
+    grp.as = 1;
     return ml84_decode_v2_launch(G, M, A, grp, C_f32, a_scale, M_pad, N, K, /*n_splits=*/0,
                                  lda, sa, ldc, /*max_m=*/16, ml84_v2_env_tune(), stream);
 }

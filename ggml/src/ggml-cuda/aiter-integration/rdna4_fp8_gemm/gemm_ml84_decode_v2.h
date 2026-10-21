@@ -64,6 +64,20 @@ bool rdna4_gemm_ml84_decode_v2_m64(int M, const void* A, const uint8_t* B_nib, c
                                    float* C_f32, const float* a_scale, const float* b_scale_g,
                                    int M_pad, int N, int K, int n_splits, hipStream_t stream);
 
+// Pair M-tile launch (LLAMA_ML8_PAIR_GEMM): two GEMMs with the same N and K
+// that share one A/a_scale (16 < M <= 64, same decline rules as the m64 entry,
+// plus N identical for both sets) in one kernel launch. Each set keeps its own
+// B_nib/lut/b_scale, output (row stride N), split-K partials and counters, and
+// the split-K is chosen per set exactly as rdna4_gemm_ml84_decode_v2_m64 would
+// (n_splits=0), so each output is bit-identical to its single launch.
+bool rdna4_gemm_ml84_decode_v2_pair_m64(int M, const void* A,
+                                        const uint8_t* B_nib0, const uint8_t* lut0,
+                                        float* C0, const float* b_scale0,
+                                        const uint8_t* B_nib1, const uint8_t* lut1,
+                                        float* C1, const float* b_scale1,
+                                        const float* a_scale, int M_pad, int N, int K,
+                                        hipStream_t stream);
+
 // Tuning knobs for the launch. All-zero = built-in default (the shipped kernel).
 //   dwn     waves per block; N strip per block = 16*dwn: 8 (BN=128, default), 4, 2.
 //           env MT_ML8_4_V2_DWN
