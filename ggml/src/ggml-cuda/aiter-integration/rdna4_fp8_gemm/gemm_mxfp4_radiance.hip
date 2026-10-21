@@ -831,13 +831,16 @@ __global__ __launch_bounds__(DWN * 32) void rmx_gemm_decode(
       }
   }
 
+  // Every writer thread releases its partials at device scope before the barrier.
+  __threadfence();
   __syncthreads();
   if (tid == 0) {
-    __threadfence();
-    s_last = (atomicAdd(&cnt[blockIdx.x], 1) == DKS - 1);
+    s_last = (__hip_atomic_fetch_add(&cnt[blockIdx.x], 1, __ATOMIC_ACQ_REL,
+                                     __HIP_MEMORY_SCOPE_AGENT) == DKS - 1);
   }
   __syncthreads();
   if (!s_last) return;
+  __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
   if (tid == 0) cnt[blockIdx.x] = 0;
 
   const int nhi = min(n0 + BND, N);

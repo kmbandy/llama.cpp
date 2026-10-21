@@ -501,13 +501,24 @@ __global__ __launch_bounds__(DWN * 32) void ml84_decode_v2_kernel(
     // whoever arrives last reduces P in place and resets the counter for the
     // next launch (radiance_mxfp4_fp8.hip:1050-1071) -- no memset, no second
     // kernel, no D2D copy-out.
+    // Release: EVERY thread that wrote P must fence at device scope before the
+    // barrier. __syncthreads is workgroup-scope and does not wait for the other
+    // waves' global stores to reach L2, so tid0's fence alone is not enough.
+    __threadfence();
     __syncthreads();
     if (tid == 0) {
-        __threadfence();
-        s_last = (atomicAdd(&cnt[blockIdx.x], 1) == dks - 1);
+        // acq_rel RMW: releases this block's partials to the counter chain and
+        // acquires the earlier blocks' partials when this block is last.
+        s_last = (__hip_atomic_fetch_add(&cnt[blockIdx.x], 1, __ATOMIC_ACQ_REL,
+                                         __HIP_MEMORY_SCOPE_AGENT) == dks - 1);
     }
     __syncthreads();
     if (!s_last) return;
+    // Acquire on every thread of the last block: invalidates stale L0/L1 lines
+    // so the partial reads below come from the coherent L2.
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
+    // Counter reset is ordered before the next launch by the kernel boundary;
+    // no other block touches cnt[blockIdx.x] in this launch once s_last is set.
     if (tid == 0) cnt[blockIdx.x] = 0;
 
     const int nhi = min(n0 + BN, N);
