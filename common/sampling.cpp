@@ -787,9 +787,19 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
         llama_get_sampled_logits_ith(ctx, idx) == nullptr && llama_get_sampled_probs_ith(ctx, idx) == nullptr) {
         // LLAMA_GPU_ARGMAX: the graph's own argmax (same first-index tie rule); without logit biases it is
         // the answer, and the logits are never read back. The candidate logit is unknown (n_probs == 0 here).
-        if (gsmpl->biases.empty()) {
+        // A non-positive bias can only lower a token, so it cannot lift one above an unbiased argmax
+        // (e.g. ignore_eos's -inf on EOG); a biased argmax or any positive bias takes the logits path.
+        bool biases_ok = true;
+        for (const auto & lb : gsmpl->biases) {
+            biases_ok = biases_ok && lb.bias <= 0.0f;
+        }
+        if (biases_ok) {
             const llama_token am = llama_get_argmax_ith(ctx, idx);
-            if (am != LLAMA_TOKEN_NULL) {
+            bool am_biased = false;
+            for (const auto & lb : gsmpl->biases) {
+                am_biased = am_biased || lb.token == am;
+            }
+            if (am != LLAMA_TOKEN_NULL && !am_biased) {
                 gsmpl->cur.resize(1);
                 gsmpl->cur[0] = llama_token_data{ am, 0.0f, 0.0f };
                 cur_p = { gsmpl->cur.data(), 1, 0, true };

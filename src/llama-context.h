@@ -428,10 +428,12 @@ private:
     struct {
         bool           pending = false;
         ggml_tensor *  t       = nullptr;
+        ggml_backend_t backend = nullptr;
         int64_t        dst_row = 0;
         int64_t        n_copy  = 0;
     } wp_lazy_logits;
     void wp_materialize_logits();
+    void wp_flush_lazy_logits();
 
 public:
     llama_token get_argmax_ith(int32_t i);

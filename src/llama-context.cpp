@@ -2991,14 +2991,23 @@ int64_t llama_context::output_resolve_row(int32_t i) const {
     return j;
 }
 
-void llama_context::wp_materialize_logits() {
+void llama_context::wp_flush_lazy_logits() {
     if (!wp_lazy_logits.pending) {
         return;
     }
     wp_lazy_logits.pending = false;
     const int64_t n_vocab = model.vocab.n_tokens();
-    ggml_backend_tensor_get(wp_lazy_logits.t, logits.data + wp_lazy_logits.dst_row*n_vocab, 0,
+    ggml_backend_tensor_get_async(wp_lazy_logits.backend, wp_lazy_logits.t, logits.data + wp_lazy_logits.dst_row*n_vocab, 0,
             wp_lazy_logits.n_copy*n_vocab*sizeof(float));
+}
+
+void llama_context::wp_materialize_logits() {
+    if (!wp_lazy_logits.pending) {
+        return;
+    }
+    ggml_backend_t backend = wp_lazy_logits.backend;
+    wp_flush_lazy_logits();
+    ggml_backend_synchronize(backend);
 }
 
 llama_token llama_context::get_argmax_ith(int32_t i) {
@@ -4069,6 +4078,10 @@ static void wp_input_hash_trace(const void * ctx_id, ggml_cgraph * gf, const lla
 llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, llm_graph_type gtype, llama_memory_context_i * mctx, ggml_status & ret,
                                                  ggml_backend_sched_t sched_override, llm_graph_result * res_override, bool defer_compute,
                                                  bool disable_reuse) {
+    // a deferred logits readback (LLAMA_GPU_ARGMAX) must be issued before this ubatch can rebuild the graph
+    // or reuse the compute buffer its tensor lives in
+    wp_flush_lazy_logits();
+
     const ggml_host_phase_scope host_phase_ubatch(GGML_HOST_PHASE_UBATCH);
     const int32_t wp_ih_n_reused0 = n_reused;
     if (!sched_override && layer_cut_eligible(ubatch, gtype)) {
@@ -5605,6 +5618,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                 if (res->get_argmax() != nullptr && n_outputs_ubatch == n_outputs_all && n_copy == n_outputs_ubatch) {
                     wp_lazy_logits.pending = true;
                     wp_lazy_logits.t       = t_logits;
+                    wp_lazy_logits.backend = backend_res;
                     wp_lazy_logits.dst_row = dst_row;
                     wp_lazy_logits.n_copy  = n_copy;
                 } else {
