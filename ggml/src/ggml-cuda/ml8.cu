@@ -78,6 +78,21 @@
 // If the header does not exist yet (built concurrently), compile against a
 // stub matching that same signature that always returns false, so the tree
 // builds either way and MT_ML8_4_DECODE_V2=1 is a no-op until it lands.
+// The default split-K width (rdna4_ml84_trfeed_splitk_default_splits) is tuned for M=1; at a
+// speculative-verify M (2..16) the split partials cost more than the fill gains, and the per-shape
+// best measured at M=8 on the R9700 (Qwen3.8-27B shapes) is the M=1 default halved.
+// MT_ML8_4_V2_MSPLIT_DIV=d divides it by d for M > 1 (default 2; 1 = off).
+static inline int ml84_v2_splits_for_m(int splits, int64_t M) {
+    static const int div = [] {
+        const char * e = std::getenv("MT_ML8_4_V2_MSPLIT_DIV");
+        return e ? std::max(1, std::atoi(e)) : 2;
+    }();
+    if (M <= 1 || div <= 1) {
+        return splits;
+    }
+    return std::max(1, splits / div);
+}
+
 #if __has_include("aiter-integration/rdna4_fp8_gemm/gemm_ml84_decode_v2.h")
 #include "aiter-integration/rdna4_fp8_gemm/gemm_ml84_decode_v2.h"
 #define ML8_4_DECODE_V2_AVAILABLE 1
@@ -3735,7 +3750,7 @@ static void ml8_mul_mat_core(
                     return e ? std::atoi(e) : 0;
                 }();
                 const int n_splits_np = splits_override_np > 0 ? splits_override_np
-                                                               : rdna4_ml84_trfeed_splitk_default_splits(N, K);
+                                                               : ml84_v2_splits_for_m(rdna4_ml84_trfeed_splitk_default_splits(N, K), M);
                 if (rdna4_gemm_ml84_decode_v2((int) M, qs_base, (const uint8_t *) repack->b_packed, cent_data,
                                               (float *) dst->data, scale_base, (const float *) repack->b_scale,
                                               M_pad, N, K, n_splits_np, stream)) {
@@ -3897,7 +3912,7 @@ static void ml8_mul_mat_core(
                 return e ? std::atoi(e) : 0;
             }();
             const int n_splits = splits_override > 0 ? splits_override
-                                                      : rdna4_ml84_trfeed_splitk_default_splits(N, K);
+                                                      : ml84_v2_splits_for_m(rdna4_ml84_trfeed_splitk_default_splits(N, K), M);
 
             // MT_ML8_4_DECODE_V2=1 (default 0): try the v2 split-K launcher
             // first. Its contract (see the declaration/stub near the top of
