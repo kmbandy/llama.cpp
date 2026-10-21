@@ -641,7 +641,7 @@ extern "C" bool rdna4_gemm_ml84_decode_v2_prewarm(int device, hipStream_t stream
 // at M<=24 else 78; narrowest ks (1,2,4,... up to the ceiling) clearing
 // nblk*ks>=fill. A forced ks wins over the law. Result is floored to a power
 // of two and clamped to the ceiling (tune.ks_max, default 4).
-// MT_ML8_4_V2_LONGK_KS (default 2; 0 or 1 = off): long-K narrow-N rule. When
+// MT_ML8_4_V2_LONGK_KS (default 0 = off; 2 = on): long-K narrow-N rule. When
 // K >= 16384 and N <= 8192 and M > 8 (G == 1 only), a fill-law result of 1 is
 // replaced by this split width. Measured on R9700 DWN=4 PIPE=1 (5120x17408,
 // the FFN down projection): ks=2 beats ks=1 at M=64 (129 vs 145 us) and M=32
@@ -651,7 +651,7 @@ extern "C" bool rdna4_gemm_ml84_decode_v2_prewarm(int device, hipStream_t stream
 static int ml84_v2_longk_ks() {
     static const int v = [] {
         const char * e = std::getenv("MT_ML8_4_V2_LONGK_KS");
-        return e ? std::atoi(e) : 2;
+        return e ? std::atoi(e) : 0;
     }();
     return v;
 }
