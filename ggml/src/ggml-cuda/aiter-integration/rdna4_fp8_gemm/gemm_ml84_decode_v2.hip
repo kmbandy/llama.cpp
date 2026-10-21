@@ -634,7 +634,23 @@ extern "C" bool rdna4_gemm_ml84_decode_v2_prewarm(int device, hipStream_t stream
 // at M<=24 else 78; narrowest ks (1,2,4,... up to the ceiling) clearing
 // nblk*ks>=fill. A forced ks wins over the law. Result is floored to a power
 // of two and clamped to the ceiling (tune.ks_max, default 4).
-static int ml84_decode_v2_pick_ks(int nblk, int M, int forced, const ml84_v2_tune& t) {
+// MT_ML8_4_V2_LONGK_KS (default 2; 0 or 1 = off): long-K narrow-N rule. When
+// K >= 16384 and N <= 8192 and M > 8 (G == 1 only), a fill-law result of 1 is
+// replaced by this split width. Measured on R9700 DWN=4 PIPE=1 (5120x17408,
+// the FFN down projection): ks=2 beats ks=1 at M=64 (129 vs 145 us) and M=32
+// (96 vs 104 us); M=8 is equal, so M<=8 is left untouched (par1 bit-identical).
+// Only applied when no explicit MT_ML8_4_DECODE_V2_KS is set. An explicit
+// MT_ML8_4_SPLITS=1 on the M_pad==32 path arrives as forced==1 and is bumped too.
+static int ml84_v2_longk_ks() {
+    static const int v = [] {
+        const char * e = std::getenv("MT_ML8_4_V2_LONGK_KS");
+        return e ? std::atoi(e) : 2;
+    }();
+    return v;
+}
+
+static int ml84_decode_v2_pick_ks(int nblk, int M, int forced, const ml84_v2_tune& t,
+                                  int G = 1, int N = 0, int K = 0) {
     const int cap = t.ks_max >= 8 ? 8 : t.ks_max >= 4 ? 4 : t.ks_max >= 2 ? 2 : V2_DEF_KS_MAX;
     int ks = cap;
     if (forced > 0) {
@@ -644,6 +660,11 @@ static int ml84_decode_v2_pick_ks(int nblk, int M, int forced, const ml84_v2_tun
         for (int k = 1; k < cap; k <<= 1) {
             if (nblk * k >= fill) { ks = k; break; }
         }
+    }
+    const int longk = ml84_v2_longk_ks();
+    if (ks == 1 && longk >= 2 && t.ks == 0 && G == 1 && M > 8 &&
+        K >= 16384 && N > 0 && N <= 8192) {
+        ks = longk;
     }
     ks = (ks >= 8) ? 8 : (ks >= 4) ? 4 : (ks >= 2) ? 2 : 1;
     return ks < cap ? ks : cap;
@@ -685,7 +706,7 @@ static bool ml84_decode_v2_launch(int G, int M, const void* A, const ml84_v2_grp
         return !(e && std::atoi(e) != 0);
     }();
     // Split-K width: tune.ks (env MT_ML8_4_DECODE_V2_KS) > explicit n_splits > fill law.
-    const int ks = ml84_decode_v2_pick_ks(nblk * G, M, tune.ks > 0 ? tune.ks : n_splits, tune);
+    const int ks = ml84_decode_v2_pick_ks(nblk * G, M, tune.ks > 0 ? tune.ks : n_splits, tune, G, N, K);
     const bool use_nt = !env_nt_off;
     const int pipe = tune.pipe ? 1 : 0;
 
