@@ -4375,11 +4375,17 @@ ggml_tensor * llama_model::get_rope_factors(const llama_cparams & cparams, int i
 }
 
 // LLAMA_SSM_STATE_TYPE=f16: store the recurrent (delta-net) state in 16 bits, halving the per-step state
-// traffic of decode (vLLM/radiance: --mamba-ssm-cache-dtype float16). Rollback snapshots (n_rs_seq > 0)
-// (incl. LLAMA_GDN_REPLAY, which needs them) keep f32: their kernels read and write f32 state.
-static ggml_type llama_recurrent_state_type(const llama_cparams & cparams) {
+// traffic (vLLM/radiance: --mamba-ssm-cache-dtype float16). Rollback (n_rs_seq > 0) keeps f32 unless
+// LLAMA_GDN_REPLAY is active with the same conditions as llama_memory_recurrent (the replay path): the folded
+// AR kernel reads and writes 16-bit state (math stays f32). Other rollback kernels read and write f32 only.
+static ggml_type llama_recurrent_state_type(const llama_cparams & cparams, const llama_hparams & hparams) {
     const char * e = getenv("LLAMA_SSM_STATE_TYPE");
-    const ggml_type t = (e == nullptr || cparams.n_rs_seq > 0 || strcmp(e, "f16") != 0) ? GGML_TYPE_F32 : GGML_TYPE_F16;
+    const char * r = getenv("LLAMA_GDN_REPLAY");
+    const bool gdn_replay = r != nullptr && r[0] == '1' && cparams.n_rs_seq > 0 && hparams.ssm_n_group > 0 &&
+                            hparams.ssm_dt_rank > 0 &&
+                            hparams.n_embd_s() == hparams.ssm_d_state * hparams.ssm_d_state * hparams.ssm_dt_rank;
+    const bool rollback_ok = cparams.n_rs_seq == 0 || gdn_replay;
+    const ggml_type t = (e == nullptr || !rollback_ok || strcmp(e, "f16") != 0) ? GGML_TYPE_F32 : GGML_TYPE_F16;
     if (e != nullptr) {
         LLAMA_LOG_WARN("%s: LLAMA_SSM_STATE_TYPE=%s n_rs_seq=%u -> recurrent state %s\n", __func__, e, cparams.n_rs_seq, ggml_type_name(t));
     }
@@ -4528,7 +4534,7 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                     /* attn_n_swa        */ hparams.n_swa,
                     /* attn_swa_type     */ hparams.swa_type,
                     /* recurrent_type_r  */ GGML_TYPE_F32,
-                    /* recurrent_type_s  */ llama_recurrent_state_type(cparams),
+                    /* recurrent_type_s  */ llama_recurrent_state_type(cparams, hparams),
                     /* recurrent_rs_size */ std::max((uint32_t) 1, cparams.n_seq_max),
                     /* n_seq_max         */ cparams.n_seq_max,
                     /* n_rs_seq          */ cparams.n_rs_seq,
@@ -4814,7 +4820,7 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                             /* attn_n_ubatch     */ cparams.n_ubatch,
                             /* attn_n_pad        */ 1,
                             /* recurrent_type_r  */ GGML_TYPE_F32,
-                            /* recurrent_type_s  */ llama_recurrent_state_type(cparams),
+                            /* recurrent_type_s  */ llama_recurrent_state_type(cparams, hparams),
                             /* recurrent_rs_size */ std::max((uint32_t) 1, cparams.n_seq_max),
                             /* n_seq_max         */ cparams.n_seq_max,
                             /* n_rs_seq          */ cparams.n_rs_seq,
@@ -4840,7 +4846,7 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                             /* attn_n_swa        */ hparams.n_swa,
                             /* attn_swa_type     */ hparams.swa_type,
                             /* recurrent_type_k  */ GGML_TYPE_F32,
-                            /* recurrent_type_v  */ llama_recurrent_state_type(cparams),
+                            /* recurrent_type_v  */ llama_recurrent_state_type(cparams, hparams),
                             /* recurrent_kv_size */ std::max((uint32_t) 1, cparams.n_seq_max),
                             /* n_seq_max         */ cparams.n_seq_max,
                             /* n_rs_seq          */ cparams.n_rs_seq,
@@ -4922,7 +4928,7 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                             /* attn_n_swa        */ hparams.n_swa,
                             /* attn_swa_type     */ hparams.swa_type,
                             /* recurrent_type_k  */ GGML_TYPE_F32,
-                            /* recurrent_type_v  */ llama_recurrent_state_type(cparams),
+                            /* recurrent_type_v  */ llama_recurrent_state_type(cparams, hparams),
                             /* recurrent_kv_size */ std::max((uint32_t) 1, cparams.n_seq_max),
                             /* n_seq_max         */ cparams.n_seq_max,
                             /* n_rs_seq          */ cparams.n_rs_seq,

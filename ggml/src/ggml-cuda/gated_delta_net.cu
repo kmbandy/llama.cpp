@@ -29,12 +29,12 @@ constexpr int gdn_cols_per_warp = 4;
 struct gdn_replay_args {
     const float *   log   = nullptr;
     const int32_t * nrep  = nullptr;
-    float *         base  = nullptr;
+    void *          base  = nullptr; // group-1 state rows, TSo (the recurrent cache type) per element
     int             Hk    = 0;
     int64_t         row   = 0;
     int             K_log = 0;
-    // LLAMA_GDN_INPLACE: read seq i's input state from row s_rows[i] of s_cache (row stride s_row_elems)
-    const float *   s_cache     = nullptr;
+    // LLAMA_GDN_INPLACE: read seq i's input state from row s_rows[i] of s_cache (TSi, row stride s_row_elems)
+    const void *    s_cache     = nullptr;
     const int32_t * s_rows      = nullptr;
     int64_t         s_row_elems = 0;
     // log puts folded in (see ggml_cuda_gated_delta_net_fused_cache::log_*)
@@ -106,7 +106,7 @@ gated_delta_net_cuda(const float * q,
     const int64_t state_out_offset     = (sequence * H + h_idx) * S_v * S_v;
     state += state_out_offset;
     if (ra.s_rows != nullptr) {
-        curr_state = (const TSi *) (ra.s_cache + (int64_t) ra.s_rows[sequence] * ra.s_row_elems) +
+        curr_state = (const TSi *) ra.s_cache + (int64_t) ra.s_rows[sequence] * ra.s_row_elems +
                      (int64_t) h_idx * S_v * S_v + (int64_t) col * S_v;
     } else {
         curr_state += state_in_offset + col * S_v;
@@ -151,10 +151,10 @@ gated_delta_net_cuda(const float * q,
                 }
             }
             if (ra.base != nullptr) {
-                float * bp = ra.base + state_out_offset + (int64_t) col * S_v;
+                TSo * bp = (TSo *) ra.base + state_out_offset + (int64_t) col * S_v;
 #pragma unroll
                 for (int r = 0; r < rows_per_lane; r++) {
-                    bp[r * lanes_per_col + lane_in_col] = s_shard[r];
+                    bp[r * lanes_per_col + lane_in_col] = ggml_cuda_cast<TSo>(s_shard[r]);
                 }
             }
         }
@@ -2217,7 +2217,15 @@ bool ggml_cuda_gdn_replay_foldable(const ggml_tensor * dst) {
     if (n_tokens <= 8 && ggml_cuda_gdn_r4d_decode_mode() != 0) {
         return false;
     }
-    return dst->src[1]->type == GGML_TYPE_F32 && dst->src[5]->type == GGML_TYPE_F32;
+    return dst->src[1]->type == GGML_TYPE_F32 && (dst->src[5]->type == GGML_TYPE_F32 || dst->src[5]->type == GGML_TYPE_F16);
+}
+
+// 16-bit -> f32 recurrent state for the paths that run on f32 state (LLAMA_SSM_STATE_TYPE=f16)
+static __global__ void gdn_state_f16_to_f32(const half * __restrict__ in, float * __restrict__ out, int64_t n) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        out[i] = ggml_cuda_cast<float>(in[i]);
+    }
 }
 
 static void ggml_cuda_op_gated_delta_net_impl(
@@ -2296,64 +2304,6 @@ static void ggml_cuda_op_gated_delta_net_impl(
         state_slot_stride = cache->slot_stride;
     }
 
-    // 16-bit recurrent state (LLAMA_SSM_STATE_TYPE=f16): only the single-token decode step reads or
-    // writes it directly (the in-place cache view as src_state, and/or the fused cache write); every
-    // other path gathers an f32 state and writes f32 that ggml's CPY converts into the cache.
-    const bool s_f16 = src_state->type == GGML_TYPE_F16;
-    const bool c_f16 = cache != nullptr && cache->type == GGML_TYPE_F16;
-    if (s_f16 || c_f16) {
-        GGML_ASSERT(!kda && !keep_rs && n_tokens == 1 && dst->src[6] == nullptr &&
-                    "16-bit recurrent state is supported for single-token decode only");
-        const void * sin = src_state->data;
-        void *       sout = c_f16 ? (void *) cache->data : (void *) state_d;
-        auto go = [&](auto tsi, auto tso) {
-            using TSi = decltype(tsi);
-            using TSo = decltype(tso);
-            launch_gated_delta_net<false, false, TSi, TSo>(q_d, k_d, v_d, g_d, b_d, (const TSi *) sin, dst_d, (TSo *) sout,
-                S_v, H, n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
-                sb1, sb2, sb3, neqk1, rq3, scale, state_slot_stride, K, stream);
-        };
-        if (s_f16 && c_f16) {
-            go(half{}, half{});
-        } else if (s_f16) {
-            go(half{}, float{});
-        } else {
-            go(float{}, half{});
-        }
-        return;
-    }
-
-    // Chunked (UT-transform) path: short multi-token blocks with a scalar gate. This is the
-    // MTP verify-block regime, where the autoregressive kernel costs ~n serialized cross-lane
-    // reductions per layer. KDA, n_tokens == 1 and long blocks keep the autoregressive kernel.
-    const bool use_chunked = !kda &&
-                             n_tokens >= 2 && n_tokens <= GGML_CUDA_GDN_CHUNK_MAX &&
-                             ggml_cuda_gdn_chunked_enabled();
-
-    // Long-prefill chunked path: n_tokens beyond the MTP-verify regime, scalar gate only.
-    // K <= 1 excluded is handled below via `tail`; a sequence that's entirely inside the
-    // K-tail window (n_tokens <= K) falls through to the plain autoregressive path instead.
-    //
-    // Default-enabled implementation is the WMMA kernel (RDNA4 matrix cores, S_v in
-    // {64,128}); the scalar chunked kernel is opt-in only (GGML_GDN_PREFILL_CHUNKED=1) --
-    // measured 160x SLOWER than the plain autoregressive kernel it was meant to replace
-    // (671,607 us vs 4,197 us/call, R9700, head_count=16,head_size=128,n_seq_tokens=2048,
-    // v_repeat=3; see ggml_cuda_gdn_prefill_scalar_chunked_enabled's comment), so it must
-    // never be reached unless a user explicitly opts in for A/B testing or as a
-    // WMMA-unavailable fallback.
-    const int  cc      = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
-    const bool wmma_ok = amd_wmma_available(cc) && GGML_CUDA_CC_IS_RDNA4(cc) &&
-                          (S_v == 64 || S_v == 128) && ggml_cuda_gdn_prefill_wmma_enabled();
-    const bool use_prefill_chunked = !kda &&
-                             n_tokens > GGML_CUDA_GDN_CHUNK_MAX &&
-                             (n_tokens - (keep_rs ? (int64_t) K : 0)) > 0 &&
-                             (wmma_ok || ggml_cuda_gdn_prefill_scalar_chunked_enabled());
-
-    // R4D decode / speculative-verify route (mt_gdn_r4d.cu; MAD_USE_R4D_GDN_DECODE=1, or
-    // MAD_USE_R4D_GDN_DECODE_VERIFY=1 to run it beside this kernel and compare). Covers T=1 too,
-    // which the chunked branch below does not. Declines (false) on any ineligibility, and then the
-    // chain below runs unchanged.
-    const int  r4d_dec_mode = (!kda && n_tokens <= 8) ? ggml_cuda_gdn_r4d_decode_mode() : 0;
     // LLAMA_GDN_REPLAY: fold the replay (and the fused base write) into the autoregressive kernel when
     // that is the path below; otherwise run the standalone replay first (and the base copy, if fused).
     const bool fold_replay = ggml_cuda_gdn_replay_foldable(dst) &&
@@ -2387,12 +2337,86 @@ static void ggml_cuda_op_gated_delta_net_impl(
             const ggml_tensor * rows  = dst->src[8];
             const ggml_tensor * cache_all = dst->src[9];
             GGML_ASSERT(rows->type == GGML_TYPE_I32 && rows->ne[0] == n_seqs && cache_all != nullptr &&
-                        cache_all->type == GGML_TYPE_F32 && cache_all->nb[1] == (size_t) (S_v * S_v * H) * sizeof(float));
-            ra.s_cache     = (const float *) cache_all->data;
+                        (cache_all->type == GGML_TYPE_F32 || cache_all->type == GGML_TYPE_F16) &&
+                        cache_all->nb[1] == (size_t) (S_v * S_v * H) * ggml_type_size(cache_all->type));
+            ra.s_cache     = cache_all->data;
             ra.s_rows      = (const int32_t *) rows->data;
             ra.s_row_elems = S_v * S_v * H;
         }
-    } else if (dst->src[6] != nullptr) {
+    }
+
+    // 16-bit recurrent state (LLAMA_SSM_STATE_TYPE=f16, fp32 math, converted at load/store): the folded
+    // replay reads and writes it directly (the in-place cache rows and/or the fused cache write, see
+    // ggml_cuda_try_gdn_cache_fusion). Otherwise the single-token decode step reads it directly, and every
+    // other path converts the input state to f32 and leaves the output to ggml's CPY into the cache.
+    const bool s_f16  = src_state->type == GGML_TYPE_F16;
+    const bool c_f16  = cache != nullptr && cache->type == GGML_TYPE_F16;
+    GGML_ASSERT((!c_f16 || fold_replay) && "16-bit cache writes come from the folded replay only");
+    const bool in_f16 = (ra.s_rows != nullptr ? dst->src[9]->type : src_state->type) == GGML_TYPE_F16;
+    if (fold_replay && (in_f16 || c_f16)) {
+        GGML_ASSERT(!kda && !keep_rs && "16-bit recurrent state: the folded replay runs the single-stream AR kernel only");
+        const void * sin = ra.s_rows != nullptr ? dst->src[9]->data : src_state->data;
+        auto go = [&](auto tsi, auto tso) {
+            using TSi = decltype(tsi);
+            using TSo = decltype(tso);
+            launch_gated_delta_net<false, false, TSi, TSo>(q_d, k_d, v_d, g_d, b_d, (const TSi *) sin, dst_d, (TSo *) cache->data,
+                S_v, H, n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
+                sb1, sb2, sb3, neqk1, rq3, scale, cache->slot_stride, K, stream, 0, -1, ra);
+        };
+        if (in_f16) {
+            if (c_f16) { go(half{}, half{}); } else { go(half{}, float{}); }
+        } else {
+            go(float{}, half{});
+        }
+        return;
+    }
+    ggml_cuda_pool_alloc<float> s_conv(ctx.pool());
+    if (s_f16) {
+        GGML_ASSERT(dst->src[6] == nullptr && "16-bit recurrent state: the standalone replay reads f32 state");
+        if (n_tokens == 1 && !kda && !keep_rs && cache == nullptr) {
+            launch_gated_delta_net<false, false, half, float>(q_d, k_d, v_d, g_d, b_d, (const half *) src_state->data, dst_d,
+                (float *) state_d, S_v, H, n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
+                sb1, sb2, sb3, neqk1, rq3, scale, state_slot_stride, K, stream);
+            return;
+        }
+        s_conv.alloc(S_v * S_v * H * n_seqs);
+        const int64_t n_conv = S_v * S_v * H * n_seqs;
+        gdn_state_f16_to_f32<<<(unsigned) ((n_conv + 255) / 256), 256, 0, stream>>>((const half *) src_state->data, s_conv.get(), n_conv);
+        s_d = s_conv.get();
+    }
+
+    // Chunked (UT-transform) path: short multi-token blocks with a scalar gate. This is the
+    // MTP verify-block regime, where the autoregressive kernel costs ~n serialized cross-lane
+    // reductions per layer. KDA, n_tokens == 1 and long blocks keep the autoregressive kernel.
+    const bool use_chunked = !kda &&
+                             n_tokens >= 2 && n_tokens <= GGML_CUDA_GDN_CHUNK_MAX &&
+                             ggml_cuda_gdn_chunked_enabled();
+
+    // Long-prefill chunked path: n_tokens beyond the MTP-verify regime, scalar gate only.
+    // K <= 1 excluded is handled below via `tail`; a sequence that's entirely inside the
+    // K-tail window (n_tokens <= K) falls through to the plain autoregressive path instead.
+    //
+    // Default-enabled implementation is the WMMA kernel (RDNA4 matrix cores, S_v in
+    // {64,128}); the scalar chunked kernel is opt-in only (GGML_GDN_PREFILL_CHUNKED=1) --
+    // measured 160x SLOWER than the plain autoregressive kernel it was meant to replace
+    // (671,607 us vs 4,197 us/call, R9700, head_count=16,head_size=128,n_seq_tokens=2048,
+    // v_repeat=3; see ggml_cuda_gdn_prefill_scalar_chunked_enabled's comment), so it must
+    // never be reached unless a user explicitly opts in for A/B testing or as a
+    // WMMA-unavailable fallback.
+    const int  cc      = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
+    const bool wmma_ok = amd_wmma_available(cc) && GGML_CUDA_CC_IS_RDNA4(cc) &&
+                          (S_v == 64 || S_v == 128) && ggml_cuda_gdn_prefill_wmma_enabled();
+    const bool use_prefill_chunked = !kda &&
+                             n_tokens > GGML_CUDA_GDN_CHUNK_MAX &&
+                             (n_tokens - (keep_rs ? (int64_t) K : 0)) > 0 &&
+                             (wmma_ok || ggml_cuda_gdn_prefill_scalar_chunked_enabled());
+
+    // R4D decode / speculative-verify route (mt_gdn_r4d.cu; MAD_USE_R4D_GDN_DECODE=1, or
+    // MAD_USE_R4D_GDN_DECODE_VERIFY=1 to run it beside this kernel and compare). Covers T=1 too,
+    // which the chunked branch below does not. Declines (false) on any ineligibility, and then the
+    // chain below runs unchanged.
+    const int  r4d_dec_mode = (!kda && n_tokens <= 8) ? ggml_cuda_gdn_r4d_decode_mode() : 0;
+    if (!fold_replay && dst->src[6] != nullptr) {
         GGML_ASSERT(dst->src[8] == nullptr && "LLAMA_GDN_INPLACE needs the folded replay (GDN cache fusion, AR kernel)");
         ggml_cuda_gdn_replay(ctx, dst);
         if (cache != nullptr && cache->base != nullptr) {

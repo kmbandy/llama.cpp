@@ -5987,9 +5987,9 @@ static int ggml_cuda_try_gdn_cache_fusion(
     // dst is the [D, n_seqs, n_written] cache view; require nb[1] == D (the per-seq stride the kernel
     // assumes). ggml_cpy pins src to the same element count.
     const std::array<int64_t, GGML_MAX_DIMS> expected_ne = { D, n_seqs, n_written, 1 };
-    // f16 cache (LLAMA_SSM_STATE_TYPE=f16): only the single-token decode kernel writes 16-bit state
-    const bool f16_ok = dst->type == GGML_TYPE_F16 && n_tokens == 1 && K == 1 && gdn->src[3]->ne[0] == 1 &&
-                        gdn->src[6] == nullptr;
+    // f16 cache (LLAMA_SSM_STATE_TYPE=f16): only the folded-replay AR kernel writes 16-bit state
+    const bool f16_ok = dst->type == GGML_TYPE_F16 && K == 1 && gdn->src[3]->ne[0] == 1 &&
+                        ggml_cuda_gdn_replay_foldable(gdn);
     if (dst->op != GGML_OP_VIEW || (dst->type != GGML_TYPE_F32 && !f16_ok) || dst->data == nullptr ||
         !std::equal(expected_ne.begin(), expected_ne.end(), dst->ne) ||
         dst->nb[0] != ggml_type_size(dst->type) || dst->nb[1] != (size_t) ggml_row_size(dst->type, D)) {
@@ -6004,7 +6004,7 @@ static int ggml_cuda_try_gdn_cache_fusion(
     // LLAMA_GDN_REPLAY: the next real node may be the base cpy (group 1 <- the op's replayed input
     // state, a reshape of src[5]); the kernel writes it from registers after the replay.
     static const bool base_fuse = [] { const char * e = getenv("GGML_GDN_BASE_FUSE"); return e == nullptr || atoi(e) != 0; }();
-    if (base_fuse && gdn->src[6] != nullptr && K == 1 && dst->type == GGML_TYPE_F32) {
+    if (base_fuse && gdn->src[6] != nullptr && K == 1 && (dst->type == GGML_TYPE_F32 || dst->type == GGML_TYPE_F16)) {
         const ggml_tensor * s_in = gdn->src[5];
         for (int j = node_idx + skip + 1; j < cgraph->n_nodes; ++j) {
             const ggml_tensor * n = cgraph->nodes[j];
@@ -6017,13 +6017,14 @@ static int ggml_cuda_try_gdn_cache_fusion(
             const ggml_tensor * bs = n->src[0];
             const ggml_tensor * bd = n->src[1];
             const bool src_ok = (bs == s_in || (bs->data != nullptr && bs->data == s_in->data)) &&
-                                ggml_is_contiguous(bs) && ggml_is_contiguous(s_in) && s_in->type == GGML_TYPE_F32 &&
+                                ggml_is_contiguous(bs) && ggml_is_contiguous(s_in) &&
+                                (s_in->type == GGML_TYPE_F32 || s_in->type == dst->type) &&
                                 ggml_nelements(bs) == D * n_seqs;
-            const bool dst_ok = bd->op == GGML_OP_VIEW && bd->type == GGML_TYPE_F32 && bd->data != nullptr &&
-                                bd->ne[0] == D && bd->ne[1] == n_seqs && bd->nb[0] == sizeof(float) &&
-                                bd->nb[1] == (size_t) D * sizeof(float);
+            const bool dst_ok = bd->op == GGML_OP_VIEW && bd->type == dst->type && bd->data != nullptr &&
+                                bd->ne[0] == D && bd->ne[1] == n_seqs && bd->nb[0] == ggml_type_size(dst->type) &&
+                                bd->nb[1] == (size_t) ggml_row_size(dst->type, D);
             if (src_ok && dst_ok) {
-                fused_state_cpy.base = (float *) bd->data;
+                fused_state_cpy.base = bd->data;
                 skip = j - node_idx;
             }
             break;
