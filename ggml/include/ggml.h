@@ -2965,6 +2965,8 @@ extern "C" {
     // k:       [n_embd_idx, 1,          n_kv,    ne3 ]
     // weights: [n_head_idx, n_batch,    1,       ne3 ] !! prescaled !!
     // mask:    [n_kv,       n_batch,    1,       ne33] !! f16 !!
+    //      or  [1,          n_batch,    1,       ne33] i32: keys visible to each token
+    //          (keys below it are added 0, the rest -inf -- a causal mask without the n_kv width)
     // res:     [n_kv,       n_batch,    1,       ne3 ]
     //
     // broadcast:

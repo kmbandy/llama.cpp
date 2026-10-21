@@ -828,6 +828,12 @@ public:
         // across csa/hca: llm_graph_input_dsv4::ced_mask_trailing_offset.
         ggml_tensor * ced_kq_mask_trailing = nullptr;
 
+        // the same causal mask as one number per token -- the count of compressed rows it sees
+        // (kq_mask holds 0 below it, -inf from it on) -- so prefill need not materialize an
+        // [n_kv, n_tokens] mask: I32 [1, n_batch/n_stream, 1, n_stream], and its CED trailing copy
+        ggml_tensor * kq_lim     = nullptr;
+        ggml_tensor * ced_kq_lim_trailing = nullptr;
+
         ggml_tensor * k_rot      = nullptr;
     };
 

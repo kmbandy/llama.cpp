@@ -1274,6 +1274,32 @@ ggml_tensor * llama_model_deepseek41::graph::build_attention_tail(
 
 // Score this layer's queries against the shared index keys and keep the best compressed positions.
 // The keys were published by an earlier layer, so this only builds the query side.
+// WP_DSV41_MASK_LIM (default ON, 0 = the dense-mask path): the indexer and the sparse
+// index build read the compressed causal mask as one visible-row count per token
+// (comp_input::kq_lim) instead of the dense [n_comp, n_tokens] mask, which at long
+// context dominated the prefill compute buffer (~2 KiB per token per 1k comp rows, x3
+// masks, plus an F32 copy). Same 0/-inf values, so the scores and picks are unchanged.
+static bool dsv41_mask_lim_enabled() {
+    static const bool on = [] {
+        const char * e = std::getenv("WP_DSV41_MASK_LIM");
+        return e == nullptr || e[0] != '0';
+    }();
+    return on;
+}
+
+// WP_DSV41_IDX_SCORE_MIB (default 256, 0 = one pass): the indexer's F32 score is
+// [n_comp, n_tokens]; a prefill ubatch at long context makes it GiBs. Score and pick
+// top-k in query-row slices whose score fits this budget -- rows are independent, and
+// every slice keeps > 2 rows so top-k takes the same radix path as the whole ubatch.
+static int64_t dsv41_idx_score_budget_bytes() {
+    static const int64_t b = [] {
+        const char * e = std::getenv("WP_DSV41_IDX_SCORE_MIB");
+        const long v = e != nullptr ? atol(e) : 256;
+        return (int64_t) (v > 0 ? v : 0) * 1024 * 1024;
+    }();
+    return b;
+}
+
 ggml_tensor * llama_model_deepseek41::graph::build_indexer_top_k(
         const llama_model & model,
         llm_graph_input_dsv4 * inp_dsv4,
@@ -1331,6 +1357,48 @@ ggml_tensor * llama_model_deepseek41::graph::build_indexer_top_k(
     idx_w = ggml_view_4d(ctx0, idx_w,
             idx_w->ne[0], idx_w->ne[1]/n_stream, idx_w->ne[2], n_stream,
             idx_w->nb[1], idx_w->nb[2]/n_stream, idx_w->nb[3]/n_stream, 0);
+
+    const uint32_t n_top_k_max = n_comp < hparams.indexer_top_k ? (uint32_t) n_comp : hparams.indexer_top_k;
+
+    // visible-row counts instead of the dense mask, scored and top-k'd in query-row slices
+    // (see dsv41_mask_lim_enabled / dsv41_idx_score_budget_bytes); the fused indexer only
+    if (cparams.fused_lid && inp_comp.kq_lim != nullptr && n_stream == 1) {
+        GGML_ASSERT(inp_comp.kq_lim->ne[1] == nt);
+
+        // a GPU-side copy, so the slices below view a computed tensor rather than the
+        // host-filled input leaf (see dsv41_ced_mask_for_nt on views of input leaves)
+        ggml_tensor * lim = ggml_cont(ctx0, inp_comp.kq_lim);
+        cb(lim, "idx_lim", il);
+
+        // slices of near-equal size, each > 256 rows: ggml-cuda's top-k picks its algorithm from
+        // the row count (bitonic for 3..n_SM rows at small widths, radix beyond), and every slice
+        // must take the path the whole ubatch takes or tied scores could pick different rows
+        const int64_t budget = dsv41_idx_score_budget_bytes();
+        const int64_t rows_fit = budget > 0 ? std::max<int64_t>(budget / (n_comp * (int64_t) sizeof(float)), 1) : nt;
+        const int64_t n_slice  = std::max<int64_t>(1, std::min<int64_t>((nt + rows_fit - 1) / rows_fit, nt / 257));
+
+        ggml_tensor * top_k = nullptr;
+        for (int64_t i = 0; i < n_slice; ++i) {
+            const int64_t r0  = nt * i / n_slice;
+            const int64_t n_r = nt * (i + 1) / n_slice - r0;
+            ggml_tensor * q_r = ggml_view_4d(ctx0, idx_q, idx_q->ne[0], idx_q->ne[1], n_r, 1,
+                    idx_q->nb[1], idx_q->nb[2], idx_q->nb[3], r0*idx_q->nb[2]);
+            ggml_tensor * w_r = ggml_view_4d(ctx0, idx_w, idx_w->ne[0], n_r, 1, 1,
+                    idx_w->nb[1], idx_w->nb[2], idx_w->nb[3], r0*idx_w->nb[1]);
+            ggml_tensor * m_r = ggml_view_4d(ctx0, lim, 1, n_r, 1, 1,
+                    lim->nb[1], lim->nb[2], lim->nb[3], r0*lim->nb[1]);
+
+            ggml_tensor * score_r = ggml_lightning_indexer(ctx0, q_r, idx_k, w_r, m_r);
+            cb(score_r, "idx_score", il);
+            res->add_fused_node({LLM_FUSED_OP_LIGHTNING_INDEXER, score_r, il});
+
+            ggml_tensor * top_k_r = ggml_cont(ctx0, ggml_top_k(ctx0, score_r, n_top_k_max));
+            top_k = top_k ? ggml_concat(ctx0, top_k, top_k_r, 1) : top_k_r;
+        }
+        cb(top_k, "idx_top_k", il);
+
+        return top_k;
+    }
 
     ggml_tensor * score = nullptr;
     if (cparams.fused_lid) {
@@ -1962,6 +2030,23 @@ static ggml_tensor * dsv41_sparse_attn_mask_picks(
     return ggml_cast(ctx0, out_f, GGML_TYPE_I32);
 }
 
+// dsv41_sparse_attn_mask_picks for a causal mask given as visible-row counts
+// (lim I32 [1, nt]): a pick is kept iff pick < lim[t], which is exactly where the
+// dense mask holds 0. Integer-valued F32 throughout, so the result is the same.
+static ggml_tensor * dsv41_sparse_attn_lim_picks(
+        ggml_context * ctx0,
+        ggml_tensor * lim,
+        ggml_tensor * picks,
+        int64_t offset) {
+    GGML_ASSERT(lim->ne[0] == 1 && lim->ne[1] == picks->ne[1] && lim->ne[2] == 1 && lim->ne[3] == 1);
+    ggml_tensor * picks_f = ggml_cast(ctx0, picks, GGML_TYPE_F32);
+    ggml_tensor * lim_f   = ggml_cast(ctx0, lim, GGML_TYPE_F32); // [1, nt]: read whole, not through a view
+    // lim - pick >= 1 when visible, <= 0 when not
+    ggml_tensor * valid = ggml_clamp(ctx0, ggml_scale(ctx0, ggml_sub(ctx0, picks_f, lim_f), -1.0f), 0.0f, 1.0f);
+    ggml_tensor * out_f = ggml_scale_bias(ctx0, ggml_mul(ctx0, ggml_scale_bias(ctx0, picks_f, 1.0f, (float) offset + 1.0f), valid), 1.0f, -1.0f);
+    return ggml_cast(ctx0, out_f, GGML_TYPE_I32);
+}
+
 // Window half of a sparse index list: the k_win = min(n_raw, n_swa) raw cells
 // raw_mask admits per row, padding picks (-inf cells) turned into -1.
 // WP_DSV41_MASK_CPY_HOIST (default ON, 0 disables; also needs
@@ -2046,7 +2131,8 @@ static ggml_tensor * dsv41_sparse_attn_build_indices(
         ggml_tensor * top_k,
         int64_t n_swa,
         int64_t raw_k_len,
-        std::unordered_map<std::string, ggml_tensor *> * memo = nullptr) {
+        std::unordered_map<std::string, ggml_tensor *> * memo = nullptr,
+        ggml_tensor * comp_lim = nullptr) {
     if (!top_k) {
         return nullptr; // dense fallback: no bounded index list to build
     }
@@ -2058,8 +2144,13 @@ static ggml_tensor * dsv41_sparse_attn_build_indices(
     // not-yet-visible position -- top_k over fewer than indexer_top_k visible
     // entries -- must be dropped here too, not attended.
     GGML_ASSERT(comp_mask->ne[1] == nt && comp_mask->ne[2] == 1 && comp_mask->ne[3] == 1);
-    ggml_tensor * comp_mask_f32 = dsv41_mask_as_f32(ctx0, comp_mask, memo);
-    ggml_tensor * comp_idx = dsv41_sparse_attn_mask_picks(ctx0, comp_mask_f32, top_k, raw_k_len); // offset into k_all
+    ggml_tensor * comp_idx = nullptr;
+    if (comp_lim != nullptr) {
+        comp_idx = dsv41_sparse_attn_lim_picks(ctx0, comp_lim, top_k, raw_k_len); // offset into k_all
+    } else {
+        ggml_tensor * comp_mask_f32 = dsv41_mask_as_f32(ctx0, comp_mask, memo);
+        comp_idx = dsv41_sparse_attn_mask_picks(ctx0, comp_mask_f32, top_k, raw_k_len); // offset into k_all
+    }
 
     return ggml_concat(ctx0, win_idx_masked, comp_idx, 0); // [k_win + top_k->ne[0], nt] I32
 }
@@ -2548,6 +2639,9 @@ ggml_tensor * llama_model_deepseek41::graph::build_attention_v41(
     llm_graph_input_dsv4::comp_input inp_comp_q = inp_comp;
     if (!publish_only) {
         inp_comp_q.kq_mask = dsv41_ced_mask_for_nt(ctx0, inp_comp.kq_mask, inp_comp.ced_kq_mask_trailing, nt);
+        inp_comp_q.kq_lim  = dsv41_mask_lim_enabled() && inp_comp.kq_lim != nullptr
+            ? dsv41_ced_mask_for_nt(ctx0, inp_comp.kq_lim, inp_comp.ced_kq_lim_trailing, nt)
+            : nullptr;
     }
 
     if (hparams.dsv41_is_kv_source(il) && inp_comp.state_pos) {
@@ -2873,7 +2967,8 @@ ggml_tensor * llama_model_deepseek41::graph::build_attention_v41(
             } else {
                 kv_indices = dsv41_sparse_attn_build_indices(
                         ctx0, raw_mask, inp_comp_q.kq_mask, top_k, hparams.n_swa, raw_k->ne[2],
-                        (idx_memo_on && dsv41_mask_hoist_enabled()) ? &sparse_idx_memo : nullptr);
+                        (idx_memo_on && dsv41_mask_hoist_enabled()) ? &sparse_idx_memo : nullptr,
+                        inp_comp_q.kq_lim);
                 if (idx_memo_on) {
                     sparse_idx_memo[key] = kv_indices;
                 }
@@ -3346,6 +3441,13 @@ llama_model_deepseek41::graph::graph(const llama_model & model, const llm_graph_
             ggml_set_input(trailing);
             ggml_set_name(trailing, "attn_inp_comp_kq_mask_ced_trailing");
             comp->ced_kq_mask_trailing = trailing;
+
+            if (comp->kq_lim != nullptr) {
+                ggml_tensor * lim = ggml_new_tensor_4d(ctx0, GGML_TYPE_I32, 1, ced_w, 1, comp->kq_lim->ne[3]);
+                ggml_set_input(lim);
+                ggml_set_name(lim, "attn_inp_comp_kq_lim_ced_trailing");
+                comp->ced_kq_lim_trailing = lim;
+            }
         }
     }
 

@@ -1227,6 +1227,80 @@ static void dsv4_set_kq_mask(
     }
 }
 
+// Rows [offset, offset + dst->ne[1]) of every stream of the causal compressed mask, written
+// straight from the plan (the CED trailing copy; the full-width leaf may not be in the graph).
+static void dsv4_set_kq_mask_rows(
+        ggml_tensor * dst,
+        const llama_kv_cache_dsv4_context::comp_plan & plan,
+        uint32_t n_tokens,
+        int64_t n_stream,
+        uint32_t offset) {
+    if (!dst || !dst->buffer) {
+        return;
+    }
+
+    GGML_ASSERT(dst->type == GGML_TYPE_F32 || dst->type == GGML_TYPE_F16);
+    GGML_ASSERT(ggml_backend_buffer_is_host(dst->buffer));
+    GGML_ASSERT(n_stream > 0 && n_tokens%n_stream == 0);
+    GGML_ASSERT(dst->ne[0] == plan.n_kv && dst->ne[2] == 1 && dst->ne[3] == n_stream);
+    GGML_ASSERT((int64_t) plan.n_visible.size() == (int64_t) n_tokens);
+
+    const int64_t per_stream = (int64_t) n_tokens/n_stream;
+    const int64_t width      = dst->ne[1];
+    GGML_ASSERT((int64_t) offset + width <= per_stream &&
+            "CED prefill trim: trailing kq_mask window falls outside the ubatch's own token range");
+
+    const ggml_fp16_t fp16_ninf = llama_cast<ggml_fp16_t>(-INFINITY);
+    const ggml_fp16_t fp16_zero = llama_cast<ggml_fp16_t>(0.0f);
+    for (int64_t s = 0; s < n_stream; ++s) {
+        for (int64_t t = 0; t < width; ++t) {
+            const int32_t n_visible = plan.n_visible[s*per_stream + offset + t];
+            char * row = (char *) dst->data + s*dst->nb[3] + t*dst->nb[1];
+            if (dst->type == GGML_TYPE_F32) {
+                float * data = (float *) row;
+                for (int64_t j = 0; j < dst->ne[0]; ++j) {
+                    data[j] = j < n_visible ? 0.0f : -INFINITY;
+                }
+            } else {
+                ggml_fp16_t * data = (ggml_fp16_t *) row;
+                for (int64_t j = 0; j < dst->ne[0]; ++j) {
+                    data[j] = j < n_visible ? fp16_zero : fp16_ninf;
+                }
+            }
+        }
+    }
+}
+
+// kq_lim (I32 [1, width, 1, n_stream]): the visible-row count of tokens [offset, offset + width)
+// of every stream -- the causal compressed mask without its n_kv width.
+static void dsv4_set_kq_lim(
+        ggml_tensor * dst,
+        const llama_kv_cache_dsv4_context::comp_plan & plan,
+        uint32_t n_tokens,
+        int64_t n_stream,
+        uint32_t offset) {
+    if (!dst || !dst->buffer) {
+        return;
+    }
+
+    GGML_ASSERT(dst->type == GGML_TYPE_I32 && ggml_is_contiguous(dst));
+    GGML_ASSERT(n_stream > 0 && n_tokens%n_stream == 0);
+    GGML_ASSERT(dst->ne[0] == 1 && dst->ne[2] == 1 && dst->ne[3] == n_stream);
+    GGML_ASSERT((int64_t) plan.n_visible.size() == (int64_t) n_tokens);
+
+    const int64_t per_stream = (int64_t) n_tokens/n_stream;
+    const int64_t width      = dst->ne[1];
+    GGML_ASSERT((int64_t) offset + width <= per_stream);
+
+    std::vector<int32_t> lim((size_t) (width*n_stream));
+    for (int64_t s = 0; s < n_stream; ++s) {
+        for (int64_t t = 0; t < width; ++t) {
+            lim[s*width + t] = plan.n_visible[s*per_stream + offset + t];
+        }
+    }
+    ggml_backend_tensor_set(dst, lim.data(), 0, lim.size()*sizeof(int32_t));
+}
+
 static ggml_tensor * dsv4_build_raw_kq_mask(
         ggml_context * ctx,
         const llama_kv_cache_dsv4_raw_context * mctx,
@@ -1308,6 +1382,7 @@ static void dsv4_set_comp_inputs(
     dsv4_set_i64(inp.state_write_idxs, plan.state_write_idxs);
     dsv4_set_i32(inp.state_write_pos, plan.state_write_pos);
     dsv4_set_kq_mask(inp.kq_mask, plan, n_tokens, n_stream);
+    dsv4_set_kq_lim(inp.kq_lim, plan, n_tokens, n_stream, 0);
 
     if (debug || dsv4_compress_debug()) {
         LLAMA_LOG_INFO("%s: %s n_tokens=%u, n_stream=%d, state_persist_dst=%s, state_write_pos=%s\n",
@@ -1356,6 +1431,9 @@ static bool dsv4_can_reuse_comp_input(
     res &= dsv4_can_reuse_tensor_1d(inp.state_write_idxs, plan.state_write_idxs.size());
     res &= dsv4_can_reuse_tensor_1d(inp.state_write_pos, plan.state_write_pos.size());
     res &= dsv4_can_reuse_kq_mask(inp.kq_mask, plan, n_tokens, n_stream);
+    res &= plan.n_kv == 0 ? inp.kq_lim == nullptr
+                          : inp.kq_lim != nullptr && inp.kq_lim->ne[1] == (int64_t) n_tokens/n_stream &&
+                            inp.kq_lim->ne[3] == n_stream;
 
     return res;
 }
@@ -1404,6 +1482,10 @@ static void dsv4_build_comp_inputs(
         inp.kq_mask = ggml_new_tensor_4d(ctx, (strcmp(name, "lid") != 0 && cparams.flash_attn) || (strcmp(name, "lid") == 0 && cparams.fused_lid) ? GGML_TYPE_F16 : GGML_TYPE_F32, plan.n_kv, n_tokens/n_stream, 1, n_stream);
         ggml_set_input(inp.kq_mask);
         ggml_set_name(inp.kq_mask, (std::string("dsv4_") + name + tag + "_kq_mask").c_str());
+
+        inp.kq_lim = ggml_new_tensor_4d(ctx, GGML_TYPE_I32, 1, n_tokens/n_stream, 1, n_stream);
+        ggml_set_input(inp.kq_lim);
+        ggml_set_name(inp.kq_lim, (std::string("dsv4_") + name + tag + "_kq_lim").c_str());
     }
 }
 
@@ -1457,9 +1539,14 @@ void llm_graph_input_dsv4::set_input(const llama_ubatch * ubatch) {
     dsv4_set_comp_inputs(inp_hca, plan_hca, "hca", debug > 0, ubatch->n_tokens, n_stream);
     dsv4_set_comp_inputs(inp_lid, plan_lid, "lid", debug > 0, ubatch->n_tokens, n_stream);
 
-    dsv4_copy_kq_mask_trailing(inp_csa.kq_mask, inp_csa.ced_kq_mask_trailing, ced_mask_trailing_offset);
-    dsv4_copy_kq_mask_trailing(inp_hca.kq_mask, inp_hca.ced_kq_mask_trailing, ced_mask_trailing_offset);
-    dsv4_copy_kq_mask_trailing(inp_lid.kq_mask, inp_lid.ced_kq_mask_trailing, ced_mask_trailing_offset);
+    // the trailing copies come from the plan, not the full-width leaf: with the kq_lim path the
+    // full [n_kv, n_tokens] mask is not in the graph at all, so it has no buffer to copy from
+    dsv4_set_kq_mask_rows(inp_csa.ced_kq_mask_trailing, plan_csa, ubatch->n_tokens, n_stream, ced_mask_trailing_offset);
+    dsv4_set_kq_mask_rows(inp_hca.ced_kq_mask_trailing, plan_hca, ubatch->n_tokens, n_stream, ced_mask_trailing_offset);
+    dsv4_set_kq_mask_rows(inp_lid.ced_kq_mask_trailing, plan_lid, ubatch->n_tokens, n_stream, ced_mask_trailing_offset);
+    dsv4_set_kq_lim(inp_csa.ced_kq_lim_trailing, plan_csa, ubatch->n_tokens, n_stream, ced_mask_trailing_offset);
+    dsv4_set_kq_lim(inp_hca.ced_kq_lim_trailing, plan_hca, ubatch->n_tokens, n_stream, ced_mask_trailing_offset);
+    dsv4_set_kq_lim(inp_lid.ced_kq_lim_trailing, plan_lid, ubatch->n_tokens, n_stream, ced_mask_trailing_offset);
 
     if (inp_csa.k_rot && inp_csa.k_rot->buffer) {
         mctx->get_csa()->set_input_k_rot(inp_csa.k_rot);
