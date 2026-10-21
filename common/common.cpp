@@ -28,6 +28,7 @@
 #include <sstream>
 #include <string>
 #include <thread>
+#include <mutex>
 #include <unordered_set>
 #include <vector>
 
@@ -2585,6 +2586,80 @@ void common_prompt_checkpoint::update_pos(
     this->pos_max  = pos_max;
 }
 
+// MAD-LAB (WP_CKPT_ASYNC): recycled checkpoint byte buffers. First touch of a
+// fresh ~150 MiB buffer costs ~55 ms of page faults on the decode thread, so
+// buffers released by destroyed checkpoints are kept (up to WP_CKPT_POOL_MAX_MB)
+// and handed out again at full size, with no fresh touch. WP_CKPT_PREFAULT=0
+// turns off the background prefault of 2 x n_seq_max buffers.
+struct ckpt_buf_pool {
+    std::mutex                          mu;
+    std::vector<std::vector<uint8_t>>   bufs;
+    size_t                              bytes = 0;
+};
+
+static ckpt_buf_pool & ckpt_pool() {
+    static ckpt_buf_pool * p = new ckpt_buf_pool(); // leaked on purpose: a detached prefault thread may outlive main()
+    return *p;
+}
+
+static size_t ckpt_pool_max_bytes() {
+    static const size_t v = [] {
+        const char * env = std::getenv("WP_CKPT_POOL_MAX_MB");
+        return (size_t) (env != nullptr ? std::atoll(env) : 4096) * 1024 * 1024;
+    }();
+    return v;
+}
+
+// Returns a vector of exactly `n` bytes. Pooled buffers are only shrunk (no fill).
+static std::vector<uint8_t> ckpt_buf_take(size_t n) {
+    ckpt_buf_pool & P = ckpt_pool();
+    {
+        std::lock_guard<std::mutex> lock(P.mu);
+        for (auto it = P.bufs.begin(); it != P.bufs.end(); ++it) {
+            if (it->size() >= n) {
+                std::vector<uint8_t> v = std::move(*it);
+                P.bytes -= v.capacity();
+                P.bufs.erase(it);
+                v.resize(n);
+                return v;
+            }
+        }
+    }
+    std::vector<uint8_t> v;
+    v.reserve(n);
+    v.resize(n);
+    return v;
+}
+
+// Takes ownership of `v` (its size is kept) if the pool cap allows it.
+static void ckpt_buf_give(std::vector<uint8_t> && v) {
+    if (v.capacity() == 0) {
+        return;
+    }
+    ckpt_buf_pool & P = ckpt_pool();
+    std::lock_guard<std::mutex> lock(P.mu);
+    if (P.bytes + v.capacity() > ckpt_pool_max_bytes()) {
+        return;
+    }
+    P.bytes += v.capacity();
+    P.bufs.push_back(std::move(v));
+}
+
+// Allocates and touches `count` buffers of `n` bytes on a detached thread.
+static void ckpt_buf_prefault(size_t n, int count) {
+    std::thread([n, count]() {
+        for (int i = 0; i < count; ++i) {
+            if (ckpt_pool().bytes + n > ckpt_pool_max_bytes()) {
+                break;
+            }
+            std::vector<uint8_t> v;
+            v.reserve(n);
+            v.resize(n);
+            ckpt_buf_give(std::move(v));
+        }
+    }).detach();
+}
+
 void common_prompt_checkpoint::update_tgt(
         llama_context * ctx,
         llama_seq_id seq_id,
@@ -2605,7 +2680,17 @@ void common_prompt_checkpoint::update_tgt(
 
     const size_t ckpt_size = llama_state_seq_get_size_ext(ctx, seq_id, flags);
 
-    data_tgt.resize(ckpt_size);
+    static const bool prefault = [] {
+        const char * env = std::getenv("WP_CKPT_PREFAULT");
+        return env == nullptr || env[0] != '0';
+    }();
+    static std::once_flag prefault_once;
+    if (prefault) {
+        std::call_once(prefault_once, [&]() { ckpt_buf_prefault(ckpt_size, 2 * (int) llama_n_seq_max(ctx)); });
+    }
+
+    ckpt_buf_give(std::move(data_tgt));
+    data_tgt = ckpt_buf_take(ckpt_size);
 
     if (common_ckpt_async_enabled()) {
         tgt_async = llama_ckpt_async_capture(ctx, seq_id, flags, data_tgt.data(), ckpt_size, /*is_dft=*/ false);
@@ -2635,7 +2720,8 @@ void common_prompt_checkpoint::update_dft(
 
     const size_t ckpt_size = llama_state_seq_get_size_ext(ctx, seq_id, flags);
 
-    data_dft.resize(ckpt_size);
+    ckpt_buf_give(std::move(data_dft));
+    data_dft = ckpt_buf_take(ckpt_size);
 
     if (common_ckpt_async_enabled()) {
         dft_async = llama_ckpt_async_capture(ctx, seq_id, flags, data_dft.data(), ckpt_size, /*is_dft=*/ true);
@@ -2689,7 +2775,8 @@ bool common_prompt_checkpoint::load_dft(
 void common_prompt_checkpoint::clear_tgt() {
     // Non-blocking: data_tgt is being discarded, not read.
     abandon_tgt("clear_tgt()");
-    data_tgt.clear();
+    ckpt_buf_give(std::move(data_tgt));
+    data_tgt = {};
 }
 
 void common_prompt_checkpoint::clear_dft() {
@@ -2770,6 +2857,8 @@ common_prompt_checkpoint::~common_prompt_checkpoint() {
     // in src/llama-ext.h).
     abandon_tgt("~common_prompt_checkpoint() (evicted / slot released)");
     abandon_dft("~common_prompt_checkpoint() (evicted / slot released)");
+    ckpt_buf_give(std::move(data_tgt));
+    ckpt_buf_give(std::move(data_dft));
 }
 
 common_prompt_checkpoint::common_prompt_checkpoint(const common_prompt_checkpoint & other) :
@@ -2811,6 +2900,8 @@ common_prompt_checkpoint & common_prompt_checkpoint::operator=(common_prompt_che
     id_task   = other.id_task;
     pos_min   = other.pos_min;
     pos_max   = other.pos_max;
+    ckpt_buf_give(std::move(data_tgt));
+    ckpt_buf_give(std::move(data_dft));
     data_tgt  = std::move(other.data_tgt);
     data_dft  = std::move(other.data_dft);
     data_spec = std::move(other.data_spec);
