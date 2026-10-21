@@ -1793,12 +1793,18 @@ llama_model_dflash::graph<false>::graph(const llama_model & model, const llm_gra
     // upstream: lm_head from the target model (shared via ctx_other)
     ggml_tensor * output   = model.output;
     ggml_tensor * output_s = model.output_s;
+    // An ml8 target head carries its centroids/rotation in the TARGET's registry;
+    // this context's registry is the draft's and would miss it.
+    const ml8_registry * output_reg = nullptr;
     if (output == nullptr) {
         GGML_ASSERT(cparams.ctx_other != nullptr);
         const auto * model_other = llama_get_model(cparams.ctx_other);
         GGML_ASSERT(model_other->output != nullptr && "DFlash decoder requires the target model's output projection");
         output   = model_other->output;
         output_s = model_other->output_s;
+        if (model_other->ml8_reg.find(output) != nullptr) {
+            output_reg = &model_other->ml8_reg;
+        }
     }
 
     // DFlash2 (selector head present) needs the full per-token logits for
@@ -1809,7 +1815,14 @@ llama_model_dflash::graph<false>::graph(const llama_model & model, const llm_gra
     if (!model.dflash_selector_hidden) {
         cur = cap_lm_head_rows(cur);
     }
-    cur = build_lora_mm(output, cur, output_s);
+    if (output_reg != nullptr) {
+        cur = build_ml8_or_mul_mat(ctx0, *output_reg, output, cur, &ml8_fp8b128_qrot_memo);
+        if (output_s) {
+            cur = ggml_mul(ctx0, cur, output_s);
+        }
+    } else {
+        cur = build_lora_mm(output, cur, output_s);
+    }
 
     // DFlash2 feeds these logits to the selector, so they need the target's output
     // transforms; DFlash1 and DSpark read them through the sampler instead
