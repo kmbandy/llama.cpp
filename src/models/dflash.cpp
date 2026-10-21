@@ -4,6 +4,7 @@
 #include "llama-kv-cache.h"
 #include "llama-kv-cache-iswa.h"
 #include "llama-ext.h"
+#include "ggml-ml8.h"
 
 #include <atomic>
 #include <cinttypes>
@@ -445,6 +446,44 @@ void llama_model_dflash::load_arch_tensors(llama_model_loader &) {
             layer.dflash_ffn_conv_base  = create_tensor(tn(LLM_TENSOR_DFLASH_FFN_CONV_BASE, i), { n_embd, kernel, 2 }, 0);
             layer.dflash_ffn_conv_proj  = create_tensor(tn(LLM_TENSOR_DFLASH_FFN_CONV_PROJ,  "weight", i), { n_embd, projected }, 0);
         }
+    }
+
+    // ML8_4 decoder weights (convert_fp8_rotated.py --format ml8_4): register their
+    // centroids / rotation sidecars so build_lora_mm routes them through the ml8 path.
+    // Same sidecar layout and registration as qwen35's load_arch_tensors.
+    auto register_ml8_weight = [&](ggml_tensor * weight, llm_tensor tensor_id, int il, int64_t k_dim) {
+        if (weight == nullptr || weight->type != GGML_TYPE_ML8_4) {
+            return;
+        }
+        ml8_sidecars sc{};
+        sc.centroids = create_tensor(tn(tensor_id, "centroids", il), { 16, k_dim / 64 }, 0);
+        sc.awq_scale = create_tensor(tn(tensor_id, "awq_scale", il), { k_dim }, TENSOR_NOT_REQUIRED);
+        if (const auto * h_a = ml->get_tensor_meta(tn(tensor_id, "rotation_h_a", il).str().c_str())) {
+            sc.rotation_h_a = create_tensor(tn(tensor_id, "rotation_h_a", il), { h_a->ne[0], h_a->ne[0] }, 0);
+        }
+        const std::string meta_name = tn(tensor_id, "rotation_meta", il).str();
+        if (const auto * w = ml->get_weight(meta_name.c_str())) {
+            create_tensor(tn(tensor_id, "rotation_meta", il), { 4 }, 0);
+            // [a_dim, b_dim, in_features, kind_id], read raw: tensor data is not loaded yet
+            int32_t meta[4];
+            ml->files.at(w->idx)->seek(w->offs, SEEK_SET);
+            ml->files.at(w->idx)->read_raw(meta, sizeof(meta));
+            GGML_ASSERT((meta[3] == GGML_ML8_ROTATION_KIND_KRONECKER_ORTH_SYLVESTER) == (sc.rotation_h_a != nullptr) &&
+                        "DFlash ml8: rotation_meta kind_id / rotation_h_a presence mismatch");
+            sc.rotation_b_dim          = meta[1];
+            sc.rotation_block_hadamard = meta[3] == GGML_ML8_ROTATION_KIND_BLOCK_HADAMARD;
+        }
+        ml8_reg.register_weight(weight, sc);
+    };
+    for (int i = 0; i < n_layer; ++i) {
+        auto & layer = layers[i];
+        register_ml8_weight(layer.wq,       LLM_TENSOR_ATTN_Q,   i, n_embd);
+        register_ml8_weight(layer.wk,       LLM_TENSOR_ATTN_K,   i, n_embd);
+        register_ml8_weight(layer.wv,       LLM_TENSOR_ATTN_V,   i, n_embd);
+        register_ml8_weight(layer.wo,       LLM_TENSOR_ATTN_OUT, i, n_embd_head_k * n_head);
+        register_ml8_weight(layer.ffn_gate, LLM_TENSOR_FFN_GATE, i, n_embd);
+        register_ml8_weight(layer.ffn_up,   LLM_TENSOR_FFN_UP,   i, n_embd);
+        register_ml8_weight(layer.ffn_down, LLM_TENSOR_FFN_DOWN, i, n_ff);
     }
 }
 

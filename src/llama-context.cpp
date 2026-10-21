@@ -112,6 +112,11 @@ static bool wp_ced_nan_trace_enabled() {
 }
 
 static bool wp_ced_nan_trace_watch(const char * name) {
+    // WP_CED_NAN_TRACE_ALL=1: watch every tensor, not just the CED stems below
+    static const bool all = [] { const char * e = getenv("WP_CED_NAN_TRACE_ALL"); return e && e[0] == '1'; }();
+    if (all) {
+        return true;
+    }
     static const char * const stems[] = {
         "qr-", "q-", "kv-", "comp_state_kv-", "comp_state_score-",
         "idx_k_new-", "comp_kv_rot-", "raw_k-", "comp_k-", "k_all-",
@@ -402,6 +407,21 @@ static bool wp_ced_nan_trace_chain_cb(struct ggml_tensor * t, bool ask, void * u
     const bool mine_want = t != nullptr && (wp_ced_nan_trace_watch(t->name) || wp_ced_value_dump_path() != nullptr);
     if (ask) {
         return inner_need || mine_want;
+    }
+    static const bool print_all = [] { const char * e = getenv("WP_CED_NAN_TRACE_ALL"); return e && e[0] == '2'; }();
+    if (print_all && t != nullptr) {
+        static FILE * nf = [] { char b[64]; snprintf(b, sizeof(b), "/tmp/wp-nodetrace.%d.txt", (int) getpid()); return fopen(b, "w"); }();
+        fprintf(nf ? nf : stderr, "NODE %p+%zu %s op=%s type=%s ne=[%lld,%lld,%lld,%lld] src0=%s src1=%s\n", t->data, ggml_nbytes(t), t->name, ggml_op_desc(t), ggml_type_name(t->type),
+                (long long) t->ne[0], (long long) t->ne[1], (long long) t->ne[2], (long long) t->ne[3],
+                t->src[0] ? t->src[0]->name : "-", t->src[1] ? t->src[1]->name : "-");
+        if (t->type == GGML_TYPE_I32 && ggml_nelements(t) <= 64 && t->data && ggml_is_contiguous(t)) {
+            int32_t v[64];
+            ggml_backend_tensor_get(t, v, 0, ggml_nbytes(t));
+            fprintf(nf ? nf : stderr, "  I32 =");
+            for (int64_t k = 0; k < ggml_nelements(t); ++k) { fprintf(nf ? nf : stderr, " %d", v[k]); }
+            fprintf(nf ? nf : stderr, "\n");
+        }
+        fflush(nf ? nf : stderr);
     }
     if (t != nullptr && wp_ced_nan_trace_watch(t->name)) {
         wp_ced_nan_trace_check(t);
