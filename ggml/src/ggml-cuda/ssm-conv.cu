@@ -167,20 +167,35 @@ static void ssm_conv_f32_cuda(const T * src0, const W * src1, const float * bias
 // Decode conv-state writeback folded into the concat-elided conv kernels: the new state of seq s is the
 // d_conv-1 combined columns [wb_col, wb_col + d_conv-1) of [state | qkv], written as row
 // wb + s*wb_nb2 + c*(d_conv-1) + j of the f32 conv cache (the layout of build_conv_state's deferred CPY).
+// Speculative rollback (n_rs_seq > 0) writes up to SSM_CONV_WB_MAX snapshot windows the same way:
+// window i is the d_conv-1 columns from xcol[i], written to xdata[i] (same per-seq/channel layout).
+#define SSM_CONV_WB_MAX 8
 struct ssm_conv_wb {
     float * data   = nullptr; // nullptr: no writeback
     int64_t nb2    = 0;       // bytes between sequences
     int64_t col    = 0;       // first combined column of the new state
+    int     n_x    = 0;       // extra snapshot windows
+    float * xdata[SSM_CONV_WB_MAX - 1] = {};
+    int64_t xcol[SSM_CONV_WB_MAX - 1]  = {};
 };
+
+template <size_t d_conv, typename Tin>
+static __device__ __forceinline__ void ssm_conv_write_window(float * data, const int64_t col0, const int64_t nb2, const Tin * st,
+                                                             const char * qk, const int64_t qkv_nb0, const int64_t s, const int64_t c) {
+#pragma unroll
+    for (size_t j = 0; j < d_conv - 1; j++) {
+        const int64_t col = col0 + j;
+        const float   x   = ggml_cuda_cast<float>(col < (int64_t) (d_conv - 1) ? st[col] : *(const Tin *) (qk + (col - (d_conv - 1)) * qkv_nb0));
+        *(float *) ((char *) data + s * nb2 + (c * (int64_t) (d_conv - 1) + (int64_t) j) * sizeof(float)) = x;
+    }
+}
 
 template <size_t d_conv, typename Tin>
 static __device__ __forceinline__ void ssm_conv_write_state(const ssm_conv_wb & wb, const Tin * st, const char * qk,
                                                             const int64_t qkv_nb0, const int64_t s, const int64_t c) {
-#pragma unroll
-    for (size_t j = 0; j < d_conv - 1; j++) {
-        const int64_t col = wb.col + j;
-        const float   x   = ggml_cuda_cast<float>(col < (int64_t) (d_conv - 1) ? st[col] : *(const Tin *) (qk + (col - (d_conv - 1)) * qkv_nb0));
-        *(float *) ((char *) wb.data + s * wb.nb2 + (c * (int64_t) (d_conv - 1) + (int64_t) j) * sizeof(float)) = x;
+    ssm_conv_write_window<d_conv>(wb.data, wb.col, wb.nb2, st, qk, qkv_nb0, s, c);
+    for (int i = 0; i < wb.n_x; ++i) {
+        ssm_conv_write_window<d_conv>(wb.xdata[i], wb.xcol[i], wb.nb2, st, qk, qkv_nb0, s, c);
     }
 }
 
@@ -354,16 +369,16 @@ static __global__ void ssm_conv_state_l2_f32(const Tin * __restrict__ state, con
 static thread_local std::unordered_set<const ggml_tensor *> g_ssm_conv_elided_concat;
 // elided CONCATs whose deferred conv-state CPY the conv kernel performs instead, and those CPYs
 static thread_local std::unordered_map<const ggml_tensor *, ssm_conv_wb> g_ssm_conv_wb;
-static thread_local std::unordered_map<const ggml_tensor *, const ggml_tensor *> g_ssm_conv_wb_cpy;
+static thread_local std::unordered_map<const ggml_tensor *, std::vector<const ggml_tensor *>> g_ssm_conv_wb_cpy;
 
 static ssm_conv_wb ssm_conv_wb_for(const ggml_tensor * cat) {
     const auto it = g_ssm_conv_wb.find(cat);
     return it != g_ssm_conv_wb.end() ? it->second : ssm_conv_wb{};
 }
 
-const ggml_tensor * ggml_cuda_ssm_conv_wb_cpy(const ggml_tensor * cat) {
+const std::vector<const ggml_tensor *> * ggml_cuda_ssm_conv_wb_cpys(const ggml_tensor * cat) {
     const auto it = g_ssm_conv_wb_cpy.find(cat);
-    return it != g_ssm_conv_wb_cpy.end() ? it->second : nullptr;
+    return it != g_ssm_conv_wb_cpy.end() ? &it->second : nullptr;
 }
 
 // byte extents of a and b intersect. With the CONCAT elided, the allocator treats the conv state and
@@ -464,10 +479,15 @@ bool ggml_cuda_ssm_conv_try_elide_concat(ggml_backend_cuda_context & ctx, const 
         return false;
     }
 
-    // the CONCAT's consumers: the SSM_CONV that reads it as src[0], and at most one VIEW of it (the decode
-    // conv-state window, read only by build_conv_state's deferred CPY into the conv cache)
+    // the CONCAT's consumers: the SSM_CONV that reads it as src[0], and up to SSM_CONV_WB_MAX VIEWs of it
+    // (conv-state windows -- the decode state, or the rollback snapshots -- each read only by one of
+    // build_conv_state's deferred CPYs into the conv cache). GGML_SSM_CONV_SNAP_ELIDE=0: one view at most.
+    static const int max_views = [] {
+        const char * e = getenv("GGML_SSM_CONV_SNAP_ELIDE");
+        return (e != nullptr && atoi(e) == 0) ? 1 : SSM_CONV_WB_MAX;
+    }();
     const ggml_tensor * user  = nullptr;
-    const ggml_tensor * wview = nullptr;
+    std::vector<const ggml_tensor *> wviews;
     for (int j = i + 1; j < cgraph->n_nodes; ++j) {
         const ggml_tensor * n    = cgraph->nodes[j];
         bool                uses = n->view_src == cat;
@@ -479,8 +499,8 @@ bool ggml_cuda_ssm_conv_try_elide_concat(ggml_backend_cuda_context & ctx, const 
         }
         if (n->op == GGML_OP_SSM_CONV && n->src[0] == cat && user == nullptr) {
             user = n;
-        } else if (n->op == GGML_OP_VIEW && n->view_src == cat && n->src[0] == cat && wview == nullptr) {
-            wview = n;
+        } else if (n->op == GGML_OP_VIEW && n->view_src == cat && n->src[0] == cat && (int) wviews.size() < max_views) {
+            wviews.push_back(n);
         } else {
             return false;
         }
@@ -489,9 +509,11 @@ bool ggml_cuda_ssm_conv_try_elide_concat(ggml_backend_cuda_context & ctx, const 
         return false;
     }
 
-    // the window VIEW must feed exactly one CPY into an f32 [(K-1)*C, S] conv-cache row block
+    std::vector<const ggml_tensor *> wcpys;
+    for (const ggml_tensor * wview : wviews) {
+    // each window VIEW must feed exactly one CPY into an f32 [(K-1)*C, S] conv-cache row block
     const ggml_tensor * wcpy = nullptr;
-    if (wview != nullptr) {
+    {
         for (int j = i + 1; j < cgraph->n_nodes; ++j) {
             const ggml_tensor * n = cgraph->nodes[j];
             for (int s = 0; s < GGML_MAX_SRC; ++s) {
@@ -526,6 +548,14 @@ bool ggml_cuda_ssm_conv_try_elide_concat(ggml_backend_cuda_context & ctx, const 
             }
         }
     }
+    wcpys.push_back(wcpy);
+    }
+    // all windows share the per-seq stride the kernel uses
+    for (const ggml_tensor * wcpy : wcpys) {
+        if (wcpy->src[1]->nb[1] != wcpys[0]->src[1]->nb[1]) {
+            return false;
+        }
+    }
 
     const ggml_tensor * w = user->src[1];
     const int64_t       nc = w->ne[0];
@@ -557,13 +587,23 @@ bool ggml_cuda_ssm_conv_try_elide_concat(ggml_backend_cuda_context & ctx, const 
     }
 
     g_ssm_conv_elided_concat.insert(cat);
-    if (wcpy != nullptr) {
+    if (!wcpys.empty()) {
         ssm_conv_wb wb;
-        wb.data = (float *) wcpy->src[1]->data;
-        wb.nb2  = (int64_t) wcpy->src[1]->nb[1];
-        wb.col  = (int64_t) (wview->view_offs / ggml_element_size(cat));
+        wb.nb2 = (int64_t) wcpys[0]->src[1]->nb[1];
+        for (size_t k = 0; k < wcpys.size(); ++k) {
+            float * data = (float *) wcpys[k]->src[1]->data;
+            const int64_t col = (int64_t) (wcpys[k]->src[0]->view_offs / ggml_element_size(cat));
+            if (k == 0) {
+                wb.data = data;
+                wb.col  = col;
+            } else {
+                wb.xdata[wb.n_x] = data;
+                wb.xcol[wb.n_x]  = col;
+                wb.n_x++;
+            }
+        }
         g_ssm_conv_wb[cat] = wb;
-        g_ssm_conv_wb_cpy[cat] = wcpy;
+        g_ssm_conv_wb_cpy[cat] = wcpys;
     }
     return true;
 }

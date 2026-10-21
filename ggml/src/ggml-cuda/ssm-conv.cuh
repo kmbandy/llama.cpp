@@ -6,8 +6,8 @@ void ggml_cuda_op_ssm_conv(ggml_backend_cuda_context & ctx, ggml_tensor * dst, g
 bool ggml_cuda_ssm_conv_try_elide_concat(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i);
 void ggml_cuda_ssm_conv_clear_elided();
 
-// the conv-state CPY of an elided CONCAT that the conv kernel performs instead (nullptr if none)
-const ggml_tensor * ggml_cuda_ssm_conv_wb_cpy(const ggml_tensor * cat);
+// the conv-state CPYs of an elided CONCAT that the conv kernel performs instead (nullptr if none)
+const std::vector<const ggml_tensor *> * ggml_cuda_ssm_conv_wb_cpys(const ggml_tensor * cat);
 
 // concat-elided SSM_CONV + SiLU with the q/k L2-normalize fused in: q/k heads (channels [0, 2*qk_ch))
 // are written normalized into qn/kn, the rest into silu. Returns false (nothing launched) if unsupported.

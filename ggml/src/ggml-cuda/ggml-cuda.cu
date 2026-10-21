@@ -10149,8 +10149,10 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
     if (node->op == GGML_OP_CONCAT && ggml_cuda_ssm_conv_try_elide_concat(*cuda_ctx, cgraph, i)) {
         g_fused_qrot_skip.insert(node);
         // decode: the conv kernel also writes the new conv state, so its deferred CPY is skipped too
-        if (const ggml_tensor * wcpy = ggml_cuda_ssm_conv_wb_cpy(node)) {
-            g_fused_qrot_skip.insert(wcpy);
+        if (const auto * wcpys = ggml_cuda_ssm_conv_wb_cpys(node)) {
+            for (const ggml_tensor * wcpy : *wcpys) {
+                g_fused_qrot_skip.insert(wcpy);
+            }
         }
         return 0;
     }
