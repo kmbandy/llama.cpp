@@ -237,6 +237,7 @@ static inline bool rdna4_ml8_qrot_gated_norm_tiled_r4d(
 #include <initializer_list>
 #include <limits>
 #include <map>
+#include <deque>
 #include <memory>
 #include <mutex>
 #include <set>
@@ -5901,6 +5902,36 @@ static int ggml_cuda_try_gdn_cache_fusion(
     fused_state_cpy.data        = (float *) dst->data; // rollback group 0 (newest)
     fused_state_cpy.slot_stride = K > 1 ? (int64_t) (dst->nb[2] / ggml_type_size(dst->type)) : 0;
     fused_state_cpy.type        = dst->type;
+    fused_state_cpy.base        = nullptr;
+
+    // LLAMA_GDN_REPLAY: the next real node may be the base cpy (group 1 <- the op's replayed input
+    // state, a reshape of src[5]); the kernel writes it from registers after the replay.
+    static const bool base_fuse = [] { const char * e = getenv("GGML_GDN_BASE_FUSE"); return e == nullptr || atoi(e) != 0; }();
+    if (base_fuse && gdn->src[6] != nullptr && K == 1 && dst->type == GGML_TYPE_F32) {
+        const ggml_tensor * s_in = gdn->src[5];
+        for (int j = node_idx + skip + 1; j < cgraph->n_nodes; ++j) {
+            const ggml_tensor * n = cgraph->nodes[j];
+            if (ggml_cuda_is_view_or_noop(n)) {
+                continue;
+            }
+            if (n->op != GGML_OP_CPY || (n->flags & GGML_TENSOR_FLAG_OUTPUT)) {
+                break;
+            }
+            const ggml_tensor * bs = n->src[0];
+            const ggml_tensor * bd = n->src[1];
+            const bool src_ok = (bs == s_in || (bs->data != nullptr && bs->data == s_in->data)) &&
+                                ggml_is_contiguous(bs) && ggml_is_contiguous(s_in) && s_in->type == GGML_TYPE_F32 &&
+                                ggml_nelements(bs) == D * n_seqs;
+            const bool dst_ok = bd->op == GGML_OP_VIEW && bd->type == GGML_TYPE_F32 && bd->data != nullptr &&
+                                bd->ne[0] == D && bd->ne[1] == n_seqs && bd->nb[0] == sizeof(float) &&
+                                bd->nb[1] == (size_t) D * sizeof(float);
+            if (src_ok && dst_ok) {
+                fused_state_cpy.base = (float *) bd->data;
+                skip = j - node_idx;
+            }
+            break;
+        }
+    }
     return skip;
 }
 
@@ -12125,7 +12156,75 @@ static void ggml_cuda_wp_node_hash_post(cudaStream_t stream, const ggml_cgraph *
     fflush(stderr);
 }
 
+static enum ggml_status ggml_backend_cuda_graph_compute_impl(ggml_backend_t backend, ggml_cgraph * cgraph);
+
+// WP_GPU_TIME=1: unprofiled GPU timeline per graph_compute call. Events bracket each
+// call on the compute stream; completed pairs are harvested lazily (no sync) and
+// aggregated by n_nodes: mean GPU span of the call and mean GPU idle gap before it
+// (previous call's end -> this call's start, i.e. host-induced idle). Printed every
+// WP_GPU_TIME_EVERY calls (default 1024).
+struct wp_gpu_time_rec { cudaEvent_t s, e; int n_nodes; };
+static bool wp_gpu_time_enabled() {
+    static const bool on = [] { const char * e = std::getenv("WP_GPU_TIME"); return e && atoi(e) != 0; }();
+    return on;
+}
+static void wp_gpu_time_call(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, bool begin) {
+    static std::vector<wp_gpu_time_rec> pool;
+    static std::deque<wp_gpu_time_rec> pending;
+    static cudaEvent_t last_end = nullptr;
+    static bool have_last = false;
+    struct agg { uint64_t n = 0; double span = 0, gap = 0; uint64_t ngap = 0; };
+    static std::map<int, agg> stats;
+    static uint64_t calls = 0;
+    static wp_gpu_time_rec cur;
+    static const uint64_t every = [] { const char * e = std::getenv("WP_GPU_TIME_EVERY"); return e ? (uint64_t) atoll(e) : (uint64_t) 1024; }();
+    cudaStream_t st = cuda_ctx->stream();
+    if (begin) {
+        // harvest finished records (in order)
+        while (!pending.empty() && cudaEventQuery(pending.front().e) == cudaSuccess) {
+            wp_gpu_time_rec r = pending.front(); pending.pop_front();
+            float ms = 0; cudaEventElapsedTime(&ms, r.s, r.e);
+            agg & a = stats[r.n_nodes]; a.n++; a.span += ms;
+            if (have_last) { float g = 0; if (cudaEventElapsedTime(&g, last_end, r.s) == cudaSuccess && g >= 0 && g < 50) { a.gap += g; a.ngap++; } }
+            if (last_end == nullptr) { cudaEventCreate(&last_end); }
+            // copy r.e timing into last_end slot by swapping handles
+            std::swap(last_end, r.e); have_last = true;
+            pool.push_back(r);
+        }
+        if (pool.empty()) { wp_gpu_time_rec r; cudaEventCreate(&r.s); cudaEventCreate(&r.e); pool.push_back(r); }
+        cur = pool.back(); pool.pop_back();
+        cur.n_nodes = cgraph->n_nodes;
+        cudaEventRecord(cur.s, st);
+        if (++calls % every == 0) {
+            std::string line;
+            for (auto & kv : stats) {
+                char b[160];
+                snprintf(b, sizeof(b), " [n=%d x%llu span=%.3f gap=%.3f]", kv.first, (unsigned long long) kv.second.n,
+                    kv.second.span / kv.second.n, kv.second.ngap ? kv.second.gap / kv.second.ngap : 0.0);
+                line += b;
+            }
+            fprintf(stderr, "wp gpu-time (ms):%s\n", line.c_str());
+            stats.clear();
+        }
+    } else {
+        cudaEventRecord(cur.e, st);
+        pending.push_back(cur);
+    }
+}
+
 static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, ggml_cgraph * cgraph) {
+    if (!wp_gpu_time_enabled()) {
+        return ggml_backend_cuda_graph_compute_impl(backend, cgraph);
+    }
+    ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
+    ggml_cuda_set_device(cuda_ctx->device);
+    wp_gpu_time_call(cuda_ctx, cgraph, true);
+    const ggml_status r = ggml_backend_cuda_graph_compute_impl(backend, cgraph);
+    wp_gpu_time_call(cuda_ctx, cgraph, false);
+    return r;
+}
+
+static enum ggml_status ggml_backend_cuda_graph_compute_impl(ggml_backend_t backend, ggml_cgraph * cgraph) {
     const ggml_host_phase_scope host_phase(GGML_HOST_PHASE_CUDA_GRAPH);
 #if defined(GGML_USE_HIP)
     // Complete any deferred multi-input cross-device stages before kernels run.
