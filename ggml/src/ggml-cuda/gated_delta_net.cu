@@ -1996,6 +1996,76 @@ static __global__ void gdn_replay_kernel(float * __restrict__ state, const float
     }
 }
 
+// Same replay, laid out like gated_delta_net_cuda: a column is spread over lanes_per_col lanes, each
+// holding rows_per_lane coalesced rows, and the grid covers (head, seq, column group). The v1 kernel
+// above keeps a whole column per thread (128 registers, strided loads) in only H * n_seqs blocks.
+// The kv reduction runs in the AR kernel's order, so a replayed state is bit-identical to running
+// those tokens through gated_delta_net_cuda.
+template <int S, int cols_per_warp>
+static __global__ void gdn_replay_v2_kernel(float * __restrict__ state, const float * __restrict__ log,
+                                            const int32_t * __restrict__ n_replay, const int H, const int Hk,
+                                            const int64_t row, const int K_log) {
+    constexpr int warp_size     = ggml_cuda_get_physical_warp_size() < S ? ggml_cuda_get_physical_warp_size() : S;
+    constexpr int lanes_per_col = warp_size / cols_per_warp;
+    constexpr int rows_per_lane = S / lanes_per_col;
+
+    const int h   = blockIdx.x;
+    const int seq = blockIdx.y;
+    const int nr  = n_replay[seq];
+    if (nr <= 0) {
+        return; // block-uniform
+    }
+
+    const int lane        = threadIdx.x;
+    const int col_in_warp = lane / lanes_per_col;
+    const int lane_in_col = lane - col_in_warp * lanes_per_col;
+    const int col         = (blockIdx.z * blockDim.y + threadIdx.y) * cols_per_warp + col_in_warp;
+    const int hk          = h % Hk;
+
+    float * st = state + ((int64_t) seq * H + h) * S * S + (int64_t) col * S;
+    float   s_shard[rows_per_lane];
+#pragma unroll
+    for (int r = 0; r < rows_per_lane; ++r) {
+        s_shard[r] = st[r * lanes_per_col + lane_in_col];
+    }
+
+    for (int t = 0; t < nr; ++t) {
+        const float * rw = log + ((int64_t) seq * K_log + t) * row;
+        const float * kt = rw + (int64_t) hk * S;
+        const float   v  = rw[(int64_t) Hk * S + (int64_t) h * S + col];
+        const float   gs = expf(rw[(int64_t) Hk * S + (int64_t) H * S + h]);
+        const float   bt = rw[(int64_t) Hk * S + (int64_t) H * S + H + h];
+
+        float k_reg[rows_per_lane];
+        float kv_partial = 0.0f;
+#pragma unroll
+        for (int r = 0; r < rows_per_lane; ++r) {
+            k_reg[r] = kt[r * lanes_per_col + lane_in_col];
+            kv_partial += s_shard[r] * k_reg[r];
+        }
+        const float kv    = warp_reduce_sum<lanes_per_col>(kv_partial);
+        const float delta = (v - gs * kv) * bt;
+#pragma unroll
+        for (int r = 0; r < rows_per_lane; ++r) {
+            s_shard[r] = gs * s_shard[r] + k_reg[r] * delta;
+        }
+    }
+
+#pragma unroll
+    for (int r = 0; r < rows_per_lane; ++r) {
+        st[r * lanes_per_col + lane_in_col] = s_shard[r];
+    }
+}
+
+// GGML_GDN_REPLAY_V1=1 restores the one-column-per-thread replay kernel (A/B).
+static bool ggml_cuda_gdn_replay_v1() {
+    static const bool v1 = [] {
+        const char * s = std::getenv("GGML_GDN_REPLAY_V1");
+        return s != nullptr && std::atoi(s) != 0;
+    }();
+    return v1;
+}
+
 static void ggml_cuda_gdn_replay(ggml_backend_cuda_context & ctx, const ggml_tensor * dst) {
     const ggml_tensor * state = dst->src[5];
     const ggml_tensor * log   = dst->src[6];
@@ -2012,8 +2082,17 @@ static void ggml_cuda_gdn_replay(ggml_backend_cuda_context & ctx, const ggml_ten
     GGML_ASSERT(log->ne[1] % n_seqs == 0);
     const int K_log = (int) (log->ne[1] / n_seqs);
 
-    gdn_replay_kernel<128><<<dim3((unsigned) H, (unsigned) n_seqs), 128, 0, ctx.stream()>>>(
-        (float *) state->data, (const float *) log->data, (const int32_t *) nrep->data, (int) H, (int) Hk, row, K_log);
+    if (ggml_cuda_gdn_replay_v1()) {
+        gdn_replay_kernel<128><<<dim3((unsigned) H, (unsigned) n_seqs), 128, 0, ctx.stream()>>>(
+            (float *) state->data, (const float *) log->data, (const int32_t *) nrep->data, (int) H, (int) Hk, row, K_log);
+    } else {
+        const int warp_size = ggml_cuda_info().devices[ggml_cuda_get_device()].warp_size;
+        constexpr int num_warps = 4;
+        const dim3 grid((unsigned) H, (unsigned) n_seqs, (unsigned) (S / (gdn_cols_per_warp * num_warps)));
+        const dim3 block((unsigned) (warp_size <= S ? warp_size : S), num_warps, 1);
+        gdn_replay_v2_kernel<128, gdn_cols_per_warp><<<grid, block, 0, ctx.stream()>>>(
+            (float *) state->data, (const float *) log->data, (const int32_t *) nrep->data, (int) H, (int) Hk, row, K_log);
+    }
     CUDA_CHECK(cudaGetLastError());
 }
 
