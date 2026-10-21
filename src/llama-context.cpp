@@ -2240,6 +2240,11 @@ void llama_context::sched_reserve() {
 
     gf_res_prev.reset(new llm_graph_result(max_nodes));
     gf_res_reserve.reset(new llm_graph_result(max_nodes));
+    // WP_GRAPH_RESULT_SLOTS: slot 0 aliases gf_res_prev; a re-reserve must not leave it
+    // pointing at the result just freed (wp_reset_graph_results would reset() it).
+    if (!gf_slots.empty()) {
+        gf_slots[0].res = gf_res_prev.get();
+    }
 
     // The rolling meta-overlap loop needs the scheduler's rotating input copies
     // (parallel=true, GGML_SCHED_MAX_COPIES device-side copies + completion
@@ -3854,33 +3859,40 @@ bool llama_context::layer_cut_eligible(const llama_ubatch & ubatch, llm_graph_ty
 // WP_GRAPH_RESULT_SLOTS=N: number of cached graph-result slots. Default 1, which
 // is exactly today's single-gf_res_prev behaviour (gf_slots stays empty and no
 // selection code runs at all). Parsed once; values < 1 clamp to 1.
+// WP_GRAPH_RESULT_SLOTS_DRAFT=N overrides it for a context that borrows from a
+// target (cparams.ctx_other set, e.g. a DFlash draft). Such a context alternates
+// an inject graph and a draft graph every speculative step, so a single slot
+// rebuilds both each time; the target keeps its own setting (an extra target
+// slot can be handed a prefill ubatch and size a second full compute buffer).
 size_t llama_context::wp_graph_result_slots() const {
-    static const size_t n = []() -> size_t {
-        const char * e = getenv("WP_GRAPH_RESULT_SLOTS");
+    auto parse = [](const char * name) -> long long {
+        const char * e = getenv(name);
         if (e == nullptr || e[0] == '\0') {
-            return 1;
+            return 0;
         }
-        const long long v = atoll(e);
-        if (v < 1) {
-            return 1;
-        }
-        // a slot costs one graph-metadata buffer; keep the knob sane
-        return (size_t) std::min<long long>(v, 8);
-    }();
-    return n;
+        return atoll(e);
+    };
+    static const long long n_all   = parse("WP_GRAPH_RESULT_SLOTS");
+    static const long long n_draft = parse("WP_GRAPH_RESULT_SLOTS_DRAFT");
+    const long long v = (cparams.ctx_other != nullptr && n_draft > 0) ? n_draft : n_all;
+    if (v < 1) {
+        return 1;
+    }
+    // a slot costs one graph-metadata buffer; keep the knob sane
+    return (size_t) std::min<long long>(v, 8);
 }
 
 // Pick the slot for (gtype, n_tokens): exact key match, else an unkeyed slot,
 // else least-recently-used. Returns nullptr in single-slot mode so the caller
 // falls through to the untouched gf_res_prev path.
-llama_context::wp_graph_slot * llama_context::wp_pick_graph_slot(llm_graph_type gtype, uint32_t n_tokens) {
+llama_context::wp_graph_slot * llama_context::wp_pick_graph_slot(llm_graph_type gtype, uint32_t n_tokens, bool embd) {
     if (gf_slots.empty()) {
         return nullptr;
     }
 
     size_t best = 0;
     for (size_t i = 0; i < gf_slots.size(); ++i) {
-        if (gf_slots[i].keyed && gf_slots[i].gtype == gtype && gf_slots[i].n_tokens == n_tokens) {
+        if (gf_slots[i].keyed && gf_slots[i].gtype == gtype && gf_slots[i].n_tokens == n_tokens && gf_slots[i].embd == embd) {
             gf_slots[i].last_use = ++gf_slot_clock;
             return &gf_slots[i];
         }
@@ -3905,6 +3917,7 @@ llama_context::wp_graph_slot * llama_context::wp_pick_graph_slot(llm_graph_type 
     }
     gf_slots[best].gtype    = gtype;
     gf_slots[best].n_tokens = n_tokens;
+    gf_slots[best].embd     = embd;
     gf_slots[best].keyed    = true;
     gf_slots[best].last_use = ++gf_slot_clock;
     return &gf_slots[best];
@@ -4027,7 +4040,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     // the slot cache entirely -- that's the TP-overlap/staged path's own
     // bookkeeping, e.g. gf_res_overlap). Returns null in single-slot mode or
     // when overridden, in which case everything below is unchanged.
-    wp_graph_slot * slot     = res_override ? nullptr : wp_pick_graph_slot(gtype, ubatch.n_tokens);
+    wp_graph_slot * slot     = res_override ? nullptr : wp_pick_graph_slot(gtype, ubatch.n_tokens, ubatch.embd != nullptr);
     const int       slot_idx = slot == nullptr ? -1 : (int) (slot - gf_slots.data());
 
     // Every scheduler touched below is THIS slot's. Slot 0 (and single-slot mode)
@@ -4035,6 +4048,9 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     // sched_override still takes precedence when the caller supplied one.
     if (!sched_override) {
         sched_active = (slot == nullptr || slot->sch == nullptr) ? sched.get() : slot->sch;
+        // the local shadows the member; record the choice so sched_cur() names the
+        // scheduler that owns this result when the caller extracts its outputs
+        this->sched_active = sched_active;
     }
 
     auto * res = res_override ? res_override : (slot == nullptr ? gf_res_prev.get() : slot->res);
@@ -6073,7 +6089,8 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                     return handle_failed_ubatch(ubatch_a, normalized_status);
                 }
             }
-            extract_ubatch(res_a, ubatch_a, n_outputs_a, n_outputs_prev, n_tokens_prev, sched.get());
+            extract_ubatch(res_a, ubatch_a, n_outputs_a, n_outputs_prev, n_tokens_prev,
+                           overlap_active ? sched.get() : sched_cur());
             n_outputs_prev += n_outputs_a;
             n_tokens_prev  += ubatch_a.n_tokens;
             n_ubatches_tp++; // WP_TP_TRACE only; see tp_trace_decode() below

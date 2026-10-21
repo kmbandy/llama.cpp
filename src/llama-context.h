@@ -896,6 +896,7 @@ private:
         ggml_backend_sched_t sch      = nullptr;
         llm_graph_type       gtype    = LLM_GRAPH_TYPE_DEFAULT;
         uint32_t             n_tokens = 0;
+        bool                 embd     = false; // embeddings batch (e.g. a DFlash inject) vs token batch
         bool                 keyed    = false;
         uint64_t             last_use = 0;
     };
@@ -929,7 +930,7 @@ private:
     // number of graph-result slots (>=1). 1 == the single-slot legacy path.
     size_t wp_graph_result_slots() const;
     // select the slot for (gtype, n_tokens); returns null when single-slot.
-    wp_graph_slot * wp_pick_graph_slot(llm_graph_type gtype, uint32_t n_tokens);
+    wp_graph_slot * wp_pick_graph_slot(llm_graph_type gtype, uint32_t n_tokens, bool embd);
     // invalidate every cached graph result (all slots + gf_res_prev).
     void wp_reset_graph_results();
 
