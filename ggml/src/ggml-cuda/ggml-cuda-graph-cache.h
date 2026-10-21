@@ -6,7 +6,7 @@
 // last_used_time (ggml_time_us).
 //
 // Eviction:
-//   1. TTL: drop entries unused for >= ttl_us (default 10s sweep).
+//   1. TTL: drop entries unused for >= ttl_us (default 60s; WP_HIP_GRAPH_TTL_S).
 //   2. Cap: if GGML_CUDA_GRAPH_MAX is set, drop LRU until size < cap
 //      (never `keep`). cap == 0 (the default) means no cap — a split
 //      decode graph has ~40-90 GPU segments and a tiny default cap
@@ -40,7 +40,7 @@
 
 struct ggml_cuda_graph_cache_policy {
     size_t  cap      = 256;
-    int64_t ttl_us   = 10'000'000;
+    int64_t ttl_us   = 60'000'000;
     int64_t sweep_us =  5'000'000;
     bool    track_ttl = false;
 };

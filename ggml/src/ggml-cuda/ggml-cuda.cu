@@ -4864,6 +4864,9 @@ struct ggml_cuda_wp_graph_counters {
     std::atomic<uint64_t> recap_flip{0};
     std::atomic<uint64_t> recap_topo{0};
     std::atomic<uint64_t> recap_addr{0};
+    // WP_HIP_GRAPH_VARIANTS: lookups that matched a non-primary address variant
+    // (recaptures avoided). Bumped in ggml_cuda_graph_select_variant().
+    std::atomic<uint64_t> variant_hit{0};
     std::atomic<uint64_t> live_graphs{0};
     // 2026-09-11: deferred-destroy retired-graph list (common.cuh
     // ggml_cuda_graph_retire()/drain_retired()) -- see hipgraph-ttl-race.patch.
@@ -4921,6 +4924,7 @@ static void ggml_cuda_wp_graph_print_counts() {
     uint64_t retired = 0, retired_freed = 0, retired_synced = 0;
     uint64_t budget_evicted = 0;
     uint64_t recap_total = 0, recap_flip = 0, recap_topo = 0, recap_addr = 0;
+    uint64_t variant_hit = 0;
     size_t   exec_bytes_live_total = 0;
     // vram-budget: per-device exec_mb, appended to the line below so a
     // per-device VRAM skew (e.g. two contexts sharing device 0) is visible
@@ -4945,6 +4949,7 @@ static void ggml_cuda_wp_graph_print_counts() {
         recap_flip += ggml_cuda_wp_graph_counts[i].recap_flip.load(std::memory_order_relaxed);
         recap_topo += ggml_cuda_wp_graph_counts[i].recap_topo.load(std::memory_order_relaxed);
         recap_addr += ggml_cuda_wp_graph_counts[i].recap_addr.load(std::memory_order_relaxed);
+        variant_hit += ggml_cuda_wp_graph_counts[i].variant_hit.load(std::memory_order_relaxed);
         const size_t dev_exec_bytes = ggml_cuda_wp_graph_counts[i].exec_bytes_live.load(std::memory_order_relaxed);
         exec_bytes_live_total += dev_exec_bytes;
         if (dev_exec_bytes != 0 && exec_mb_per_dev_len < sizeof(exec_mb_per_dev) - 32) {
@@ -4970,7 +4975,7 @@ static void ggml_cuda_wp_graph_print_counts() {
             "(newkey=%llu lru_evicted=%llu ttl_evicted=%llu recapture=%llu live=%llu "
             "retired=%llu retired_freed=%llu retired_synced=%llu budget_evicted=%llu "
             "recap_total=%llu recap_flip=%llu recap_topo=%llu recap_addr=%llu "
-            "exec_mb=%.1f exec_mb_per_dev=[%s])\n",
+            "variant_hit=%llu exec_mb=%.1f exec_mb_per_dev=[%s])\n",
             (unsigned long long) replays, (unsigned long long) captures,
             (unsigned long long) fallbacks,
             (unsigned long long) interval_replays, (unsigned long long) interval_captures,
@@ -4982,6 +4987,7 @@ static void ggml_cuda_wp_graph_print_counts() {
             (unsigned long long) retired_synced, (unsigned long long) budget_evicted,
             (unsigned long long) recap_total, (unsigned long long) recap_flip,
             (unsigned long long) recap_topo, (unsigned long long) recap_addr,
+            (unsigned long long) variant_hit,
             exec_bytes_live_total / 1048576.0, exec_mb_per_dev);
     // MAD-LAB 2026-09-13: VRAM trace in the same periodic line -- free/total per
     // device from the driver (includes every other process on the card), so the
@@ -5473,6 +5479,93 @@ static bool ggml_cuda_graph_fast_props_enabled() {
 // graph_key MUST be the key the caller already obtained for this exact cgraph.
 // It used to be recomputed here, which meant the O(n_nodes * n_src) structural
 // hash ran a second time per split per token for a provably identical result.
+// WP_HIP_GRAPH_VARIANTS=N (default 4, 1 = one captured graph per key, the old
+// behaviour): under WP_HIP_GRAPHS a structural key may hold up to N graphs that
+// differ only in resolved device addresses. Spec decode ping-pongs buffers
+// (result slots, fc_out / input_embed ping-pong) so one key flips between 2-4
+// address sets; with a single slot each flip is a recapture. Variant v of a key
+// is a separate cache entry at a derived key (v == 0 is the key itself), so cap,
+// TTL, LRU, retire and budget eviction all apply per variant unchanged.
+static int ggml_cuda_graph_variants() {
+    static const int n = [] {
+        const char * e = std::getenv("WP_HIP_GRAPH_VARIANTS");
+        const long v = e != nullptr ? std::strtol(e, nullptr, 10) : 4;
+        return v > 0 ? (int) (v > 16 ? 16 : v) : 1;
+    }();
+    return n;
+}
+
+static const void * ggml_cuda_graph_variant_key(const void * base_key, int v) {
+    if (v == 0) {
+        return base_key;
+    }
+    // splitmix64 finalizer over (base, v): a deterministic slot id per variant.
+    uint64_t h = (uint64_t) (uintptr_t) base_key + 0x9E3779B97F4A7C15ULL * (uint64_t) v;
+    h = (h ^ (h >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    h = (h ^ (h >> 27)) * 0x94D049BB133111EBULL;
+    h ^= h >> 31;
+    return (const void *) (uintptr_t) h;
+}
+
+// True when the stored node_props of g describe exactly the live addresses and
+// topology of cgraph, i.e. ggml_cuda_graph_update_required() would return false.
+static bool ggml_cuda_graph_props_match(const ggml_cuda_graph * g, const ggml_cgraph * cgraph) {
+    if (g->node_props.size() != (size_t) cgraph->n_nodes) {
+        return false;
+    }
+    for (int i = 0; i < cgraph->n_nodes; ++i) {
+        if (!ggml_cuda_graph_props_unchanged(g->node_props[i], cgraph->nodes[i])) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Pick the variant of base_key to use for cgraph. Order: a variant whose
+// captured props match (replay); else an unused slot (capture there); else the
+// least recently used variant is retired and its slot recaptured.
+static const void * ggml_cuda_graph_select_variant(ggml_backend_cuda_context * cuda_ctx, const ggml_cgraph * cgraph, const void * base_key) {
+    const int n_var = ggml_cuda_graph_variants();
+    if (n_var <= 1 || cgraph->n_nodes == 0) {
+        return base_key;
+    }
+    const void * free_key = nullptr;
+    const void * lru_key  = nullptr;
+    int64_t      lru_time = 0;
+    for (int v = 0; v < n_var; ++v) {
+        const void * vk = ggml_cuda_graph_variant_key(base_key, v);
+        const auto it = cuda_ctx->cuda_graphs.find(vk);
+        if (it == cuda_ctx->cuda_graphs.end() || it->second->node_props.empty()) {
+            if (free_key == nullptr) {
+                free_key = vk;
+            }
+            continue;
+        }
+        if (ggml_cuda_graph_props_match(it->second.get(), cgraph)) {
+            if (v > 0) {
+                ggml_cuda_wp_graph_count_init();
+                ggml_cuda_wp_graph_counts[cuda_ctx->device].variant_hit.fetch_add(1, std::memory_order_relaxed);
+            }
+            return vk;
+        }
+        if (lru_key == nullptr || it->second->last_used_time < lru_time) {
+            lru_key  = vk;
+            lru_time = it->second->last_used_time;
+        }
+    }
+    if (free_key != nullptr) {
+        return free_key;
+    }
+    // All N variants hold other addresses: retire the LRU one and recapture into its slot.
+    const auto it = cuda_ctx->cuda_graphs.find(lru_key);
+    std::unique_ptr<ggml_cuda_graph> victim = std::move(it->second);
+    cuda_ctx->cuda_graphs.erase(it);
+    cuda_ctx->ggml_cuda_graph_retire(std::move(victim));
+    // Create the entry now so it can be labelled as an LRU capture (lru_evicted stats).
+    cuda_ctx->cuda_graph(lru_key)->capture_reason = ggml_cuda_graph::CAPTURE_LRU;
+    return lru_key;
+}
+
 static bool ggml_cuda_graph_update_required(
         ggml_backend_cuda_context * cuda_ctx,
         ggml_cgraph * cgraph,
@@ -12330,6 +12423,9 @@ static enum ggml_status ggml_backend_cuda_graph_compute_impl(ggml_backend_t back
 
     ggml_cuda_graph_set_enabled(cuda_ctx, graph_key);
 
+    if (ggml_cuda_wp_hip_graphs_enabled()) {
+        graph_key = ggml_cuda_graph_select_variant(cuda_ctx, cgraph, graph_key);
+    }
     ggml_cuda_graph * graph = cuda_ctx->cuda_graph(graph_key);
     if (graph->is_enabled()) {
         // HIP graph capture is per-thread/per-stream. The worker's one-node

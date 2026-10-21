@@ -1739,7 +1739,7 @@ struct ggml_backend_cuda_context {
             return p;
         }();
 
-        // TTL sweep every 5s by default: drop graphs unused for >=10s. Drain
+        // TTL sweep every 5s by default: drop graphs unused for >=60s. Drain
         // point 1/3 -- pick up anything retired since the last sweep whose
         // replay has since finished, before this sweep retires more.
         if (time_now - last_graph_eviction_sweep >= cache_pol.sweep_us) {
