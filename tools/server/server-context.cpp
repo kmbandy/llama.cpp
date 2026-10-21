@@ -184,9 +184,18 @@ struct wp_step_stats_bucket {
     uint64_t other_ns         = 0;
     uint64_t n_draft_decodes  = 0; // sum of llama_decode(ctx_dft) calls
     uint64_t n_accepted       = 0; // sum of accepted draft tokens
+    uint64_t n_decodes        = 0; // sum of trunk llama_decode calls per tick
+    uint64_t n_tokens         = 0; // sum of trunk batch tokens per tick
+    uint64_t n_replays        = 0; // sum of checkpoint-restore replay events
 };
 
 struct wp_step_stats_state {
+    // buckets: [0] plain (no draft verified, no prompt tokens), [1..8] "spec s=k"
+    // (k slots verified a draft this tick, 8 = 8+), [9] mixed (tick also ran prompt tokens)
+    static constexpr int WP_SS_SPEC_MAX = 8;
+    static constexpr int WP_SS_MIXED    = 9;
+    static constexpr int WP_SS_N        = 10;
+
     // per-tick scratch, reset at the top of a counted update_slots() tick
     std::chrono::steady_clock::time_point tick_t0;
     int32_t  tick_last_n_tokens  = 0; // trunk batch width of the last decode() this tick
@@ -196,9 +205,13 @@ struct wp_step_stats_state {
     uint64_t tick_accept_ns      = 0;
     uint64_t tick_n_draft_decodes = 0;
     uint64_t tick_n_accepted      = 0;
+    uint64_t tick_n_decodes       = 0;
+    uint64_t tick_n_tokens        = 0;
+    uint64_t tick_n_replays       = 0;
+    uint64_t tick_n_spec          = 0; // slots that verified a draft this tick
+    uint64_t tick_n_prompt        = 0; // decode() calls carrying prompt tokens this tick
 
-    wp_step_stats_bucket decode_b;  // trunk n_tokens <= 8 (verify steps)
-    wp_step_stats_bucket prefill_b; // trunk n_tokens >  8
+    wp_step_stats_bucket bucket[WP_SS_N];
 };
 
 // One instance for the whole process (server_context has exactly one
@@ -207,6 +220,29 @@ struct wp_step_stats_state {
 static wp_step_stats_state & wp_step_stats() {
     static wp_step_stats_state s;
     return s;
+}
+
+static void wp_step_stats_print(const char * label, const wp_step_stats_bucket & b) {
+    const double n = (double) b.n_steps;
+    const double trunk_other_ms = (b.trunk_ns - b.gc_ns) / 1e6 / n;
+    SRV_INF("wp step-stats: %-7s n=%" PRIu64 " step=%.3f ms trunk_decode=%.3f "
+            "(gc=%.3f other=%.3f) draft=%.3f accept=%.3f other=%.3f ms/step "
+            "n_draft_calls=%.2f decodes/tick=%.2f tokens/tick=%.1f n_accepted=%.2f "
+            "replays=%" PRIu64 " (means over n; replays is the total)\n",
+            label,
+            b.n_steps,
+            b.step_ns   / 1e6 / n,
+            b.trunk_ns  / 1e6 / n,
+            b.gc_ns     / 1e6 / n,
+            trunk_other_ms,
+            b.draft_ns  / 1e6 / n,
+            b.accept_ns / 1e6 / n,
+            b.other_ns  / 1e6 / n,
+            b.n_draft_decodes / n,
+            b.n_decodes / n,
+            b.n_tokens  / n,
+            b.n_accepted / n,
+            b.n_replays);
 }
 
 // WP_SPEC_PREFILL_STATS=1: per-prompt wall-clock breakdown of the draft-mtp
@@ -6036,6 +6072,11 @@ private:
             st.tick_accept_ns      = 0;
             st.tick_n_draft_decodes = 0;
             st.tick_n_accepted      = 0;
+            st.tick_n_decodes       = 0;
+            st.tick_n_tokens        = 0;
+            st.tick_n_replays       = 0;
+            st.tick_n_spec          = 0;
+            st.tick_n_prompt        = 0;
         }
 
         drain_paged_fingerprints(ctx_tgt);
@@ -6165,8 +6206,10 @@ private:
                 const uint64_t known_ns = st.tick_trunk_ns + st.tick_draft_ns + st.tick_accept_ns;
                 const uint64_t other_ns = step_ns > known_ns ? step_ns - known_ns : 0;
 
-                const bool is_decode = st.tick_last_n_tokens <= 8;
-                auto & b = is_decode ? st.decode_b : st.prefill_b;
+                // mixed: the tick also ran prompt tokens; else keyed by slots that verified a draft
+                const int idx = st.tick_n_prompt > 0 ? wp_step_stats_state::WP_SS_MIXED
+                              : (int) std::min<uint64_t>(st.tick_n_spec, wp_step_stats_state::WP_SS_SPEC_MAX);
+                auto & b = st.bucket[idx];
 
                 b.step_ns         += step_ns;
                 b.trunk_ns        += st.tick_trunk_ns;
@@ -6176,41 +6219,22 @@ private:
                 b.other_ns        += other_ns;
                 b.n_draft_decodes += st.tick_n_draft_decodes;
                 b.n_accepted      += st.tick_n_accepted;
+                b.n_decodes       += st.tick_n_decodes;
+                b.n_tokens        += st.tick_n_tokens;
+                b.n_replays       += st.tick_n_replays;
                 ++b.n_steps;
 
-                const uint64_t period = is_decode ? 128 : 8;
+                const uint64_t period = idx == wp_step_stats_state::WP_SS_MIXED ? 8 : idx == 0 ? 128 : 64;
                 if (b.n_steps % period == 0) {
-                    const double n = (double) b.n_steps;
-                    const double trunk_other_ms = (b.trunk_ns - b.gc_ns) / 1e6 / n;
-                    if (is_decode) {
-                        const double accept_per_step = b.n_accepted / n;
-                        const double ms_per_accepted = accept_per_step > 0.0 ? (b.step_ns / 1e6 / n) / accept_per_step : 0.0;
-                        SRV_INF("wp step-stats: decode n=%" PRIu64 " step=%.3f ms trunk_decode=%.3f "
-                                "(gc=%.3f other=%.3f) draft=%.3f accept=%.3f other=%.3f ms/step "
-                                "n_draft_calls=%.2f n_accepted=%.2f ms_per_accepted_tok=%.3f (means)\n",
-                                b.n_steps,
-                                b.step_ns   / 1e6 / n,
-                                b.trunk_ns  / 1e6 / n,
-                                b.gc_ns     / 1e6 / n,
-                                trunk_other_ms,
-                                b.draft_ns  / 1e6 / n,
-                                b.accept_ns / 1e6 / n,
-                                b.other_ns  / 1e6 / n,
-                                b.n_draft_decodes / n,
-                                accept_per_step,
-                                ms_per_accepted);
+                    char label[16];
+                    if (idx == wp_step_stats_state::WP_SS_MIXED) {
+                        snprintf(label, sizeof(label), "mixed");
+                    } else if (idx == 0) {
+                        snprintf(label, sizeof(label), "plain");
                     } else {
-                        SRV_INF("wp step-stats: prefill n=%" PRIu64 " step=%.3f ms trunk_decode=%.3f "
-                                "(gc=%.3f other=%.3f) draft=%.3f accept=%.3f other=%.3f ms/step (means)\n",
-                                b.n_steps,
-                                b.step_ns   / 1e6 / n,
-                                b.trunk_ns  / 1e6 / n,
-                                b.gc_ns     / 1e6 / n,
-                                trunk_other_ms,
-                                b.draft_ns  / 1e6 / n,
-                                b.accept_ns / 1e6 / n,
-                                b.other_ns  / 1e6 / n);
+                        snprintf(label, sizeof(label), "spec s=%d", idx);
                     }
+                    wp_step_stats_print(label, b);
                 }
             }
         }
@@ -6276,7 +6300,15 @@ private:
                     st.tick_trunk_ns += (uint64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(
                         std::chrono::steady_clock::now() - wp_step_t0).count();
                     st.tick_gc_ns += stream.ctx_tgt->wp_last_graph_compute_ns();
-                    st.tick_last_n_tokens = n_tokens; // classifies this tick decode vs prefill
+                    st.tick_last_n_tokens = n_tokens;
+                    st.tick_n_decodes++;
+                    st.tick_n_tokens += n_tokens;
+                    for (int32_t i = off; i < off + n_tokens; ++i) {
+                        if (sbatch.tokens[i].is_prompt) {
+                            st.tick_n_prompt++;
+                            break;
+                        }
+                    }
                 }
                 drain_paged_fingerprints(stream.ctx_tgt);
 #ifdef DEBUG_TIMINGS
@@ -8646,6 +8678,9 @@ private:
 
                         // partial acceptance is not supported by the context -> truncate the draft and restore the state
                         slot.spec_is_replay = true;
+                        if (wp_step_stats_enabled()) {
+                            wp_step_stats().tick_n_replays++;
+                        }
                         slot.spec_replay_stoch = use_stoch;
                         slot.spec_replay_reject = use_rejection;
                         slot.spec_draft = std::move(accepted);
@@ -8685,6 +8720,7 @@ private:
 
                 if (wp_step_stats_enabled()) {
                     wp_step_stats().tick_n_accepted += accepted.size() - 1;
+                    wp_step_stats().tick_n_spec++;
                 }
                 common_speculative_accept(spec, slot.stream_slot_idx, accepted.size() - 1); // MAD-LAB: spec is a raw ptr
 
