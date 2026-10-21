@@ -174,6 +174,44 @@ static bool wp_vram_log_enabled() {
     return enabled;
 }
 
+// WP_STEP_STATS sub-timers (same gate): wall inside the big "other" / "trunk" pieces.
+struct wp_step_stats_sub {
+    uint64_t llama_decode_ns = 0; // llama_decode(ctx_tgt) in decode()
+    uint64_t sync_ns         = 0; // decode()'s llama_synchronize(ctx_tgt)
+    uint64_t spec_ns         = 0; // common_speculative_process() in decode()
+    uint64_t spec_post_ns    = 0; // common_speculative_process() in post_decode() (deferred catch-up)
+    uint64_t ckpt_ns         = 0; // create_checkpoint()
+    uint64_t n_ckpt          = 0;
+    uint64_t lookup_ns       = 0; // SLOT_STATE_STARTED block (prompt-cache lookup / restore)
+    uint64_t admit_ns        = 0; // paged admission over generating slots
+    uint64_t pre_decode_ns   = 0; // pre_decode() total
+    uint64_t render_ns       = 0; // server_batch::render()
+
+    void add(const wp_step_stats_sub & o) {
+        llama_decode_ns += o.llama_decode_ns; sync_ns += o.sync_ns; spec_ns += o.spec_ns;
+        spec_post_ns += o.spec_post_ns; ckpt_ns += o.ckpt_ns; n_ckpt += o.n_ckpt;
+        lookup_ns += o.lookup_ns; admit_ns += o.admit_ns; pre_decode_ns += o.pre_decode_ns;
+        render_ns += o.render_ns;
+    }
+};
+
+// RAII accumulator: adds the scope's wall to *acc (and bumps *cnt) when WP_STEP_STATS=1.
+struct wp_ss_timer {
+    uint64_t * acc;
+    uint64_t * cnt;
+    std::chrono::steady_clock::time_point t0;
+    wp_ss_timer(uint64_t * a, uint64_t * c = nullptr)
+            : acc(wp_step_stats_enabled() ? a : nullptr), cnt(c),
+              t0(acc ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point()) {}
+    ~wp_ss_timer() {
+        if (acc) {
+            *acc += (uint64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now() - t0).count();
+            if (cnt) { ++*cnt; }
+        }
+    }
+};
+
 struct wp_step_stats_bucket {
     uint64_t n_steps          = 0;
     uint64_t step_ns          = 0;
@@ -187,6 +225,7 @@ struct wp_step_stats_bucket {
     uint64_t n_decodes        = 0; // sum of trunk llama_decode calls per tick
     uint64_t n_tokens         = 0; // sum of trunk batch tokens per tick
     uint64_t n_replays        = 0; // sum of checkpoint-restore replay events
+    wp_step_stats_sub sub;       // sub-timers, summed over steps
 };
 
 struct wp_step_stats_state {
@@ -210,6 +249,7 @@ struct wp_step_stats_state {
     uint64_t tick_n_replays       = 0;
     uint64_t tick_n_spec          = 0; // slots that verified a draft this tick
     uint64_t tick_n_prompt        = 0; // decode() calls carrying prompt tokens this tick
+    wp_step_stats_sub tick_sub;
 
     wp_step_stats_bucket bucket[WP_SS_N];
 };
@@ -243,6 +283,14 @@ static void wp_step_stats_print(const char * label, const wp_step_stats_bucket &
             b.n_tokens  / n,
             b.n_accepted / n,
             b.n_replays);
+    if (b.n_steps > 0) {
+        const wp_step_stats_sub & u = b.sub;
+        SRV_INF("wp step-stats:   sub %-7s llama_decode=%.3f sync=%.3f spec=%.3f spec_post=%.3f "
+                "ckpt=%.3f (n/step=%.3f) lookup=%.3f admit=%.3f pre_decode=%.3f render=%.3f ms/step\n",
+                label, u.llama_decode_ns / 1e6 / n, u.sync_ns / 1e6 / n, u.spec_ns / 1e6 / n,
+                u.spec_post_ns / 1e6 / n, u.ckpt_ns / 1e6 / n, u.n_ckpt / n, u.lookup_ns / 1e6 / n,
+                u.admit_ns / 1e6 / n, u.pre_decode_ns / 1e6 / n, u.render_ns / 1e6 / n);
+    }
 }
 
 // WP_SPEC_PREFILL_STATS=1: per-prompt wall-clock breakdown of the draft-mtp
@@ -5062,6 +5110,7 @@ private:
     void create_checkpoint(server_slot & slot, const int64_t n_tokens_cur, llama_pos pos_min, llama_pos pos_max,
                             common_context_seq_rm_type ctx_dft_seq_rm_type,
                             wp_spec_prefill_stats_state * wp_pp_stats = nullptr) {
+        wp_ss_timer t_ckpt(&wp_step_stats().tick_sub.ckpt_ns, &wp_step_stats().tick_sub.n_ckpt);
         const int id_task = slot.task->id;
 
         // evict checkpoints within min-step of a previous checkpoint, unless they were
@@ -6077,6 +6126,7 @@ private:
             st.tick_n_replays       = 0;
             st.tick_n_spec          = 0;
             st.tick_n_prompt        = 0;
+            st.tick_sub             = {};
         }
 
         drain_paged_fingerprints(ctx_tgt);
@@ -6153,8 +6203,14 @@ private:
         // waiting idle), that cross-tick decoupling is the known next step.
         try {
             scoped_timer t(t_pre_decode, n_pre_decode);
-            pre_decode(stream_a);
-            batch.render();
+            {
+                wp_ss_timer t_pd(&wp_step_stats().tick_sub.pre_decode_ns);
+                pre_decode(stream_a);
+            }
+            {
+                wp_ss_timer t_rn(&wp_step_stats().tick_sub.render_ns);
+                batch.render();
+            }
         } catch (const std::exception & e) {
             SRV_ERR("pre_decode() failed: %s\n", e.what());
             abort_all_slots(stream_a, "pre_decode() failed: " + std::string(e.what()));
@@ -6167,8 +6223,14 @@ private:
         if (stream_b.ctx_tgt != nullptr) {
             try {
                 scoped_timer t(t_pre_decode, n_pre_decode);
-                pre_decode(stream_b);
-                batch_b.render();
+                {
+                    wp_ss_timer t_pd(&wp_step_stats().tick_sub.pre_decode_ns);
+                    pre_decode(stream_b);
+                }
+                {
+                    wp_ss_timer t_rn(&wp_step_stats().tick_sub.render_ns);
+                    batch_b.render();
+                }
             } catch (const std::exception & e) {
                 SRV_ERR("pre_decode() (stream B) failed: %s\n", e.what());
                 abort_all_slots(stream_b, "pre_decode() failed: " + std::string(e.what()));
@@ -6222,6 +6284,7 @@ private:
                 b.n_decodes       += st.tick_n_decodes;
                 b.n_tokens        += st.tick_n_tokens;
                 b.n_replays       += st.tick_n_replays;
+                b.sub.add(st.tick_sub);
                 ++b.n_steps;
 
                 const uint64_t period = idx == wp_step_stats_state::WP_SS_MIXED ? 8 : idx == 0 ? 128 : 64;
@@ -6727,6 +6790,7 @@ private:
         // update the batch with the sampled/drafted tokens.
         // MAD-120: this is the admission pass — gate handle_last_sampled_token on
         // can_admit and iterate with anti-starvation rotation over the generating set.
+        const auto wp_adm_t0 = wp_step_stats_enabled() ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point();
         const size_t n_generating = generating.size();
         const size_t admit_rotor_off = (n_generating > 0)
                                            ? (size_t)(paged_admit_rotor % n_generating)
@@ -6774,6 +6838,10 @@ private:
         });
         for (server_slot * slot : admitted_gen) {
             slot->handle_last_sampled_token(batch);
+        }
+        if (wp_step_stats_enabled()) {
+            wp_step_stats().tick_sub.admit_ns += (uint64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now() - wp_adm_t0).count();
         }
 
         // process in chunks of params.n_batch
@@ -6893,6 +6961,8 @@ private:
                     const auto n_tokens_prev = batch.size();
 
                     // TODO: maybe move branch to outside of this loop in the future
+                    {
+                    wp_ss_timer t_lk(&wp_step_stats().tick_sub.lookup_ns);
                     if (slot.state == SLOT_STATE_STARTED) {
                         slot.stats.update_prompt_start();
 
@@ -7296,6 +7366,7 @@ private:
                             }
                         }
                     } // end of SLOT_STATE_STARTED
+                    }
 
                     if (!slot.can_split()) {
                         // cannot fit the prompt in the current batch - will try next iter
@@ -7899,18 +7970,24 @@ private:
         int ret = 0;
         uint64_t wp_pp_d2_ns = 0;
         queue_tasks.yield_to_queue([&]() {
-            if (batch.needs_ext()) {
-                // mixed token/embd entries or decision_order: not expressible as a llama_batch
-                ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.render_ext(ctx_tgt, off, batch_view.n_tokens).get());
-            } else {
-                ret = llama_decode(ctx_tgt, batch_view);
+            {
+                wp_ss_timer t_ld(&wp_step_stats().tick_sub.llama_decode_ns);
+                if (batch.needs_ext()) {
+                    // mixed token/embd entries or decision_order: not expressible as a llama_batch
+                    ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.render_ext(ctx_tgt, off, batch_view.n_tokens).get());
+                } else {
+                    ret = llama_decode(ctx_tgt, batch_view);
+                }
             }
             if (ret == 0 && has_output) {
                 // bucket d2: decode()'s own post-decode drain (distinct from
                 // the target-side drain inside common_speculative_process(),
                 // bucket a, further below).
                 const auto wp_pp_t0 = wp_pp ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point();
-                llama_synchronize(ctx_tgt);
+                {
+                    wp_ss_timer t_sy(&wp_step_stats().tick_sub.sync_ns);
+                    llama_synchronize(ctx_tgt);
+                }
                 if (wp_pp) {
                     wp_pp_d2_ns = (uint64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(
                         std::chrono::steady_clock::now() - wp_pp_t0).count();
@@ -8222,6 +8299,7 @@ private:
         if (spec && !spec_defer_slot && !spec_skip_batch) {
             bool ok = true;
             queue_tasks.yield_to_queue([&]() {
+                wp_ss_timer t_sp(&wp_step_stats().tick_sub.spec_ns);
                 ok = common_speculative_process(spec, batch_view); // MAD-LAB: spec is a raw ptr
             });
 
@@ -8347,6 +8425,7 @@ private:
 
             bool ok = true;
             queue_tasks.yield_to_queue([&]() {
+                wp_ss_timer t_sp(&wp_step_stats().tick_sub.spec_post_ns);
                 ok = common_speculative_process(spec, batch_view); // MAD-LAB: spec is a raw ptr
             });
             if (!ok) {
