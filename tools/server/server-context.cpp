@@ -97,6 +97,38 @@ static int32_t server_spec_const_width() {
     return width;
 }
 
+// WP_SPEC_DYNW=1: per-request dynamic verify width (port of radiance patch_dynwidth.py).
+// Each slot keeps an EMA of its accepted draft count. With WP_SPEC_DYNW_MIN_BATCH (default 5)
+// or more generating slots, the draft is truncated to ceil(ema) + margin (floor). Cold start
+// keeps the full draft. The EMA is observed below the min batch too, so it stays warm.
+static constexpr float  spec_dynw_alpha  = 0.35f;
+static constexpr size_t spec_dynw_margin = 2;
+static constexpr size_t spec_dynw_floor  = 2;
+
+static bool server_spec_dynw_enabled() {
+    static const bool enabled = [] {
+        const char * value = std::getenv("WP_SPEC_DYNW");
+        return value != nullptr && value[0] == '1';
+    }();
+    return enabled;
+}
+
+static bool server_spec_dynw_common() {
+    static const bool common = [] {
+        const char * value = std::getenv("WP_SPEC_DYNW_COMMON");
+        return value != nullptr && value[0] == '1';
+    }();
+    return common;
+}
+
+static int32_t server_spec_dynw_min_batch() {
+    static const int32_t min_batch = [] {
+        const char * value = std::getenv("WP_SPEC_DYNW_MIN_BATCH");
+        return value != nullptr ? std::atoi(value) : 5;
+    }();
+    return min_batch;
+}
+
 // WP_STEP_STATS=1: per-server-decode-step wall-clock breakdown. One "step"
 // is one non-idle update_slots() tick (pre_decode -> render -> decode ->
 // post_decode for whichever streams had work). Splits that wall into:
@@ -733,6 +765,9 @@ struct server_slot {
     std::vector<int32_t> spec_i_batch;
     common_prompt_checkpoint spec_ckpt;
     bool spec_is_replay = false;
+    // WP_SPEC_DYNW: EMA of accepted draft tokens for the current request (cleared in reset())
+    bool  spec_dynw_has_ema = false;
+    float spec_dynw_ema     = 0.0f;
     std::mt19937 spec_synth_rng;
     // MAD-LAB: DSpark speculative sampling (--spec-draft-sampling stochastic)
     common_speculative_draft_q spec_dspark_q;     // draft distribution of spec_draft, filled by the drafter
@@ -877,6 +912,8 @@ struct server_slot {
         SLT_DBG(*this, "%s", "\n");
 
         spec_is_replay = false;
+        spec_dynw_has_ema = false; // new request: no accept history yet
+        spec_dynw_ema     = 0.0f;
         snap_ckpt_pending = false;
         snap_ckpt_deferred = false;
         spec_prompt_deferred = false;
@@ -1054,6 +1091,45 @@ struct server_slot {
         SLT_DBG(*this, "max possible draft: %d\n", n_draft_max);
 
         return n_draft_max;
+    }
+
+    // WP_SPEC_DYNW: fold one real verify round into the EMA (accepted+1 on a full draft, as radiance)
+    void spec_dynw_observe(size_t n_accepted, size_t n_draft) {
+        if (n_draft == 0) {
+            return;
+        }
+        const float obs = (float) n_accepted + (n_accepted >= n_draft ? 1.0f : 0.0f);
+        spec_dynw_ema     = spec_dynw_has_ema ? spec_dynw_alpha * obs + (1.0f - spec_dynw_alpha) * spec_dynw_ema : obs;
+        spec_dynw_has_ema = true;
+    }
+
+    // WP_SPEC_DYNW: per-request width ceil(ema) + margin, floored; SIZE_MAX on cold start (no cap)
+    size_t spec_dynw_width() const {
+        if (!spec_dynw_has_ema) {
+            return SIZE_MAX;
+        }
+        return std::max(spec_dynw_floor, (size_t) std::ceil(spec_dynw_ema) + spec_dynw_margin);
+    }
+
+    // WP_SPEC_DYNW: truncate the fresh draft to w tokens (no-op when it is already within w)
+    void spec_dynw_truncate(size_t w) {
+        if (spec_draft.empty() || w >= spec_draft.size()) {
+            return;
+        }
+        spec_draft.resize(w);
+        if (spec_draft_q.size() > w) {
+            spec_draft_q.resize(w);
+        }
+        if (spec_dspark_q.n() > w) {
+            spec_dspark_q.pre_join();
+            spec_dspark_q.logits.resize(w * (size_t) spec_dspark_q.n_vocab);
+            if (spec_dspark_q.pre_max.size() > w) {
+                spec_dspark_q.pre_max.resize(w);
+            }
+            if (spec_dspark_q.pre_z.size() > w) {
+                spec_dspark_q.pre_z.resize(w);
+            }
+        }
     }
 
     // add sampled token of this slot to the batch, optionally add the speculative draft tokens if any
@@ -6536,6 +6612,16 @@ private:
             queue_tasks.yield_to_queue([&]() {
                 common_speculative_draft(spec); // MAD-LAB: spec is now a raw ptr
             });
+            if (server_spec_dynw_enabled() && generating.size() >= (size_t) server_spec_dynw_min_batch()) {
+                // WP_SPEC_DYNW_COMMON=1: one width per step (max over the drafting slots) bounds the verify shapes
+                size_t w_common = 0;
+                for (auto * s : drafting) {
+                    w_common = std::max(w_common, s->spec_dynw_width());
+                }
+                for (auto * s : drafting) {
+                    s->spec_dynw_truncate(server_spec_dynw_common() ? w_common : s->spec_dynw_width());
+                }
+            }
             if (wp_step_stats_enabled()) {
                 auto & st = wp_step_stats();
                 st.tick_draft_ns += (uint64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -8483,6 +8569,11 @@ private:
                 }
 
                 GGML_ASSERT(accepted.size() >= 1);
+
+                // WP_SPEC_DYNW: a replay round re-runs an already judged prefix, so observe only real rounds
+                if (server_spec_dynw_enabled() && !slot.spec_is_replay) {
+                    slot.spec_dynw_observe(accepted.size() - 1, n_draft);
+                }
 
                 // WP_HINT_TRACE type 7 ACCEPT record (no-op unless tracing is on). flags bit2 = replay round.
                 if (llama_hint_trace_enabled(slot.ctx_tgt)) {
