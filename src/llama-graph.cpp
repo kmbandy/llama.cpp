@@ -540,6 +540,7 @@ bool llm_graph_input_rs::can_reuse(const llm_graph_params & params) {
     res &= head == mctx->get_head();
     res &= rs_z == mctx->get_rs_z();
     res &= s_in_place == mctx->states_in_place(params.ubatch.n_seqs, params.ubatch.n_seq_tokens);
+    res &= s_gdn_in_place == mctx->gdn_states_in_place(params.ubatch.n_seqs, params.ubatch.n_seq_tokens);
 
     return res;
 }
@@ -1909,6 +1910,7 @@ bool llm_graph_input_mem_hybrid::can_reuse(const llm_graph_params & params) {
     res &= inp_rs->head == mctx->get_recr()->get_head();
     res &= inp_rs->rs_z == mctx->get_recr()->get_rs_z();
     res &= inp_rs->s_in_place == mctx->get_recr()->states_in_place(params.ubatch.n_seqs, params.ubatch.n_seq_tokens);
+    res &= inp_rs->s_gdn_in_place == mctx->get_recr()->gdn_states_in_place(params.ubatch.n_seqs, params.ubatch.n_seq_tokens);
 
     return res;
 }
@@ -1944,6 +1946,7 @@ bool llm_graph_input_mem_hybrid_k::can_reuse(const llm_graph_params & params) {
     res &= inp_rs->head == mctx->get_recr()->get_head();
     res &= inp_rs->rs_z == mctx->get_recr()->get_rs_z();
     res &= inp_rs->s_in_place == mctx->get_recr()->states_in_place(params.ubatch.n_seqs, params.ubatch.n_seq_tokens);
+    res &= inp_rs->s_gdn_in_place == mctx->get_recr()->gdn_states_in_place(params.ubatch.n_seqs, params.ubatch.n_seq_tokens);
 
     return res;
 }
@@ -2024,6 +2027,7 @@ bool llm_graph_input_mem_hybrid_iswa::can_reuse(const llm_graph_params & params)
     res &= inp_rs->head == mctx->get_recr()->get_head();
     res &= inp_rs->rs_z == mctx->get_recr()->get_rs_z();
     res &= inp_rs->s_in_place == mctx->get_recr()->states_in_place(params.ubatch.n_seqs, params.ubatch.n_seq_tokens);
+    res &= inp_rs->s_gdn_in_place == mctx->get_recr()->gdn_states_in_place(params.ubatch.n_seqs, params.ubatch.n_seq_tokens);
 
     return res;
 }
@@ -5293,6 +5297,7 @@ static std::unique_ptr<llm_graph_input_rs> build_rs_inp_impl(
     inp->head = mctx_cur->get_head();
     inp->rs_z = mctx_cur->get_rs_z();
     inp->s_in_place = mctx_cur->states_in_place(n_seqs, ubatch.n_seq_tokens);
+    inp->s_gdn_in_place = mctx_cur->gdn_states_in_place(n_seqs, ubatch.n_seq_tokens);
 
     return inp;
 }
@@ -5324,6 +5329,15 @@ ggml_tensor * llm_graph_context::build_rs(
 
     // LLAMA_GDN_REPLAY: the delta-net state cache (cache_s_l*) is gathered through its own rows
     if (inp->s_copy_s != nullptr && !get_state_rows && strncmp(s->name, "cache_s_l", 9) == 0) {
+        if (inp->s_gdn_in_place) {
+            // the delta-net op reads row s_copy_s[i] of the cache itself (see build_recurrent_attn_replay);
+            // this view only carries the shape. The zero row is still cleared first, in graph order.
+            ggml_tensor * states = ggml_reshape_2d(ctx0, s, state_size, s->ne[1]);
+            const int32_t rs_zero = kv_state->get_rs_z();
+            ggml_tensor * state_zero = ggml_view_1d(ctx0, states, state_size*(rs_zero >= 0), rs_zero*states->nb[1]*(rs_zero >= 0));
+            ggml_build_forward_expand(gf, ggml_scale_inplace(ctx0, state_zero, 0));
+            return ggml_view_2d(ctx0, states, state_size, n_seqs, states->nb[1], kv_state->get_head()*states->nb[1]);
+        }
         return build_rs_gdn_state(inp, s, state_size, n_seqs);
     }
 

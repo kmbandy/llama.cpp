@@ -1512,6 +1512,23 @@ bool llama_memory_recurrent_context::states_in_place(uint32_t n_seqs, uint32_t n
     return true;
 }
 
+bool llama_memory_recurrent_context::gdn_states_in_place(uint32_t n_seqs, uint32_t n_seq_tokens) const {
+    static const bool enabled = [] {
+        const char * e = getenv("LLAMA_GDN_INPLACE");
+        return e != nullptr && atoi(e) != 0;
+    }();
+    if (!enabled || !mem->gdn_replay || is_full || get_n_rs() != n_seqs || n_seq_tokens > mem->n_rs_seq + 1) {
+        return false;
+    }
+    for (uint32_t i = 0; i < n_seqs; ++i) {
+        const uint32_t cell = mem->head + i;
+        if (mem->cells[cell].src0 != (int32_t) cell) {
+            return false;
+        }
+    }
+    return true;
+}
+
 uint32_t llama_memory_recurrent_context::get_head() const {
     return is_full ? 0 : mem->head;
 }

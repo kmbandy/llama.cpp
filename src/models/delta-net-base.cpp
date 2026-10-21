@@ -640,6 +640,13 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn_replay(
     // kv_head + s when find_slot moved the seq to gather a non-consecutive ubatch
     gdn_out->src[6] = ggml_get_rows(ctx0, log_all, inp->gdn_log_idx);
     gdn_out->src[7] = inp->n_replay;
+    if (inp->s_gdn_in_place) {
+        // read each seq's state row s_copy_s[i] (group 0, or the base group 1 on a pending rollback)
+        // straight from the cache; the op writes both groups from registers (cache fusion)
+        GGML_ASSERT(!long_ubatch && "LLAMA_GDN_INPLACE: verify-width ubatches only");
+        gdn_out->src[8] = inp->s_copy_s_main;
+        gdn_out->src[9] = ssm_states_all;
+    }
     if (n_seq_tokens > 1) {
         res->add_fused_node({LLM_FUSED_OP_GDN_CH, gdn_out, il});
     } else {

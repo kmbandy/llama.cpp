@@ -6,6 +6,7 @@ struct ggml_cuda_gated_delta_net_fused_cache {
     float * data;        // rollback slot 0 (a half * when type == GGML_TYPE_F16)
     int64_t slot_stride; // between rollback slots (0 when K==1)
     ggml_type type = GGML_TYPE_F32; // recurrent cache storage type
+    float * base = nullptr; // LLAMA_GDN_REPLAY: group-1 row (base state) written from the replayed input state
 };
 
 void ggml_cuda_op_gated_delta_net(ggml_backend_cuda_context & ctx, ggml_tensor * dst);

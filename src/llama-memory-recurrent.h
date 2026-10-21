@@ -225,6 +225,10 @@ public:
     // no rollback indexing): the delta-net state can be read in place instead of gathered
     bool states_in_place(uint32_t n_seqs, uint32_t n_seq_tokens) const;
 
+    // LLAMA_GDN_REPLAY + LLAMA_GDN_INPLACE=1: every ubatch seq sits in its own cell, so the delta-net op
+    // can read its group-0/group-1 row straight from the cache (rows s_copy_s) instead of a gather
+    bool gdn_states_in_place(uint32_t n_seqs, uint32_t n_seq_tokens) const;
+
     // LLAMA_GDN_REPLAY: delta-net state row (group 0 or the base group 1) and tokens to replay for
     // cell i of the batch range; must be read before s_copy(i), which consumes the rollback index
     bool    gdn_replay() const;

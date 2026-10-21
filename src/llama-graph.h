@@ -341,6 +341,8 @@ public:
 
     // delta-net state read in place from the cache (no gather), see states_in_place()
     bool s_in_place = false;
+    // LLAMA_GDN_REPLAY delta-net state read in place through s_copy_s_main, see gdn_states_in_place()
+    bool s_gdn_in_place = false;
 };
 
 class llm_graph_input_cross_embd : public llm_graph_input_i {
