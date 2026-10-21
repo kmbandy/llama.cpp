@@ -49,6 +49,7 @@ void ggml_compute_forward_group_norm(const struct ggml_compute_params * params, 
 void ggml_compute_forward_l2_norm(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 void ggml_compute_forward_sinkhorn_norm(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 void ggml_compute_forward_wait_add(const struct ggml_compute_params * params, struct ggml_tensor * dst);
+void ggml_compute_forward_dflash_conv(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 void ggml_compute_forward_out_prod(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 void ggml_compute_forward_scale(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 void ggml_compute_forward_set(const struct ggml_compute_params * params, struct ggml_tensor * dst);

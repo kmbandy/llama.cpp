@@ -1283,9 +1283,11 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
 
     "SINKHORN_NORM",
     "WAIT_ADD",
+
+    "DFLASH_CONV",
 };
 
-static_assert(GGML_OP_COUNT == 113, "GGML_OP_COUNT != 113");
+static_assert(GGML_OP_COUNT == 114, "GGML_OP_COUNT != 114");
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -1413,9 +1415,11 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
 
     "sinkhorn_norm(x)",
     "wait_add(x,slot)",
+
+    "dflash_conv(x,dyn,base)",
 };
 
-static_assert(GGML_OP_COUNT == 113, "GGML_OP_COUNT != 113");
+static_assert(GGML_OP_COUNT == 114, "GGML_OP_COUNT != 114");
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 
@@ -3532,6 +3536,36 @@ struct ggml_tensor * ggml_wait_add(
     result->op     = GGML_OP_WAIT_ADD;
     result->src[0] = a;
     result->src[1] = dep;
+
+    return result;
+}
+
+struct ggml_tensor * ggml_dflash_conv(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * hidden,
+        struct ggml_tensor  * dynamic,
+        struct ggml_tensor  * base,
+        int                   side,
+        int                   group_size,
+        int                   block_size) {
+    GGML_ASSERT(hidden->type == GGML_TYPE_F32 && dynamic->type == GGML_TYPE_F32 && base->type == GGML_TYPE_F32);
+    GGML_ASSERT(ggml_is_contiguous(hidden) && ggml_is_contiguous(dynamic) && ggml_is_contiguous(base));
+    const int64_t H  = hidden->ne[0];
+    const int64_t T  = ggml_nelements(hidden) / H;
+    const int64_t ks = base->ne[1];
+    GGML_ASSERT(group_size > 0 && H % group_size == 0 && block_size > 0 && T % block_size == 0);
+    GGML_ASSERT(base->ne[0] == H && base->ne[2] == 2 && side >= 0 && side < 2);
+    GGML_ASSERT(dynamic->ne[0] == (H / group_size) * ks * 2 && ggml_nelements(dynamic) / dynamic->ne[0] == T);
+
+    struct ggml_tensor * result = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, H, T);
+
+    const int32_t params[3] = { side, group_size, block_size };
+    ggml_set_op_params(result, params, sizeof(params));
+
+    result->op     = GGML_OP_DFLASH_CONV;
+    result->src[0] = hidden;
+    result->src[1] = dynamic;
+    result->src[2] = base;
 
     return result;
 }

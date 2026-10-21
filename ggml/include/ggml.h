@@ -751,6 +751,9 @@ extern "C" {
         // See ggml_wait_add().
         GGML_OP_WAIT_ADD,
 
+        // DFlash2 block-causal dynamic depthwise conv, see ggml_dflash_conv()
+        GGML_OP_DFLASH_CONV,
+
         GGML_OP_COUNT,
     };
 
@@ -2948,6 +2951,21 @@ extern "C" {
             struct ggml_tensor  * beta,
             struct ggml_tensor  * state,
             int64_t               K);
+
+    // DFlash2 block-causal dynamic depthwise conv (one op for the draft's mul/add/pad chain):
+    //   hidden  [H, T]            T = block_size * n_blocks, contiguous
+    //   dynamic [n_groups*ks*2, T] per-token coefficients, layout [n_groups, ks, 2, T]
+    //   base    [H, ks, 2]        static part of the taps
+    // out[c, t] = sum_{tap < min(ks, block_size), tap <= t % block_size}
+    //             (dynamic[c / group_size, tap, side, t] + base[c, tap, side]) * hidden[c, t - tap]
+    GGML_API struct ggml_tensor * ggml_dflash_conv(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * hidden,
+            struct ggml_tensor  * dynamic,
+            struct ggml_tensor  * base,
+            int                   side,
+            int                   group_size,
+            int                   block_size);
 
     // TurboQuant Walsh-Hadamard Transform (O(d log d) rotation for KV cache compression)
     // Applies WHT rotation to 128-element groups along ne[0]: sign1 → butterfly → sign2 → normalize

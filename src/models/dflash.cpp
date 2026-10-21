@@ -1105,6 +1105,18 @@ static ggml_tensor * build_dflash2_conv(
 
     const int64_t block_size = n_tokens / n_blocks;
     ggml_context * ctx0 = g.ctx0;
+
+    // LLAMA_DFLASH_CONV_FUSED=0: the original mul/add/pad chain below instead of the one-op kernel
+    static const bool fused = [] {
+        const char * e = getenv("LLAMA_DFLASH_CONV_FUSED");
+        return e == nullptr || atoi(e) != 0;
+    }();
+    if (fused && base->ne[0] == hidden_size && base->ne[1] == kernel_size && base->ne[2] == 2) {
+        ggml_tensor * h = ggml_is_contiguous(hidden) ? hidden : ggml_cont(ctx0, hidden);
+        ggml_tensor * d = ggml_is_contiguous(dynamic) ? dynamic : ggml_cont(ctx0, dynamic);
+        return ggml_dflash_conv(ctx0, h, d, base, side, (int) group_size, (int) block_size);
+    }
+
     // ggml_cont copies even when the tensor is already contiguous
     if (!ggml_is_contiguous(hidden) || hidden->ne[1] != n_tokens) {
         hidden = ggml_cont_2d(ctx0, hidden, hidden_size, n_tokens);

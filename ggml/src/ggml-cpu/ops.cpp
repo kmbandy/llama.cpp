@@ -13567,3 +13567,39 @@ void ggml_compute_forward_wait_add(
         d[i] = a[i] + (good ? slot[i] : 0.0f);
     }
 }
+
+// ggml_compute_forward_dflash_conv (reference; the draft runs on the GPU)
+
+void ggml_compute_forward_dflash_conv(
+        const ggml_compute_params * params,
+              ggml_tensor * dst) {
+    if (params->ith != 0) {
+        return;
+    }
+    const ggml_tensor * hid = dst->src[0];
+    const ggml_tensor * dyn = dst->src[1];
+    const ggml_tensor * bas = dst->src[2];
+    const int side       = ggml_get_op_params_i32(dst, 0);
+    const int group_size = ggml_get_op_params_i32(dst, 1);
+    const int block_size = ggml_get_op_params_i32(dst, 2);
+    const int64_t H      = hid->ne[0];
+    const int64_t T      = ggml_nelements(hid) / H;
+    const int64_t ks     = bas->ne[1];
+    const int64_t ng     = H / group_size;
+    const int64_t n_taps = std::min<int64_t>(ks, block_size);
+    const float * x  = (const float *) hid->data;
+    const float * dy = (const float *) dyn->data;
+    const float * b  = (const float *) bas->data;
+    float *       y  = (float *) dst->data;
+    for (int64_t t = 0; t < T; ++t) {
+        const int64_t pos = t % block_size;
+        for (int64_t c = 0; c < H; ++c) {
+            float acc = 0.0f;
+            for (int64_t tap = 0; tap < n_taps && tap <= pos; ++tap) {
+                const float w = dy[t * ng * ks * 2 + (side * ks + tap) * ng + c / group_size] + b[(side * ks + tap) * H + c];
+                acc += w * x[(t - tap) * H + c];
+            }
+            y[t * H + c] = acc;
+        }
+    }
+}
