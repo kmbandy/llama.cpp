@@ -886,6 +886,26 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
         if (scalar_only && ret.axis >= 0 && ret.axis < GGML_MAX_DIMS) {
             ret = {GGML_BACKEND_SPLIT_AXIS_UNKNOWN, {0}, {1}, 1};
         }
+        if (ret.axis == GGML_BACKEND_SPLIT_AXIS_UNKNOWN) {
+            fprintf(stderr, "meta split UNKNOWN: node %s op=%s scalar_only=%d\n", tensor->name, ggml_op_desc(tensor), (int) scalar_only);
+            for (size_t i = 0; i < GGML_MAX_SRC; i++) {
+                if (tensor->src[i] != nullptr) {
+                    fprintf(stderr, "  src[%zu] %s op=%s axis=%d\n", i, tensor->src[i]->name, ggml_op_desc(tensor->src[i]), (int) src_ss[i].axis);
+                    const ggml_tensor * t = tensor->src[i];
+                    for (int d = 0; d < 6 && t != nullptr; ++d) {
+                        fprintf(stderr, "    <- %s op=%s type=%s buf=%s ne=[%lld,%lld]\n", t->name, ggml_op_desc(t), ggml_type_name(t->type),
+                                t->buffer ? ggml_backend_buffer_name(t->buffer) : "-", (long long) t->ne[0], (long long) t->ne[1]);
+                        for (int k = 0; k < GGML_MAX_SRC; ++k) {
+                            if (t->src[k] && t->src[k]->op == GGML_OP_NONE) {
+                                fprintf(stderr, "       leaf src[%d] %s type=%s buf=%s\n", k, t->src[k]->name, ggml_type_name(t->src[k]->type),
+                                        t->src[k]->buffer ? ggml_backend_buffer_name(t->src[k]->buffer) : "-");
+                            }
+                        }
+                        t = t->src[0];
+                    }
+                }
+            }
+        }
         GGML_ASSERT(ret.axis != GGML_BACKEND_SPLIT_AXIS_UNKNOWN);
         return ret;
     };
@@ -2146,6 +2166,12 @@ static enum ggml_status ggml_backend_meta_buffer_init_tensor_impl(ggml_backend_m
             if (t_ij->view_offs > 0 && split_dim >= 0 && split_dim < GGML_MAX_DIMS) {
                 GGML_ASSERT(tensor->ne[split_dim] != 0);
                 const int split_dim_view_src = ggml_backend_meta_get_split_state(tensor->view_src, /*assume_sync =*/ true).axis;
+                if (!(split_dim_view_src >= 0 && split_dim_view_src < GGML_MAX_DIMS)) {
+                    fprintf(stderr, "meta view DIAG: view %s op=%s split_dim=%d offs=%zu of view_src %s op=%s axis=%d buf=%s ne=[%lld,%lld,%lld]\n",
+                            tensor->name, ggml_op_desc(tensor), split_dim, tensor->view_offs, tensor->view_src->name, ggml_op_desc(tensor->view_src),
+                            split_dim_view_src, ggml_backend_buffer_name(tensor->view_src->buffer), (long long) tensor->view_src->ne[0],
+                            (long long) tensor->view_src->ne[1], (long long) tensor->view_src->ne[2]);
+                }
                 GGML_ASSERT(split_dim_view_src >= 0 && split_dim_view_src < GGML_MAX_DIMS);
 
                 // The offset can be internal to the data split, in those cases the view offset should not be scaled.

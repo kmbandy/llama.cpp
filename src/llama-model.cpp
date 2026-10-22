@@ -2355,6 +2355,12 @@ static void llama_model_build_ssm_ba_merged(llama_model & model) {
                 ggml_n_dims(l.ssm_alpha) > 2) {
             continue;
         }
+        // tensor parallelism (split-mode tensor): the meta buffer splits ssm_alpha/ssm_beta by head per device
+        // via the tensor-name patterns; a merged [beta | alpha] weight matches none of them, would be mirrored on
+        // every device and leave alpha mirrored next to the split ssm_dt bias (meta split-state assert at the ADD)
+        if (ggml_backend_buffer_is_meta(l.ssm_alpha->buffer) || ggml_backend_buffer_is_meta(l.ssm_beta->buffer)) {
+            continue;
+        }
         ggml_backend_buffer_type_t lb = ggml_backend_buffer_get_type(l.ssm_alpha->buffer);
         if (lb != ggml_backend_buffer_get_type(l.ssm_beta->buffer)) {
             continue;
