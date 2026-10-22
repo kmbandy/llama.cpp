@@ -5529,6 +5529,29 @@ static const void * ggml_cuda_graph_select_variant(ggml_backend_cuda_context * c
     if (n_var <= 1 || cgraph->n_nodes == 0) {
         return base_key;
     }
+    // A variant last captured/updated from this very cgraph (same scheduler uid) is a replay without the
+    // O(n_nodes) property comparison: the same uid invariant ggml_cuda_graph_update_required's uid shortcut
+    // relies on. Checked for every variant before any full comparison, so a hit on variant 2 does not first
+    // pay two full mismatching compares. WP_HIP_GRAPH_VARIANT_UID=0 disables.
+    static const bool variant_uid = [] {
+        const char * e  = std::getenv("WP_HIP_GRAPH_VARIANT_UID");
+        const char * e2 = std::getenv("WP_HIP_GRAPH_NO_UID_SHORTCUT");
+        return (e == nullptr || e[0] != '0') && !(e2 != nullptr && e2[0] == '1');
+    }();
+    if (variant_uid && cgraph->uid != 0) {
+        for (int v = 0; v < n_var; ++v) {
+            const void * vk = ggml_cuda_graph_variant_key(base_key, v);
+            const auto it = cuda_ctx->cuda_graphs.find(vk);
+            if (it != cuda_ctx->cuda_graphs.end() && it->second->uid == cgraph->uid &&
+                    it->second->node_props.size() == (size_t) cgraph->n_nodes) {
+                if (v > 0) {
+                    ggml_cuda_wp_graph_count_init();
+                    ggml_cuda_wp_graph_counts[cuda_ctx->device].variant_hit.fetch_add(1, std::memory_order_relaxed);
+                }
+                return vk;
+            }
+        }
+    }
     const void * free_key = nullptr;
     const void * lru_key  = nullptr;
     int64_t      lru_time = 0;
