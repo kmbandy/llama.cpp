@@ -849,7 +849,7 @@ static const struct ggml_type_traits type_traits[GGML_TYPE_COUNT] = {
         .from_float_ref           = (ggml_from_float_t) quantize_row_tq4_1s_ref,
     },
     [GGML_TYPE_TURBO4_FP8_BS256] = {
-        .type_name                = "turbo4_fp8_bs256",
+        .type_name                = "ml8_4_kv", // was "turbo4_fp8_bs256" (still accepted by --cache-type-k/v)
         .blck_size                = 256,  // one block covers a full HEAD_SIZE=256 row
         .type_size                = sizeof(block_turbo4_fp8_bs256),
         .is_quantized             = true,

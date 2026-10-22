@@ -323,6 +323,10 @@ const std::vector<ggml_type> kv_cache_types = {
 };
 
 static ggml_type kv_cache_type_from_str(const std::string & s) {
+    // ml8-4 KV (GGML_TYPE_TURBO4_FP8_BS256) was named turbo4_fp8_bs256 before; keep that and the dashed form working
+    if (s == "turbo4_fp8_bs256" || s == "ml8-4-kv") {
+        return GGML_TYPE_TURBO4_FP8_BS256;
+    }
     for (const auto & type : kv_cache_types) {
         if (ggml_type_name(type) == s) {
             return type;
