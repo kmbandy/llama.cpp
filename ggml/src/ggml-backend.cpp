@@ -3186,6 +3186,59 @@ static enum ggml_status ggml_backend_sched_compute_splits_impl(ggml_backend_sche
         }
     };
 
+    // User inputs (host buffers) go through a pinned staging slot and an async H2D on the split backend's own
+    // stream instead of ggml_backend_tensor_copy, whose synchronous set_tensor (a null-stream cudaMemcpy on
+    // CUDA/HIP) drains the device per input: ~25 us each on ROCm, ~22 per speculative-decode step. The backend
+    // is synchronized once per compute before its first staged input -- that is what frees the staging slot
+    // (and input_cpy) the previous compute's copies read. WP_SCHED_STAGE_INPUTS=0 restores the copy.
+    int    staged_synced_backend = -1;
+    size_t staging_used          = 0;
+    auto stage_input = [&](int split_backend_id, const struct ggml_tensor * input, struct ggml_tensor * input_cpy) -> bool {
+        static const bool on = [] { const char * e = getenv("WP_SCHED_STAGE_INPUTS"); return e == NULL || e[0] != '0'; }();
+        ggml_backend_t split_backend = sched->backends[split_backend_id];
+        if (!on || split_backend->iface.set_tensor_async == NULL || !ggml_is_contiguous(input) || input->data == NULL ||
+                input->buffer == NULL || !ggml_backend_buffer_is_host(input->buffer) || input_cpy->buffer == NULL ||
+                ggml_backend_buffer_is_host(input_cpy->buffer)) {
+            return false;
+        }
+        const size_t nbytes = ggml_nbytes(input);
+        if (staged_synced_backend != split_backend_id) {
+            sync_backend(split_backend_id, WP_STE_SYNC_EVENT);
+            staged_synced_backend = split_backend_id;
+        }
+        if (nbytes == 0) {
+            return true;
+        }
+        const size_t align = 256;
+        const size_t off   = (staging_used + align - 1) / align * align;
+        const int    c     = sched->cur_copy;
+        if (sched->input_staging[c] == NULL || sched->input_staging_size[c] < off + nbytes) {
+            ggml_backend_buffer_type_t host_buft = ggml_backend_dev_host_buffer_type(split_backend->device);
+            if (host_buft == NULL) {
+                return false;
+            }
+            // grow (never shrink): the backend was synchronized above, so the old slot is no longer read; but
+            // copies staged earlier in THIS compute may still be in flight from it, so wait for them first
+            if (staging_used > 0) {
+                ggml_backend_synchronize(split_backend);
+            }
+            ggml_backend_buffer_t buf = ggml_backend_buft_alloc_buffer(host_buft, (off + nbytes) * 2 + 1024 * 1024);
+            if (buf == NULL) {
+                return false;
+            }
+            if (sched->input_staging[c] != NULL) {
+                ggml_backend_buffer_free(sched->input_staging[c]);
+            }
+            sched->input_staging[c]      = buf;
+            sched->input_staging_size[c] = ggml_backend_buffer_get_size(buf);
+        }
+        char * stage = (char *) ggml_backend_buffer_get_base(sched->input_staging[c]) + off;
+        memcpy(stage, input->data, nbytes);
+        ggml_backend_tensor_set_async(split_backend, input_cpy, stage, 0, nbytes);
+        staging_used = off + nbytes;
+        return true;
+    };
+
     auto synchronize_backend = [&](ggml_backend_t backend, uint8_t ev = WP_STE_SYNC_BACKEND) {
         const ggml_host_phase_scope host_phase(GGML_HOST_PHASE_SPLIT_SYNC);
         uint64_t sync_start;
@@ -3320,9 +3373,11 @@ static enum ggml_status ggml_backend_sched_compute_splits_impl(ggml_backend_sche
 
             if (input->flags & GGML_TENSOR_FLAG_INPUT) {
                 // inputs from the user must be copied immediately to prevent the user overwriting the data before the copy is done
-                sync_backend(split_backend_id, WP_STE_SYNC_EVENT);
                 const uint64_t tr_copy = trace ? wp_st_now() : 0;
-                ggml_backend_tensor_copy(input, input_cpy);
+                if (!stage_input(split_backend_id, input, input_cpy)) {
+                    sync_backend(split_backend_id, WP_STE_SYNC_EVENT);
+                    ggml_backend_tensor_copy(input, input_cpy);
+                }
                 if (trace) {
                     trace_ev(WP_STE_COPY_BLOCK, tr_copy, input_id);
                 }
