@@ -2230,6 +2230,14 @@ static void llama_model_build_ssm_a_log_sidecars(llama_model & model) {
     if (arch != LLM_ARCH_QWEN35 && arch != LLM_ARCH_QWEN35MOE && arch != LLM_ARCH_QWEN3NEXT) {
         return; // the only arches this sidecar is verified against today
     }
+    // split-mode tensor: ssm_a is head-split, but "ssm_a_log" matches no TP name pattern, so the sidecar would be
+    // mirrored at full size and the R4D conv_prep fusion would decline on its size check; leave it null (the
+    // fusion then declines explicitly)
+    for (const auto & l : model.layers) {
+        if (l.ssm_a != nullptr && l.ssm_a->buffer != nullptr && ggml_backend_buffer_is_meta(l.ssm_a->buffer)) {
+            return;
+        }
+    }
 
     // Pass 1: which layers actually have a resident ssm_a leaf (recurrent/
     // GDN layers only -- attention layers in these hybrid arches have none).
@@ -4385,11 +4393,13 @@ ggml_tensor * llama_model::get_rope_factors(const llama_cparams & cparams, int i
 // LLAMA_GDN_REPLAY is active with the same conditions as llama_memory_recurrent (the replay path): the folded
 // AR kernel reads and writes 16-bit state (math stays f32). Other rollback kernels read and write f32 only.
 static ggml_type llama_recurrent_state_type(const llama_cparams & cparams, const llama_hparams & hparams) {
+    // replay is gated off under tensor parallelism (same predicate as llama_memory_recurrent)
     const char * e = getenv("LLAMA_SSM_STATE_TYPE");
     const char * r = getenv("LLAMA_GDN_REPLAY");
     const bool gdn_replay = r != nullptr && r[0] == '1' && cparams.n_rs_seq > 0 && hparams.ssm_n_group > 0 &&
                             hparams.ssm_dt_rank > 0 &&
-                            hparams.n_embd_s() == hparams.ssm_d_state * hparams.ssm_d_state * hparams.ssm_dt_rank;
+                            hparams.n_embd_s() == hparams.ssm_d_state * hparams.ssm_d_state * hparams.ssm_dt_rank &&
+                            !cparams.tensor_split;
     const bool rollback_ok = cparams.n_rs_seq == 0 || gdn_replay;
     const ggml_type t = (e == nullptr || !rollback_ok || strcmp(e, "f16") != 0) ? GGML_TYPE_F32 : GGML_TYPE_F16;
     if (e != nullptr) {

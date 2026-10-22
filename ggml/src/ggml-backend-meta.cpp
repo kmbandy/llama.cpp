@@ -912,6 +912,10 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
 
     // Some ops process data on a per-row bases:
     auto handle_per_row = [&](const std::vector<ggml_backend_meta_split_state> & src_ss) -> ggml_backend_meta_split_state {
+        if (src_ss[0].axis == GGML_BACKEND_SPLIT_AXIS_0) {
+            fprintf(stderr, "meta per-row DIAG: node %s op=%s src0 %s op=%s split on axis 0 ne0=%lld\n", tensor->name, ggml_op_desc(tensor),
+                    tensor->src[0]->name, ggml_op_desc(tensor->src[0]), (long long) tensor->src[0]->ne[0]);
+        }
         GGML_ASSERT(src_ss[0].axis != GGML_BACKEND_SPLIT_AXIS_0);
         return src_ss[0];
     };
@@ -1346,6 +1350,10 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
                         return {ggml_backend_meta_split_axis(dim), {0}, {1}, 1};
                     }
                 }
+                fprintf(stderr, "meta reshape DIAG: %s op=%s ne=[%lld,%lld,%lld,%lld] src0 %s ne=[%lld,%lld,%lld,%lld] axis=%d n_segments=%u\n",
+                        tensor->name, ggml_op_desc(tensor), (long long) tensor->ne[0], (long long) tensor->ne[1], (long long) tensor->ne[2],
+                        (long long) tensor->ne[3], tensor->src[0]->name, (long long) tensor->src[0]->ne[0], (long long) tensor->src[0]->ne[1],
+                        (long long) tensor->src[0]->ne[2], (long long) tensor->src[0]->ne[3], (int) src_ss[0].axis, (unsigned) src_ss[0].n_segments);
                 GGML_ABORT("shape mismatch for %s", ggml_op_name(tensor->op));
             }
             case GGML_BACKEND_SPLIT_AXIS_MIRRORED:

@@ -1541,6 +1541,19 @@ llama_context::llama_context(
     cparams.cb_eval_user_data = params.cb_eval_user_data;
 
     cparams.ctx_other = nullptr;
+    cparams.tensor_split = model.split_mode() == LLAMA_SPLIT_MODE_TENSOR;
+    if (cparams.tensor_split) {
+        // the ml8-4 radiance activation-pipeline fusion (MT_ML8_4_RADIANCE_FUSE / _REDIRECT_YOUT, ggml-cuda.cu) gives
+        // wrong output on per-device shards (garbage text, zero draft acceptance on the R9700 + 9070 XT TP alias);
+        // it runs inside each device's sub-graph and cannot tell, so turn it off before the backend first reads it
+        for (const char * v : { "MT_ML8_4_RADIANCE_FUSE", "MT_ML8_4_RADIANCE_REDIRECT_YOUT" }) {
+            const char * e = getenv(v);
+            if (e != nullptr && e[0] != '0') {
+                LLAMA_LOG_WARN("%s: %s=%s ignored under --split-mode tensor\n", __func__, v, e);
+                setenv(v, "0", 1);
+            }
+        }
+    }
 
     // TODO: more generic
     if (model.arch == LLM_ARCH_GEMMA4_ASSISTANT) {

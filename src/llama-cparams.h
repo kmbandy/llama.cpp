@@ -109,4 +109,7 @@ struct llama_cparams {
     void * cb_eval_user_data;
 
     llama_context * ctx_other;
+
+    // model loaded with split-mode tensor (tensor parallelism): outputs such as the logits are split per device
+    bool tensor_split = false;
 };

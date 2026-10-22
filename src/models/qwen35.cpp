@@ -486,7 +486,8 @@ llama_model_qwen35::graph::graph(const llama_model & model, const llm_graph_para
             const char * e = std::getenv("LLAMA_RESID_BF16");
             return e != nullptr && e[0] == '1';
         }();
-        bool ok = act_bf16_env && resid_env && n_tokens > qwen35_ml8_decode_band() && model.pipeline_layer_first() == 0;
+        // not under tensor parallelism: the bf16 stream needs the radiance fusion, which is off there
+        bool ok = act_bf16_env && resid_env && !cparams.tensor_split && n_tokens > qwen35_ml8_decode_band() && model.pipeline_layer_first() == 0;
         for (int il = model.pipeline_layer_first(); ok && il <= model.pipeline_layer_last(); ++il) {
             const auto & l = model.layers[il];
             const ggml_tensor * wout = hparams.is_recr(il) ? l.ssm_out : l.wo;

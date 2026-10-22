@@ -39,6 +39,11 @@ llama_memory_recurrent::llama_memory_recurrent(
         const char * e = std::getenv("LLAMA_GDN_REPLAY");
         gdn_replay = e != nullptr && e[0] == '1' && n_rs_seq > 0 && hparams.ssm_n_group > 0 && hparams.ssm_dt_rank > 0 &&
                      hparams.n_embd_s() == hparams.ssm_d_state * hparams.ssm_d_state * hparams.ssm_dt_rank;
+        // the replay log ([k | v | g | b] per row, read through per-column views) has no tensor-parallel split
+        if (gdn_replay && model.split_mode() == LLAMA_SPLIT_MODE_TENSOR) {
+            LLAMA_LOG_WARN("%s: LLAMA_GDN_REPLAY disabled under --split-mode tensor (the replay log has no TP split)\n", __func__);
+            gdn_replay = false;
+        }
         if (gdn_replay) {
             gdn_log_row = hparams.ssm_d_state * hparams.ssm_n_group + hparams.ssm_d_state * hparams.ssm_dt_rank +
                           2 * hparams.ssm_dt_rank;
