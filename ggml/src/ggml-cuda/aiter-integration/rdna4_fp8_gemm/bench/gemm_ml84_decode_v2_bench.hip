@@ -362,7 +362,7 @@ int main(int argc, char** argv) {
         {5120, 17408},    // ffn_down: K-long, the workgroup-starved shape
         {248320, 5120},   // output head
     };
-    const int Ms[] = {16, 24, 32, 48, 64};
+    const int Ms[] = {1, 8, 16, 24, 32, 48, 64};
 
     printf("%-7s %-6s %-3s %-14s %9s %8s %8s %10s %10s %s\n",
            "N", "K", "M", "variant", "us", "GBps", "wGBps", "oracle", "vs_base", "corr");
