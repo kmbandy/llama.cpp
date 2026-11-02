@@ -46,7 +46,16 @@ def main():
     print(f"  GGUF {cent_gguf.name}  shape={tuple(cent_gguf.shape)}  "
           f"dtype={cent_gguf.tensor_type}  bytes={cent_gguf_arr.nbytes}")
 
-    cent_pt = blob["centroids_per_group"]  # [n_groups_k, 16] fp32
+    cent_pt = blob["centroids_per_group"]  # [n_groups_k, 16] fp32 (ML8_4) or [n_groups_k, 8] (ML8_3)
+    w_type = tmap[WEIGHT_NAME].tensor_type
+    expect_nc = 8 if w_type == gguf.GGMLQuantizationType.ML8_3 else 16
+    if cent_gguf.tensor_type != gguf.GGMLQuantizationType.F8_E4M3 or cent_pt.shape[1] != expect_nc \
+            or tuple(cent_gguf.shape)[0] != expect_nc:
+        print(f"  ✗ centroid sidecar width: weight={w_type.name} expects [*, {expect_nc}] F8_E4M3, "
+              f"got sidecar {tuple(cent_gguf.shape)} {cent_gguf.tensor_type.name}, "
+              f"blob [*, {cent_pt.shape[1]}]")
+    else:
+        print(f"  ✓ centroid sidecar width [*, {expect_nc}] F8_E4M3 matches {w_type.name}")
     cent_pt_fp8 = cent_pt.to(torch.float32).to(torch.float8_e4m3fn)
     cent_pt_bytes = cent_pt_fp8.contiguous().view(torch.uint8).numpy()
     print(f"  PT   centroids_per_group → fp8  shape={tuple(cent_pt_fp8.shape)}  "
@@ -123,6 +132,15 @@ def main():
     print(f"  GGUF first 8 bytes (block 0): {w_bytes[:8].tolist()}")
     print(f"  PT   scale[0, 0] = {scales[0, 0].item()}  "
           f"(if fp32 → bytes: {scales[0, 0].numpy().tobytes().hex()})")
+
+    if w_type == gguf.GGMLQuantizationType.ML8_3:
+        # 3-bit: 28-byte blocks; the whole packed tensor is cheap to re-pack and compare.
+        from ml8_to_gguf import pack_ml8_3_blocks
+        packed = pack_ml8_3_blocks(indices, scales).reshape(w_bytes.shape)
+        if np.array_equal(packed, w_bytes):
+            print(f"  ✓ ML8_3 weight bytes MATCH re-packed blob ({w_bytes.size} B)")
+        else:
+            print(f"  ✗ ML8_3 weight bytes DIFFER from re-packed blob")
 
 
 if __name__ == "__main__":

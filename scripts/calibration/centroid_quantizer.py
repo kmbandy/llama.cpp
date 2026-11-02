@@ -47,6 +47,29 @@ def snap_to_e4m3(x: torch.Tensor) -> torch.Tensor:
     return x.to(torch.float8_e4m3fn).to(x.dtype)
 
 
+def resolve_bits_centroids(bits: int | None, n_centroids: int | None) -> tuple[int, int]:
+    """Resolve the --bits {3,4} / --n-centroids CLI pair to (bits, n_centroids).
+
+    bits=None means 4 (default); n_centroids=None means 2**bits. If both are given
+    they must agree. Returns (bits, n_centroids) with n_centroids == 2**bits.
+    """
+    b = 4 if bits is None else int(bits)
+    if b not in (3, 4):
+        raise ValueError(f"bits must be 3 or 4, got {bits}")
+    nc = (1 << b) if n_centroids is None else int(n_centroids)
+    if nc != (1 << b):
+        raise ValueError(f"--n-centroids {nc} conflicts with --bits {b} (needs {1 << b})")
+    return b, nc
+
+
+def bits_from_n_centroids(n_centroids: int) -> int:
+    """Blob metadata helper: 16 -> 4, 8 -> 3."""
+    n = int(n_centroids)
+    if n not in (8, 16):
+        raise ValueError(f"unsupported n_centroids {n} (expected 8 or 16)")
+    return n.bit_length() - 1
+
+
 class CentroidQuantizer(nn.Module):
     """auto-gptq Quantizer drop-in using a signed-N centroid LUT (default N=16)."""
 

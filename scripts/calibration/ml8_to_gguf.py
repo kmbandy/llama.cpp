@@ -76,6 +76,10 @@ from scaled_fp8 import quantize_scaled_fp8  # noqa: E402  (MTP draft-head conver
 QK_ML8 = 64
 ML8_BLOCK_BYTES = 4 + QK_ML8 // 2  # 4-byte fp32 scale + 32 packed bytes = 36
 N_CENTROIDS = 16
+# ml8-3 (GGML_TYPE_ML8_3): 64-element block = [fp32 scale][16 B low-2-bit plane]
+# [8 B high-bit plane] = 28 bytes. 8 centroids per K-group (F8_E4M3 sidecar).
+ML8_3_BLOCK_BYTES = 4 + 16 + 8
+N_CENTROIDS_3 = 8
 
 # Structural GGUF fields managed by the writer itself — don't try to re-add.
 _SKIP_FIELDS = {
@@ -178,6 +182,86 @@ def pack_ml8_blocks(indices: torch.Tensor, scales: torch.Tensor) -> np.ndarray:
     return out
 
 
+def _as_numpy(x) -> np.ndarray:
+    if isinstance(x, torch.Tensor):
+        return x.detach().cpu().contiguous().numpy()
+    return np.ascontiguousarray(x)
+
+
+def pack_ml8_3_blocks(indices, scales) -> np.ndarray:
+    """Pack 3-bit ml8 indices + per-group fp32 scales into GGML_TYPE_ML8_3 blocks.
+
+    Args:
+        indices: [N, K] integer array/tensor, values 0..7. K % 64 == 0.
+        scales : [N, K//64] float array/tensor (fp32 group scales).
+
+    Returns:
+        uint8 ndarray of shape (N, (K//64) * 28); total N*K/64*28 bytes. Row n holds
+        its K/64 consecutive blocks.
+
+    Block layout (little-endian, 28 B per 64 elements), element e in 0..63 with
+    3-bit index idx(e):
+        bytes [0..3]   fp32 scale
+        bytes [4..19]  lo[16]: lo[e>>2] holds idx bits 0-1 at bit offset 2*(e&3)
+        bytes [20..27] hi[8] : hi[e>>3] holds idx bit 2 at bit offset (e&7)
+    Vectorized: no per-element Python loops.
+    """
+    idx = _as_numpy(indices)
+    scl = _as_numpy(scales).astype(np.float32, copy=False)
+    if idx.ndim != 2:
+        raise ValueError(f"indices must be 2D, got {idx.shape}")
+    N, K = idx.shape
+    if K % QK_ML8 != 0:
+        raise ValueError(f"K={K} not divisible by QK_ML8={QK_ML8}")
+    G = K // QK_ML8
+    if scl.shape != (N, G):
+        raise ValueError(f"scales shape {scl.shape} != expected ({N}, {G})")
+    if idx.size and (idx.min() < 0 or idx.max() > 7):
+        raise ValueError(f"3-bit indices out of [0,7] range; min={idx.min()}, max={idx.max()}")
+
+    idx8 = idx.astype(np.uint8, copy=False).reshape(N, G, 64)
+    # lo plane: 16 bytes, each packs 4 elements' low 2 bits (no overlapping bits, so
+    # bitwise_or.reduce == sum). uint8 throughout to keep the 89M-element case small.
+    lo_shift = np.arange(0, 8, 2, dtype=np.uint8)                       # [4]
+    lo = np.bitwise_or.reduce(
+        np.left_shift(idx8.reshape(N, G, 16, 4) & np.uint8(3), lo_shift), axis=-1)
+    # hi plane: 8 bytes, each packs 8 elements' bit 2.
+    hi_shift = np.arange(8, dtype=np.uint8)                              # [8]
+    hi = np.bitwise_or.reduce(
+        np.left_shift((idx8.reshape(N, G, 8, 8) >> np.uint8(2)) & np.uint8(1), hi_shift),
+        axis=-1)
+
+    out = np.empty((N, G, ML8_3_BLOCK_BYTES), dtype=np.uint8)
+    out[:, :, 0:4] = scl.astype('<f4').view(np.uint8).reshape(N, G, 4)
+    out[:, :, 4:20] = lo
+    out[:, :, 20:28] = hi
+    return out.reshape(N, G * ML8_3_BLOCK_BYTES)
+
+
+def unpack_ml8_3_blocks(packed) -> tuple[np.ndarray, np.ndarray]:
+    """Inverse of pack_ml8_3_blocks.
+
+    Args:
+        packed: uint8 array of N*K/64*28 bytes, shape (N, (K//64)*28) or flat with
+                N given implicitly by a 2D shape.
+    Returns:
+        (indices uint8 [N, K] values 0..7, scales float32 [N, K//64]).
+    """
+    buf = _as_numpy(packed).astype(np.uint8, copy=False)
+    if buf.ndim != 2 or buf.shape[1] % ML8_3_BLOCK_BYTES != 0:
+        raise ValueError(f"packed must be 2D (N, G*28), got {buf.shape}")
+    N = buf.shape[0]
+    G = buf.shape[1] // ML8_3_BLOCK_BYTES
+    blk = buf.reshape(N, G, ML8_3_BLOCK_BYTES)
+    scales = np.ascontiguousarray(blk[:, :, 0:4]).view('<f4').reshape(N, G).astype(np.float32)
+    lo = blk[:, :, 4:20]                                                  # [N, G, 16]
+    hi = blk[:, :, 20:28]                                                 # [N, G, 8]
+    lo_bits = (lo[..., None] >> np.arange(0, 8, 2, dtype=np.uint8)) & np.uint8(3)  # [N,G,16,4]
+    hi_bits = (hi[..., None] >> np.arange(8, dtype=np.uint8)) & np.uint8(1)        # [N,G,8,8]
+    idx = (lo_bits.reshape(N, G, 64) | (hi_bits.reshape(N, G, 64) << np.uint8(2)))
+    return idx.reshape(N, G * QK_ML8).astype(np.uint8), scales
+
+
 def pack_ml8_blocks_soa(indices: torch.Tensor, scales: torch.Tensor) -> bytes:
     """Pack one expert's ml8 indices + per-group scales into the stored-as-repacked
     SOA byte layout consumed directly by the AITER MoE GEMM kernel — no runtime
@@ -231,14 +315,14 @@ def pack_ml8_blocks_soa(indices: torch.Tensor, scales: torch.Tensor) -> bytes:
     return b_packed.tobytes() + b_scale.tobytes()
 
 
-def cast_centroids_to_fp8(centroids: torch.Tensor) -> np.ndarray:
-    """Cast fp32 centroids [n_groups_k, N_CENTROIDS] → fp8 e4m3 byte array
+def cast_centroids_to_fp8(centroids: torch.Tensor, n_centroids: int = N_CENTROIDS) -> np.ndarray:
+    """Cast fp32 centroids [n_groups_k, n_centroids] → fp8 e4m3 byte array
     of the same shape. Uses PyTorch's `float8_e4m3fn` conversion (round-to-
     nearest-even, saturate to ±448, no inf).
     """
-    if centroids.dim() != 2 or centroids.shape[1] != N_CENTROIDS:
+    if centroids.dim() != 2 or centroids.shape[1] != n_centroids:
         raise ValueError(
-            f"centroids shape {tuple(centroids.shape)}; expected (n_groups_k, {N_CENTROIDS})"
+            f"centroids shape {tuple(centroids.shape)}; expected (n_groups_k, {n_centroids})"
         )
     fp8 = centroids.detach().cpu().to(torch.float32).to(torch.float8_e4m3fn)
     return fp8.view(torch.uint8).contiguous().numpy()
@@ -458,7 +542,12 @@ def evaluate_coverage(params_ml8: int, params_fp8: int,
 def convert_to_ml8_gguf(base_gguf: Path, calib_dir: Path, out_gguf: Path,
                         min_coverage: float = 0.85,
                         allow_partial: bool = False,
-                        mtp_fp8: bool = True) -> dict:
+                        mtp_fp8: bool = True,
+                        bits: int | None = None) -> dict:
+    """bits: None = per-tensor from the blob's centroid count (16 -> ML8_4,
+    8 -> ML8_3). 3 or 4 = explicit override; every ml8 blob must match it."""
+    if bits is not None and bits not in (3, 4):
+        raise ValueError(f"bits must be 3 or 4, got {bits}")
     reader = gguf.GGUFReader(base_gguf)
     arch = reader.fields["general.architecture"].contents()
     print(f"[base] {base_gguf}  arch={arch!r}  "
@@ -547,6 +636,7 @@ def convert_to_ml8_gguf(base_gguf: Path, calib_dir: Path, out_gguf: Path,
     print(f"[fields] copied {n_fields_copied} + 1 ml8 marker")
 
     n_ml8 = 0
+    n_ml8_3 = 0
     n_moe = 0
     n_fp8 = 0
     n_mtp_fp8 = 0
@@ -584,10 +674,25 @@ def convert_to_ml8_gguf(base_gguf: Path, calib_dir: Path, out_gguf: Path,
             scales0  = b0["scale_per_group"]
             N, K = indices0.shape
             n_groups_k = K // QK_ML8
-            if cent0.shape != (n_groups_k, N_CENTROIDS):
+            # Width of the codebook decides the format: 16 centroids -> ML8_4,
+            # 8 -> ML8_3 (dense only).
+            nc = int(cent0.shape[1]) if cent0.dim() == 2 else -1
+            if nc not in (N_CENTROIDS, N_CENTROIDS_3):
+                raise ValueError(
+                    f"{tensor.name}: centroids shape {tuple(cent0.shape)}: expected "
+                    f"{N_CENTROIDS} (ml8-4) or {N_CENTROIDS_3} (ml8-3) centroids per group")
+            if bits is not None and nc != (1 << bits):
+                raise ValueError(
+                    f"{tensor.name}: --bits {bits} but blob has {nc} centroids per group")
+            is_ml8_3 = (nc == N_CENTROIDS_3)
+            if is_ml8_3 and is_moe:
+                raise ValueError(
+                    f"{tensor.name}: 3-bit (ML8_3) is dense-only; MoE expert tensors have "
+                    f"no ML8_3 SOA layout. Calibrate the experts with --bits 4.")
+            if cent0.shape != (n_groups_k, nc):
                 raise ValueError(
                     f"{tensor.name}: centroids shape {tuple(cent0.shape)} "
-                    f"!= expected ({n_groups_k}, {N_CENTROIDS})")
+                    f"!= expected ({n_groups_k}, {nc})")
             if scales0.shape != (N, n_groups_k):
                 raise ValueError(
                     f"{tensor.name}: scales shape {tuple(scales0.shape)} "
@@ -636,6 +741,13 @@ def convert_to_ml8_gguf(base_gguf: Path, calib_dir: Path, out_gguf: Path,
                                   raw_dtype=GGMLQuantizationType.ML8_4_SOA)
                 n_moe += 1
                 params_ml8 += n_experts * N_per * K_logical
+            elif is_ml8_3:
+                packed = pack_ml8_3_blocks(indices0, scales0)
+                writer.add_tensor(tensor.name, packed,
+                                  raw_dtype=GGMLQuantizationType.ML8_3)
+                n_ml8 += 1
+                n_ml8_3 += 1
+                params_ml8 += N * K
             else:
                 packed = pack_ml8_blocks(indices0, scales0)
                 writer.add_tensor(tensor.name, packed,
@@ -648,15 +760,15 @@ def convert_to_ml8_gguf(base_gguf: Path, calib_dir: Path, out_gguf: Path,
             base = tensor.name[:-len(".weight")] if tensor.name.endswith(".weight") else tensor.name
 
             # ── Sidecar: centroids (F8_E4M3) ───────────────────────────────
-            # Dense: [n_groups_k, 16].  MoE: [n_experts, n_groups_k, 16].
+            # Dense: [n_groups_k, nc].  MoE: [n_experts, n_groups_k, nc].
             if is_moe:
                 cent_stack = np.stack(
-                    [cast_centroids_to_fp8(b["centroids_per_group"]) for b in blobs],
+                    [cast_centroids_to_fp8(b["centroids_per_group"], nc) for b in blobs],
                     axis=0)
                 writer.add_tensor(base + ".centroids", cent_stack,
                                   raw_dtype=GGMLQuantizationType.F8_E4M3)
             else:
-                cent_fp8 = cast_centroids_to_fp8(cent0)
+                cent_fp8 = cast_centroids_to_fp8(cent0, nc)
                 writer.add_tensor(base + ".centroids", cent_fp8,
                                   raw_dtype=GGMLQuantizationType.F8_E4M3)
             n_centroids += 1
@@ -768,7 +880,7 @@ def convert_to_ml8_gguf(base_gguf: Path, calib_dir: Path, out_gguf: Path,
                     (tensor.name, p, tensor.tensor_type.name))
 
     print(
-        f"[tensors] dense_ml8={n_ml8}, moe_ml8={n_moe}, fp8={n_fp8} "
+        f"[tensors] dense_ml8={n_ml8} (ml8_3={n_ml8_3}), moe_ml8={n_moe}, fp8={n_fp8} "
         f"(mtp_fp8={n_mtp_fp8}), centroids={n_centroids}, rotation={n_rot}, "
         f"awq={n_awq}, copied unchanged={n_copied}"
     )
@@ -827,6 +939,7 @@ def convert_to_ml8_gguf(base_gguf: Path, calib_dir: Path, out_gguf: Path,
     return {
         "out_path":         str(out_gguf),
         "n_ml8":            n_ml8,
+        "n_ml8_3":          n_ml8_3,
         "n_moe":            n_moe,
         "n_fp8":            n_fp8,
         "n_centroids":      n_centroids,
@@ -861,11 +974,15 @@ def main() -> None:
     p.add_argument("--mtp-fp8", action=argparse.BooleanOptionalAction, default=True,
                    help="Convert-time scaled-FP8 cast of the MTP/NextN draft-head "
                         "GEMMs (default on). --no-mtp-fp8 leaves them bf16.")
+    p.add_argument("--bits", type=int, choices=(3, 4), default=None,
+                   help="Assert every ml8 blob has 2**bits centroids. Default: infer per "
+                        "tensor (16 centroids -> ML8_4, 8 -> ML8_3). 3-bit is dense only.")
     args = p.parse_args()
     summary = convert_to_ml8_gguf(args.base_gguf, args.calib_dir, args.out_gguf,
                                   min_coverage=args.min_coverage,
                                   allow_partial=args.allow_partial,
-                                  mtp_fp8=args.mtp_fp8)
+                                  mtp_fp8=args.mtp_fp8,
+                                  bits=args.bits)
     print(f"[done] {summary}")
 
 

@@ -55,7 +55,7 @@ from transformers import AutoModelForCausalLM, AutoTokenizer
 
 # Make centroid_quantizer importable
 sys.path.insert(0, str(Path(__file__).parent))
-from centroid_quantizer import CentroidQuantizer  # noqa: E402
+from centroid_quantizer import CentroidQuantizer, resolve_bits_centroids, bits_from_n_centroids  # noqa: E402
 from kronecker_rotation import (  # noqa: E402
     KroneckerRotation, random_orthogonal, factor_for_dim, rotate_hessian,
 )
@@ -316,7 +316,10 @@ def main():
     p.add_argument("--seq-len", type=int, default=2048)
     p.add_argument("--group-size", type=int, default=128)
     p.add_argument("--percdamp", type=float, default=0.01)
-    p.add_argument("--n-centroids", type=int, default=16)
+    p.add_argument("--bits", type=int, choices=(3, 4), default=4,
+                   help="Index width: 4 -> 16 centroids (ml8-4, default), 3 -> 8 centroids (ml8-3).")
+    p.add_argument("--n-centroids", type=int, default=None,
+                   help="Defaults to 2**bits. Must agree with --bits if given.")
     p.add_argument("--n-iter", type=int, default=25)
     # DEFAULT FIT_LOSS: MSE for weights (not mag_weighted).
     # The MAD-214 winner `mag_weighted p=5` was fit on KV-CACHE ACTIVATIONS,
@@ -368,6 +371,7 @@ def main():
                    help="AWQ scaling exponent. 0.5 is the AWQ paper default; "
                         "0.0 disables (s=1 everywhere); 1.0 maximally aggressive.")
     args = p.parse_args()
+    args.bits, args.n_centroids = resolve_bits_centroids(args.bits, args.n_centroids)
 
     os.makedirs(args.output_dir, exist_ok=True)
 
@@ -462,7 +466,7 @@ def main():
 
         q = CentroidQuantizer(n_centroids=args.n_centroids,
                               n_iter=args.n_iter).to(args.device)
-        q.configure(bits=4, sym=True,
+        q.configure(bits=args.bits, sym=True,
                    fit_loss=args.fit_loss,
                    mag_weight_p=args.mag_weight_p,
                    snap_centroids=args.snap_centroids)
@@ -518,6 +522,7 @@ def main():
             "shape": [rows, in_feat],
             "group_size": args.group_size,
             "n_centroids": args.n_centroids,
+            "bits": bits_from_n_centroids(args.n_centroids),
             # Reconstruction:
             #   W_rot[r, c] = centroids_per_group[c // group_size][indices[r, c]]
             #              * scale_per_group[r, c // group_size]

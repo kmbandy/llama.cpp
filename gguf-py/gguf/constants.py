@@ -6320,6 +6320,11 @@ class GGMLQuantizationType(IntEnum):
     # block_fp8_b128 {fp16 d; e4m3 qs[128]} of that tile (130 B / 128 elems).
     # Kept in sync with GGML_TYPE_FP8_B128 = 57 in ggml/include/ggml.h.
     FP8_B128  = 57
+    # ml8-3: 3-bit centroid-index weights, 64-element blocks, 28 B/block
+    # ([fp32 scale][16 B low-2-bit plane][8 B high-bit plane]). Centroids are an
+    # F8_E4M3 sidecar of 8 values per K-group (not 16 as for ML8_4). Dense only.
+    # Kept in sync with GGML_TYPE_ML8_3 = 59 in ggml/include/ggml.h.
+    ML8_3     = 59
 
 
 class ExpertGatingFuncType(IntEnum):
@@ -6549,6 +6554,8 @@ GGML_QUANT_SIZES: dict[GGMLQuantizationType, tuple[int, int]] = {
     # FP8_B128: 128 e4m3 bytes + one fp16 tile scale (replicated across the
     # tile's 128 rows by the converter invariant) = 130 B / 128 elems.
     GGMLQuantizationType.FP8_B128: (128, 128 + 2),
+    # ml8-3: 4-byte fp32 scale + 16 bytes low 2 bits + 8 bytes high bit per 64 elements
+    GGMLQuantizationType.ML8_3: (64, 4 + 16 + 8),
 }
 
 

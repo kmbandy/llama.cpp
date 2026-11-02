@@ -99,7 +99,7 @@ from calibrate_ml8 import (  # noqa: E402
     find_target_linears,
     filter_by_layer_limit,
 )
-from centroid_quantizer import CentroidQuantizer  # noqa: E402
+from centroid_quantizer import CentroidQuantizer, resolve_bits_centroids, bits_from_n_centroids  # noqa: E402
 from kronecker_rotation import (  # noqa: E402
     KroneckerRotation, random_orthogonal, factor_for_dim, rotate_hessian,
 )
@@ -942,6 +942,9 @@ def quantize_one_target(name, layer, target_index, H, n_tok, sum_abs,
     collect_awq = args.awq != "none"
     gs = (recipe or {}).get("group_size", None)
     nc = (recipe or {}).get("n_centroids", None) or args.n_centroids
+    _bits = getattr(args, "bits", 4)
+    if nc != (1 << _bits):
+        raise ValueError(f"{name}: recipe n_centroids={nc} conflicts with --bits {_bits}")
 
     # Per-kind group size (down_proj may use a finer grid via --group-size-down).
     kind = name.rsplit(".", 1)[-1]   # gate_proj / up_proj / down_proj
@@ -1065,6 +1068,7 @@ def quantize_one_target(name, layer, target_index, H, n_tok, sum_abs,
         "shape": [rows, in_feat],
         "group_size": gs_for_kind,
         "n_centroids": nc,
+        "bits": bits_from_n_centroids(nc),
         "indices": export["indices"].cpu(),
         "centroids_per_group": export["centroids_per_group"].cpu(),
         "scale_per_group": export["scale_per_group"].cpu(),
@@ -1164,7 +1168,10 @@ def main():
     p.add_argument("--heavy-lr-scale", type=float, default=1e-3,
                    help="Adam LR for the per-group scales in the heavy tune loop "
                         "(was hardcoded 1e-3; exposed for sweeping).")
-    p.add_argument("--n-centroids", type=int, default=16)
+    p.add_argument("--bits", type=int, choices=(3, 4), default=4,
+                   help="Index width: 4 -> 16 centroids (ml8-4, default), 3 -> 8 centroids (ml8-3, dense only).")
+    p.add_argument("--n-centroids", type=int, default=None,
+                   help="Defaults to 2**bits. Must agree with --bits if given.")
     p.add_argument("--n-iter", type=int, default=25)
     p.add_argument("--fit-loss", choices=("mse", "mag_weighted"), default="mse")
     p.add_argument("--mag-weight-p", type=float, default=5.0)
@@ -1269,6 +1276,7 @@ def main():
                         "stays correct) and resume at the first gap, (d) reuse prior "
                         "manifest results. --no-resume forces a clean run from scratch.")
     args = p.parse_args()
+    args.bits, args.n_centroids = resolve_bits_centroids(args.bits, args.n_centroids)
     TIMER = PhaseTimer()  # accumulates only when --phase-timing; cheap regardless
 
     os.makedirs(args.output_dir, exist_ok=True)
@@ -1977,6 +1985,7 @@ def main():
                         blob = {
                             "name": nm, "shape": [N_c, K],
                             "group_size": gs_for_kind, "n_centroids": args.n_centroids,
+                            "bits": bits_from_n_centroids(args.n_centroids),
                             "indices":             indices[j].clone().contiguous(),
                             "centroids_per_group": centroids[j].clone().contiguous(),
                             "scale_per_group":     scales[j].clone().contiguous(),
@@ -2261,6 +2270,7 @@ def main():
             "shape": [N, K],
             "group_size": args.group_size,
             "n_centroids": args.n_centroids,
+            "bits": bits_from_n_centroids(args.n_centroids),
             "indices": out["indices"][0].cpu(),
             "centroids_per_group": out["centroids_per_group"][0].cpu(),
             "scale_per_group": out["scale_per_group"][0].cpu(),
