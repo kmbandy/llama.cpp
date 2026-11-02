@@ -186,7 +186,8 @@ static __device__ __forceinline__ uint8_t ml8_f32_to_e4m3(float x) {
     if (a >= 448.0f)      return (uint8_t) (sign | 0x7Eu);    // saturate to max finite
     if (a < 0.015625f) {                                       // subnormal: 2^-6 threshold
         const int m = (int) rintf(a / 0.001953125f);           // 2^-9 step
-        return (uint8_t) (sign | (uint32_t) min(m, 7));
+        // m == 8 (a rounds up to 2^-6) is byte 0x08 = e=1,m=0, the smallest normal; min(m,7) lost it.
+        return (uint8_t) (sign | (uint32_t) min(m, 8));
     }
     int e = (int) floorf(log2f(a));
     e = max(-6, min(e, 8));

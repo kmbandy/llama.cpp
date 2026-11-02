@@ -2368,8 +2368,8 @@ static __device__ __forceinline__ float ml8_fp8_e4m3_to_fp32(uint8_t b) {
     const uint32_t exp_b = (b >> 3) & 0xFu;
     const uint32_t mant = b & 0x7u;
     if (exp_b == 0) {
-        // Zero or subnormal (e_real = -6, no implicit leading 1).
-        const float v = (float) mant * (1.0f / 64.0f) * (1.0f / 64.0f); // mant * 2^-6 * 2^-3 = mant/4096
+        // Zero or subnormal: (-1)^s * mant * 2^-9 (OCP e4m3fn; no implicit leading 1).
+        const float v = (float) mant * (1.0f / 512.0f);
         return sign ? -v : v;
     }
     if (exp_b == 15 && mant == 7) {

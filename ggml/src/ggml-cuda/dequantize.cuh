@@ -197,11 +197,11 @@ static __device__ __forceinline__ float ggml_cuda_e4m3fn_to_fp32(uint8_t b) {
         float f; __builtin_memcpy(&f, &bits, 4); return f;
     }
     if (e == 0u) {
-        // Subnormal: (-1)^s * 2^(-6) * (m/8)  →  normalise for fp32
+        // Subnormal: (-1)^s * m * 2^-9  →  normalise for fp32
         // Leading bit position in m (0-indexed from bit 2)
         const int lead = (m >= 4) ? 2 : (m >= 2) ? 1 : 0;
         const uint32_t mant_norm = (m << (3 - lead)) & 0x7u;
-        const int exp_un  = -6 - (2 - lead);
+        const int exp_un  = lead - 9;
         const uint32_t exp_fp32 = (uint32_t)(exp_un + 127);
         const uint32_t bits = (s << 31) | (exp_fp32 << 23) | (mant_norm << 20);
         float f; __builtin_memcpy(&f, &bits, 4); return f;

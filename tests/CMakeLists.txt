@@ -873,6 +873,10 @@ endif()
 llama_build_and_test(test-ml8-dequant.cpp)
 target_include_directories(test-ml8-dequant PRIVATE ${CMAKE_SOURCE_DIR}/ggml/src)
 
+# OCP e4m3fn (fp8 E4M3) CPU codecs: all 256 decoder bytes and encoder rounding vs an exact reference.
+llama_build_and_test(test-e4m3-decoders.cpp)
+target_include_directories(test-e4m3-decoders PRIVATE ${CMAKE_SOURCE_DIR}/ggml/src)
+
 # ml8-3 weight type: block layout, index round trip, CPU dequant/mul_mat/get_rows.
 llama_build_and_test(test-ml8-3.cpp)
 target_include_directories(test-ml8-3 PRIVATE ${CMAKE_SOURCE_DIR}/ggml/src)
@@ -901,6 +905,15 @@ if (GGML_HIP)
     # ML8_3 decode graph: gate/up pair + swiglu + down under HIP graphs, pair vs single bit-exact.
     llama_build_and_test(test-ml8-3-gpu-decode.cpp)
     target_include_directories(test-ml8-3-gpu-decode PRIVATE ${CMAKE_SOURCE_DIR}/ggml/src)
+    # OCP e4m3fn device codecs (verbatim copies of the production __device__ helpers): every decoder over
+    # all 256 bytes and every encoder over midpoints/saturation/random vs the exact reference. RX 9070 XT only.
+    enable_language(HIP)
+    llama_build_and_test(test-e4m3-decoders-gpu.cpp)
+    set_source_files_properties(test-e4m3-decoders-gpu.cpp PROPERTIES LANGUAGE HIP)
+    if (NOT AMDGPU_TARGETS)
+        set(AMDGPU_TARGETS gfx1201)
+    endif()
+    set_target_properties(test-e4m3-decoders-gpu PROPERTIES HIP_ARCHITECTURES "${AMDGPU_TARGETS}")
 endif()
 
 # MAD-137: mt:: tier primitive unit tests

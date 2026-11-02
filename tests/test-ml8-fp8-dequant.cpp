@@ -66,10 +66,10 @@ static float e4m3_decode_ref(uint8_t byte) {
         // NaN
         bits = (s << 31) | (0xFFu << 23) | (1u << 22);
     } else if (e == 0) {
-        // subnormal: (-1)^s * 2^(-6) * (m/8)
+        // subnormal: (-1)^s * m * 2^-9
         int      lead     = (m >= 4) ? 2 : (m >= 2) ? 1 : 0;
         uint32_t mant_n   = ((m << (3 - lead)) & 0x7u);
-        int      exp_un   = -6 - (2 - lead);
+        int      exp_un   = lead - 9;
         uint32_t exp_fp32 = (uint32_t)(exp_un + 127);
         bits = (s << 31) | (exp_fp32 << 23) | (mant_n << 20);
     } else {

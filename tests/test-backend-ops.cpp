@@ -2872,7 +2872,7 @@ struct test_fp8_quant_rot : public test_case {
         } else if (e == 0) {
             const int lead = (m >= 4) ? 2 : (m >= 2) ? 1 : 0;
             const uint32_t mant_norm = (m << (3 - lead)) & 0x7u;
-            const int exp_un = -6 - (2 - lead);
+            const int exp_un = lead - 9;  // (-1)^s * m * 2^-9
             const uint32_t exp_fp32 = (uint32_t) (exp_un + 127);
             bits = (s << 31) | (exp_fp32 << 23) | (mant_norm << 20);
         } else {

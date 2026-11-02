@@ -6,59 +6,52 @@
 
 inline uint8_t float_to_e4m3(float f)
 {
-    if (sycl::isnan(f)) {
-        return 0x7F;                    // Canonical NaN (positive)
+    // OCP e4m3fn: round-to-nearest-even, saturate to +-448, NaN -> S.1111.111, no infinities.
+    // Same algorithm as quantize_row_f8_e4m3_ref (ggml-turbo-quant.c).
+    const uint32_t bits = sycl::bit_cast<uint32_t>(f);
+    const uint32_t sign = (bits >> 31) & 0x1u;
+    const uint32_t exp  = (bits >> 23) & 0xFFu;
+    const uint32_t mant = bits & 0x7FFFFFu;
+
+    if (sycl::isnan(f) || exp == 0xFFu) {
+        return static_cast<uint8_t>((sign << 7) | 0x7Fu);
     }
-
-    uint32_t bits = sycl::bit_cast<uint32_t>(f);
-    uint32_t sign = (bits >> 31) & 0x1u;
-    uint32_t exp  = (bits >> 23) & 0xFFu;
-    uint32_t mant = bits & 0x7FFFFFu;
-
-    // Zero
-    if (exp == 0 && mant == 0) {
+    if (exp == 0) {                                // zero / fp32 subnormal -> e4m3 zero
         return static_cast<uint8_t>(sign << 7);
     }
 
-    // Extract biased exponent and mantissa for FP8
-    int e = static_cast<int>(exp) - 127;           // true exponent (IEEE bias 127)
-    uint32_t m = mant;
-
-    // Handle very large values → NaN (NVIDIA behavior for E4M3)
-    if (e > 7) {                                   // max exponent for E4M3 is 7 (biased 14)
-        return static_cast<uint8_t>((sign << 7) | 0x7F);
+    const int32_t e_un = static_cast<int32_t>(exp) - 127;
+    if (e_un >= 9 || (e_un == 8 && mant >= 0x600000u)) {
+        return static_cast<uint8_t>((sign << 7) | 0x7Eu);   // +-448
     }
 
-    // Handle subnormals and normal numbers
-    if (e < -6) {                                  // smallest normal exponent is -6
-        // Subnormal in FP8: shift mantissa right
-        int shift = -6 - e;
-        m = (m | 0x800000u) >> (shift + 1);        // +1 because we lose the implicit 1 position
-        if (shift > 23) m = 0;
-    } else {
-        // Normal number: adjust exponent bias from 127 to 7
-        int new_exp = e + 7;
-        m = (m >> 20) & 0x7u;                      // take top 3 mantissa bits (after implicit 1)
-        m |= (static_cast<uint32_t>(new_exp) << 3);
-    }
-
-    // Round-to-nearest-even (simple guard + round bit)
-    // For better accuracy you can add sticky bit, but this is sufficient for most use cases
-    uint32_t round_bit = (mant >> 19) & 0x1u;      // bit after the 3 mantissa bits
-    if (round_bit) {
-        m += 1;
-        // Carry into exponent if mantissa overflows
-        if ((m & 0x8u) != 0) {
-            m = (m & 0x7u) | ((m & 0x38u) << 1);   // simple carry handling
-            // If exponent overflows after carry → NaN
-            if ((m >> 3) > 14) {
-                return static_cast<uint8_t>((sign << 7) | 0x7F);
-            }
+    if (e_un >= -6) {                              // normal e4m3
+        uint32_t e_out  = static_cast<uint32_t>(e_un + 7);
+        const uint32_t guard  = (mant >> 19) & 0x1u;
+        const uint32_t sticky = (mant & ((1u << 19) - 1)) != 0 ? 1u : 0u;
+        const uint32_t lsb    = (mant >> 20) & 0x1u;
+        uint32_t m      = (mant >> 20) & 0x7u;
+        if (guard && (sticky || lsb)) m += 1;
+        if (m == 8) { m = 0; e_out += 1; }
+        if (e_out > 15) {
+            return static_cast<uint8_t>((sign << 7) | 0x7Eu);
         }
+        if (e_out == 15 && m == 7) m = 6;         // never synthesize NaN
+        return static_cast<uint8_t>((sign << 7) | (e_out << 3) | m);
     }
 
-    uint8_t result = static_cast<uint8_t>((sign << 7) | (m & 0x7F));
-    return result;
+    // subnormal e4m3: m = round(|f| * 2^9), m in {0..7}; m == 8 rounds up into 0x08 (2^-6)
+    const int32_t shift = 23 - (e_un + 9);
+    if (shift > 31) {
+        return static_cast<uint8_t>(sign << 7);
+    }
+    const uint32_t implicit = (1u << 23) | mant;
+    const uint32_t guard    = (implicit >> (shift - 1)) & 0x1u;
+    const uint32_t sticky   = (implicit & ((1u << (shift - 1)) - 1)) != 0 ? 1u : 0u;
+    uint32_t       m        = implicit >> shift;
+    const uint32_t lsb      = m & 0x1u;
+    if (guard && (sticky || lsb)) m += 1;
+    return static_cast<uint8_t>((sign << 7) | m);
 }
 
 inline float e4m3_to_float(uint8_t x)
