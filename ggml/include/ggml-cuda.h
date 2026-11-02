@@ -41,6 +41,7 @@ GGML_BACKEND_API int64_t ggml_backend_cuda_ml8_3_rot_fused_count(void);
 GGML_BACKEND_API int64_t ggml_backend_cuda_ml8_radiance_fused_count(int pattern);
 // Process-wide count of ML8_4 gate/up pair launches (LLAMA_ML8_PAIR_GEMM, decode-v2 m64 kernel).
 GGML_BACKEND_API int64_t ggml_backend_cuda_ml8_4_pair_fused_count(void);
+GGML_BACKEND_API int64_t ggml_backend_cuda_ml8_3_ffn_swiglu_fused_count(void);
 // PRINT-ONLY diagnostic: dumps the internal-AllReduce pipeline's host-side
 // state (call_count, pool slot/token, spin-watchdog fields, etc.) to stderr.
 // No-op if no internal-AllReduce pipeline was ever created in this process

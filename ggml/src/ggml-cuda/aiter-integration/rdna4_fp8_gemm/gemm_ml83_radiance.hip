@@ -269,6 +269,129 @@ __global__ __launch_bounds__(M3_NTHREADS) void m3_stage_dump_kernel(
 }
 
 // ---------------------------------------------------------------------------
+// SwiGLU pair GEMM: out[m][n] = silu(gate[m][n]) * up[m][n] with gate and up two ML8_3
+// weights sharing ONE A tile. Gate and up use the SAME output column mapping in every wave
+// (same wn, j, col), so each wave holds both accumulators for its columns and the epilogue
+// is register-local: no cross-wave exchange, no extra store of either GEMM output.
+// TN is fixed at 2 (BNF=64 output columns per block): two accumulator sets of TN=4 would
+// need 256 accumulator VGPRs. Both weights stage through their own LDS tile per K-slab.
+// ---------------------------------------------------------------------------
+__global__ __launch_bounds__(M3_NTHREADS) void m3_gemm_swiglu(
+    const unsigned char* __restrict__ AT,
+    const uint8_t* __restrict__ BLg, const uint8_t* __restrict__ BHg,
+    const uint8_t* __restrict__ Tg, const float* __restrict__ csg,
+    const uint8_t* __restrict__ BLu, const uint8_t* __restrict__ BHu,
+    const uint8_t* __restrict__ Tu, const float* __restrict__ csu,
+    const float* __restrict__ As, float* __restrict__ C, int M, int N, int K) {
+    constexpr int TN = 2;
+    constexpr int LBK = 128;
+    constexpr int NS = LBK / 16;
+    constexpr int LWSTR = LBK + M3_PAD;
+    constexpr int BNF_T = M3_WN * TN * 16;
+    static_assert(BNF_T * (LBK / 32) == M3_NTHREADS, "one staging unit per thread");
+    __shared__ unsigned char sWg[BNF_T * LWSTR];
+    __shared__ unsigned char sWu[BNF_T * LWSTR];
+
+    const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5;
+    const int wm = wave / M3_WN, wn = wave % M3_WN;
+    const int col = lane & 15, kb8 = (lane >> 4) * 8;
+    const int m0 = blockIdx.y * M3_BMF, n0 = blockIdx.x * BNF_T;
+    const int Mt = (M + 15) >> 4;
+    const int ksteps_g = K / 16;
+
+    const unsigned char* abase[M3_TM];
+#pragma unroll
+    for (int i = 0; i < M3_TM; ++i) {
+        int mt = (m0 >> 4) + wm * M3_TM + i;
+        mt = mt < Mt - 1 ? mt : Mt - 1;
+        abase[i] = AT + (size_t)__builtin_amdgcn_readfirstlane(mt * ksteps_g * 256);
+    }
+    const unsigned int aoff = lane * 8;
+
+    floatx8_m3 accg[M3_TM][TN], accu[M3_TM][TN];
+#pragma unroll
+    for (int i = 0; i < M3_TM; ++i)
+#pragma unroll
+        for (int j = 0; j < TN; ++j)
+#pragma unroll
+            for (int e = 0; e < 8; ++e) {
+                accg[i][j][e] = 0.f;
+                accu[i][j][e] = 0.f;
+            }
+
+    M3Slab curg = m3_load<LBK>(BLg, BHg, Tg, N, 0, n0, tid);
+    M3Slab curu = m3_load<LBK>(BLu, BHu, Tu, N, 0, n0, tid);
+    for (int k0 = 0; k0 < K; k0 += LBK) {
+        M3Slab nxg = curg, nxu = curu;
+        if (k0 + LBK < K) {
+            nxg = m3_load<LBK>(BLg, BHg, Tg, N, k0 + LBK, n0, tid);
+            nxu = m3_load<LBK>(BLu, BHu, Tu, N, k0 + LBK, n0, tid);
+        }
+
+        int2_m3 af[M3_TM][NS];
+#pragma unroll
+        for (int i = 0; i < M3_TM; ++i)
+#pragma unroll
+            for (int st = 0; st < NS; ++st)
+                af[i][st] = *(const int2_m3*)(abase[i] + (aoff + (unsigned int)(k0 * 16) + (unsigned int)(st * 256)));
+
+        m3_store<LBK>(sWg, curg, tid);
+        m3_store<LBK>(sWu, curu, tid);
+        m3_lds_barrier();
+
+#pragma unroll
+        for (int step = 0; step < NS; ++step) {
+            const int kk = step * 16 + kb8;
+            int2_m3 wgf[TN], wuf[TN];
+#pragma unroll
+            for (int j = 0; j < TN; ++j) {
+                const int row = (wn * TN * 16 + j * 16 + col) * LWSTR + kk;
+                const unsigned char* pg = &sWg[row];
+                const unsigned char* pu = &sWu[row];
+                wgf[j][0] = *(const int*)pg;
+                wgf[j][1] = *(const int*)(pg + 4);
+                wuf[j][0] = *(const int*)pu;
+                wuf[j][1] = *(const int*)(pu + 4);
+            }
+            __builtin_amdgcn_sched_barrier(0);
+#pragma unroll
+            for (int i = 0; i < M3_TM; ++i)
+#pragma unroll
+                for (int j = 0; j < TN; ++j) {
+                    accg[i][j] = __builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12(af[i][step], wgf[j], accg[i][j]);
+                    accu[i][j] = __builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12(af[i][step], wuf[j], accu[i][j]);
+                }
+        }
+        m3_lds_barrier();
+        curg = nxg;
+        curu = nxu;
+    }
+
+    // Epilogue: colscale (per weight) and a_scale[m] before the activation; silu(gate)*up.
+    float rg[TN], ru[TN];
+#pragma unroll
+    for (int j = 0; j < TN; ++j) {
+        const int n = n0 + wn * TN * 16 + j * 16 + col;
+        rg[j] = (n < N) ? csg[n] : 0.f;
+        ru[j] = (n < N) ? csu[n] : 0.f;
+    }
+#pragma unroll
+    for (int i = 0; i < M3_TM; ++i)
+#pragma unroll
+        for (int j = 0; j < TN; ++j)
+#pragma unroll
+            for (int e = 0; e < 8; ++e) {
+                const int m = m0 + wm * M3_TM * 16 + i * 16 + kb8 + e;
+                const int n = n0 + wn * TN * 16 + j * 16 + col;
+                if (m < M && n < N) {
+                    const float g = accg[i][j][e] * rg[j] * As[m];
+                    const float u = accu[i][j][e] * ru[j] * As[m];
+                    C[(size_t)m * N + n] = g / (1.0f + expf(-g)) * u;
+                }
+            }
+}
+
+// ---------------------------------------------------------------------------
 // Prep. colscale matches rdna4_gemm_ml84_radiance_prep, over the 8 centroids.
 // T[g][n][c] = e4m3_round(centroid[c] * b_scale_g[g][n] / colscale[n]), same
 // formula and clamp as the ml8-4 per-slab table build.
@@ -418,6 +541,23 @@ bool rdna4_gemm_ml83_radiance_bf16(int M, const void* A_tiled_fp8, const float* 
                                     const float* colscale, uint16_t* C_bf16,
                                     int N, int K, hipStream_t stream) {
     return m3_launch(M, A_tiled_fp8, a_scale, B_lo, B_hi, T, colscale, C_bf16, true, N, K, stream);
+}
+
+bool rdna4_gemm_ml83_radiance_swiglu_f32(int M, const void* A_tiled_fp8, const float* a_scale,
+                                          const uint8_t* B_lo_g, const uint8_t* B_hi_g, const uint8_t* T_g,
+                                          const float* colscale_g,
+                                          const uint8_t* B_lo_u, const uint8_t* B_hi_u, const uint8_t* T_u,
+                                          const float* colscale_u,
+                                          float* C_f32, int N_half, int K, hipStream_t stream) {
+    if (M <= 0 || N_half <= 0 || K <= 0 || (N_half % 64) != 0 || (K % 128) != 0) return false;
+    if (!A_tiled_fp8 || !a_scale || !B_lo_g || !B_hi_g || !T_g || !colscale_g) return false;
+    if (!B_lo_u || !B_hi_u || !T_u || !colscale_u || !C_f32) return false;
+    const auto* AT = static_cast<const unsigned char*>(A_tiled_fp8);
+    const dim3 grid(N_half / 64, (M + M3_BMF - 1) / M3_BMF);
+    hipLaunchKernelGGL(m3_gemm_swiglu, grid, dim3(M3_NTHREADS), 0, stream, AT,
+                       B_lo_g, B_hi_g, T_g, colscale_g, B_lo_u, B_hi_u, T_u, colscale_u,
+                       a_scale, C_f32, M, N_half, K);
+    return hipGetLastError() == hipSuccess;
 }
 
 bool rdna4_gemm_ml83_radiance_stage_dump(int tn, const uint8_t* B_lo, const uint8_t* B_hi,

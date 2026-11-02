@@ -77,6 +77,15 @@ bool ggml_cuda_ml8_3_supports_op(int device, const ggml_tensor * op);
 // single decode route for that node (same split width).
 bool ggml_cuda_ml8_3_mul_mat_pair_m64(ggml_backend_cuda_context & ctx, ggml_tensor * dst0, ggml_tensor * dst1);
 
+// FFN gate+up+swiglu fusion (ml8_3_prefill.cu). ggml_cuda_ml8_3_ffn_swiglu_supported is the
+// boolean gate used by ggml_cuda_ml8_can_fuse_ffn_swiglu (ml8.cu): both mul_mats ML8_3 with the
+// same shared I8/F32 activation, M above the decode band, K%128==0, N_half%64==0, gfx1201.
+// ggml_cuda_ml8_3_ffn_gate_up_swiglu runs the ONE fused pair GEMM writing silu(gate)*up (F32
+// [N_half, M]) and returns false only if the radiance tables could not be built.
+bool ggml_cuda_ml8_3_ffn_swiglu_supported(const ggml_tensor * mm_gate, const ggml_tensor * mm_up, const ggml_tensor * glu);
+bool ggml_cuda_ml8_3_ffn_gate_up_swiglu(ggml_backend_cuda_context & ctx, const ggml_tensor * mm_gate,
+                                        const ggml_tensor * mm_up, ggml_tensor * glu_dst);
+
 // Shared shape/type validation for the ML8_3 routes. Returns false on any decline (no side
 // effects). On success fills *v (lut already advanced by dst's lut_group_off) and *M.
 static inline bool ml8_3_route_check(const ggml_tensor * dst, const ggml_tensor * x,

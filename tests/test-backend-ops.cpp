@@ -2619,6 +2619,16 @@ struct test_ml8_ffn_gate_up_swiglu : public test_case {
         return VARS_TO_STR4(n_half, n, k, prequant) + "," + VAR_TO_STR(w_type);
     }
 
+    // Run the 3-node subgraph as ONE graph: the per-op harness would give each node its own
+    // graph, so the GLU would never see its gate/up producers and the fusion would not fire.
+    bool run_whole_graph() override { return true; }
+
+    // Perf mode sizes its repeat count from op_flops; count both GEMMs (gate + up).
+    uint64_t op_flops(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return 2ULL * 2ULL * (uint64_t) n_half * (uint64_t) n * (uint64_t) k;
+    }
+
     double max_nmse_err() override {
         // Same re-quantization-before-GEMM tolerance as test_ml8_mul_mat's
         // RDNA4_TRFEED prefill branch (m%128==0 && n>32 there) -- every shape
@@ -11682,11 +11692,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     // 3D batch (qwen35 ssm_out-style)
     test_cases.emplace_back(new test_ml8_mul_mat(/*m=N*/ 5120, /*n=M*/ 7, /*k=K*/ 5120,
         0, 0, /*ne2=*/ 3, false, GGML_TYPE_F32, GGML_TYPE_ML8_3));
-    // gate+up+swiglu subgraph (fusion is ML8_4-only; ML8_3 runs the unfused GEMMs + GLU)
+    // gate+up+swiglu subgraph. With MT_ML8_FFN_FUSE=1 both ML8_3 cases fuse into the ML8_3 pair
+    // radiance GEMM (ml8_3_prefill.cu, ggml_backend_cuda_ml8_3_ffn_swiglu_fused_count); otherwise
+    // they run the unfused GEMMs + GLU.
     test_cases.emplace_back(new test_ml8_ffn_gate_up_swiglu(/*n_half=*/ 256, /*n=M*/ 513, /*k=K*/ 256,
         /*prequant=*/ false, GGML_TYPE_ML8_3));
     test_cases.emplace_back(new test_ml8_ffn_gate_up_swiglu(/*n_half=*/ 256, /*n=M*/ 300, /*k=K*/ 1024,
         /*prequant=*/ true, GGML_TYPE_ML8_3));
+    test_cases.emplace_back(new test_ml8_ffn_gate_up_swiglu(/*n_half=*/ 17408, /*n=M*/ 2048, /*k=K*/ 5120,
+        /*prequant=*/ false, GGML_TYPE_ML8_3));
 
     // GGML_OP_ML8_APPLY_ROTATION (MAD-266 adds block_hadamard alongside the
     // existing kronecker kind — see ggml-ml8.h). kronecker: h_a present,
@@ -13363,6 +13377,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
         test_cases.emplace_back(new test_ml8_mul_mat(/*m=N*/ 17408, /*n=M*/ m, /*k=K*/ 5120));
         test_cases.emplace_back(new test_ml8_mul_mat(/*m=N*/ 5120,  /*n=M*/ m, /*k=K*/ 17408));
     }
+
+    // gate+up+swiglu at the production FFN shape (N_half=17408, M=2048, K=5120), ML8_4 and ML8_3.
+    // Fused vs unfused is chosen at run time by MT_ML8_FFN_FUSE (1 = fused, unset = two GEMMs + GLU).
+    test_cases.emplace_back(new test_ml8_ffn_gate_up_swiglu(/*n_half=*/ 17408, /*n=M*/ 2048, /*k=K*/ 5120,
+        /*prequant=*/ false, GGML_TYPE_ML8_4));
+    test_cases.emplace_back(new test_ml8_ffn_gate_up_swiglu(/*n_half=*/ 17408, /*n=M*/ 2048, /*k=K*/ 5120,
+        /*prequant=*/ false, GGML_TYPE_ML8_3));
 
     // MAD-3xx round 4 (V2) — GGML_OP_FP8_QUANT_ROT per-row (G=0) fused
     // rotate+quantize at the three R9700 prefill-profile production shapes

@@ -4745,10 +4745,6 @@ bool ggml_cuda_ml8_can_fuse_ffn_swiglu(
     if (mm_gate->op != GGML_OP_ML8_MUL_MAT || mm_up->op != GGML_OP_ML8_MUL_MAT || glu->op != GGML_OP_GLU) {
         return false;
     }
-    // ML8_3 weights never take the ML8_4 fused SwiGLU kernel (they use their own routes).
-    if (mm_gate->src[0]->type == GGML_TYPE_ML8_3 || mm_up->src[0]->type == GGML_TYPE_ML8_3) {
-        return false;
-    }
     if (ggml_get_glu_op(glu) != GGML_GLU_OP_SWIGLU) {
         return false;
     }
@@ -4770,6 +4766,11 @@ bool ggml_cuda_ml8_can_fuse_ffn_swiglu(
     }
     if (x->type != GGML_TYPE_F32 && x->type != GGML_TYPE_I8) {
         return false;
+    }
+    // ML8_3 weights: own fused route (ggml_cuda_ml8_3_ffn_swiglu_supported, ml8_3_prefill.cu).
+    // It also accepts a radiance-TILED qrot activation (the pair GEMM reads A tiles).
+    if (mm_gate->src[0]->type == GGML_TYPE_ML8_3 || mm_up->src[0]->type == GGML_TYPE_ML8_3) {
+        return ggml_cuda_ml8_3_ffn_swiglu_supported(mm_gate, mm_up, glu);
     }
     // A radiance-TILED qrot output (ML8_QROT_FLAG_TILED) can only be consumed by the
     // radiance prefill GEMM (ml8_mul_mat_core's tiled branch). This fusion's trfeed
@@ -4833,6 +4834,13 @@ void ggml_cuda_op_ml8_ffn_gate_up_swiglu(
     GGML_UNUSED(ctx); GGML_UNUSED(mm_gate); GGML_UNUSED(mm_up); GGML_UNUSED(glu_dst);
     GGML_ABORT("ml8 mul_mat inference requires ggml-hip built with -DGGML_HIP_AITER=ON");
 #else
+    if (mm_gate->src[0]->type == GGML_TYPE_ML8_3) {
+        // ML8_3 pair route (ml8_3_prefill.cu); the can-fuse gate already verified its shape.
+        if (!ggml_cuda_ml8_3_ffn_gate_up_swiglu(ctx, mm_gate, mm_up, glu_dst)) {
+            GGML_ABORT("ml8_ffn_gate_up_swiglu: ML8_3 pair route declined after the fusion gate accepted it");
+        }
+        return;
+    }
     static std::atomic<bool> logged{false};
     if (!logged.exchange(true)) {
         fprintf(stderr, "[ml8-fuse] ffn gate/up swiglu fusion ACTIVE (first hit: %s)\n", glu_dst->name);

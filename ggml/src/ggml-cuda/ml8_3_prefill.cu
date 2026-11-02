@@ -16,6 +16,7 @@
 #include "ml8_3.cuh"
 
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <map>
@@ -276,6 +277,196 @@ static bool ml83_prefill_interim(ggml_backend_cuda_context & ctx, ggml_tensor * 
     return true;
 #else
     GGML_UNUSED(ctx); GGML_UNUSED(dst); GGML_UNUSED(x); GGML_UNUSED(v); GGML_UNUSED(M);
+    return false;
+#endif
+}
+
+// ---------------------------------------------------------------------------
+// FFN gate+up+swiglu pair route (MT_ML8_FFN_FUSE=1, checked in ggml_cuda_ml8_can_fuse_ffn_swiglu).
+// One pair GEMM (rdna4_gemm_ml83_radiance_swiglu_f32) reads gate and up in place and
+// stores silu(gate)*up; the shared activation is quantized/retiled ONCE for both. Tables
+// (colscale + T) come from the same per-weight cache as the single-weight radiance route.
+// Always the radiance kernel (independent of MT_ML8_4_PREFILL_RADIANCE, which only chooses
+// radiance vs interim for the unfused single-weight route).
+// ---------------------------------------------------------------------------
+static std::atomic<int64_t> g_ml83_ffn_swiglu_fused{0};
+
+int64_t ggml_backend_cuda_ml8_3_ffn_swiglu_fused_count(void) {
+    return g_ml83_ffn_swiglu_fused.load(std::memory_order_relaxed);
+}
+
+bool ggml_cuda_ml8_3_ffn_swiglu_supported(const ggml_tensor * mm_gate, const ggml_tensor * mm_up, const ggml_tensor * glu) {
+#if defined(GGML_USE_HIP) && defined(GGML_HIP_AITER)
+    if (mm_gate == nullptr || mm_up == nullptr || glu == nullptr) {
+        return false;
+    }
+    if (!ggml_cuda_ml8_3_device_supported(ggml_cuda_get_device())) {
+        return false;
+    }
+    if (mm_gate->op != GGML_OP_ML8_MUL_MAT || mm_up->op != GGML_OP_ML8_MUL_MAT || glu->op != GGML_OP_GLU) {
+        return false;
+    }
+    if (mm_gate->type != GGML_TYPE_F32 || mm_up->type != GGML_TYPE_F32 || glu->type != GGML_TYPE_F32) {
+        return false;   // the fused store is F32 only (bf16 dst stays on the unfused route)
+    }
+    const ggml_tensor * w_gate = mm_gate->src[0];
+    const ggml_tensor * w_up   = mm_up->src[0];
+    const ggml_tensor * c_gate = mm_gate->src[1];
+    const ggml_tensor * c_up   = mm_up->src[1];
+    const ggml_tensor * x      = mm_gate->src[2];
+    if (w_gate == nullptr || w_up == nullptr || c_gate == nullptr || c_up == nullptr || x == nullptr) {
+        return false;
+    }
+    if (x != mm_up->src[2]) {
+        return false;   // one literal shared activation
+    }
+    if (w_gate->type != GGML_TYPE_ML8_3 || w_up->type != GGML_TYPE_ML8_3) {
+        return false;
+    }
+    if (w_gate->ne[0] != w_up->ne[0] || w_gate->ne[1] != w_up->ne[1]) {
+        return false;
+    }
+    const int64_t K = w_gate->ne[0];
+    const int64_t N = w_gate->ne[1];
+    if (K <= 0 || K % 128 != 0 || N <= 0 || N % 64 != 0) {
+        return false;
+    }
+    if (ggml_get_op_params_i32(mm_gate, 0) != ggml_get_op_params_i32(mm_up, 0)) {
+        return false;   // mismatched TP K-slice centroid offsets
+    }
+    if (x->type != GGML_TYPE_F32 && x->type != GGML_TYPE_I8) {
+        return false;
+    }
+    if (!ggml_is_contiguous(x) || !ggml_is_contiguous(glu)) {
+        return false;
+    }
+    if (x->type == GGML_TYPE_I8 ? x->ne[0] != K + 4 : x->ne[0] != K) {
+        return false;
+    }
+    const int64_t M = x->ne[1] * x->ne[2] * x->ne[3];
+    if (M <= ggml_cuda_ml8_4_decode_band_max_m()) {
+        return false;   // decode band keeps the split-K / decode routes
+    }
+    if (glu->ne[0] != N || glu->ne[1] * glu->ne[2] * glu->ne[3] != M) {
+        return false;
+    }
+    ml8_3_weight_view vg, vu;
+    if (!ggml_cuda_ml8_3_weight_view(w_gate, c_gate, &vg) || !ggml_cuda_ml8_3_weight_view(w_up, c_up, &vu)) {
+        return false;   // not an in-place packed ML8_3 weight (never uploaded / wrong sidecar)
+    }
+    return true;
+#else
+    GGML_UNUSED(mm_gate); GGML_UNUSED(mm_up); GGML_UNUSED(glu);
+    return false;
+#endif
+}
+
+#ifdef GGML_USE_HIP
+// Colscale + T for one weight of the pair: cached (mode 2 semantics) or built into pool scratch.
+static bool ml83_pair_tables(
+    ggml_backend_cuda_context & ctx, const ml8_3_weight_view & v, const ggml_tensor * w,
+    ggml_cuda_pool_alloc<float> & cs_scratch, ggml_cuda_pool_alloc<uint8_t> & t_scratch,
+    const float ** out_cs, const uint8_t ** out_T) {
+    cudaStream_t stream = ctx.stream();
+    bool ready = false;
+    if (!(w->flags & GGML_TENSOR_FLAG_ML8_PACKED)) {
+        ready = ml83_radiance_cache_get_or_build(v, w->data, stream, out_cs, out_T);
+    }
+    if (!ready) {
+        cs_scratch.alloc((size_t) rdna4_gemm_ml83_radiance_colscale_floats((int) v.N));
+        t_scratch.alloc(rdna4_gemm_ml83_radiance_table_bytes((int) v.N, (int) v.K));
+        ready = rdna4_gemm_ml83_radiance_prep(v.lut, v.b_scale, (int) v.N, (int) v.K,
+                                              cs_scratch.get(), t_scratch.get(), stream);
+        if (ready) {
+            CUDA_CHECK(cudaGetLastError());
+            *out_cs = cs_scratch.get();
+            *out_T  = t_scratch.get();
+        }
+    }
+    return ready;
+}
+#endif
+
+bool ggml_cuda_ml8_3_ffn_gate_up_swiglu(ggml_backend_cuda_context & ctx, const ggml_tensor * mm_gate,
+                                        const ggml_tensor * mm_up, ggml_tensor * glu_dst) {
+#if defined(GGML_USE_HIP) && defined(GGML_HIP_AITER)
+    if (!ggml_cuda_ml8_3_ffn_swiglu_supported(mm_gate, mm_up, glu_dst)) {
+        return false;
+    }
+    static std::atomic<bool> logged{false};
+    if (!logged.exchange(true)) {
+        fprintf(stderr, "[ml8-fuse] ML8_3 ffn gate/up swiglu fusion ACTIVE (first hit: %s)\n", glu_dst->name);
+    }
+
+    const ggml_tensor * w_gate = mm_gate->src[0];
+    const ggml_tensor * w_up   = mm_up->src[0];
+    const ggml_tensor * x      = mm_gate->src[2];
+    const int32_t off = ggml_get_op_params_i32(mm_gate, 0);
+
+    ml8_3_weight_view vg, vu;
+    GGML_ASSERT(ggml_cuda_ml8_3_weight_view(w_gate, mm_gate->src[1], &vg));
+    GGML_ASSERT(ggml_cuda_ml8_3_weight_view(w_up, mm_up->src[1], &vu));
+    vg.lut += (size_t) off * 8;   // F8_E4M3 [8] per K-group, same advance as ml8_3_route_check
+    vu.lut += (size_t) off * 8;
+
+    const int64_t K = vg.K;
+    const int64_t N = vg.N;
+    const int64_t M = x->ne[1] * x->ne[2] * x->ne[3];
+    const bool    tiled = x->type == GGML_TYPE_I8 &&
+        (ggml_get_op_params_i32(x, ML8_QROT_OP_PARAM_FLAGS) & ML8_QROT_FLAG_TILED);
+    cudaStream_t stream = ctx.stream();
+
+    ggml_cuda_pool_alloc<float>   cs_g(ctx.pool()), cs_u(ctx.pool());
+    ggml_cuda_pool_alloc<uint8_t> t_g(ctx.pool()), t_u(ctx.pool());
+    const float *   csg = nullptr, * csu = nullptr;
+    const uint8_t * Tg  = nullptr, * Tu  = nullptr;
+    if (!ml83_pair_tables(ctx, vg, w_gate, cs_g, t_g, &csg, &Tg) ||
+        !ml83_pair_tables(ctx, vu, w_up, cs_u, t_u, &csu, &Tu)) {
+        return false;
+    }
+
+    // Shared A operand: tiled (producer-retiled) or row-major fp8 retiled once for both weights.
+    const uint8_t * a_tiled = nullptr;
+    const float   * a_sc    = nullptr;
+    ggml_cuda_pool_alloc<uint8_t> a_fp8(ctx.pool());
+    ggml_cuda_pool_alloc<float>   a_sc_scratch(ctx.pool());
+    ggml_cuda_pool_alloc<uint8_t> at(ctx.pool());
+    if (tiled) {
+        a_tiled = (const uint8_t *) x->data;
+        a_sc    = (const float *) ((const uint8_t *) x->data + ml8_qrot_tiled_scale_offset(M, K));
+    } else {
+        const uint8_t * a_row = nullptr;
+        if (x->type == GGML_TYPE_I8) {
+            a_row = (const uint8_t *) x->data;
+            a_sc  = (const float *) ((const uint8_t *) x->data + (size_t) M * (size_t) K);
+        } else {
+            a_fp8.alloc((size_t) M * (size_t) K);
+            a_sc_scratch.alloc((size_t) M);
+            ggml_cuda_ml8_quantize_activations(stream, (const float *) x->data, a_fp8.get(), a_sc_scratch.get(),
+                                               (int32_t) M, (int32_t) K, (int32_t) M);
+            a_row = a_fp8.get();
+            a_sc  = a_sc_scratch.get();
+        }
+        at.alloc(rdna4_gemm_ml83_radiance_retile_bytes((int) M, (int) K));
+        if (!rdna4_gemm_ml83_radiance_retile_a((int) M, (int) K, a_row, at.get(), stream)) {
+            return false;
+        }
+        CUDA_CHECK(cudaGetLastError());
+        a_tiled = at.get();
+    }
+
+    if (!rdna4_gemm_ml83_radiance_swiglu_f32((int) M, a_tiled, a_sc,
+                                             vg.b_lo, vg.b_hi, Tg, csg,
+                                             vu.b_lo, vu.b_hi, Tu, csu,
+                                             (float *) glu_dst->data, (int) N, (int) K, stream)) {
+        return false;
+    }
+    CUDA_CHECK(cudaGetLastError());
+    g_ml83_ffn_swiglu_fused.fetch_add(1, std::memory_order_relaxed);
+    ml83_log_once(tiled ? "ffn-swiglu-tiled" : "ffn-swiglu", M, (int32_t) N, (int32_t) K);
+    return true;
+#else
+    GGML_UNUSED(ctx); GGML_UNUSED(mm_gate); GGML_UNUSED(mm_up); GGML_UNUSED(glu_dst);
     return false;
 #endif
 }

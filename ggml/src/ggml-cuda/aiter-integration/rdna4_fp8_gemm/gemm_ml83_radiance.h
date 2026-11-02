@@ -78,6 +78,18 @@ bool rdna4_gemm_ml83_radiance_bf16(int M, const void* A_tiled_fp8, const float* 
                                     const float* colscale, uint16_t* C_bf16,
                                     int N, int K, hipStream_t stream);
 
+// SwiGLU pair GEMM (ML8_3 FFN gate+up fusion): C[M,N_half] fp32 =
+//   silu(gate) * up, where gate = (AT . dequant(W_g)^T) * a_scale[m] * colscale_g[n] and
+//   up is the same with W_u / colscale_u. Both weights share the A operand and the output
+//   column mapping. Each weight: its own canonical B_lo/B_hi, T and colscale from
+//   rdna4_gemm_ml83_radiance_prep (N = N_half for both). Requires N_half%64==0, K%128==0.
+bool rdna4_gemm_ml83_radiance_swiglu_f32(int M, const void* A_tiled_fp8, const float* a_scale,
+                                          const uint8_t* B_lo_g, const uint8_t* B_hi_g, const uint8_t* T_g,
+                                          const float* colscale_g,
+                                          const uint8_t* B_lo_u, const uint8_t* B_hi_u, const uint8_t* T_u,
+                                          const float* colscale_u,
+                                          float* C_f32, int N_half, int K, hipStream_t stream);
+
 // Test hook: stages one weight tile exactly as the GEMM does and copies the
 // LDS tile out. tn = 4 (tile [128][64]) or tn = 2 (tile [64][128]).
 // out: uint8 [rows][LBK], row r = weight row n0+r, column c = k0+c.
