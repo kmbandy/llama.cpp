@@ -90,6 +90,13 @@ static const char * llama_tp_ctrl_name(uint8_t op) {
         case PIPE_TP_CTRL_SEQ_ADD:   return "seq_add";
         case PIPE_TP_CTRL_SEQ_DIV:   return "seq_div";
         case PIPE_TP_CTRL_SHUTDOWN:  return "shutdown";
+        case PIPE_TP_CTRL_RS_VIEW_SET:   return "rs_view_set";
+        case PIPE_TP_CTRL_RS_VIEW_CLEAR: return "rs_view_clr";
+        case PIPE_TP_CTRL_PAGED_EVICT:   return "paged_evct";
+        case PIPE_TP_CTRL_EMBD_INP:      return "embd_inp";
+        case PIPE_TP_CTRL_EMBD_INP_EXT:  return "embd_ext";
+        case PIPE_TP_CTRL_LAYER_INP_TAIL:return "inp_tail";
+        case PIPE_TP_CTRL_EMBD_NEXTN:    return "embd_nxtn";
         default:                     return "?";
     }
 }
@@ -99,9 +106,14 @@ void llama_tp_trace_mem(const char * role, uint8_t op,
     if (!llama_tp_trace_enabled()) {
         return;
     }
-    LLAMA_LOG_INFO("WP_TP_TRACE %s mem %-9s a=%d b=%d c=%d d=%d b0=%u -> %s\n",
-            role, llama_tp_ctrl_name(op), a, b, c, d, (unsigned) b0,
-            res < 0 ? "void" : (res ? "true" : "false"));
+    // res is -1 for void ops, otherwise the returned value (bool ops give 0/1, paged evict a count)
+    if (res < 0) {
+        LLAMA_LOG_INFO("WP_TP_TRACE %s mem %-9s a=%d b=%d c=%d d=%d b0=%u -> void\n",
+                role, llama_tp_ctrl_name(op), a, b, c, d, (unsigned) b0);
+    } else {
+        LLAMA_LOG_INFO("WP_TP_TRACE %s mem %-9s a=%d b=%d c=%d d=%d b0=%u -> %d\n",
+                role, llama_tp_ctrl_name(op), a, b, c, d, (unsigned) b0, res);
+    }
 }
 
 void llama_context::tp_trace_decode(bool is_encode, uint32_t n_tokens_all, uint32_t n_outputs_all,
@@ -151,8 +163,16 @@ bool llama_context::tp_hello_exchange(uint32_t n_world, uint32_t rank_first, uin
         (cparams.embeddings ? PIPE_TP_HELLO_F_EMBEDDINGS  : 0) |
         (cparams.causal_attn? PIPE_TP_HELLO_F_CAUSAL_ATTN : 0);
 
+    // Model identity. A SHARD model (hparams.tp_world > 1, loaded -sm none) is a different set of
+    // tensors on each rank: rank 0 holds the first half of every split tensor and rank 1 the other
+    // half, so the element count differs by design and must not enter the hash. What both ranks
+    // genuinely share is the architecture description, the vocab size and the layer count. The
+    // element count still goes in for the non-shard (meta-device) world, where both ranks hold the
+    // same full tensors.
     const std::string desc = model.desc();
-    mine.model_hash = pipe_tp_model_hash(desc.c_str(), model.n_elements(), mine.n_vocab, mine.n_layer);
+    const bool shard_model = hparams.tp_world > 1;
+    const uint64_t n_params_id = shard_model ? 0 : model.n_elements();
+    mine.model_hash = pipe_tp_model_hash(desc.c_str(), n_params_id, mine.n_vocab, mine.n_layer);
 
     // The tensor split is what turns -ts into the world row map. Two ranks given different -ts
     // compute different maps and every reduce afterwards adds unrelated rows together, which
@@ -344,15 +364,19 @@ int llama_context::tp_follower_step() {
         }
         tp_op_seq = ctrl.op_seq;
 
+        // Context ops (EMBD_INP and up) take no memory; every other op needs this context's memory.
+        const bool is_ctx_op = ctrl.op >= PIPE_TP_CTRL_EMBD_INP;
         llama_memory_i * mem = memory.get();
-        if (mem == nullptr) {
+        if (!is_ctx_op && mem == nullptr) {
             LLAMA_LOG_ERROR("%s: cross-host TP: received a memory control op but this context has "
                             "no memory\n", __func__);
             return LLAMA_TP_STEP_ERROR;
         }
-        // Applied through llama_memory_i directly, not through the llama_memory_* C API: the
-        // follower must never re-enter the mirror (it is not the leader, so it would be a no-op,
-        // but the intent is worth being explicit about).
+        // The core memory ops are applied through llama_memory_i directly, not through the
+        // llama_memory_* C API: the follower must never re-enter the mirror. The rs-view and paged
+        // ops have no llama_memory_i method, so they go through their C entry points, which only
+        // mirror when g_llama_tp_leader is set - and it is never set in a follower process.
+        // The context ops call the setters, which only mirror when tp_is_leader().
         int trace_res = -1; // -1 = the op returns void
         switch (ctrl.op) {
             case PIPE_TP_CTRL_MEM_CLEAR: mem->clear(ctrl.b0 != 0);                            break;
@@ -361,6 +385,27 @@ int llama_context::tp_follower_step() {
             case PIPE_TP_CTRL_SEQ_KEEP:  mem->seq_keep(ctrl.a);                               break;
             case PIPE_TP_CTRL_SEQ_ADD:   mem->seq_add (ctrl.a, ctrl.b, ctrl.c, ctrl.d);       break;
             case PIPE_TP_CTRL_SEQ_DIV:   mem->seq_div (ctrl.a, ctrl.b, ctrl.c, ctrl.d);       break;
+            case PIPE_TP_CTRL_RS_VIEW_SET:
+                trace_res = llama_memory_rs_view_set(mem, ctrl.a, (uint32_t) ctrl.b) ? 1 : 0;
+                break;
+            case PIPE_TP_CTRL_RS_VIEW_CLEAR:
+                llama_memory_rs_view_clear(mem, ctrl.a);
+                break;
+            case PIPE_TP_CTRL_PAGED_EVICT:
+                trace_res = llama_memory_paged_evict_seq(mem, ctrl.a);
+                break;
+            case PIPE_TP_CTRL_EMBD_INP:
+                set_embeddings_layer_inp((uint32_t) ctrl.a, ctrl.b0 != 0);
+                break;
+            case PIPE_TP_CTRL_EMBD_INP_EXT:
+                set_embeddings_layer_inp_external((uint32_t) ctrl.a, ctrl.b0 != 0);
+                break;
+            case PIPE_TP_CTRL_LAYER_INP_TAIL:
+                set_layer_inp_tail(ctrl.a);
+                break;
+            case PIPE_TP_CTRL_EMBD_NEXTN:
+                set_embeddings_nextn(ctrl.b0 != 0, ctrl.c != 0);
+                break;
             default:
                 LLAMA_LOG_ERROR("%s: cross-host TP: unhandled control op %u\n", __func__, (unsigned) ctrl.op);
                 return LLAMA_TP_STEP_ERROR;

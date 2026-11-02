@@ -56,6 +56,8 @@ static std::vector<tensor_class> qwen35_classes() {
         {"ssm_conv1d.weight", 1, {{key_dim, (uint32_t)(2 + head_ratio)}}, {128},  false},
         {"ssm_alpha.weight",  1, {{n_k_heads, (uint32_t) head_ratio}},   {1},    false},
         {"ssm_beta.weight",   1, {{n_k_heads, (uint32_t) head_ratio}},   {1},    false},
+        // merged [beta | alpha] (WP_TP_BA_MERGE, ssm_ba_merged): one segment per projection, each split like the above
+        {"ssm_ba_merged.weight", 1, {{n_k_heads, (uint32_t) head_ratio}, {n_k_heads, (uint32_t) head_ratio}}, {1, 1}, false},
         {"ffn_gate.weight",   1, {{n_ff, 1}},                            {128},  false},
         {"ffn_up.weight",     1, {{n_ff, 1}},                            {128},  false},
         // row-parallel: the output of these is a PARTIAL sum and is what the reduce exchanges
@@ -69,6 +71,9 @@ static std::vector<tensor_class> qwen35_classes() {
         {"cache_v_l",  0, {{1024, 1}},                                        {256},   false},
         {"cache_r_l",  0, {{key_dim * 3, (uint32_t)(2 + head_ratio)}},        {384},   false},
         {"cache_s_l",  0, {{n_k_heads * head_v_dim * head_v_dim, (uint32_t) head_ratio}}, {16384}, false},
+        // GDN replay log [k | v | g | b] (WP_TP_GDN_REPLAY): per-part head segments, granularity = head width
+        {"cache_gdnlog_l", 0, {{key_dim, 1}, {key_dim, (uint32_t) head_ratio}, {n_k_heads, (uint32_t) head_ratio},
+                               {n_k_heads, (uint32_t) head_ratio}}, {head_v_dim, head_v_dim, 1, 1}, false},
         // mirrored
         {"attn_norm.weight", -1, {}, {}, true},
         {"ssm_norm",         -1, {}, {}, true},
@@ -325,9 +330,104 @@ static void test_logits_readback_ownership() {
     }
 }
 
+// 8. The GDN replay log is split by the same heads as the state rows it logs (cache_s_l*): on every
+//    device, its k heads, v heads and g/b values per v-head equal the state's heads, with the same repeats.
+static void test_gdn_log_heads_match_state() {
+    const size_t n_world = 4;
+    const int64_t d = 128, n_k = 16, ratio = 3;
+    const std::vector<std::vector<float>> splits = {
+        {0.0f, 0.0f, 0.0f, 0.0f},
+        {52.36f, 24.64f, 11.5f, 11.5f},
+        {46.2f, 23.8f, 15.0f, 15.0f},
+        {97.0f, 1.0f, 1.0f, 1.0f},
+    };
+    const auto classes = qwen35_classes();
+    const tensor_class * st = nullptr;
+    const tensor_class * lg = nullptr;
+    for (const auto & tc : classes) {
+        if (strcmp(tc.name, "cache_s_l") == 0)      { st = &tc; }
+        if (strcmp(tc.name, "cache_gdnlog_l") == 0) { lg = &tc; }
+    }
+    CHECK(st != nullptr && lg != nullptr, "cache_s_l / cache_gdnlog_l classes missing");
+    if (st == nullptr || lg == nullptr) {
+        return;
+    }
+    for (const auto & ts : splits) {
+        for (size_t rot = 0; rot < n_world; rot++) {
+            int64_t ne_s[16] = {0};
+            llama_tp_split_segment(st->segs[0].first, st->gran[0], ts.data(), n_world, n_world, rot, ne_s);
+            std::vector<int64_t> ne_l[4];
+            for (size_t is = 0; is < 4; is++) {
+                ne_l[is].assign(n_world, 0);
+                llama_tp_split_segment(lg->segs[is].first, lg->gran[is], ts.data(), n_world, n_world, rot, ne_l[is].data());
+            }
+            for (size_t j = 0; j < n_world; j++) {
+                const int64_t heads_s = ne_s[j] / (d * d);      // state heads per repeat on device j
+                const int64_t heads_k = ne_l[0][j] / d;
+                const int64_t heads_v = ne_l[1][j] / d;         // per repeat
+                CHECK(ne_s[j] % (d * d) == 0 && heads_s == heads_k && heads_s == heads_v && heads_s == ne_l[2][j] && heads_s == ne_l[3][j],
+                      "rot %zu dev %zu: state heads %lld, log k/v/g/b heads %lld/%lld/%lld/%lld",
+                      rot, j, (long long) heads_s, (long long) heads_k, (long long) heads_v,
+                      (long long) ne_l[2][j], (long long) ne_l[3][j]);
+            }
+        }
+    }
+}
+
+// 9. The merged beta/alpha projection (ssm_ba_merged = [beta | alpha] columns) is split per device exactly like
+//    ssm_beta and ssm_alpha on their own: each segment of the merged weight gives the same per-device slice as the
+//    matching projection, so a device's merged shard is [beta_local | alpha_local] with the same v-heads.
+static void test_ba_merged_matches_beta_alpha() {
+    const size_t n_world = 4;
+    const int64_t n_k = 16, ratio = 3, n_v = n_k * ratio;
+    const std::vector<std::vector<float>> splits = {
+        {0.0f, 0.0f, 0.0f, 0.0f},
+        {52.36f, 24.64f, 11.5f, 11.5f},
+        {46.2f, 23.8f, 15.0f, 15.0f},
+        {97.0f, 1.0f, 1.0f, 1.0f},
+    };
+    const auto classes = qwen35_classes();
+    const tensor_class * mg = nullptr;
+    const tensor_class * be = nullptr;
+    const tensor_class * al = nullptr;
+    for (const auto & tc : classes) {
+        if (strcmp(tc.name, "ssm_ba_merged.weight") == 0) { mg = &tc; }
+        if (strcmp(tc.name, "ssm_beta.weight") == 0)      { be = &tc; }
+        if (strcmp(tc.name, "ssm_alpha.weight") == 0)     { al = &tc; }
+    }
+    CHECK(mg != nullptr && be != nullptr && al != nullptr, "ssm_ba_merged / ssm_beta / ssm_alpha classes missing");
+    if (mg == nullptr || be == nullptr || al == nullptr) {
+        return;
+    }
+    CHECK(mg->segs.size() == 2 && mg->segs[0].first * mg->segs[0].second + mg->segs[1].first * mg->segs[1].second == 2 * n_v,
+          "merged segments do not cover [beta | alpha]");
+    for (const auto & ts : splits) {
+        for (size_t rot = 0; rot < n_world; rot++) {
+            int64_t ne_m[2][16] = {{0}};
+            int64_t ne_b[16]    = {0};
+            int64_t ne_a[16]    = {0};
+            for (size_t is = 0; is < 2; is++) {
+                llama_tp_split_segment(mg->segs[is].first, mg->gran[is], ts.data(), n_world, n_world, rot, ne_m[is]);
+            }
+            llama_tp_split_segment(be->segs[0].first, be->gran[0], ts.data(), n_world, n_world, rot, ne_b);
+            llama_tp_split_segment(al->segs[0].first, al->gran[0], ts.data(), n_world, n_world, rot, ne_a);
+            for (size_t j = 0; j < n_world; j++) {
+                CHECK(ne_m[0][j] == ne_b[j] && ne_m[1][j] == ne_a[j],
+                      "rot %zu dev %zu: merged beta/alpha slices %lld/%lld, ssm_beta/ssm_alpha %lld/%lld",
+                      rot, j, (long long) ne_m[0][j], (long long) ne_m[1][j], (long long) ne_b[j], (long long) ne_a[j]);
+                // per device the v-heads of beta and alpha are the same set (same head count, same repeats)
+                CHECK(ne_m[0][j] == ne_m[1][j] && ne_m[0][j] % 1 == 0,
+                      "rot %zu dev %zu: beta and alpha head counts differ", rot, j);
+            }
+        }
+    }
+}
+
 int main() {
     printf("test-tp-rank-window\n");
     test_partition_exact();
+    test_gdn_log_heads_match_state();
+    test_ba_merged_matches_beta_alpha();
     test_rank_window_tiles_the_world();
     test_both_ranks_agree();
     test_head_restricted_to_rank0();

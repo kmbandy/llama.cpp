@@ -517,3 +517,7 @@ LLAMA_API uint32_t llama_model_n_tokens_delay(const struct llama_model * model);
 LLAMA_API bool llama_memory_rs_view_supported(llama_memory_t mem);
 LLAMA_API bool llama_memory_rs_view_set(llama_memory_t mem, llama_seq_id seq_id, uint32_t rollback);
 LLAMA_API void llama_memory_rs_view_clear(llama_memory_t mem, llama_seq_id seq_id);
+
+// LLAMA_GDN_REPLAY: true while seq_id has a rollback that only its next ubatch applies; its state cannot
+// be serialized until then (state_write asserts)
+LLAMA_API bool llama_memory_rs_pending(llama_memory_t mem, llama_seq_id seq_id);

@@ -1856,6 +1856,10 @@ llama_model_dflash::graph<false>::graph(const llama_model & model, const llm_gra
         if (model_other->ml8_reg.find(output) != nullptr) {
             output_reg = &model_other->ml8_reg;
         }
+    } else if (model.borrowed_head_buf != nullptr && model.ml8_reg.find(output) != nullptr) {
+        // MAD-LAB: the draft's device-local copy of a Meta-split target head
+        // (llama_model_localize_borrowed_head) -- its sidecars live in the draft's registry.
+        output_reg = &model.ml8_reg;
     }
 
     // DFlash2 (selector head present) needs the full per-token logits for

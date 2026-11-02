@@ -12,10 +12,11 @@ extern "C" {
 // fork patch version 5: 111 + WP_DSV41_SPARSE_ATTN's GGML_OP_SPARSE_ATTN_DSV4 = 112
 // fork patch version 6: 112 + WP_WAIT_ZEROCOPY/GPU_FLAG's GGML_OP_WAIT_ADD = 113
 // fork patch version 7: 113 + GGML_OP_DFLASH_CONV = 114
-#define RPC_PROTO_PATCH_VERSION    7
+// fork patch version 8: 114 + GGML_OP_TP_ALLREDUCE = 115
+#define RPC_PROTO_PATCH_VERSION    8
 
 #ifdef  __cplusplus
-static_assert(GGML_OP_COUNT == 114, "GGML_OP_COUNT has changed - update RPC_PROTO_PATCH_VERSION");
+static_assert(GGML_OP_COUNT == 115, "GGML_OP_COUNT has changed - update RPC_PROTO_PATCH_VERSION");
 #endif
 
 #define GGML_RPC_MAX_SERVERS       16

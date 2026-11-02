@@ -1285,9 +1285,11 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "WAIT_ADD",
 
     "DFLASH_CONV",
+
+    "TP_ALLREDUCE",
 };
 
-static_assert(GGML_OP_COUNT == 114, "GGML_OP_COUNT != 114");
+static_assert(GGML_OP_COUNT == 115, "GGML_OP_COUNT != 115");
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -1417,9 +1419,11 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "wait_add(x,slot)",
 
     "dflash_conv(x,dyn,base)",
+
+    "tp_allreduce(x)",
 };
 
-static_assert(GGML_OP_COUNT == 114, "GGML_OP_COUNT != 114");
+static_assert(GGML_OP_COUNT == 115, "GGML_OP_COUNT != 115");
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 
@@ -3566,6 +3570,17 @@ struct ggml_tensor * ggml_dflash_conv(
     result->src[0] = hidden;
     result->src[1] = dynamic;
     result->src[2] = base;
+
+    return result;
+}
+
+struct ggml_tensor * ggml_tp_allreduce(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * a) {
+    struct ggml_tensor * result = ggml_dup_tensor(ctx, a);
+
+    result->op     = GGML_OP_TP_ALLREDUCE;
+    result->src[0] = a;
 
     return result;
 }

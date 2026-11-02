@@ -819,6 +819,22 @@ static constexpr uint32_t k_meta_overlap_min_ubatch = 2;
 // batch overlapped, the 2048-token tail did not.
 static constexpr uint32_t k_meta_overlap_min_subbatches = 2;
 
+// GGML_META_OVERLAP_DECODE=1 (default off): let the rolling overlap engage for a
+// SHORT batch (n_tokens < n_ubatch, e.g. a spec-decode verify of 2 seqs x 8 draft
+// tokens). The sub-batch is derived from the batch itself: n_tokens / split
+// (floor, so the number of full sub-batches is always >= split). Capped at 64
+// tokens (8 seqs x 8 verify tokens, the widest decode width in the CUDA graph
+// cache comments) so prompt tails are not silently changed.
+static constexpr uint32_t k_meta_overlap_decode_max_tokens = 64;
+
+static bool meta_overlap_decode_enabled() {
+    static const bool enabled = []() {
+        const char * value = std::getenv("GGML_META_OVERLAP_DECODE");
+        return value != nullptr && std::strcmp(value, "1") == 0;
+    }();
+    return enabled;
+}
+
 enum class meta_overlap_mode {
     rolling,
     pairs,
@@ -899,6 +915,80 @@ static uint32_t meta_overlap_split_factor(uint32_t n_ubatch) {
         return 0;
     }
 
+    return requested;
+}
+
+// LLAMA_TP_ROLLING=1 (default off): rolling overlap for SHARD tensor parallelism (hparams.tp_world > 1
+// and no meta device). Each row-parallel AllReduce is a graph node; the graph is cut into segments at
+// those nodes and two sub-batches (A on sched, B on sched_overlap) are interleaved segment by segment,
+// so one sub-batch's AllReduce runs under the other's compute. Sub-batch = n_ubatch / LLAMA_TP_ROLLING_SPLIT.
+static bool tp_rolling_enabled() {
+    static const bool enabled = []() {
+        const char * value = std::getenv("LLAMA_TP_ROLLING");
+        return value != nullptr && std::strcmp(value, "1") == 0;
+    }();
+    return enabled;
+}
+
+// LLAMA_TP_ROLLING_DECODE=1 (default off): also overlap a short decode batch of >= 2 sequences, cut on
+// sequence boundaries (same rule as GGML_META_OVERLAP_DECODE). Only meaningful with LLAMA_TP_ROLLING=1.
+static bool tp_rolling_decode_enabled() {
+    static const bool enabled = []() {
+        const char * value = std::getenv("LLAMA_TP_ROLLING_DECODE");
+        return value != nullptr && std::strcmp(value, "1") == 0;
+    }();
+    return enabled;
+}
+
+// LLAMA_TP_ROLLING_SLOTS in {2,3,4} (default 2): how many sub-batches may have an AllReduce in flight.
+static uint32_t tp_rolling_slots() {
+    static const uint32_t requested = []() -> uint32_t {
+        const char * value = std::getenv("LLAMA_TP_ROLLING_SLOTS");
+        if (value == nullptr) {
+            return 2;
+        }
+        const long n = std::strtol(value, nullptr, 10);
+        if (n < 2 || n > 4 || value[0] == '\0') {
+            LLAMA_LOG_WARN("%s: invalid LLAMA_TP_ROLLING_SLOTS='%s' (want 2, 3 or 4); using 2\n", __func__, value);
+            return 2;
+        }
+        return (uint32_t) n;
+    }();
+    return requested;
+}
+
+static uint32_t tp_rolling_split_factor(uint32_t n_ubatch) {
+    // LLAMA_TP_ROLLING_SPLIT in {2,3,4}: sub-batch = n_ubatch / split (floor). No divisibility
+    // requirement: the memory splitter takes any ubatch size, and a 4384-token n_ubatch is not
+    // divisible by 3.
+    static const uint32_t requested = []() -> uint32_t {
+        const char * value = std::getenv("LLAMA_TP_ROLLING_SPLIT");
+        if (value == nullptr) {
+            return k_meta_overlap_default_split;
+        }
+
+        char * end = nullptr;
+        errno = 0;
+        const unsigned long split = std::strtoul(value, &end, 10);
+        if (errno != 0 || value[0] == '\0' || end == value || *end != '\0' || split < 2 || split > 4) {
+            LLAMA_LOG_WARN("%s: invalid LLAMA_TP_ROLLING_SPLIT='%s' (want 2, 3 or 4); TP rolling overlap disabled\n", __func__, value);
+            return 0;
+        }
+        return (uint32_t) split;
+    }();
+
+    if (requested < 2) {
+        return 0;
+    }
+    static uint32_t warned_n_ubatch = 0;
+    if (n_ubatch / requested < k_meta_overlap_min_ubatch) {
+        if (warned_n_ubatch != n_ubatch) {
+            warned_n_ubatch = n_ubatch;
+            LLAMA_LOG_WARN("%s: LLAMA_TP_ROLLING_SPLIT=%u gives a sub-batch below %u tokens at n_ubatch=%u; "
+                           "TP rolling overlap disabled\n", __func__, requested, k_meta_overlap_min_ubatch, n_ubatch);
+        }
+        return 0;
+    }
     return requested;
 }
 
@@ -1546,11 +1636,25 @@ llama_context::llama_context(
         // the ml8-4 radiance activation-pipeline fusion (MT_ML8_4_RADIANCE_FUSE / _REDIRECT_YOUT, ggml-cuda.cu) gives
         // wrong output on per-device shards (garbage text, zero draft acceptance on the R9700 + 9070 XT TP alias);
         // it runs inside each device's sub-graph and cannot tell, so turn it off before the backend first reads it
-        for (const char * v : { "MT_ML8_4_RADIANCE_FUSE", "MT_ML8_4_RADIANCE_REDIRECT_YOUT" }) {
-            const char * e = getenv(v);
-            if (e != nullptr && e[0] != '0') {
-                LLAMA_LOG_WARN("%s: %s=%s ignored under --split-mode tensor\n", __func__, v, e);
-                setenv(v, "0", 1);
+        // WP_TP_RADIANCE=1 bypasses this force-off (bisect/debug only): the radiance env vars are left as set.
+        const char * wp_tp_radiance = getenv("WP_TP_RADIANCE");
+        if (wp_tp_radiance != nullptr && wp_tp_radiance[0] == '1') {
+            static bool wp_tp_radiance_logged = false;
+            if (!wp_tp_radiance_logged) {
+                wp_tp_radiance_logged = true;
+                const char * fuse = getenv("MT_ML8_4_RADIANCE_FUSE");
+                const char * redir = getenv("MT_ML8_4_RADIANCE_REDIRECT_YOUT");
+                LLAMA_LOG_WARN("%s: WP_TP_RADIANCE=1 -- ml8-4 radiance NOT forced off under --split-mode tensor "
+                               "(MT_ML8_4_RADIANCE_FUSE=%s MT_ML8_4_RADIANCE_REDIRECT_YOUT=%s)\n", __func__,
+                               fuse ? fuse : "unset", redir ? redir : "unset");
+            }
+        } else {
+            for (const char * v : { "MT_ML8_4_RADIANCE_FUSE", "MT_ML8_4_RADIANCE_REDIRECT_YOUT" }) {
+                const char * e = getenv(v);
+                if (e != nullptr && e[0] != '0') {
+                    LLAMA_LOG_WARN("%s: %s=%s ignored under --split-mode tensor\n", __func__, v, e);
+                    setenv(v, "0", 1);
+                }
             }
         }
     }
@@ -1799,18 +1903,14 @@ llama_context::llama_context(
         const bool tp_trace = params.tp_peer != nullptr && params.tp_peer[0] != '\0';
         if (tp_trace) {
             LLAMA_LOG_INFO("%s: cross-host TP: backends initialised (%zu local, plus CPU); "
-                           "looking for a meta device\n", __func__, backends.size() - 1);
+                           "looking for a meta device or a tensor-parallel shard\n", __func__, backends.size() - 1);
         }
-        for (auto & backend : backends) {
-            if (!ggml_backend_meta_is_meta(backend.get())) {
-                continue;
-            }
-            const size_t n_world    = ggml_backend_meta_n_world(backend.get());
-            const size_t rank_first = ggml_backend_meta_rank_first(backend.get());
-            const size_t n_local    = ggml_backend_meta_n_local(backend.get());
-            if (n_world <= n_local) {
-                continue; // single-process tensor parallelism, nothing to connect
-            }
+        // Opens the peer connection for a world of n_world devices of which this process owns
+        // [rank_first, rank_first + n_local). `meta` is the meta backend to install the cross-host
+        // reducer on, or nullptr for a shard model (-sm none): there the partial sums are reduced
+        // inside the graph by the devices themselves, so the host hook is not used at all, and the
+        // two processes only need the lockstep (HELLO, mirrored batches, mirrored memory ops).
+        auto tp_connect = [&](size_t n_world, size_t rank_first, size_t n_local, ggml_backend_t meta) {
             if (params.tp_peer == nullptr || params.tp_peer[0] == '\0') {
                 throw std::runtime_error(
                     "cross-host tensor parallelism needs --tp-peer: the meta device spans a world "
@@ -1868,7 +1968,9 @@ llama_context::llama_context(
                 throw std::runtime_error("cross-host tensor parallelism: the HELLO handshake with the peer rank failed");
             }
 
-            ggml_backend_meta_set_cross_host_reduce(backend.get(), llama_context::tp_cross_host_reduce, this);
+            if (meta != nullptr) {
+                ggml_backend_meta_set_cross_host_reduce(meta, llama_context::tp_cross_host_reduce, this);
+            }
 
             if (tp_is_rank0) {
                 // NOTE: the process-wide leader registration happens in llama_init_from_model,
@@ -1883,6 +1985,47 @@ llama_context::llama_context(
                 LLAMA_LOG_INFO("%s: cross-host TP: this rank is a FOLLOWER - no sampler, no HTTP; "
                                "it decodes only what the leader mirrors to it\n", __func__);
             }
+        };
+
+        // Meta-device tensor parallelism (-sm tensor): the meta backend already knows the world.
+        for (auto & backend : backends) {
+            if (!ggml_backend_meta_is_meta(backend.get())) {
+                continue;
+            }
+            const size_t n_world    = ggml_backend_meta_n_world(backend.get());
+            const size_t rank_first = ggml_backend_meta_rank_first(backend.get());
+            const size_t n_local    = ggml_backend_meta_n_local(backend.get());
+            if (n_world <= n_local) {
+                continue; // single-process tensor parallelism, nothing to connect
+            }
+            tp_connect(n_world, rank_first, n_local, backend.get());
+        }
+
+        // Shard model (tp.world in the GGUF, -sm none): an ordinary single-device model per rank.
+        // The world and this rank's device come from the file, not from the meta backend, and no
+        // cross-host reducer is installed. Shard files are only meaningful in this mode.
+        if (model.hparams.tp_world > 1) {
+            if (model.split_mode() == LLAMA_SPLIT_MODE_TENSOR) {
+                throw std::runtime_error(format(
+                    "this model is a tensor-parallel shard (tp.world = %u, tp.rank = %u) and must be "
+                    "loaded with -sm none on its own device; --split-mode tensor cannot be used with it",
+                    model.hparams.tp_world, model.hparams.tp_rank));
+            }
+            if (tp_comm) {
+                throw std::runtime_error("cross-host tensor parallelism: a tensor-parallel shard model cannot be combined with a meta device");
+            }
+            if (model.hparams.tp_rank >= model.hparams.tp_world) {
+                throw std::runtime_error(format("tensor-parallel shard: tp.rank %u is outside tp.world %u",
+                    model.hparams.tp_rank, model.hparams.tp_world));
+            }
+            if (params.tp_peer == nullptr || params.tp_peer[0] == '\0') {
+                throw std::runtime_error(format(
+                    "this model is a tensor-parallel shard (tp.world = %u, tp.rank = %u): it needs "
+                    "--tp-world %u --tp-rank %u --tp-peer HOST:PORT to reach the other rank",
+                    model.hparams.tp_world, model.hparams.tp_rank,
+                    model.hparams.tp_world, model.hparams.tp_rank));
+            }
+            tp_connect(model.hparams.tp_world, model.hparams.tp_rank, 1, nullptr);
         }
 
         if (tp_trace) {
@@ -2257,6 +2400,8 @@ void llama_context::sched_reserve() {
     synchronize();
     sched_overlap.reset();
     gf_res_overlap.reset();
+    sched_tp_extra.clear();
+    gf_res_tp_extra.clear();
 
     const int64_t t_start_us = ggml_time_us();
 
@@ -2294,6 +2439,11 @@ void llama_context::sched_reserve() {
     }
     if (sched_rolling_parallel && getenv("WP_SCHED_ROLLING_SERIAL") != nullptr) {
         sched_rolling_parallel = false; // A/B: the old single-copy scheduler
+    }
+    // Shard TP rolling (LLAMA_TP_ROLLING): the same need for rotating input copies, with the two
+    // sub-batches' inputs living in different scheds while A's segments are still in flight.
+    if (tp_rolling_enabled() && model.hparams.tp_world > 1) {
+        sched_rolling_parallel = true;
     }
 
     sched_new(max_nodes, cparams.pipeline_parallel || sched_rolling_parallel);
@@ -2597,6 +2747,12 @@ bool llama_context::memory_update(bool optimize) {
         }
         if (sched_overlap) {
             ggml_backend_sched_reset(sched_overlap.get());
+        }
+        for (size_t k = 0; k < sched_tp_extra.size(); k++) {
+            ggml_backend_sched_reset(sched_tp_extra[k].get());
+            if (gf_res_tp_extra[k]) {
+                gf_res_tp_extra[k]->reset();
+            }
         }
 
         if (!mctx->apply()) {
@@ -3012,6 +3168,169 @@ void llama_context::wp_flush_lazy_logits() {
     const int64_t n_vocab = model.vocab.n_tokens();
     ggml_backend_tensor_get_async(wp_lazy_logits.backend, wp_lazy_logits.t, logits.data + wp_lazy_logits.dst_row*n_vocab, 0,
             wp_lazy_logits.n_copy*n_vocab*sizeof(float));
+}
+
+// WP_TP_ARGMAX=1 opts in to the per-shard argmax path below (default off: full logits readback + CPU argmax)
+static bool wp_tp_argmax_enabled() {
+    static const bool on = [] {
+        const char * e = getenv("WP_TP_ARGMAX");
+        return e != nullptr && atoi(e) == 1;
+    }();
+    return on;
+}
+
+// WP_TP_ARGMAX_DEBUG=1 (with WP_TP_ARGMAX=1): one-time per-device log of the shard argmax read, plus a CPU
+// argmax of the gathered logits row 0 for comparison
+static bool wp_tp_argmax_debug_enabled() {
+    static const bool on = [] {
+        const char * e = getenv("WP_TP_ARGMAX_DEBUG");
+        return e != nullptr && atoi(e) == 1;
+    }();
+    return on;
+}
+
+// LLAMA_GPU_ARGMAX under tensor split. The logits row is split along the vocab across the local devices, and
+// ggml_argmax cannot run on that split inside the meta graph. So each device argmaxes its own vocab shard (a
+// small graph on that device's simple backend), and the host reads per device the shard-local index and the
+// shard value at that index (4 bytes each per row), then keeps the global first max (ties -> lower index, as
+// ggml_argmax does). Shards are concatenated in device order along ne0, so shard j starts at the sum of the
+// widths of shards 0..j-1. Returns false, with wp_argmax untouched, when a shard is not local or not materialized.
+bool llama_context::wp_tp_argmax_read(ggml_tensor * t_logits, ggml_backend_t backend_res, int64_t n_copy, int64_t dst_row) {
+    const size_t n_dev = ggml_backend_meta_n_local(backend_res);
+    if (n_dev == 0 || ggml_backend_meta_n_world(backend_res) != n_dev) {
+        return false; // a remote rank's shard cannot be read from this process
+    }
+
+    std::vector<ggml_tensor *> shards(n_dev, nullptr);
+    for (size_t j = 0; j < n_dev; ++j) {
+        ggml_tensor * s = ggml_backend_meta_get_simple_tensor(t_logits, j);
+        if (s == nullptr || s->type != GGML_TYPE_F32 || s->ne[1] < n_copy || s->ne[0] > INT32_MAX) {
+            return false;
+        }
+        shards[j] = s;
+    }
+    if (wp_tp_shards.size() != n_dev) {
+        wp_tp_shards.resize(n_dev);
+    }
+
+    std::vector<float>   best_val(n_copy, 0.0f);
+    std::vector<int64_t> best_idx(n_copy, -1);
+    std::vector<int32_t> loc(n_copy);
+
+    // the meta graph that produced t_logits runs on every device's stream (with pipelined steps), and
+    // ggml_backend_graph_compute() on one simple backend only drains that device. Drain all of them before
+    // any shard graph or tensor_get reads the logits, or the read races the producer and sees zeros.
+    ggml_backend_synchronize(backend_res);
+
+    const bool dbg = wp_tp_argmax_debug_enabled();
+    static bool dbg_done = false;
+    const bool dbg_now = dbg && !dbg_done;
+    std::vector<int64_t> dbg_li(n_dev, -1);
+    std::vector<float>   dbg_v(n_dev, 0.0f);
+
+    int64_t offset = 0;
+    for (size_t j = 0; j < n_dev; ++j) {
+        ggml_tensor * s = shards[j];
+        const int64_t w = s->ne[0];
+        if (w == 0) {
+            continue; // an empty chunk contributes no vocab entries
+        }
+
+        wp_tp_shard & d = wp_tp_shards[j];
+        d.backend = ggml_backend_meta_simple_backend(backend_res, j);
+        if (d.in != s || d.in_data != s->data || d.in_ne1 != s->ne[1] || d.n_tok != n_copy || d.gf == nullptr) {
+            ggml_init_params ip = {
+                /*.mem_size   =*/ ggml_tensor_overhead()*2 + ggml_graph_overhead() + 1024,
+                /*.mem_buffer =*/ nullptr,
+                /*.no_alloc   =*/ true,
+            };
+            d.ctx.reset(ggml_init(ip));
+            if (!d.ctx) {
+                return false;
+            }
+            d.out = ggml_argmax(d.ctx.get(), s);
+            ggml_set_output(d.out);
+            d.gf = ggml_new_graph(d.ctx.get());
+            // add only the argmax node: ggml_build_forward_expand would walk the shard's src chain, and
+            // simple tensors keep src links into the whole meta graph (ggml-backend-meta.cpp ~2307), so it
+            // would overflow the default 2048-node graph (GGML_ASSERT n_nodes < size in ggml.c visit_parents)
+            ggml_graph_add_node(d.gf, d.out);
+            // ggml_graph_add_node does NOT set GGML_TENSOR_FLAG_COMPUTE (only ggml_build_forward_expand does).
+            // The CUDA compute loops (ggml-cuda.cu ~10539 and ~11851) skip every node without that flag, so the
+            // argmax never ran and the read returned the zero-initialised buffer (local_idx=0 on every device).
+            d.out->flags |= GGML_TENSOR_FLAG_COMPUTE;
+            d.buf.reset(ggml_backend_alloc_ctx_tensors(d.ctx.get(), d.backend));
+            if (!d.buf) {
+                d.gf = nullptr;
+                return false;
+            }
+            d.in      = s;
+            d.in_data = s->data;
+            d.in_ne1  = s->ne[1];
+            d.n_tok   = n_copy;
+        }
+
+        const ggml_status gst = ggml_backend_graph_compute(d.backend, d.gf);
+        if (gst != GGML_STATUS_SUCCESS) {
+            if (dbg_now) {
+                LLAMA_LOG_WARN("WP_TP_ARGMAX_DEBUG dev=%zu graph_compute failed status=%d\n", j, (int) gst);
+            }
+            return false;
+        }
+        ggml_backend_tensor_get(d.out, loc.data(), 0, n_copy*sizeof(int32_t));
+
+        for (int64_t r = 0; r < n_copy; ++r) {
+            const int64_t li = loc[r];
+            if (li < 0 || li >= w) {
+                return false;
+            }
+            float v = 0.0f;
+            ggml_backend_tensor_get(s, &v, (size_t) r*s->nb[1] + (size_t) li*s->nb[0], sizeof(float));
+            const int64_t gi = offset + li;
+            if (dbg_now && r == 0) {
+                dbg_li[j] = li;
+                dbg_v[j]  = v;
+                LLAMA_LOG_WARN("WP_TP_ARGMAX_DEBUG dev=%zu shard ne0=%lld ne1=%lld nb0=%zu nb1=%zu offset=%lld "
+                        "local_idx=%lld local_max=%g global_idx=%lld graph_status=%d out_buf=%p out_data=%p out_flags=0x%x\n",
+                        j, (long long) w, (long long) s->ne[1],
+                        s->nb[0], s->nb[1], (long long) offset, (long long) li, v, (long long) gi, (int) gst,
+                        (const void *) d.out->buffer, (const void *) d.out->data, (unsigned) d.out->flags);
+            }
+            if (best_idx[r] < 0 || v > best_val[r] || (v == best_val[r] && gi < best_idx[r])) {
+                best_val[r] = v;
+                best_idx[r] = gi;
+            }
+        }
+        offset += w;
+    }
+
+    if (dbg_now) {
+        dbg_done = true;
+        const int64_t n_vocab_t = t_logits->ne[0];
+        std::vector<float> ref((size_t) n_vocab_t, 0.0f);
+        ggml_backend_tensor_get_async(backend_res, t_logits, ref.data(), 0, ref.size()*sizeof(float));
+        ggml_backend_synchronize(backend_res);
+        int64_t cpu_idx = 0;
+        for (int64_t k = 1; k < n_vocab_t; ++k) {
+            if (ref[k] > ref[cpu_idx]) {
+                cpu_idx = k;
+            }
+        }
+        LLAMA_LOG_WARN("WP_TP_ARGMAX_DEBUG row0 logits ne0=%lld ne1=%lld total_shard_width=%lld tp_global_idx=%lld "
+                "cpu_argmax_idx=%lld cpu_max=%g cpu_at_tp_idx=%g\n",
+                (long long) n_vocab_t, (long long) t_logits->ne[1], (long long) offset, (long long) best_idx[0],
+                (long long) cpu_idx, ref[cpu_idx],
+                best_idx[0] >= 0 && best_idx[0] < n_vocab_t ? ref[best_idx[0]] : NAN);
+    }
+
+    if ((int64_t) wp_argmax.size() < dst_row + n_copy) {
+        wp_argmax.resize(dst_row + n_copy);
+    }
+    for (int64_t r = 0; r < n_copy; ++r) {
+        wp_argmax[dst_row + r] = (int32_t) best_idx[r];
+    }
+    wp_argmax_valid = true;
+    return true;
 }
 
 void llama_context::wp_materialize_logits() {
@@ -3521,6 +3840,11 @@ void llama_context::set_embeddings(bool value) {
 void llama_context::set_embeddings_nextn(bool value, bool masked) {
     LLAMA_LOG_DEBUG("%s: value = %d, masked = %d\n", __func__, value, masked);
 
+    // Cross-host TP: a graph-shaping setting, so the follower must take it too (see tp_follower_step).
+    if (tp_is_leader()) {
+        tp_mirror_ctrl(PIPE_TP_CTRL_EMBD_NEXTN, 0, 0, masked ? 1 : 0, 0, value ? 1 : 0);
+    }
+
     if (cparams.embeddings_nextn != value || cparams.embeddings_nextn_masked != masked) {
         // these flags change the graph shape
         sched_need_reserve = true;
@@ -3570,6 +3894,12 @@ void llama_context::set_no_output_head(bool value) {
     if (sched_overlap) {
         ggml_backend_sched_reset(sched_overlap.get());
     }
+    for (size_t k = 0; k < sched_tp_extra.size(); k++) {
+        ggml_backend_sched_reset(sched_tp_extra[k].get());
+        if (gf_res_tp_extra[k]) {
+            gf_res_tp_extra[k]->reset();
+        }
+    }
     sched_need_reserve = true;
 }
 
@@ -3587,6 +3917,10 @@ void llama_context::set_embeddings_layer_inp_external(uint32_t lid, bool enable)
     if (cparams.embeddings_layer_inp[lid] && enable) {
         // Both producers for one buffer: whichever wrote last would win, silently.
         GGML_ABORT("layer %u is already extracted locally; it cannot also be supplied externally", lid);
+    }
+
+    if (tp_is_leader()) {
+        tp_mirror_ctrl(PIPE_TP_CTRL_EMBD_INP_EXT, (int32_t) lid, 0, 0, 0, enable ? 1 : 0);
     }
 
     cparams.embeddings_layer_inp_external[lid] = enable;
@@ -3638,10 +3972,24 @@ void llama_context::set_embeddings_layer_inp(uint32_t lid, bool enable) {
     // "lid <= n_layer()" for the current sizing.
     GGML_ASSERT(lid < cparams.embeddings_layer_inp.size());
 
+    if (tp_is_leader()) {
+        tp_mirror_ctrl(PIPE_TP_CTRL_EMBD_INP, (int32_t) lid, 0, 0, 0, enable ? 1 : 0);
+    }
+
     cparams.embeddings_layer_inp[lid] = enable;
 
     // note: without this reserve, the draft acceptance drops to zero. not sure why - this is unexpected
     sched_need_reserve = true;
+}
+
+void llama_context::set_layer_inp_tail(int32_t n_tail) {
+    // Cross-host TP: the tail decides which rows of the tap buffers the graph reads, so the
+    // follower must be given the same value before its next batch.
+    if (tp_is_leader()) {
+        tp_mirror_ctrl(PIPE_TP_CTRL_LAYER_INP_TAIL, n_tail, 0, 0, 0, 0);
+    }
+
+    layer_inp_tail = n_tail > 0 ? n_tail : 0;
 }
 
 void llama_context::set_nextn_layer_offset(int32_t offset) {
@@ -5280,29 +5628,72 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         const char * e = getenv("WP_QWEN4EXP_LAYER_CUT");
         return e != nullptr && e[0] == '1';
     }();
+    // Shard tensor parallelism (no meta device, LLAMA_TP_ROLLING=1): the segment-interleaved
+    // rolling loop below. The same gates as the meta overlap apply.
+    const bool tp_shard_rolling = overlap_meta == nullptr && tp_rolling_enabled() &&
+        model.hparams.tp_world > 1 && !cparams.pipeline_parallel && !model.hparams.no_alloc &&
+        !llm_arch_is_recurrent(model.arch) && !is_draft_ctx(cparams) && !overlap_layer_cut_env;
     const meta_overlap_mode overlap_mode = overlap_meta != nullptr
         ? meta_overlap_scheduling_mode()
-        : meta_overlap_mode::disabled;
+        : (tp_shard_rolling ? meta_overlap_mode::rolling : meta_overlap_mode::disabled);
     // A draft context (MTP/DFlash sidecar, n_ubatch of a few tokens) can never
     // overlap; do not validate the split against it or it warns every decode.
     const uint32_t validated_overlap_split = overlap_mode != meta_overlap_mode::disabled && !is_draft_ctx(cparams)
-        ? meta_overlap_split_factor(cparams.n_ubatch)
+        ? (overlap_meta != nullptr ? meta_overlap_split_factor(cparams.n_ubatch) : tp_rolling_split_factor(cparams.n_ubatch))
         : 1;
     const uint32_t overlap_split = validated_overlap_split > 1 ? validated_overlap_split : 1;
+    // Short decode/verify batch (n_tokens < n_ubatch). The memory splitter (split_equal) fills
+    // sub-batches round-robin across sequences, and keeps a sequence's trailing (1 + n_rs_seq)
+    // rollback tokens together only when the sub-batch is larger than that tail (its hard
+    // GGML_ASSERT(n_ubatch > n_keep_tail)). So the overlap sub-batch is
+    // max(longest sequence, rollback tail + 1). With a rollback tail (n_rs_seq > 0) that makes
+    // each sub-batch hold WHOLE sequences, so a sequence's rollback snapshots never straddle the
+    // A/B boundary. Without one (n_rs_seq == 0) split_equal round-robins the sequences, which is
+    // the same same-sequence-across-slots shape prefill already runs. Needs >= 2 sequences.
+    uint32_t overlap_decode_ubatch = 0;
+    bool overlap_decode_batch = false;
+    const bool overlap_decode_enabled = overlap_meta != nullptr ? meta_overlap_decode_enabled() : tp_rolling_decode_enabled();
+    if (overlap_decode_enabled && overlap_split > 1 &&
+            n_tokens_all < cparams.n_ubatch && n_tokens_all <= k_meta_overlap_decode_max_tokens) {
+        const llama_batch & b = balloc->get_batch();
+        std::map<llama_seq_id, uint32_t> per_seq;
+        for (uint32_t i = 0; i < n_tokens_all; ++i) {
+            per_seq[b.seq_id[i][0]]++;
+        }
+        uint32_t max_seq_tokens = 0;
+        for (const auto & kv : per_seq) {
+            max_seq_tokens = std::max(max_seq_tokens, kv.second);
+        }
+        const uint32_t keep_tail = cparams.n_rs_seq > 0 ? cparams.n_rs_seq + 1 : 0;
+        overlap_decode_ubatch = std::max(max_seq_tokens, keep_tail + 1);
+        // n_tokens > overlap_decode_ubatch implies >= 2 sub-batches: a sub-batch never exceeds it.
+        overlap_decode_batch = per_seq.size() >= k_meta_overlap_min_subbatches &&
+            n_tokens_all > overlap_decode_ubatch;
+        static bool warned_single_seq = false;
+        if (!overlap_decode_batch && !warned_single_seq) {
+            warned_single_seq = true;
+            LLAMA_LOG_INFO("%s: GGML_META_OVERLAP_DECODE=1: batch of %u tokens over %zu sequence(s) cannot be "
+                           "split on sequence boundaries (rollback tail %u); no decode overlap\n",
+                           __func__, n_tokens_all, per_seq.size(), keep_tail);
+        }
+    }
     const bool overlap_split_changed = sched_overlap_split != overlap_split;
     if (overlap_split_changed && overlap_split > 1) {
         LLAMA_LOG_INFO("%s: meta overlap split=%u, n_ubatch=%u, sub-batch=%u\n",
                        __func__, overlap_split, cparams.n_ubatch, cparams.n_ubatch / overlap_split);
     }
     sched_overlap_split = overlap_split;
-    const bool overlap_candidate = overlap_meta != nullptr &&
+    // Shard TP prefill: two full sub-batches are enough (the segment loop needs a pair).
+    const bool tp_shard_prefill = tp_shard_rolling && overlap_split > 1 &&
+        n_tokens_all >= 2 * (cparams.n_ubatch / overlap_split);
+    const bool overlap_candidate = (overlap_meta != nullptr || tp_shard_rolling) &&
         overlap_mode != meta_overlap_mode::disabled &&
         !cparams.pipeline_parallel &&
         !model.hparams.no_alloc &&
         !llm_arch_is_recurrent(model.arch) &&
         !is_draft_ctx(cparams) &&
         !overlap_layer_cut_env &&
-        n_tokens_all >= cparams.n_ubatch &&
+        (n_tokens_all >= cparams.n_ubatch || tp_shard_prefill || overlap_decode_batch) &&
         validated_overlap_split > 1;
     // The overlap toggling on or off, or changing its split, does NOT
     // invalidate the reservation: it is sized for the full n_ubatch either
@@ -5318,13 +5709,25 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     llama_memory_context_ptr mctx;
 
     const bool overlap_active = overlap_candidate;
-    const uint32_t memory_ubatch = overlap_active ? cparams.n_ubatch / overlap_split : cparams.n_ubatch;
+    // Full-width batches split n_ubatch; a short decode batch uses the sequence-aligned size above.
+    const uint32_t memory_ubatch = !overlap_active ? cparams.n_ubatch
+        : (n_tokens_all >= cparams.n_ubatch || tp_shard_prefill) ? cparams.n_ubatch / overlap_split
+        : overlap_decode_ubatch;
 
     if (overlap_active && !sched_overlap) {
         const size_t max_nodes = gf_res_prev->get_max_nodes();
         sched_overlap.reset(ggml_backend_sched_new(backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(),
                                                    max_nodes, sched_rolling_parallel, cparams.op_offload));
         gf_res_overlap.reset(new llm_graph_result(max_nodes));
+    }
+    // Shard TP rolling with more than two slots: one more scheduler + result per extra slot.
+    if (overlap_active && tp_shard_rolling) {
+        const size_t max_nodes = gf_res_prev->get_max_nodes();
+        while (sched_tp_extra.size() + 2 < tp_rolling_slots()) {
+            sched_tp_extra.emplace_back(ggml_backend_sched_new(backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(),
+                                                               max_nodes, sched_rolling_parallel, cparams.op_offload));
+            gf_res_tp_extra.emplace_back(new llm_graph_result(max_nodes));
+        }
     }
 
 
@@ -5609,6 +6012,10 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         const bool tp_skip_output_readback = tp_is_follower();
         const ggml_host_phase_scope host_phase_output(GGML_HOST_PHASE_OUTPUT);
 
+        // LLAMA_GPU_ARGMAX under tensor split: the argmax is per vocab shard, run host-driven (wp_tp_argmax_read)
+        const bool tp_argmax = wp_tp_argmax_enabled() && llama_gpu_argmax_enabled() && cparams.tensor_split && cparams.ctx_other == nullptr &&
+                sampling.samplers.empty() && t_logits != nullptr && t_logits->type == GGML_TYPE_F32 && ggml_is_matrix(t_logits);
+
         // extract logits
         if (logits.data && t_logits && n_outputs_ubatch > 0 && !tp_skip_output_readback &&
                 needs_raw_logits(ubatch, sampling.samplers)) {
@@ -5628,7 +6035,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                 // LLAMA_GPU_ARGMAX: this ubatch holds every output of the call and its argmax is read back,
                 // so a greedy reader needs no logits -- defer the copy until something reads them
                 // (wp_materialize_logits; t_logits stays valid until this context's next graph compute)
-                if (res->get_argmax() != nullptr && n_outputs_ubatch == n_outputs_all && n_copy == n_outputs_ubatch) {
+                if ((res->get_argmax() != nullptr || tp_argmax) && n_outputs_ubatch == n_outputs_all && n_copy == n_outputs_ubatch) {
                     wp_lazy_logits.pending = true;
                     wp_lazy_logits.t       = t_logits;
                     wp_lazy_logits.backend = backend_res;
@@ -5644,6 +6051,11 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                 }
                 ggml_backend_tensor_get_async(backend_res, t_argmax, wp_argmax.data() + dst_row, 0, n_copy*sizeof(int32_t));
                 wp_argmax_valid = true;
+            } else if (tp_argmax && n_copy > 0) {
+                // clear first: a failed per-shard argmax must not leave an earlier token's result valid. The
+                // deferred logits (wp_lazy_logits.pending) are then materialized by the sampler's get_logits path
+                wp_argmax_valid = false;
+                wp_tp_argmax_read(t_logits, backend_res, n_copy, dst_row);
             }
         }
 
@@ -5882,7 +6294,9 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     // production: an 8404-token request against a 1024 sub-batch leaves 212 tokens
     // over, so the overlap silently did not run for ANY real request. Same shape as
     // the n_splits == 1 bug -- a condition true in every test and false in the field.
-    const uint32_t n_overlap_subbatches = n_tokens_all / memory_ubatch;
+    const uint32_t n_overlap_subbatches = overlap_decode_batch
+        ? k_meta_overlap_min_subbatches
+        : n_tokens_all / memory_ubatch;
     // Four sub-batches amortize startup and drain overhead; this is not the two-reduce pipeline depth.
     const bool overlap_has_enough_work = n_overlap_subbatches >= k_meta_overlap_min_subbatches;
     const bool continuous_overlap = overlap_active && overlap_has_enough_work;
@@ -5907,7 +6321,265 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     // paired fallback".
     bool rolling_fast_path = false;
 
-    if (continuous_overlap && overlap_mode == meta_overlap_mode::rolling) {
+    // Set only when the shard TP segment loop below is driven (see the banner at the end).
+    bool tp_shard_driven = false;
+
+    if (continuous_overlap && tp_shard_rolling) {
+        // Shard TP rolling overlap (LLAMA_TP_ROLLING=1), round-robin over N slots (LLAMA_TP_ROLLING_SLOTS).
+        // Sub-batch q runs on slot (q % N) and its graph is computed one AllReduce segment at a time
+        // (ggml_backend_sched_graph_compute_async_segments_*). One round visits the slots in index order;
+        // for slot j the round does: finish j's pending AllReduce (end), extract + refill j if its
+        // sub-batch is complete, then step j's next segment. So up to N sub-batches have a reduce in
+        // flight, and sub-batch q+1's segment k is enqueued after sub-batch q's segment k (same stream).
+        // Both ranks run this same sequence, so the AllReduce launch order matches.
+        struct tp_shard_slot {
+            llama_ubatch            ub;
+            int32_t                 n_out    = 0;
+            const llm_graph_result * res     = nullptr;
+            ggml_backend_sched_t    sched    = nullptr;
+            int                     n_seg    = 0;
+            int                     next_seg = 0;
+            uint64_t                seq      = 0;     // sub-batch order within this decode call
+            bool                    active   = false;
+            bool                    stepped  = false; // every segment enqueued; finish + extract pending
+        };
+
+        const int n_slots = std::min<int>(tp_rolling_slots(), 2 + (int) sched_tp_extra.size());
+        const bool timing = std::getenv("LLAMA_TP_ROLLING_TIMING") != nullptr;
+        int64_t t_step = 0, t_end = 0, t_refill = 0, t_extract = 0;
+        int64_t n_step = 0, n_end = 0, n_refill = 0, n_sub = 0;
+
+        auto slot_sched = [&](int i) -> ggml_backend_sched_t {
+            return i == 0 ? sched.get() : i == 1 ? sched_overlap.get() : sched_tp_extra[i - 2].get();
+        };
+        auto slot_res = [&](int i) -> llm_graph_result * {
+            return i == 0 ? gf_res_prev.get() : i == 1 ? gf_res_overlap.get() : gf_res_tp_extra[i - 2].get();
+        };
+
+        auto setup_threads = [&](bool batched) {
+            const int n_threads = batched ? cparams.n_threads_batch : cparams.n_threads;
+            const ggml_threadpool_t tp = batched ? threadpool_batch : threadpool;
+            if (backend_cpu != nullptr) {
+                auto * reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend_cpu));
+                auto * set_threadpool_fn = (decltype(ggml_backend_cpu_set_threadpool) *) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cpu_set_threadpool");
+                if (set_threadpool_fn) {
+                    set_threadpool_fn(backend_cpu, tp);
+                }
+            }
+            for (const auto & set_n_threads_fn : set_n_threads_fns) {
+                set_n_threads_fn.second(set_n_threads_fn.first, n_threads);
+            }
+        };
+
+        // Whole sub-batch on one scheduler, no segments (fallback only).
+        auto run_serial = [&](llama_ubatch & ub, const llm_graph_result * res, ggml_backend_sched_t s, int32_t n_out) {
+            setup_threads(ub.n_tokens > 1);
+            const auto st = normalize_compute_status(graph_compute(res->get_gf(), ub.n_tokens > 1, s));
+            if (st != GGML_STATUS_SUCCESS) {
+                return st;
+            }
+            extract_ubatch(res, ub, n_out, n_outputs_prev, n_tokens_prev, s);
+            n_outputs_prev += n_out;
+            n_tokens_prev  += ub.n_tokens;
+            n_ubatches_tp++; // WP_TP_TRACE only; see tp_trace_decode() below
+            return GGML_STATUS_SUCCESS;
+        };
+
+        std::vector<tp_shard_slot> slots(n_slots);
+        for (int i = 0; i < n_slots; i++) {
+            slots[i].sched = slot_sched(i);
+        }
+        bool has_current = true; // mctx points at a sub-batch that has not been prepared yet
+        uint64_t next_seq = 0;   // sequence number handed to the next prepared sub-batch
+
+        // Build the sub-batch graph for slot i (no compute). Advances mctx past it.
+        auto prep = [&](int i, ggml_status & st) {
+            tp_shard_slot & s = slots[i];
+            s.ub    = mctx->get_ubatch();
+            s.n_out = prepare_ubatch(s.ub);
+            s.res   = process_ubatch(s.ub, ctx_type_to_graph_type(cparams.ctx_type), mctx.get(), st,
+                                     s.sched, slot_res(i), true, true);
+            if (s.res == nullptr) {
+                return false;
+            }
+            has_current = mctx->next();
+            return true;
+        };
+
+        auto begin_slot = [&](int i) {
+            setup_threads(slots[i].ub.n_tokens > 1);
+            return ggml_backend_sched_graph_compute_async_segments_begin(slots[i].sched);
+        };
+
+        auto fail_all = [&](ggml_status st) {
+            ggml_backend_sched_graph_compute_async_segments_defer_off(sched.get());
+            int result = 0;
+            for (int i = n_slots - 1; i >= 0; i--) {
+                if (slots[i].res != nullptr && slots[i].active) {
+                    result = handle_failed_ubatch(slots[i].ub, st);
+                }
+            }
+            return result;
+        };
+
+        ggml_status st = GGML_STATUS_SUCCESS;
+        int n_init = 0;
+        while (n_init < n_slots && has_current) {
+            if (!prep(n_init, st)) {
+                for (int i = n_init - 1; i >= 0; i--) {
+                    handle_failed_ubatch(slots[i].ub, st);
+                }
+                return handle_failed_ubatch(slots[n_init].ub, st);
+            }
+            slots[n_init].seq = next_seq++;
+            n_init++;
+        }
+
+        bool seg_ok = true;
+        for (int i = 0; i < n_init; i++) {
+            slots[i].n_seg = ggml_backend_sched_graph_compute_async_segments_setup(slots[i].sched);
+            seg_ok = seg_ok && slots[i].n_seg >= 1;
+        }
+
+        if (!seg_ok) {
+            // No CUDA TP hooks (or no AR split): nothing has been begun, so run what is prepared and the
+            // rest of the batch serially, in order.
+            static bool warned_unavailable = false;
+            if (!warned_unavailable) {
+                warned_unavailable = true;
+                LLAMA_LOG_WARN("%s: TP rolling overlap unavailable (segments of slot 0=%d; needs the CUDA "
+                               "tensor-parallel allreduce hooks); running serially\n",
+                               __func__, slots[0].n_seg);
+            }
+            for (int i = 0; i < n_init; i++) {
+                const auto s2 = run_serial(slots[i].ub, slots[i].res, slots[i].sched, slots[i].n_out);
+                if (s2 != GGML_STATUS_SUCCESS) {
+                    return handle_failed_ubatch(slots[i].ub, s2);
+                }
+            }
+            while (has_current) {
+                llama_ubatch ub = mctx->get_ubatch();
+                const int32_t n_out = prepare_ubatch(ub);
+                ggml_status s2 = GGML_STATUS_SUCCESS;
+                const auto * res = process_ubatch(ub, ctx_type_to_graph_type(cparams.ctx_type), mctx.get(), s2,
+                                                  sched.get(), gf_res_prev.get(), true, true);
+                if (res == nullptr) {
+                    return handle_failed_ubatch(ub, s2);
+                }
+                has_current = mctx->next();
+                s2 = run_serial(ub, res, sched.get(), n_out);
+                if (s2 != GGML_STATUS_SUCCESS) {
+                    return handle_failed_ubatch(ub, s2);
+                }
+            }
+        } else {
+            static bool logged_bufs = false;
+            if (!logged_bufs) {
+                logged_bufs = true;
+                for (int i = 0; i < n_slots; i++) {
+                    size_t bytes = 0;
+                    for (ggml_backend_t b : backend_ptrs) {
+                        bytes += ggml_backend_sched_get_buffer_size(slots[i].sched, b);
+                    }
+                    LLAMA_LOG_WARN("%s: TP rolling slot %d: compute buffers %.1f MiB\n", __func__, i,
+                                   bytes / (1024.0 * 1024.0));
+                }
+            }
+            for (int i = 0; i < n_init; i++) {
+                const int64_t t0 = timing ? ggml_time_us() : 0;
+                st = begin_slot(i);
+                if (timing) { t_refill += ggml_time_us() - t0; n_refill++; }
+                if (st != GGML_STATUS_SUCCESS) {
+                    return fail_all(st);
+                }
+                slots[i].active   = true;
+                slots[i].next_seg = 0;
+                slots[i].stepped  = false;
+            }
+
+            uint64_t next_extract = 0; // sub-batches complete in order; checked below
+            while (true) {
+                bool any_active = false;
+                for (int j = 0; j < n_slots; j++) {
+                    tp_shard_slot & S = slots[j];
+                    if (S.active) {
+                        // (a) finish S's pending reduce; once every segment of S is enqueued, run its post-splits
+                        const int64_t t0 = timing ? ggml_time_us() : 0;
+                        st = ggml_backend_sched_graph_compute_async_segments_end(S.sched, (size_t) j);
+                        if (timing) { t_end += ggml_time_us() - t0; n_end++; }
+                        if (st != GGML_STATUS_SUCCESS) {
+                            return fail_all(st);
+                        }
+                        if (S.stepped) {
+                            if (S.seq != next_extract) {
+                                LLAMA_LOG_ERROR("%s: TP rolling: sub-batch %llu completed before %llu\n", __func__,
+                                                (unsigned long long) S.seq, (unsigned long long) next_extract);
+                                return fail_all(GGML_STATUS_FAILED);
+                            }
+                            next_extract++;
+                            const int64_t t1 = timing ? ggml_time_us() : 0;
+                            extract_ubatch(S.res, S.ub, S.n_out, n_outputs_prev, n_tokens_prev, S.sched);
+                            n_outputs_prev += S.n_out;
+                            n_tokens_prev  += S.ub.n_tokens;
+                            n_ubatches_tp++; // WP_TP_TRACE only; see tp_trace_decode() below
+                            if (timing) { t_extract += ggml_time_us() - t1; n_sub++; }
+                            S.active = false;
+
+                            // (b) refill the slot with the next sub-batch of this decode call
+                            if (has_current) {
+                                const int64_t t2 = timing ? ggml_time_us() : 0;
+                                if (!prep(j, st)) {
+                                    return fail_all(st);
+                                }
+                                if (ggml_backend_sched_graph_compute_async_segments_setup(S.sched) < 1) {
+                                    LLAMA_LOG_ERROR("%s: TP rolling: segment setup failed mid-batch\n", __func__);
+                                    return fail_all(GGML_STATUS_FAILED);
+                                }
+                                S.seq = next_seq++;
+                                st = begin_slot(j);
+                                if (timing) { t_refill += ggml_time_us() - t2; n_refill++; }
+                                if (st != GGML_STATUS_SUCCESS) {
+                                    return fail_all(st);
+                                }
+                                S.active   = true;
+                                S.next_seg = 0;
+                                S.stepped  = false;
+                            }
+                        }
+                    }
+
+                    // (c) step S's next segment (deferred AR slot = j is set inside the call)
+                    if (S.active && S.next_seg < S.n_seg) {
+                        bool fin = false;
+                        const int64_t t0 = timing ? ggml_time_us() : 0;
+                        st = ggml_backend_sched_graph_compute_async_segments_step(S.sched, (size_t) j, &fin);
+                        if (timing) { t_step += ggml_time_us() - t0; n_step++; }
+                        if (st != GGML_STATUS_SUCCESS) {
+                            return fail_all(st);
+                        }
+                        S.next_seg++;
+                        S.stepped = S.next_seg == S.n_seg;
+                    }
+                    any_active = any_active || S.active;
+                }
+                if (!any_active) {
+                    break;
+                }
+            }
+            ggml_backend_sched_graph_compute_async_segments_defer_off(sched.get());
+            tp_shard_driven = true;
+        }
+
+        if (timing) {
+            LLAMA_LOG_WARN("%s: TPTIMING slots=%d n_tokens=%u sub_batches=%lld step n=%lld avg_us=%.1f | finish n=%lld avg_us=%.1f | "
+                           "refill n=%lld avg_us=%.1f | extract total_us=%lld\n",
+                           __func__, n_slots, n_tokens_all, (long long) n_sub,
+                           (long long) n_step, n_step ? (double) t_step / n_step : 0.0,
+                           (long long) n_end,  n_end  ? (double) t_end  / n_end  : 0.0,
+                           (long long) n_refill, n_refill ? (double) t_refill / n_refill : 0.0,
+                           (long long) t_extract);
+        }
+    } else if (continuous_overlap && overlap_mode == meta_overlap_mode::rolling) {
         struct overlap_slot {
             llama_ubatch            ubatch;
             int32_t                 n_outputs = 0;
@@ -6246,7 +6918,11 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         }
     }
 
-    if (continuous_overlap) {
+    if (continuous_overlap && tp_shard_rolling) {
+        LLAMA_LOG_INFO("%s: TP rolling overlap (shard)%s, split=%u, n_ubatch=%u, sub-batch=%u\n",
+                       __func__, tp_shard_driven ? " (segment pairs)" : " (SERIAL FALLBACK)",
+                       overlap_split, cparams.n_ubatch, memory_ubatch);
+    } else if (continuous_overlap) {
         LLAMA_LOG_INFO("%s: meta overlap mode=%s%s, split=%u, n_ubatch=%u, sub-batch=%u\n",
                        __func__, meta_overlap_mode_name(overlap_mode),
                        overlap_mode == meta_overlap_mode::rolling
@@ -9520,18 +10196,47 @@ static llama_memory_recurrent * llama_memory_rs_view_target(llama_memory_t mem) 
 }
 
 bool llama_memory_rs_view_supported(llama_memory_t mem) {
-    return llama_memory_rs_view_target(mem) != nullptr;
+    // under LLAMA_GDN_REPLAY rs_view_set always declines (the base group is not a snapshot), so the
+    // server must not plan on the snapshot checkpoint and should take its ordinary checkpoints
+    const auto * mr = llama_memory_rs_view_target(mem);
+    return mr != nullptr && !mr->gdn_replay;
 }
 
-bool llama_memory_rs_view_set(llama_memory_t mem, llama_seq_id seq_id, uint32_t rollback) {
-    auto * mr = llama_memory_rs_view_target(mem);
+bool llama_memory_rs_pending(llama_memory_t mem, llama_seq_id seq_id) {
+    const auto * mr = llama_memory_rs_view_target(mem);
+    return mr != nullptr && mr->rs_pending(seq_id);
+}
 
-    return mr != nullptr && mr->rs_view_set(seq_id, rollback);
+// Cross-host TP: the rs view and the paged eviction are reached by the server on the leader's
+// target context, and both change state the follower must hold identically, so they are mirrored
+// like the six functions above. A follower calls these same entry points while applying the frame;
+// g_llama_tp_leader is null in that process, so nothing is re-mirrored.
+bool llama_memory_rs_view_set(llama_memory_t mem, llama_seq_id seq_id, uint32_t rollback) {
+    if (g_llama_tp_leader) {
+        llama_tp_mirror_memory(mem, PIPE_TP_CTRL_RS_VIEW_SET, seq_id, (int32_t) rollback, 0, 0, 0);
+    }
+
+    auto * mr = llama_memory_rs_view_target(mem);
+    const bool res = mr != nullptr && mr->rs_view_set(seq_id, rollback);
+
+    if (g_llama_tp_leader) {
+        llama_tp_trace_mem("leader  ", PIPE_TP_CTRL_RS_VIEW_SET, seq_id, (int32_t) rollback, 0, 0, 0, res ? 1 : 0);
+    }
+
+    return res;
 }
 
 void llama_memory_rs_view_clear(llama_memory_t mem, llama_seq_id seq_id) {
+    if (g_llama_tp_leader) {
+        llama_tp_mirror_memory(mem, PIPE_TP_CTRL_RS_VIEW_CLEAR, seq_id, 0, 0, 0, 0);
+    }
+
     if (auto * mr = llama_memory_rs_view_target(mem)) {
         mr->rs_view_clear(seq_id);
+    }
+
+    if (g_llama_tp_leader) {
+        llama_tp_trace_mem("leader  ", PIPE_TP_CTRL_RS_VIEW_CLEAR, seq_id, 0, 0, 0, 0, -1);
     }
 }
 
@@ -9588,12 +10293,34 @@ bool llama_memory_paged_can_admit(
 }
 
 int llama_memory_paged_evict_seq(llama_memory_t mem, llama_seq_id seq_id) {
+    if (g_llama_tp_leader) {
+        llama_tp_mirror_memory(mem, PIPE_TP_CTRL_PAGED_EVICT, seq_id, 0, 0, 0, 0);
+    }
+
     auto * paged = llama_memory_paged_cast(mem);
-    if (!paged) return -1;
-    return paged->evict_seq_to_warm(seq_id);
+    const int res = paged ? paged->evict_seq_to_warm(seq_id) : -1;
+
+    if (g_llama_tp_leader) {
+        llama_tp_trace_mem("leader  ", PIPE_TP_CTRL_PAGED_EVICT, seq_id, 0, 0, 0, 0, res);
+    }
+
+    return res;
 }
 
 // llama state API
+
+// Cross-host TP: a state restore on the leader is refused (the peer holds a different shard). The
+// refusal is a plain 0 / false return, never an abort, and the reason is logged once per process
+// rather than once per refused request.
+static void llama_tp_refuse_state_restore(const char * fn) {
+    static std::atomic_flag logged = ATOMIC_FLAG_INIT;
+    if (!logged.test_and_set()) {
+        LLAMA_LOG_ERROR("%s: not supported under cross-host tensor parallelism: the peer rank holds "
+                        "a different shard of this state and cannot be restored from one blob. Run "
+                        "with --ctx-checkpoints 0 --cache-ram 0 and without slot save/restore. "
+                        "(Further refusals are not logged.)\n", fn);
+    }
+}
 
 // deprecated
 size_t llama_get_state_size(llama_context * ctx) {
@@ -9642,10 +10369,7 @@ size_t llama_state_set_data(llama_context * ctx, const uint8_t * src, size_t siz
     // different KV contents and produce a plausible wrong answer, so it is refused instead.
     // Server context checkpoints and /slots restore therefore have to be off under --tp-world.
     if (g_llama_tp_leader == ctx) {
-        LLAMA_LOG_ERROR("%s: not supported under cross-host tensor parallelism: the peer rank "
-                        "holds a different shard of this state and cannot be restored from this "
-                        "blob. Run with context checkpoints and slot save/restore disabled.\n",
-                __func__);
+        llama_tp_refuse_state_restore(__func__);
         return 0;
     }
 
@@ -9656,8 +10380,7 @@ size_t llama_state_set_data(llama_context * ctx, const uint8_t * src, size_t siz
 
 bool llama_state_load_file(llama_context * ctx, const char * path_session, llama_token * tokens_out, size_t n_token_capacity, size_t * n_token_count_out) {
     if (g_llama_tp_leader == ctx) {
-        LLAMA_LOG_ERROR("%s: not supported under cross-host tensor parallelism (see "
-                        "llama_state_seq_set_data_ext)\n", __func__);
+        llama_tp_refuse_state_restore(__func__);
         return false;
     }
 
@@ -9712,10 +10435,7 @@ size_t llama_state_seq_set_data_ext(llama_context * ctx, const uint8_t * src, si
     // different KV contents and produce a plausible wrong answer, so it is refused instead.
     // Server context checkpoints and /slots restore therefore have to be off under --tp-world.
     if (g_llama_tp_leader == ctx) {
-        LLAMA_LOG_ERROR("%s: not supported under cross-host tensor parallelism: the peer rank "
-                        "holds a different shard of this state and cannot be restored from this "
-                        "blob. Run with context checkpoints and slot save/restore disabled.\n",
-                __func__);
+        llama_tp_refuse_state_restore(__func__);
         return 0;
     }
 
@@ -9744,10 +10464,7 @@ size_t llama_state_seq_load_file(llama_context * ctx, const char * filepath, lla
     // different KV contents and produce a plausible wrong answer, so it is refused instead.
     // Server context checkpoints and /slots restore therefore have to be off under --tp-world.
     if (g_llama_tp_leader == ctx) {
-        LLAMA_LOG_ERROR("%s: not supported under cross-host tensor parallelism: the peer rank "
-                        "holds a different shard of this state and cannot be restored from this "
-                        "blob. Run with context checkpoints and slot save/restore disabled.\n",
-                __func__);
+        llama_tp_refuse_state_restore(__func__);
         return 0;
     }
 

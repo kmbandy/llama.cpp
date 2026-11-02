@@ -1332,6 +1332,15 @@ bool common_params_parse(int argc, char ** argv, common_params & params, llama_e
             ctx_arg.params = params_org;
             return false;
         }
+        {
+            // a tensor-parallel shard names its own rank; --tp-rank must agree with it when given
+            std::string tp_err;
+            if (!common_tp_resolve_shard_rank(ctx_arg.params, tp_err)) {
+                fprintf(stderr, "%s\n", tp_err.c_str());
+                ctx_arg.params = params_org;
+                return false;
+            }
+        }
         if (ctx_arg.params.usage) {
             common_params_print_usage(ctx_arg);
             if (ctx_arg.print_usage) {
@@ -3366,6 +3375,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         "window [N, N + <number of local devices>). Rank 0 listens for the peer, others connect.",
         [](common_params & params, int value) {
             params.tp_rank = value;
+            params.tp_rank_set = true;
         }
     ).set_env("LLAMA_ARG_TP_RANK"));
     add_opt(common_arg(

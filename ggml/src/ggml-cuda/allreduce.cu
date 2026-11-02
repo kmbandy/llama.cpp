@@ -832,6 +832,482 @@ static __global__ void ggml_cuda_ar_kernel(
     }
 }
 
+// ---------------------------------------------------------------------------
+// Chunked kernel AllReduce, q8_0 wire -- 2 GPUs, F32 input, count % 32 == 0.
+//
+// Selected by GGML_CUDA_AR_CHUNK_WIRE=q8_0 (see ggml_cuda_ar_allreduce_sync).
+// Same launch geometry, per-block arrival tokens, handshake and spin watchdog
+// as ggml_cuda_ar_kernel; only the wire format and the phase 1 / phase 3 bodies
+// differ. The chunk travels as q8_0 blocks (32 elements = one fp16 scale
+// d = amax/127 plus 32 int8 q = roundf(x/d), the same arithmetic as the duplex
+// codec pack kernel) in struct-of-arrays layout within host_mine / host_other:
+//
+//     [ fp16 scale[nb], zero-padded to 16 B | int8 qs[nb * 32] ]
+//
+// so the qs array starts 16 B aligned and every block's 32 bytes are contiguous.
+// Work mapping: 8 consecutive threads own one q8 block, each thread 4 elements
+// (one float4 of the local partial, one dword of wire qs; int8 j of the dword
+// is element 4*sub + j, little-endian). Host-side traffic is therefore dword
+// stores in phase 1 and dword loads in phase 3, not byte accesses across PCIe.
+// Block ib belongs to thread group (gtid / 8) in both phases, so a CUDA block's
+// stripe is identical on both ranks and its arrival token covers its own writes.
+//
+// Phase 1 (all threads): pack the local F32 partial into the wire.
+// Phase 2: identical to ggml_cuda_ar_kernel.
+// Phase 3 (all threads): sum = dq(q(local)) + dq(peer). The local partial is
+//   re-quantized through the same q8 arithmetic before the add, so both ranks
+//   add the same two rounded values and produce bit-identical F32 results.
+// ---------------------------------------------------------------------------
+
+// Bytes of a q8 wire chunk of n_blocks blocks: the fp16 scale region rounded up
+// to 16 B (so the qs region that follows stays 16 B aligned), then 32 B per block.
+static size_t ggml_cuda_ar_q8_wire_bytes(size_t n_blocks) {
+    const size_t scale_bytes = (n_blocks * sizeof(half) + 15) & ~(size_t) 15;
+    return scale_bytes + n_blocks * QK8_0;
+}
+
+// Largest multiple of QK8_0 elements whose q8 wire chunk fits in buf_bytes.
+static size_t ggml_cuda_ar_q8_max_elems(size_t buf_bytes) {
+    size_t nb = buf_bytes / (sizeof(half) + QK8_0);
+    while (nb > 0 && ggml_cuda_ar_q8_wire_bytes(nb) > buf_bytes) {
+        --nb;
+    }
+    return nb * QK8_0;
+}
+
+// q8_0 quantization of this thread's 4 elements of a block. The block amax is
+// reduced over the 8 lanes that share the block. Arithmetic is identical to
+// quantize_f32_q8_0_block and the duplex pack/unpack kernels.
+static __device__ __forceinline__ void ggml_cuda_ar_q8_quant4(const float4 x, float (&q)[4], float & d) {
+    float amax = fmaxf(fmaxf(fabsf(x.x), fabsf(x.y)), fmaxf(fabsf(x.z), fabsf(x.w)));
+    amax = warp_reduce_max<8>(amax);
+    d = amax / ((1 << 7) - 1);
+    const float id = d ? 1.0f / d : 0.0f;
+    q[0] = roundf(x.x * id);
+    q[1] = roundf(x.y * id);
+    q[2] = roundf(x.z * id);
+    q[3] = roundf(x.w * id);
+}
+
+static __global__ void ggml_cuda_ar_kernel_q8(
+        const float *              sendbuf,
+        float *                    recvbuf,
+        char * __restrict__        host_mine,
+        const char * __restrict__  host_other,
+        int                        count,
+        int *                      arrival_mine,
+        int *                      arrival_other,
+        int                        token,
+        int                        rank,
+        int                        slot,
+        volatile ggml_cuda_ar_spin_debug * dbg,
+        uint64_t                   budget_cycles) {
+
+    constexpr int ARRIVAL_INTS = (int)(GGML_CUDA_AR_ARRIVAL_STRIDE / sizeof(int));
+    constexpr int LANES_PER_BLOCK = QK8_0 / 4;      // 8 threads, 4 elements each
+
+    const int tid        = threadIdx.x;
+    const int bid        = blockIdx.x;
+    const int gtid       = bid * blockDim.x + tid;
+    const int gnt        = gridDim.x * blockDim.x;
+    const int sub        = gtid & (LANES_PER_BLOCK - 1);   // blockDim is a multiple of 8
+    const int n_blocks   = count / QK8_0;                  // count % 32 == 0 (host-checked)
+    const int ib0        = gtid / LANES_PER_BLOCK;
+    const int ib_stride  = gnt / LANES_PER_BLOCK;
+
+    const size_t scale_bytes = ((size_t) n_blocks * sizeof(half) + 15) & ~(size_t) 15;
+    half           * scales_mine  = reinterpret_cast<half *>(host_mine);
+    uint32_t       * qs_mine     = reinterpret_cast<uint32_t *>(host_mine + scale_bytes);
+    const half     * scales_other = reinterpret_cast<const half *>(host_other);
+    const uint32_t * qs_other    = reinterpret_cast<const uint32_t *>(host_other + scale_bytes);
+    const float4   * src4        = reinterpret_cast<const float4 *>(sendbuf);
+    float4         * dst4        = reinterpret_cast<float4 *>(recvbuf);
+
+    // Phase 1: pack the local partial into host_mine.
+    for (int ib = ib0; ib < n_blocks; ib += ib_stride) {
+        float q[4], d;
+        ggml_cuda_ar_q8_quant4(src4[ib * LANES_PER_BLOCK + sub], q, d);
+        const uint32_t packed =
+            ((uint32_t) (uint8_t) (int8_t) q[0])        |
+            ((uint32_t) (uint8_t) (int8_t) q[1] <<  8)  |
+            ((uint32_t) (uint8_t) (int8_t) q[2] << 16)  |
+            ((uint32_t) (uint8_t) (int8_t) q[3] << 24);
+        qs_mine[ib * LANES_PER_BLOCK + sub] = packed;
+        if (sub == 0) {
+            const half dh = d;
+            scales_mine[ib] = dh;
+        }
+    }
+
+    // Commit this block's host writes before signalling.
+    __threadfence_system();
+    __syncthreads();
+
+    // Phase 2: identical handshake to ggml_cuda_ar_kernel (per-block token slot,
+    // spin budget, trap on stall). See that kernel for the commentary.
+    if (tid == 0) {
+        int       * my_slot    = arrival_mine  + bid * ARRIVAL_INTS;
+        const int * other_slot = arrival_other + bid * ARRIVAL_INTS;
+
+        ggml_cuda_ar_signal_set(my_slot, token);
+        __threadfence_system();
+
+        int iters = 0;
+#if defined(__HIP_PLATFORM_AMD__) || defined(__HIP__)
+        const unsigned long long t_start = (budget_cycles != 0) ? wall_clock64() : 0;
+#endif
+        while (ggml_cuda_ar_signal_get(other_slot) != token) {
+            ggml_cuda_ar_spin_pause();
+            if (budget_cycles != 0) {
+                ++iters;
+#if defined(__HIP_PLATFORM_AMD__) || defined(__HIP__)
+                if ((iters & 1023) == 0) {
+                    const unsigned long long elapsed = wall_clock64() - t_start;
+                    if (elapsed > budget_cycles) {
+                        ggml_cuda_ar_spin_trap(dbg, rank, slot, bid, token,
+                                               ggml_cuda_ar_signal_get(other_slot), elapsed);
+                    }
+                }
+#else
+                if (iters >= 2000000000) {
+                    ggml_cuda_ar_spin_trap(dbg, rank, slot, bid, token,
+                                           ggml_cuda_ar_signal_get(other_slot), 0);
+                }
+#endif // defined(__HIP_PLATFORM_AMD__) || defined(__HIP__)
+            }
+        }
+    }
+
+    __syncthreads();
+
+    // Acquire the peer's host_other writes (this block's stripe of them).
+    __threadfence_system();
+
+    // Phase 3: dequantize the peer block and add the locally re-quantized block.
+    for (int ib = ib0; ib < n_blocks; ib += ib_stride) {
+        const int   li = ib * LANES_PER_BLOCK + sub;
+        float q[4], d;
+        ggml_cuda_ar_q8_quant4(src4[li], q, d);
+        const half  dh   = d;
+        const float ld   = (float) dh;
+        const float sc   = (float) scales_other[ib];
+        const uint32_t w = qs_other[li];
+        float4 o;
+        // Local term and peer term are separate statements so no contraction
+        // can fuse them differently on the two ranks.
+        const float l0 = q[0] * ld, p0 = (float) (int8_t) (w & 0xffu)         * sc;
+        const float l1 = q[1] * ld, p1 = (float) (int8_t) ((w >>  8) & 0xffu) * sc;
+        const float l2 = q[2] * ld, p2 = (float) (int8_t) ((w >> 16) & 0xffu) * sc;
+        const float l3 = q[3] * ld, p3 = (float) (int8_t) ((w >> 24) & 0xffu) * sc;
+        o.x = l0 + p0;
+        o.y = l1 + p1;
+        o.z = l2 + p2;
+        o.w = l3 + p3;
+        dst4[li] = o;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Replay-safe chunked kernels (GGML_CUDA_AR_REPLAY_SAFE=1).
+//
+// Same wire format, phases and per-block arrival handshake as ggml_cuda_ar_kernel
+// and ggml_cuda_ar_kernel_q8, but nothing about the call is baked into the launch,
+// so one captured graph can be replayed indefinitely:
+//   * token and slot are not kernel arguments. Each rank has a device-visible seq
+//     word; the AR kernel reads it, token = seq + 1, slot = token % POOL.
+//     ggml_cuda_ar_seq_bump_kernel is enqueued after the AR kernel on the same
+//     stream and advances seq, so every block of one AR sees the same value.
+//   * overwrite guard lives in the kernel: before phase 1 writes host_mine[slot]
+//     for token T, thread 0 waits until the peer's ack[slot] >= T - POOL, i.e. the
+//     peer finished phase 3 of T - POOL (its last read of that slot). The ack is
+//     written by ggml_cuda_ar_seq_bump_kernel after the AR kernel completed on that
+//     rank, so it is stream-ordered after phase 3.
+//   * no host state on the path: no acquire_slot, no events, no watchdog stores.
+// The spin waits keep the budget trap of the legacy kernels.
+// Token arithmetic is uint32 and wrap-safe: comparisons use the signed difference,
+// arrival matching is ==, and slot = token % POOL is wrap-consistent (POOL is a power of two).
+// ---------------------------------------------------------------------------
+
+// Budgeted spin on a host-coherent word: GE=false waits for *word == target,
+// GE=true waits for *word - target >= 0 (wrap-safe). Mirrors the legacy phase 2 loop.
+template <bool GE>
+static __device__ __forceinline__ void ggml_cuda_ar_spin_wait(
+        const int * word, uint32_t target, volatile ggml_cuda_ar_spin_debug * dbg,
+        int rank, int slot, int bid, uint32_t token, uint64_t budget_cycles) {
+    int iters = 0;
+#if defined(__HIP_PLATFORM_AMD__) || defined(__HIP__)
+    const unsigned long long t_start = (budget_cycles != 0) ? wall_clock64() : 0;
+#endif
+    for (;;) {
+        const uint32_t v = (uint32_t) ggml_cuda_ar_signal_get(word);
+        if (GE ? ((int32_t) (v - target) >= 0) : (v == target)) {
+            return;
+        }
+        ggml_cuda_ar_spin_pause();
+        if (budget_cycles != 0) {
+            ++iters;
+#if defined(__HIP_PLATFORM_AMD__) || defined(__HIP__)
+            if ((iters & 1023) == 0) {
+                const unsigned long long elapsed = wall_clock64() - t_start;
+                if (elapsed > budget_cycles) {
+                    ggml_cuda_ar_spin_trap(dbg, rank, slot, bid, (int) token, (int) v, elapsed);
+                }
+            }
+#else
+            if (iters >= 2000000000) {
+                ggml_cuda_ar_spin_trap(dbg, rank, slot, bid, (int) token, (int) v, 0);
+            }
+#endif // defined(__HIP_PLATFORM_AMD__) || defined(__HIP__)
+        }
+    }
+}
+
+// Prologue shared by the rs kernels: block-wide read of the seq word, token/slot
+// derivation, and the overwrite guard (peer's ack of slot - POOL). Returns token.
+static __device__ __forceinline__ uint32_t ggml_cuda_ar_rs_begin(
+        const int * seq_mine, const int * ack_other, int pool, int & slot_out,
+        volatile ggml_cuda_ar_spin_debug * dbg, int rank, uint64_t budget_cycles) {
+    constexpr int ARRIVAL_INTS = (int)(GGML_CUDA_AR_ARRIVAL_STRIDE / sizeof(int));
+    __shared__ uint32_t s_token;
+    if (threadIdx.x == 0) {
+        // Same volatile/acquire system-scope load as the arrival reads.
+        s_token = (uint32_t) ggml_cuda_ar_signal_get(seq_mine) + 1u;
+    }
+    __syncthreads();
+    const uint32_t token = s_token;
+    slot_out = (int) (token % (uint32_t) pool);
+    if (threadIdx.x == 0) {
+        // Unconditional and wrap-safe (GE compare on the difference). For token <= pool
+        // the target wraps to a large negative difference and the zeroed ack words pass.
+        ggml_cuda_ar_spin_wait<true>(ack_other + slot_out * ARRIVAL_INTS, token - (uint32_t) pool,
+                                     dbg, rank, slot_out, blockIdx.x, token, budget_cycles);
+    }
+    __syncthreads();
+    return token;
+}
+
+// Phase 2 of the rs kernels: same handshake as the legacy kernels, with the arrival
+// rings addressed from (slot, rank) on device. Ends with the acquire fence that
+// phase 3 needs.
+static __device__ __forceinline__ void ggml_cuda_ar_rs_handshake(
+        char * arrival_base, int n_devices, int slot, int rank, int peer, uint32_t token,
+        volatile ggml_cuda_ar_spin_debug * dbg, uint64_t budget_cycles) {
+    constexpr int ARRIVAL_INTS = (int)(GGML_CUDA_AR_ARRIVAL_STRIDE / sizeof(int));
+    if (threadIdx.x == 0) {
+        const size_t blk_off = (size_t) GGML_CUDA_AR_KERNEL_BLOCKS * GGML_CUDA_AR_ARRIVAL_STRIDE;
+        int       * my_slot    = reinterpret_cast<int *>(arrival_base + ((size_t) slot * n_devices + rank) * blk_off)
+                                 + blockIdx.x * ARRIVAL_INTS;
+        const int * other_slot = reinterpret_cast<const int *>(arrival_base + ((size_t) slot * n_devices + peer) * blk_off)
+                                 + blockIdx.x * ARRIVAL_INTS;
+        ggml_cuda_ar_signal_set(my_slot, (int) token);
+        __threadfence_system();
+        ggml_cuda_ar_spin_wait<false>(other_slot, token, dbg, rank, slot, blockIdx.x, token, budget_cycles);
+    }
+    __syncthreads();
+    __threadfence_system();
+}
+
+// Phase 1 (generic): cast sendbuf (T_dst) -> host_mine (T_wire). Body identical to
+// ggml_cuda_ar_kernel phase 1.
+template <typename T_dst, typename T_wire>
+static __device__ __forceinline__ void ggml_cuda_ar_rs_cast_out(
+        const T_dst * sendbuf, T_wire * __restrict__ host_mine, int count) {
+    constexpr int ELEMS_PER_VEC = ggml_cuda_get_max_cpy_bytes() / sizeof(T_wire);
+    const int tid       = threadIdx.x;
+    const int gtid      = blockIdx.x * blockDim.x + tid;
+    const int gnt       = gridDim.x * blockDim.x;
+    const int count_vec = count / ELEMS_PER_VEC;
+    const int tail      = count_vec * ELEMS_PER_VEC;
+    for (int i = gtid; i < count_vec; i += gnt) {
+        const int off = i * ELEMS_PER_VEC;
+        T_wire wire[ELEMS_PER_VEC];
+        #pragma unroll
+        for (int k = 0; k < ELEMS_PER_VEC; ++k) {
+            wire[k] = ggml_cuda_cast<T_wire>(sendbuf[off + k]);
+        }
+        ggml_cuda_memcpy_1<sizeof(wire)>(&host_mine[off], wire);
+    }
+    if (blockIdx.x == 0 && tid < count - tail) {
+        host_mine[tail + tid] = ggml_cuda_cast<T_wire>(sendbuf[tail + tid]);
+    }
+}
+
+// Phase 3 (generic): body identical to ggml_cuda_ar_kernel phase 3.
+template <typename T_dst, typename T_wire>
+static __device__ __forceinline__ void ggml_cuda_ar_rs_sum_in(
+        const T_dst * sendbuf, T_dst * recvbuf, const T_wire * __restrict__ host_other, int count) {
+    constexpr int ELEMS_PER_VEC = ggml_cuda_get_max_cpy_bytes() / sizeof(T_wire);
+    const int tid       = threadIdx.x;
+    const int gtid      = blockIdx.x * blockDim.x + tid;
+    const int gnt       = gridDim.x * blockDim.x;
+    const int count_vec = count / ELEMS_PER_VEC;
+    const int tail      = count_vec * ELEMS_PER_VEC;
+    for (int i = gtid; i < count_vec; i += gnt) {
+        const int off = i * ELEMS_PER_VEC;
+        T_wire wire[ELEMS_PER_VEC];
+        ggml_cuda_memcpy_1<sizeof(wire)>(wire, &host_other[off]);
+        #pragma unroll
+        for (int k = 0; k < ELEMS_PER_VEC; ++k) {
+            const T_wire d_low = ggml_cuda_cast<T_wire>(sendbuf[off + k]);
+            recvbuf[off + k] = ggml_cuda_cast<T_dst>(
+                ggml_cuda_cast<float>(d_low) + ggml_cuda_cast<float>(wire[k]));
+        }
+    }
+    if (blockIdx.x == 0 && tid < count - tail) {
+        const T_wire d_low = ggml_cuda_cast<T_wire>(sendbuf[tail + tid]);
+        recvbuf[tail + tid] = ggml_cuda_cast<T_dst>(
+            ggml_cuda_cast<float>(d_low) +
+            ggml_cuda_cast<float>(host_other[tail + tid]));
+    }
+}
+
+// Replay-safe generic chunk AR. host_mine_base / host_other_base are the rank's own
+// and the peer's host_buf bases (POOL slots of buf_bytes); arrival_base is the
+// arrival ring base; seq_mine / ack_other point at this rank's seq word / the peer's
+// ack[0]. Pool size is passed in (kept out of this TU's early definitions).
+template <typename T_dst, typename T_wire>
+static __global__ void ggml_cuda_ar_kernel_rs(
+        const T_dst *                    sendbuf,
+        T_dst *                          recvbuf,
+        char *                           host_mine_base,
+        const char *                     host_other_base,
+        size_t                           buf_bytes,
+        int                              count,
+        char *                           arrival_base,
+        int                              n_devices,
+        int                              rank,
+        int                              peer,
+        int                              pool,
+        const int *                      seq_mine,
+        const int *                      ack_other,
+        volatile ggml_cuda_ar_spin_debug * dbg,
+        uint64_t                         budget_cycles) {
+    int slot = 0;
+    const uint32_t token = ggml_cuda_ar_rs_begin(seq_mine, ack_other, pool, slot, dbg, rank, budget_cycles);
+
+    T_wire       * host_mine  = reinterpret_cast<T_wire *>(host_mine_base + (size_t) slot * buf_bytes);
+    const T_wire * host_other = reinterpret_cast<const T_wire *>(host_other_base + (size_t) slot * buf_bytes);
+
+    ggml_cuda_ar_rs_cast_out<T_dst, T_wire>(sendbuf, host_mine, count);
+    __threadfence_system();
+    __syncthreads();
+
+    ggml_cuda_ar_rs_handshake(arrival_base, n_devices, slot, rank, peer, token, dbg, budget_cycles);
+
+    ggml_cuda_ar_rs_sum_in<T_dst, T_wire>(sendbuf, recvbuf, host_other, count);
+}
+
+// q8_0 phase bodies, identical to ggml_cuda_ar_kernel_q8 phases 1 and 3.
+static __device__ __forceinline__ void ggml_cuda_ar_q8_rs_pack(
+        const float * sendbuf, char * host_mine, int count, int gtid, int gnt) {
+    constexpr int LANES_PER_BLOCK = QK8_0 / 4;
+    const int sub       = gtid & (LANES_PER_BLOCK - 1);
+    const int n_blocks  = count / QK8_0;
+    const int ib0       = gtid / LANES_PER_BLOCK;
+    const int ib_stride = gnt / LANES_PER_BLOCK;
+    const size_t scale_bytes = ((size_t) n_blocks * sizeof(half) + 15) & ~(size_t) 15;
+    half     * scales_mine = reinterpret_cast<half *>(host_mine);
+    uint32_t * qs_mine     = reinterpret_cast<uint32_t *>(host_mine + scale_bytes);
+    const float4 * src4   = reinterpret_cast<const float4 *>(sendbuf);
+    for (int ib = ib0; ib < n_blocks; ib += ib_stride) {
+        float q[4], d;
+        ggml_cuda_ar_q8_quant4(src4[ib * LANES_PER_BLOCK + sub], q, d);
+        const uint32_t packed =
+            ((uint32_t) (uint8_t) (int8_t) q[0])        |
+            ((uint32_t) (uint8_t) (int8_t) q[1] <<  8)  |
+            ((uint32_t) (uint8_t) (int8_t) q[2] << 16)  |
+            ((uint32_t) (uint8_t) (int8_t) q[3] << 24);
+        qs_mine[ib * LANES_PER_BLOCK + sub] = packed;
+        if (sub == 0) {
+            const half dh = d;
+            scales_mine[ib] = dh;
+        }
+    }
+}
+
+static __device__ __forceinline__ void ggml_cuda_ar_q8_rs_sum(
+        const float * sendbuf, float * recvbuf, const char * host_other, int count, int gtid, int gnt) {
+    constexpr int LANES_PER_BLOCK = QK8_0 / 4;
+    const int sub       = gtid & (LANES_PER_BLOCK - 1);
+    const int n_blocks  = count / QK8_0;
+    const int ib0       = gtid / LANES_PER_BLOCK;
+    const int ib_stride = gnt / LANES_PER_BLOCK;
+    const size_t scale_bytes = ((size_t) n_blocks * sizeof(half) + 15) & ~(size_t) 15;
+    const half     * scales_other = reinterpret_cast<const half *>(host_other);
+    const uint32_t * qs_other     = reinterpret_cast<const uint32_t *>(host_other + scale_bytes);
+    const float4   * src4 = reinterpret_cast<const float4 *>(sendbuf);
+    float4         * dst4 = reinterpret_cast<float4 *>(recvbuf);
+    for (int ib = ib0; ib < n_blocks; ib += ib_stride) {
+        const int   li = ib * LANES_PER_BLOCK + sub;
+        float q[4], d;
+        ggml_cuda_ar_q8_quant4(src4[li], q, d);
+        const half  dh   = d;
+        const float ld   = (float) dh;
+        const float sc   = (float) scales_other[ib];
+        const uint32_t w = qs_other[li];
+        float4 o;
+        const float l0 = q[0] * ld, p0 = (float) (int8_t) (w & 0xffu)         * sc;
+        const float l1 = q[1] * ld, p1 = (float) (int8_t) ((w >>  8) & 0xffu) * sc;
+        const float l2 = q[2] * ld, p2 = (float) (int8_t) ((w >> 16) & 0xffu) * sc;
+        const float l3 = q[3] * ld, p3 = (float) (int8_t) ((w >> 24) & 0xffu) * sc;
+        o.x = l0 + p0;
+        o.y = l1 + p1;
+        o.z = l2 + p2;
+        o.w = l3 + p3;
+        dst4[li] = o;
+    }
+}
+
+// Replay-safe q8_0 chunk AR (count % 32 == 0). Same arguments as ggml_cuda_ar_kernel_rs.
+static __global__ void ggml_cuda_ar_kernel_q8_rs(
+        const float *                    sendbuf,
+        float *                          recvbuf,
+        char *                           host_mine_base,
+        const char *                     host_other_base,
+        size_t                           buf_bytes,
+        int                              count,
+        char *                           arrival_base,
+        int                              n_devices,
+        int                              rank,
+        int                              peer,
+        int                              pool,
+        const int *                      seq_mine,
+        const int *                      ack_other,
+        volatile ggml_cuda_ar_spin_debug * dbg,
+        uint64_t                         budget_cycles) {
+    int slot = 0;
+    const uint32_t token = ggml_cuda_ar_rs_begin(seq_mine, ack_other, pool, slot, dbg, rank, budget_cycles);
+
+    char       * host_mine  = host_mine_base + (size_t) slot * buf_bytes;
+    const char * host_other = host_other_base + (size_t) slot * buf_bytes;
+    const int gtid = blockIdx.x * blockDim.x + threadIdx.x;
+    const int gnt  = gridDim.x * blockDim.x;
+
+    ggml_cuda_ar_q8_rs_pack(sendbuf, host_mine, count, gtid, gnt);
+    __threadfence_system();
+    __syncthreads();
+
+    ggml_cuda_ar_rs_handshake(arrival_base, n_devices, slot, rank, peer, token, dbg, budget_cycles);
+
+    ggml_cuda_ar_q8_rs_sum(sendbuf, recvbuf, host_other, count, gtid, gnt);
+}
+
+// Ack + seq advance, one thread, enqueued after the AR kernel on the same stream
+// (so the AR kernel has fully completed on this rank when it runs). Recomputes the
+// token from seq exactly as the AR kernel did, publishes ack[slot] = token to the
+// peer, then seq = token.
+static __global__ void ggml_cuda_ar_seq_bump_kernel(int * seq_mine, int * ack_mine, int pool) {
+    constexpr int ARRIVAL_INTS = (int)(GGML_CUDA_AR_ARRIVAL_STRIDE / sizeof(int));
+    if (blockIdx.x != 0 || threadIdx.x != 0) {
+        return;
+    }
+    const uint32_t token = (uint32_t) ggml_cuda_ar_signal_get(seq_mine) + 1u;
+    ggml_cuda_ar_signal_set(ack_mine + (int) (token % (uint32_t) pool) * ARRIVAL_INTS, (int) token);
+    // ack must be system-visible to the peer before seq advances on this rank.
+    __threadfence_system();
+    ggml_cuda_ar_signal_set(seq_mine, (int) token);
+}
+
 // Combined load-convert-add kernel.  The peer's contribution arrives as T_src
 // (which may be a lower-precision type than T_dst when the BF16 round-trip is
 // active).  For bit-equivalence between the two GPUs, dst is first rounded
@@ -1541,7 +2017,14 @@ static const ggml_cuda_ar_codec * ggml_cuda_ar_codec_from_type(ggml_type type) {
 // from AR N-2 by the time we get to AR N.  acquire_slot's
 // cudaEventSynchronize on ev.ker for both devices makes that consumption
 // explicit before we overwrite host_buf[slot] for the new AR.
-static constexpr int GGML_CUDA_AR_POOL_SIZE = 2;
+static constexpr int GGML_CUDA_AR_POOL_SIZE = 8; // was 2: the acquire_slot host wait paced every decode AllReduce (2026-10-22 TP decode probe)
+// Replay-safe tokens are uint32 and wrap at 2^32; slot = token % POOL stays consistent
+// across the wrap only if POOL divides 2^32, i.e. POOL is a power of two.
+static_assert((GGML_CUDA_AR_POOL_SIZE & (GGML_CUDA_AR_POOL_SIZE - 1)) == 0,
+              "replay-safe slot = token % POOL requires a power-of-two POOL");
+// Replay-safe control block per rank: one seq word, then POOL ack words, each on its own
+// ARRIVAL_STRIDE line (GGML_CUDA_AR_REPLAY_SAFE=1 only).
+static constexpr size_t GGML_CUDA_AR_CTL_RANK_BYTES = (1 + GGML_CUDA_AR_POOL_SIZE) * GGML_CUDA_AR_ARRIVAL_STRIDE;
 
 // Maximum chunk size (bytes per GPU) handled by one chunked kernel launch.
 // Larger tensors are reduced by issuing multiple chunked launches.
@@ -1727,7 +2210,9 @@ struct ggml_cuda_ar_pipeline {
     size_t   bf16_threshold; // tensors >= this size (bytes) are reduced via FP32->BF16 round-trip; 0 disables
     const struct ggml_cuda_ar_codec * wire_codec;
     bool     wire_codec_explicit;
+    ggml_type chunk_wire;    // GGML_CUDA_AR_CHUNK_WIRE: GGML_TYPE_BF16 (default) or GGML_TYPE_Q8_0 for the chunked kernel
     uint64_t call_count;
+    bool     replay_safe;    // GGML_CUDA_AR_REPLAY_SAFE=1: device-side seq/ack, no host acquire_slot
 
     // Per-device resources.
     ggml_cuda_ar_host_mapping host_buf[GGML_CUDA_MAX_DEVICES];   // pinned staging (chunked kernel)
@@ -1754,6 +2239,8 @@ struct ggml_cuda_ar_pipeline {
     // memory; CPU never reads/writes -- only the kernel and cudaMemset.
     // Use ggml_cuda_ar_arrival_ptr() to index.
     ggml_cuda_ar_host_mapping arrival;
+    // Replay-safe control block (ctl.dev + rank * GGML_CUDA_AR_CTL_RANK_BYTES): seq word, then ack[POOL].
+    ggml_cuda_ar_host_mapping ctl;
 
     // Spin watchdog: one debug record per device, host-coherent pinned
     // memory (see ggml_cuda_ar_spin_debug). spin_budget_cycles is the
@@ -2570,6 +3057,36 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(const int * devices, size_t n
     // ne).  Set GGML_CUDA_AR_BF16_THRESHOLD=0 to disable, or to a larger
     // byte threshold to opt out for small tensors.
     p->bf16_threshold   = ggml_cuda_ar_env_u64("GGML_CUDA_AR_BF16_THRESHOLD", 1);
+    // Chunked-kernel wire for F32 reductions: bf16 (default, unchanged) or q8_0
+    // (ggml_cuda_ar_kernel_q8; count % 32 == 0 only, other shapes stay bf16).
+    {
+        const char * cw = getenv("GGML_CUDA_AR_CHUNK_WIRE");
+        if (cw != nullptr && strcmp(cw, "q8_0") == 0) {
+            p->chunk_wire = GGML_TYPE_Q8_0;
+        } else {
+            if (cw != nullptr && cw[0] != 0 && strcmp(cw, "bf16") != 0) {
+                GGML_LOG_WARN("%s: unknown GGML_CUDA_AR_CHUNK_WIRE='%s' (expected q8_0 or bf16); using bf16\n",
+                              __func__, cw);
+            }
+            p->chunk_wire = GGML_TYPE_BF16;
+        }
+    }
+    // Replay-safe chunked path (default off; legacy path unchanged when off).
+    {
+        const char * rs = getenv("GGML_CUDA_AR_REPLAY_SAFE");
+        p->replay_safe = rs != nullptr && strcmp(rs, "1") == 0;
+        // GGML_META_OVERLAP=1 uses the split begin/end path, whose cross-device waits sit in
+        // the same per-device streams as the spinning rs kernel (2026-09-16 freeze class).
+        // Same gate as ggml_backend_meta_overlap_enabled; fall back to legacy rather than risk it.
+        const char * ov = getenv("GGML_META_OVERLAP");
+        if (p->replay_safe && ov != nullptr && strcmp(ov, "1") == 0) {
+            GGML_LOG_WARN("%s: GGML_CUDA_AR_REPLAY_SAFE=1 ignored: GGML_META_OVERLAP=1 (legacy chunked path)\n", __func__);
+            p->replay_safe = false;
+        }
+        GGML_LOG_INFO("%s: chunked AR path: %s\n", __func__, p->replay_safe ?
+                      "replay-safe (device seq/ack, compute stream, no host acquire)" :
+                      "legacy (host acquire_slot)");
+    }
     const char * wire_env = getenv("GGML_CUDA_AR_WIRE_TYPE");
     p->wire_codec_explicit = wire_env && wire_env[0];
     p->wire_codec = ggml_cuda_ar_codec_from_name(wire_env && wire_env[0] ? wire_env : "bf16");
@@ -2661,6 +3178,27 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(const int * devices, size_t n
     }
 #endif // defined(GGML_USE_HIP)
 
+    // Replay-safe control block: host-coherent like the arrival ring, zeroed once.
+    if (p->replay_safe) {
+        const size_t ctl_bytes = (size_t) n_devices * GGML_CUDA_AR_CTL_RANK_BYTES;
+        if (p->ctl.alloc(ctl_bytes, GGML_CUDA_AR_HOST_COHERENT) != cudaSuccess) {
+            GGML_LOG_ERROR("%s: alloc for replay-safe ctl block failed (%zu bytes)\n",
+                           __func__, ctl_bytes);
+            ggml_cuda_ar_pipeline_free(p);
+            return nullptr;
+        }
+#if defined(GGML_USE_HIP)
+        std::memset(p->ctl.host, 0, ctl_bytes);
+#else
+        ggml_cuda_set_device(p->devices[0]);
+        if (cudaMemset(p->ctl.dev, 0, ctl_bytes) != cudaSuccess) {
+            GGML_LOG_ERROR("%s: cudaMemset for replay-safe ctl block failed (%zu bytes)\n", __func__, ctl_bytes);
+            ggml_cuda_ar_pipeline_free(p);
+            return nullptr;
+        }
+#endif
+    }
+
     // Per-device pinned staging buffers -- POOL_SIZE-deep ring so the chunked-
     // kernel can write the next slot's data while the peer is still reading
     // the previous slot's. Indexed by (slot * buf_bytes) at the call site.
@@ -2720,7 +3258,7 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(const int * devices, size_t n
     // cross-device use would silently read the wrong memory, so bail out to the
     // generic AllReduce instead.
     {
-        const ggml_cuda_ar_host_mapping * shared[] = { &p->arrival, &p->host_buf[0], &p->host_buf[1] };
+        const ggml_cuda_ar_host_mapping * shared[] = { &p->arrival, &p->ctl, &p->host_buf[0], &p->host_buf[1] };
         for (const ggml_cuda_ar_host_mapping * m : shared) {
             if (m->dev != m->host) {
                 GGML_LOG_WARN("%s: mapped host pointer is not device-uniform (host=%p dev=%p); "
@@ -2888,10 +3426,11 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(const int * devices, size_t n
                                                       "copy (legacy copy-engine bounce)";
     GGML_LOG_INFO("%s: initialized AllReduce pipeline: %zu GPUs, "
                   "%zu KB chunked kernel staging + %zu MB copy-engine staging per GPU, "
-                  "transport=%s, copy_threshold=%zu, wire_codec=%s (%.1f bits/element)\n",
+                  "transport=%s, copy_threshold=%zu, wire_codec=%s (%.1f bits/element), chunk_wire=%s\n",
                   __func__, n_devices, p->buf_bytes >> 10, p->copy_bytes >> 20,
                   transport_name, p->copy_threshold, p->wire_codec->name,
-                  8.0 * p->wire_codec->bytes_per_block / p->wire_codec->elements_per_block);
+                  8.0 * p->wire_codec->bytes_per_block / p->wire_codec->elements_per_block,
+                  ggml_type_name(p->chunk_wire));
 
     // Chunked-kernel spin budget: GGML_CUDA_AR_SPIN_BUDGET_S, seconds as a
     // double; 0 disables (spin unbounded, the original behaviour). Converted
@@ -3039,6 +3578,7 @@ void ggml_cuda_ar_pipeline_free(ggml_cuda_ar_pipeline * p) {
         }
     }
     p->arrival.free();
+    p->ctl.free();
     delete p;
 }
 
@@ -3202,6 +3742,60 @@ static bool ggml_cuda_ar_allreduce_copy_outer(
     return ok;
 }
 
+// Replay-safe chunk launch on device i (GGML_CUDA_AR_REPLAY_SAFE=1): the _rs AR
+// kernel then the seq bump, both on `stream`. Nothing here touches the host: no
+// acquire_slot, no events, no watchdog bookkeeping, no logging. Kernel arguments
+// are identical for every call, so the sequence is capturable and replayable.
+static void ggml_cuda_ar_launch_rs(
+        ggml_cuda_ar_pipeline * p, int i, cudaStream_t stream, void * data,
+        size_t chunk_elems, ggml_type input_type, bool use_bf16, bool chunk_q8) {
+    const int peer = 1 - i;
+    const int count = static_cast<int>(chunk_elems);
+    const size_t buf_bytes = p->buf_bytes;
+    int *       seq_mine  = reinterpret_cast<int *>(p->ctl.dev + (size_t) i    * GGML_CUDA_AR_CTL_RANK_BYTES);
+    int *       ack_mine  = reinterpret_cast<int *>(p->ctl.dev + (size_t) i    * GGML_CUDA_AR_CTL_RANK_BYTES
+                                                   + GGML_CUDA_AR_ARRIVAL_STRIDE);
+    const int * ack_other = reinterpret_cast<const int *>(p->ctl.dev + (size_t) peer * GGML_CUDA_AR_CTL_RANK_BYTES
+                                                   + GGML_CUDA_AR_ARRIVAL_STRIDE);
+    char *      arrival   = reinterpret_cast<char *>(p->arrival.dev);
+    volatile ggml_cuda_ar_spin_debug * dbg = reinterpret_cast<volatile ggml_cuda_ar_spin_debug *>(p->spin_dbg[i].dev);
+    const uint64_t budget = p->spin_budget_cycles[i];
+    const int pool = GGML_CUDA_AR_POOL_SIZE;
+
+#define LAUNCH_AR_RS_KERNEL(T_dst, T_wire) \
+        ggml_cuda_ar_kernel_rs<T_dst, T_wire><<<dim3(GGML_CUDA_AR_KERNEL_BLOCKS), dim3(256), 0, stream>>>( \
+            reinterpret_cast<const T_dst *>(data), \
+            reinterpret_cast<T_dst *>(data), \
+            reinterpret_cast<char *>(p->host_buf[i].dev), \
+            reinterpret_cast<const char *>(p->host_buf[peer].dev), \
+            buf_bytes, count, arrival, p->n_devices, i, peer, pool, \
+            seq_mine, ack_other, dbg, budget)
+
+    if (chunk_q8) {
+        ggml_cuda_ar_kernel_q8_rs<<<dim3(GGML_CUDA_AR_KERNEL_BLOCKS), dim3(256), 0, stream>>>(
+            reinterpret_cast<const float *>(data),
+            reinterpret_cast<float *>(data),
+            reinterpret_cast<char *>(p->host_buf[i].dev),
+            reinterpret_cast<const char *>(p->host_buf[peer].dev),
+            buf_bytes, count, arrival, p->n_devices, i, peer, pool,
+            seq_mine, ack_other, dbg, budget);
+    } else if (use_bf16) {
+        GGML_ASSERT(input_type == GGML_TYPE_F32);
+        LAUNCH_AR_RS_KERNEL(float, nv_bfloat16);
+    } else {
+        switch (input_type) {
+            case GGML_TYPE_F32:  LAUNCH_AR_RS_KERNEL(float,       float);       break;
+            case GGML_TYPE_F16:  LAUNCH_AR_RS_KERNEL(half,        half);        break;
+            case GGML_TYPE_BF16: LAUNCH_AR_RS_KERNEL(nv_bfloat16, nv_bfloat16); break;
+            default: GGML_ASSERT(false);
+        }
+    }
+#undef LAUNCH_AR_RS_KERNEL
+
+    ggml_cuda_ar_seq_bump_kernel<<<dim3(1), dim3(1), 0, stream>>>(seq_mine, ack_mine, pool);
+    CUDA_CHECK(cudaGetLastError());
+}
+
 // Legacy synchronous entry: chunked spin kernel (small) or copy-engine host
 // bounce (large), selected by use_copy_engine.  Everything is ordered on the
 // caller's compute streams before this returns (host event syncs inside
@@ -3229,7 +3823,16 @@ static bool ggml_cuda_ar_allreduce_sync(
     // the reduction (chunked or copy-engine), halving on-wire bytes. Matches
     // NCCL's behaviour. The pre-conversion zeroes inactive shards so the
     // inner paths see them as already-prepared compute tensors.
+    // q8_0 chunked wire (GGML_CUDA_AR_CHUNK_WIRE=q8_0): chunked-kernel F32
+    // reductions whose count is a whole number of q8 blocks. Everything else
+    // (copy engine, other dtypes, count % 32 != 0) keeps the bf16 selection.
+    const bool chunk_q8 =
+        !use_copy_engine &&
+        p->chunk_wire == GGML_TYPE_Q8_0 &&
+        input_type == GGML_TYPE_F32 &&
+        ne % QK8_0 == 0;
     const bool use_bf16 =
+        !chunk_q8 &&
         input_type == GGML_TYPE_F32 &&
         p->bf16_threshold > 0 &&
         input_nbytes >= p->bf16_threshold;
@@ -3344,7 +3947,9 @@ static bool ggml_cuda_ar_allreduce_sync(
     } else {
         // host_buf carries T_wire-typed data; max_chunk_elems is the count that
         // fits in one host_buf at the wire size.
-        const size_t max_chunk_elems = p->buf_bytes / type_size;
+        // q8 chunks: max elements whose 34-byte-per-block wire image fits one slot.
+        const size_t max_chunk_elems = chunk_q8 ?
+            ggml_cuda_ar_q8_max_elems(p->buf_bytes) : p->buf_bytes / type_size;
         const size_t input_type_size = ggml_type_size(input_type);
 
         // Chunked kernel placement (2026-09-16, the 09-13 "cycle" finding):
@@ -3369,7 +3974,9 @@ static bool ggml_cuda_ar_allreduce_sync(
             const size_t chunk_elems = remaining_elems < max_chunk_elems ? remaining_elems : max_chunk_elems;
             const size_t chunk_dst_bytes  = chunk_elems * input_type_size;
 
-            const auto [slot, token] = ggml_cuda_ar_acquire_slot(p);
+            // Replay-safe: slot and token come from the device seq word; no host state.
+            const auto [slot, token] = p->replay_safe ? ggml_cuda_ar_slot_info{ 0, 0 }
+                                                      : ggml_cuda_ar_acquire_slot(p);
             const bool last_chunk = chunk_start + (int64_t) chunk_elems == ne;
 
             for (int i = 0; i < n; ++i) {
@@ -3386,6 +3993,13 @@ static bool ggml_cuda_ar_allreduce_sync(
                 // zeroed up-front (above), so per-chunk zeroing isn't needed.
                 if (!compute_flag[i] && !use_bf16) {
                     CUDA_CHECK(cudaMemsetAsync(data, 0, chunk_dst_bytes, compute_stream));
+                }
+
+                if (p->replay_safe) {
+                    // Compute stream only: no fork/join events, no watchdog/trace stores.
+                    ggml_cuda_ar_launch_rs(p, i, compute_stream, data, chunk_elems,
+                                           input_type, use_bf16, chunk_q8);
+                    continue;
                 }
 
                 cudaStream_t stream = compute_stream;
@@ -3411,7 +4025,22 @@ static bool ggml_cuda_ar_allreduce_sync(
                     reinterpret_cast<volatile ggml_cuda_ar_spin_debug *>(p->spin_dbg[i].dev), \
                     p->spin_budget_cycles[i])
 
-                if (use_bf16) {
+                if (chunk_q8) {
+                    GGML_ASSERT(chunk_elems % QK8_0 == 0);
+                    ggml_cuda_ar_kernel_q8<<<dim3(GGML_CUDA_AR_KERNEL_BLOCKS), dim3(256), 0, stream>>>(
+                        reinterpret_cast<const float *>(data),
+                        reinterpret_cast<float *>(data),
+                        reinterpret_cast<char *>(p->host_buf[i].dev + (size_t) slot * p->buf_bytes),
+                        reinterpret_cast<const char *>(p->host_buf[peer].dev + (size_t) slot * p->buf_bytes),
+                        static_cast<int>(chunk_elems),
+                        ggml_cuda_ar_arrival_ptr(p, slot, i),
+                        ggml_cuda_ar_arrival_ptr(p, slot, peer),
+                        token,
+                        i,
+                        slot,
+                        reinterpret_cast<volatile ggml_cuda_ar_spin_debug *>(p->spin_dbg[i].dev),
+                        p->spin_budget_cycles[i]);
+                } else if (use_bf16) {
                     GGML_ASSERT(input_type == GGML_TYPE_F32);
                     LAUNCH_AR_KERNEL(float, nv_bfloat16);
                 } else {
@@ -3696,6 +4325,13 @@ bool ggml_cuda_ar_allreduce_begin(
     GGML_ASSERT(ne <= std::numeric_limits<int>::max());
 
     const size_t input_nbytes = ggml_nbytes(tensors[0]);
+
+    // Replay-safe pipelines keep no host slot state: every size takes the device-seq
+    // chunk loop in sync (the copy-engine and duplex paths call acquire_slot, which
+    // would interleave a second token/slot sequence with the device seq word).
+    if (p->replay_safe) {
+        return ggml_cuda_ar_allreduce_sync(p, backends, tensors, false);
+    }
 
     // Keep path selection identical to the synchronous path.  Codec packing is
     // only used by the duplex path; decode-sized reductions stay unchanged.

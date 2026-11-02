@@ -208,6 +208,7 @@ static inline bool rdna4_ml8_qrot_gated_norm_tiled_r4d(
 #include "ggml-cuda/gla.cuh"
 #include "ggml-cuda/gated_delta_net.cuh"
 #include "ggml-cuda/dflash_conv.cuh"
+#include "ggml-cuda/tp-allreduce.cuh"
 #include "ggml-cuda/mt_gdn_r4d.cuh"  // ggml_cuda_try_gdn_conv_prep_fusion (MAD-406 follow-up; no-op unless MAD_USE_R4D_GDN_CONV=1)
 #include "ggml-cuda/dsv4-hc.cuh"
 #include "ggml-cuda/set.cuh"
@@ -4546,6 +4547,9 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
         case GGML_OP_DFLASH_CONV:
             ggml_cuda_op_dflash_conv(ctx, dst);
             break;
+        case GGML_OP_TP_ALLREDUCE:
+            ggml_cuda_op_tp_allreduce(ctx, dst);
+            break;
         case GGML_OP_DSV4_HC_COMB:
             ggml_cuda_op_dsv4_hc_comb(ctx, dst);
             break;
@@ -5205,6 +5209,13 @@ static bool ggml_cuda_graph_check_compability(ggml_cgraph * cgraph,
 #ifndef NDEBUG
             GGML_LOG_DEBUG("%s: disabling CUDA graphs due to ml8 MoE host-side routing\n", __func__);
 #endif
+        }
+
+        // TP allreduce copy-engine path (payload >= GGML_TP_DMA_MIN_BYTES) is eager-only: keep the graph eager.
+        if (node->op == GGML_OP_TP_ALLREDUCE && ggml_cuda_tp_allreduce_is_eager_only(node)) {
+            use_cuda_graph = false;
+            if (blocker) { *blocker = node; }
+            if (why)     { *why = "TP_ALLREDUCE copy-engine path is eager-only"; }
         }
 
         // MAD-288 (2026-09-13): capture is disabled for any graph holding a
@@ -7329,6 +7340,23 @@ static void ml8_4_radiance_maybe_dump_graph_shape(const ggml_cgraph * cgraph, in
 // offset view / it fans out) -- `*why` gets a short, human-readable reason
 // and `*found_op`/`*found_name` describe whatever WAS actually found there
 // (for the caller's decline log), when non-null.
+// TP_ALLREDUCE reads a row-parallel GEMM's real output (the peer's partial) and writes the sum;
+// no radiance chain may fuse into or across it, so a walk that reaches one declines.
+static bool ml8_radiance_feeds_tp_allreduce(const ggml_cgraph * cgraph, const ggml_tensor * src, int src_idx, int max_idx) {
+    for (int j = src_idx + 1; j < cgraph->n_nodes && j <= max_idx; ++j) {
+        const ggml_tensor * cand = cgraph->nodes[j];
+        if (cand->op != GGML_OP_TP_ALLREDUCE) {
+            continue;
+        }
+        for (int k = 0; k < GGML_MAX_SRC; ++k) {
+            if (cand->src[k] == src) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 static int ml8_radiance_find_real_consumer(
         const ggml_cgraph * cgraph, const ggml_tensor * src, int src_idx, int max_idx,
         std::string * why, std::vector<int> * hops = nullptr) {
@@ -7337,6 +7365,10 @@ static int ml8_radiance_find_real_consumer(
     for (int hop = 0; hop < 8; ++hop) { // bounded: real graphs never need more than a couple of reshape hops
         if (!ggml_node_has_n_uses(cgraph, cur_idx, 1)) {
             if (why) *why = "'" + std::string(ml8_radiance_tname(cur)) + "' has more than one use";
+            return -1;
+        }
+        if (ml8_radiance_feeds_tp_allreduce(cgraph, cur, cur_idx, max_idx)) {
+            if (why) *why = "'" + std::string(ml8_radiance_tname(cur)) + "' feeds TP_ALLREDUCE (never fused across it)";
             return -1;
         }
         ggml_tensor * next     = nullptr;
@@ -7466,6 +7498,10 @@ static int ml8_radiance_find_op_multiuse(
         ggml_op target_op, std::string * why, bool * any_other_consumer, std::vector<int> * other_indices = nullptr) {
     int  found_idx = -1;
     bool other      = false;
+    if (ml8_radiance_feeds_tp_allreduce(cgraph, src, src_idx, max_idx)) {
+        if (why) *why = "'" + std::string(ml8_radiance_tname(src)) + "' feeds TP_ALLREDUCE (never fused across it)";
+        return -1;
+    }
     if (!ml8_radiance_walk_multiuse(cgraph, src, src_idx, max_idx, target_op, &found_idx, &other, other_indices, why, 0)) {
         return -1;
     }
@@ -7797,7 +7833,21 @@ struct ml8_radiance_scratch_slot {
 // are ever "in flight" (claimed at their head, released at their qrot)
 // simultaneously; if every slot is claimed, that specific plan declines
 // (logged once) rather than growing the ring or blocking.
-static thread_local std::array<ml8_radiance_scratch_slot, 4> g_ml8_radiance_scratch_slots;
+static constexpr int ML8_RADIANCE_SLOTS_PER_DEV = 4;
+static constexpr int ML8_RADIANCE_SLOT_COUNT   = GGML_CUDA_MAX_DEVICES * ML8_RADIANCE_SLOTS_PER_DEV;
+// Per-DEVICE rings (MAD 2026-10 TP fix): each slot's buffer is cudaMalloc'd on the device
+// that is current at claim time, and only kernels on that same device may touch it. The
+// two TP devices share this host thread, so a single process-wide ring let a dev1 kernel
+// reuse a dev0-allocated buffer (dev0->dev1 peer access is refused on this rig).
+// A slot id encodes its device: id = dev * ML8_RADIANCE_SLOTS_PER_DEV + i. Every later
+// lookup (release, exec_copy, exec_verify, graph-start sweep) goes through the id, so none
+// of them depend on which device happens to be current.
+static thread_local std::array<ml8_radiance_scratch_slot, ML8_RADIANCE_SLOTS_PER_DEV>
+    g_ml8_radiance_scratch_slots[GGML_CUDA_MAX_DEVICES];
+static ml8_radiance_scratch_slot & ml8_radiance_slot(int id) {
+    GGML_ASSERT(id >= 0 && id < ML8_RADIANCE_SLOT_COUNT);
+    return g_ml8_radiance_scratch_slots[id / ML8_RADIANCE_SLOTS_PER_DEV][id % ML8_RADIANCE_SLOTS_PER_DEV];
+}
 
 // Claims a free slot with at least `bytes` capacity, growing it (via
 // cudaFree+cudaMalloc -- lazy, monotonic, never shrinks) if its current
@@ -7816,50 +7866,54 @@ static thread_local std::vector<void *> g_ml8_radiance_retired_scratch;
 // y_out), 2 when a y_out region shares the slot (the qrot's own copy AND
 // the mul's/mul_gate's y_out copy each release it once).
 static int ml8_radiance_claim_scratch_slot(size_t bytes, int refcount = 1) {
+    // The buffer below is cudaMalloc'd on the CURRENT device, so claim from that device's ring.
+    int dev = 0;
+    (void) cudaGetDevice(&dev);
+    GGML_ASSERT(dev >= 0 && dev < GGML_CUDA_MAX_DEVICES);
+    const int base = dev * ML8_RADIANCE_SLOTS_PER_DEV;
+    auto & ring = g_ml8_radiance_scratch_slots[dev];
+    const int n = ML8_RADIANCE_SLOTS_PER_DEV;
     // Best fit: the smallest free slot that already fits.
     int best = -1;
-    for (int i = 0; i < (int) g_ml8_radiance_scratch_slots.size(); ++i) {
-        const ml8_radiance_scratch_slot & slot = g_ml8_radiance_scratch_slots[i];
+    for (int i = 0; i < n; ++i) {
+        const ml8_radiance_scratch_slot & slot = ring[i];
         if (slot.in_use || slot.capacity < bytes) {
             continue;
         }
-        if (best < 0 || slot.capacity < g_ml8_radiance_scratch_slots[best].capacity) {
+        if (best < 0 || slot.capacity < ring[best].capacity) {
             best = i;
         }
     }
     if (best < 0) {
         // No fit: grow the free slot with the SMALLEST capacity (an empty
         // one first), so large slots stay large and growth events stay rare.
-        for (int i = 0; i < (int) g_ml8_radiance_scratch_slots.size(); ++i) {
-            const ml8_radiance_scratch_slot & slot = g_ml8_radiance_scratch_slots[i];
+        for (int i = 0; i < n; ++i) {
+            const ml8_radiance_scratch_slot & slot = ring[i];
             if (slot.in_use) {
                 continue;
             }
-            if (best < 0 || slot.capacity < g_ml8_radiance_scratch_slots[best].capacity) {
+            if (best < 0 || slot.capacity < ring[best].capacity) {
                 best = i;
             }
         }
         if (best < 0) {
-            // Chain 269 fix 4: every slot is in_use -- the ring is
-            // genuinely exhausted (as opposed to a per-call cudaMalloc
-            // failure below). Log the ring's own state once so a leaked
-            // reference (refcount never reaching 0, chain 269 journal)
-            // shows up immediately instead of as a string of unrelated
-            // "no free scratch slot" declines several layers apart.
+            // Chain 269 fix 4: every slot of THIS device's ring is in_use -- genuinely
+            // exhausted (as opposed to a per-call cudaMalloc failure below). Log the
+            // ring's own state once so a leaked reference shows up immediately.
             std::string ring_state;
-            for (int i = 0; i < (int) g_ml8_radiance_scratch_slots.size(); ++i) {
-                const ml8_radiance_scratch_slot & s = g_ml8_radiance_scratch_slots[i];
+            for (int i = 0; i < n; ++i) {
+                const ml8_radiance_scratch_slot & s = ring[i];
                 if (!ring_state.empty()) ring_state += ", ";
-                ring_state += "slot" + std::to_string(i) + "[in_use=" + (s.in_use ? "1" : "0") +
+                ring_state += "slot" + std::to_string(base + i) + "[in_use=" + (s.in_use ? "1" : "0") +
                               " refcount=" + std::to_string(s.refcount) +
                               " capacity=" + std::to_string(s.capacity) + "]";
             }
             ml8_4_radiance_fuse_log_once("bug-ring-exhausted",
-                "ml8-4 radiance BUG (chain 269): scratch-slot ring exhausted (all " +
-                std::to_string(g_ml8_radiance_scratch_slots.size()) + " slots in_use) -- " + ring_state);
+                "ml8-4 radiance BUG (chain 269): scratch-slot ring exhausted on device " + std::to_string(dev) +
+                " (all " + std::to_string(n) + " slots in_use) -- " + ring_state);
             return -1;
         }
-        ml8_radiance_scratch_slot & slot = g_ml8_radiance_scratch_slots[best];
+        ml8_radiance_scratch_slot & slot = ring[best];
         if (slot.ptr) {
             g_ml8_radiance_retired_scratch.push_back(slot.ptr); // never freed, see above
             slot.ptr      = nullptr;
@@ -7873,22 +7927,15 @@ static int ml8_radiance_claim_scratch_slot(size_t bytes, int refcount = 1) {
         }
         // MAD-LAB 2026-09-20 diag: this cudaMalloc bypasses ggml_cuda_device_malloc
         // (thread_local ring, never freed on growth -- see g_ml8_radiance_retired_scratch
-        // above), so WP_ALLOC_LOG=1 never saw it before this line. Comment above claims
-        // growth is rare/bounded ("a few hundred MB worst case"); log it so a run that
-        // shows unexplained per-round VRAM growth can confirm or rule that out --
-        // 3 concurrent long requests likely means 3 host threads, i.e. up to 3x this
-        // thread_local ring's growth, not accounted for anywhere else.
-        {
-            int dev = 0;
-            (void) cudaGetDevice(&dev);
-            wp_alloc_log("ml8_radiance_scratch_grow", dev, bytes, 0);
-        }
+        // above), so WP_ALLOC_LOG=1 never saw it before this line. Log it so a run that
+        // shows unexplained per-round VRAM growth can confirm or rule that out.
+        wp_alloc_log("ml8_radiance_scratch_grow", dev, bytes, 0);
         slot.ptr      = p;
         slot.capacity = bytes;
     }
-    g_ml8_radiance_scratch_slots[best].in_use   = true;
-    g_ml8_radiance_scratch_slots[best].refcount = refcount;
-    return best;
+    ring[best].in_use   = true;
+    ring[best].refcount = refcount;
+    return base + best;
 }
 // Chain 243 addendum: claiming for a y_out-bearing plan reserves the slot
 // for TWO independent copies (the qrot's own A_tiled+a_scale region AND
@@ -7900,7 +7947,7 @@ static void ml8_radiance_release_scratch_slot(int idx) {
     if (idx < 0) {
         return;
     }
-    ml8_radiance_scratch_slot & slot = g_ml8_radiance_scratch_slots[idx];
+    ml8_radiance_scratch_slot & slot = ml8_radiance_slot(idx);
     if (--slot.refcount <= 0) {
         slot.in_use   = false;
         slot.refcount = 0;
@@ -7940,8 +7987,8 @@ static void ml8_radiance_force_sibling(ggml_backend_cuda_context * cuda_ctx, con
         const ml8_radiance_plan sib_plan = sib_it->second;
         g_ml8_radiance_plans.erase(sib_it);
         ggml_tensor * sib_node = const_cast<ggml_tensor *>(plan.sibling);
-        GGML_ASSERT(sib_plan.slot >= 0 && (size_t) sib_plan.slot < g_ml8_radiance_scratch_slots.size());
-        const ml8_radiance_scratch_slot & sib_slot_info = g_ml8_radiance_scratch_slots[sib_plan.slot];
+        GGML_ASSERT(sib_plan.slot >= 0 && (size_t) sib_plan.slot < ML8_RADIANCE_SLOT_COUNT);
+        const ml8_radiance_scratch_slot & sib_slot_info = ml8_radiance_slot(sib_plan.slot);
         const uint8_t * sib_src = (const uint8_t *) sib_slot_info.ptr + sib_plan.offset;
         GGML_ASSERT(sib_src != nullptr && sib_slot_info.ptr != nullptr &&
                     sib_plan.offset + sib_plan.bytes <= sib_slot_info.capacity &&
@@ -8043,8 +8090,8 @@ static int ggml_cuda_try_ml8_radiance_exec_copy(
     // offset 0) reads/writes past the slot or off a null base -- catch it
     // here instead of letting hipMemcpyAsync fail with an opaque
     // "invalid argument" deep inside the driver.
-    GGML_ASSERT(plan.slot >= 0 && (size_t) plan.slot < g_ml8_radiance_scratch_slots.size());
-    const ml8_radiance_scratch_slot & slot_info = g_ml8_radiance_scratch_slots[plan.slot];
+    GGML_ASSERT(plan.slot >= 0 && (size_t) plan.slot < ML8_RADIANCE_SLOT_COUNT);
+    const ml8_radiance_scratch_slot & slot_info = ml8_radiance_slot(plan.slot);
     const uint8_t * src = (const uint8_t *) slot_info.ptr + plan.offset;
     GGML_ASSERT(src != nullptr && slot_info.ptr != nullptr &&
                 plan.offset + plan.bytes <= slot_info.capacity &&
@@ -8053,6 +8100,7 @@ static int ggml_cuda_try_ml8_radiance_exec_copy(
         ml8_4_radiance_redirect_enabled()) {
         int  n_consumers = 0;
         bool viewed      = false;
+        bool to_tp_ar    = false; // TP_ALLREDUCE must read the real output, never a scratch alias
         for (int j = node_idx + 1; j < cgraph->n_nodes; ++j) {
             const ggml_tensor * t = cgraph->nodes[j];
             if (t->view_src == node) {
@@ -8062,11 +8110,12 @@ static int ggml_cuda_try_ml8_radiance_exec_copy(
             for (int k = 0; k < GGML_MAX_SRC; ++k) {
                 if (t->src[k] == node) {
                     ++n_consumers;
+                    to_tp_ar = to_tp_ar || t->op == GGML_OP_TP_ALLREDUCE;
                     break;
                 }
             }
         }
-        if (!viewed && n_consumers > 0 && !(node->flags & GGML_TENSOR_FLAG_OUTPUT)) {
+        if (!viewed && !to_tp_ar && n_consumers > 0 && !(node->flags & GGML_TENSOR_FLAG_OUTPUT)) {
             // a y_out sibling still pending here gets its copy now, exactly as the copy path's
             // backstop below would; only the qrot's own bytes stay in the slot
             if (plan.sibling != nullptr) {
@@ -8093,6 +8142,7 @@ static int ggml_cuda_try_ml8_radiance_exec_copy(
         ml8_4_radiance_redirect_enabled()) {
         int  n_consumers = 0;
         bool viewed      = false;
+        bool to_tp_ar    = false; // TP_ALLREDUCE must read the real output, never a scratch alias
         for (int j = node_idx + 1; j < cgraph->n_nodes; ++j) {
             ggml_tensor * t = cgraph->nodes[j];
             if (t->view_src == node) {
@@ -8109,9 +8159,10 @@ static int ggml_cuda_try_ml8_radiance_exec_copy(
             if (!reads || g_fused_qrot_skip.count(t) || g_ml8_radiance_plans.count(t)) {
                 continue;
             }
+            to_tp_ar = to_tp_ar || t->op == GGML_OP_TP_ALLREDUCE;
             ++n_consumers;
         }
-        if (!viewed && n_consumers > 0 && !(node->flags & GGML_TENSOR_FLAG_OUTPUT)) {
+        if (!viewed && !to_tp_ar && n_consumers > 0 && !(node->flags & GGML_TENSOR_FLAG_OUTPUT)) {
             g_ml8_radiance_redirects[node] = ml8_radiance_redirect{ node->data, plan.slot, n_consumers };
             node->data = const_cast<uint8_t *>(src);
             g_fused_qrot_skip.insert(node);
@@ -8144,7 +8195,7 @@ static int ggml_cuda_try_ml8_radiance_exec_copy(
         for (const auto & [t, r] : g_ml8_radiance_redirects) {
             held_by_redirect += r.slot == plan.slot;
         }
-        GGML_ASSERT(g_ml8_radiance_scratch_slots[plan.slot].refcount == held_by_redirect &&
+        GGML_ASSERT(ml8_radiance_slot(plan.slot).refcount == held_by_redirect &&
                     "ml8-4 radiance: y_out-sharing slot's refcount did not reach 0 after both plans were consumed");
     }
     return 0;
@@ -8324,7 +8375,7 @@ static int ggml_cuda_try_ml8_radiance_exec_verify(ggml_backend_cuda_context * cu
     }
     report += "; ";
 
-    void * slot_ptr = g_ml8_radiance_scratch_slots[plan.slot].ptr;
+    void * slot_ptr = ml8_radiance_slot(plan.slot).ptr;
     if (!plain_tiled) {
         report += "plain path did NOT produce TILED layout (MT_ML8_4_QROT_TILED off, or the shape declined "
                    "there) -- skipping the A/a_scale byte compare (layouts differ, not comparable); ";
@@ -8393,6 +8444,12 @@ static int ggml_cuda_try_ml8_radiance_exec_verify(ggml_backend_cuda_context * cu
 static int g_ml8_4_radiance_pattern_a_count = 0;
 static int g_ml8_4_radiance_pattern_b_count = 0;
 static int g_ml8_4_radiance_pattern_c_count = 0;
+// ML8_RAD_COUNT=1: one stderr line per fused pattern instance ("ML8RAD <A|B|C> <running count>"),
+// so a run's fusion counts per step can be read off the log. Off by default (no output).
+static bool ml8_rad_count_enabled() {
+    static const bool on = [] { const char * e = std::getenv("ML8_RAD_COUNT"); return e != nullptr && e[0] == '1'; }();
+    return on;
+}
 
 // Pattern A. `anchor_idx` (the chain's HEAD) is either an ADD node
 // (residual form) or a RMS_NORM node (no-residual form, e.g. first layer,
@@ -8721,7 +8778,7 @@ static int ggml_cuda_try_ml8_radiance_pattern_a(
     // plan registered for each one (further down) must use ITS OWN actual
     // offset, not a hardcoded one that silently assumed qrot was also in
     // scratch.
-    uint8_t * scratch_base   = slot >= 0 ? (uint8_t *) g_ml8_radiance_scratch_slots[slot].ptr : nullptr;
+    uint8_t * scratch_base   = slot >= 0 ? (uint8_t *) ml8_radiance_slot(slot).ptr : nullptr;
     size_t    scratch_cursor = 0;
     size_t    qrot_scratch_off = 0, yout_scratch_off = 0;
     uint8_t * a_tiled;
@@ -8896,6 +8953,7 @@ static int ggml_cuda_try_ml8_radiance_pattern_a(
     ml8_radiance_mark_chain_skipped(cgraph, anchor, matched);
 
     ++g_ml8_4_radiance_pattern_a_count;
+    if (ml8_rad_count_enabled()) fprintf(stderr, "ML8RAD A %d\n", g_ml8_4_radiance_pattern_a_count);
     // One line per SITE (not just once globally) so the journal shows which
     // of the ~6 ml8 GEMM sites per layer are actually covered.
     const std::string site = ml8_radiance_site_label(ml8_radiance_tname(qrot));
@@ -9280,7 +9338,7 @@ static int ggml_cuda_try_ml8_radiance_pattern_c(
     int plans_registered_for_slot = 0; // Chain 271: must equal `refcount` exactly once this chain commits
     // Chain 266: track each region's own scratch offset explicitly -- see
     // pattern A's identical comment.
-    uint8_t * scratch_base   = slot >= 0 ? (uint8_t *) g_ml8_radiance_scratch_slots[slot].ptr : nullptr;
+    uint8_t * scratch_base   = slot >= 0 ? (uint8_t *) ml8_radiance_slot(slot).ptr : nullptr;
     size_t    scratch_cursor = 0;
     size_t    qrot_scratch_off = 0, yout_scratch_off = 0;
     uint8_t * a_tiled;
@@ -9366,7 +9424,7 @@ static int ggml_cuda_try_ml8_radiance_pattern_c(
                 "gdn_out raw-verify (" + std::string(ml8_radiance_tname(qrot)) + "): no free scratch slot for the "
                 "_r4d cross-check -- skipped this call's comparison (not a correctness issue, just missed coverage)");
         } else {
-            uint8_t * r4d_base  = (uint8_t *) g_ml8_radiance_scratch_slots[r4d_slot].ptr;
+            uint8_t * r4d_base  = (uint8_t *) ml8_radiance_slot(r4d_slot).ptr;
             uint8_t * r4d_tiled = r4d_base;
             float *   r4d_scale = (float *) (r4d_tiled + ml8_qrot_tiled_scale_offset(M, K));
             float *   r4d_yout  = (float *) (r4d_base + qrot_bytes);
@@ -9476,6 +9534,7 @@ static int ggml_cuda_try_ml8_radiance_pattern_c(
     ml8_radiance_mark_chain_skipped(cgraph, rms, matched);
 
     ++g_ml8_4_radiance_pattern_c_count;
+    if (ml8_rad_count_enabled()) fprintf(stderr, "ML8RAD C %d\n", g_ml8_4_radiance_pattern_c_count);
     ml8_4_radiance_fuse_log_once("fused-c-first-" + ml8_radiance_site_label(ml8_radiance_tname(qrot)),
         "pattern C: ssm_out fused (RMS_NORM/MUL/MUL(SILU)/FP8_QUANT_ROT '" + std::string(ml8_radiance_tname(qrot)) +
         "', head_dim=" + std::to_string(head_dim) + " n_heads=" + std::to_string(n_heads) + " K=" + std::to_string(K) +
@@ -9640,7 +9699,7 @@ static int ggml_cuda_try_ml8_radiance_pattern_b_split(
             return 0;
         }
     }
-    uint8_t * a_tiled = qrot_direct ? (uint8_t *) qrot->data : (uint8_t *) g_ml8_radiance_scratch_slots[slot].ptr;
+    uint8_t * a_tiled = qrot_direct ? (uint8_t *) qrot->data : (uint8_t *) ml8_radiance_slot(slot).ptr;
     float   * a_scale = (float *) (a_tiled + ml8_qrot_tiled_scale_offset(M, N));
 
     const bool ok = bsplit_bf16
@@ -9691,6 +9750,7 @@ static int ggml_cuda_try_ml8_radiance_pattern_b_split(
     ml8_radiance_mark_chain_skipped(cgraph, glu, matched);
 
     ++g_ml8_4_radiance_pattern_b_count;
+    if (ml8_rad_count_enabled()) fprintf(stderr, "ML8RAD B %d\n", g_ml8_4_radiance_pattern_b_count);
     ml8_4_radiance_fuse_log_once("fused-bsplit-first-" + ml8_radiance_site_label(ml8_radiance_tname(qrot)),
         "pattern B(split): " + ml8_radiance_site_label(ml8_radiance_tname(qrot)) +
         " fused (GLU(split)/FP8_QUANT_ROT '" + std::string(ml8_radiance_tname(qrot)) + "', N=" + std::to_string(N) +
@@ -11680,8 +11740,8 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
             // exactly this shape: no leaked plan to sweep above, just a
             // slot stuck in_use forever. Force it back onto the free list
             // and log once with its state so a recurrence is unambiguous.
-            for (int si = 0; si < (int) g_ml8_radiance_scratch_slots.size(); ++si) {
-                ml8_radiance_scratch_slot & s = g_ml8_radiance_scratch_slots[si];
+            for (int si = 0; si < (int) ML8_RADIANCE_SLOT_COUNT; ++si) {
+                ml8_radiance_scratch_slot & s = ml8_radiance_slot(si);
                 if (s.in_use) {
                     ml8_4_radiance_fuse_log_once("bug-slot-orphaned-" + std::to_string(si),
                         "ml8-4 radiance BUG (chain 271): scratch slot " + std::to_string(si) +
@@ -12411,15 +12471,29 @@ static bool wp_gpu_time_enabled() {
     static const bool on = [] { const char * e = std::getenv("WP_GPU_TIME"); return e && atoi(e) != 0; }();
     return on;
 }
+struct wp_gpu_time_agg { uint64_t n = 0; double span = 0, gap = 0; uint64_t ngap = 0; };
+struct wp_gpu_time_state {
+    std::vector<wp_gpu_time_rec> pool;
+    std::deque<wp_gpu_time_rec>  pending;
+    cudaEvent_t                  last_end  = nullptr;
+    bool                         have_last = false;
+    std::map<int, wp_gpu_time_agg> stats;
+    uint64_t                     calls = 0;
+    wp_gpu_time_rec              cur{};
+};
 static void wp_gpu_time_call(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, bool begin) {
-    static std::vector<wp_gpu_time_rec> pool;
-    static std::deque<wp_gpu_time_rec> pending;
-    static cudaEvent_t last_end = nullptr;
-    static bool have_last = false;
-    struct agg { uint64_t n = 0; double span = 0, gap = 0; uint64_t ngap = 0; };
-    static std::map<int, agg> stats;
-    static uint64_t calls = 0;
-    static wp_gpu_time_rec cur;
+    // One state per device: events are device-bound, and under --split-mode tensor every device's
+    // context runs through here. A single shared pool recorded a device-0 event on device 1's stream
+    // (hipErrorInvalidResourceHandle, sticky -- the next kernel launch's error check aborted).
+    static wp_gpu_time_state states[GGML_CUDA_MAX_DEVICES];
+    wp_gpu_time_state & S = states[cuda_ctx->device];
+    auto & pool      = S.pool;
+    auto & pending   = S.pending;
+    auto & last_end  = S.last_end;
+    auto & have_last = S.have_last;
+    auto & stats     = S.stats;
+    auto & calls     = S.calls;
+    auto & cur       = S.cur;
     static const uint64_t every = [] { const char * e = std::getenv("WP_GPU_TIME_EVERY"); return e ? (uint64_t) atoll(e) : (uint64_t) 1024; }();
     cudaStream_t st = cuda_ctx->stream();
     if (begin) {
@@ -12427,7 +12501,7 @@ static void wp_gpu_time_call(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph *
         while (!pending.empty() && cudaEventQuery(pending.front().e) == cudaSuccess) {
             wp_gpu_time_rec r = pending.front(); pending.pop_front();
             float ms = 0; cudaEventElapsedTime(&ms, r.s, r.e);
-            agg & a = stats[r.n_nodes]; a.n++; a.span += ms;
+            wp_gpu_time_agg & a = stats[r.n_nodes]; a.n++; a.span += ms;
             if (have_last) { float g = 0; if (cudaEventElapsedTime(&g, last_end, r.s) == cudaSuccess && g >= 0 && g < 50) { a.gap += g; a.ngap++; } }
             if (last_end == nullptr) { cudaEventCreate(&last_end); }
             // copy r.e timing into last_end slot by swapping handles
@@ -12446,7 +12520,7 @@ static void wp_gpu_time_call(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph *
                     kv.second.span / kv.second.n, kv.second.ngap ? kv.second.gap / kv.second.ngap : 0.0);
                 line += b;
             }
-            fprintf(stderr, "wp gpu-time (ms):%s\n", line.c_str());
+            fprintf(stderr, "wp gpu-time dev%d (ms):%s\n", cuda_ctx->device, line.c_str());
             stats.clear();
         }
     } else {
@@ -14087,6 +14161,8 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
         case GGML_OP_RMS_NORM:
         case GGML_OP_L2_NORM:
             return ggml_is_contiguous_rows(op->src[0]);
+        case GGML_OP_TP_ALLREDUCE:
+            return ggml_cuda_tp_allreduce_supported(op);
         case GGML_OP_WAIT_ADD:
 #if defined(GGML_USE_HIP)
             return op->type == GGML_TYPE_F32 && op->src[0]->type == GGML_TYPE_F32 &&
@@ -14522,6 +14598,12 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_set_stream_no") == 0) {
         return (void *)ggml_backend_cuda_set_stream_no;
+    }
+    if (strcmp(name, "ggml_backend_cuda_tp_ar_set_deferred") == 0) {
+        return (void *)ggml_backend_cuda_tp_ar_set_deferred;
+    }
+    if (strcmp(name, "ggml_backend_cuda_tp_ar_finish") == 0) {
+        return (void *)ggml_backend_cuda_tp_ar_finish;
     }
     // WP_TP_TRACE_FILE: proc-address bridges into wp-tp-trace.cu for
     // ggml-backend-meta.cpp, which is backend-agnostic and cannot link CUDA

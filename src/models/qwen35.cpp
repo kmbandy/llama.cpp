@@ -536,6 +536,13 @@ llama_model_qwen35::graph::graph(const llama_model & model, const llm_graph_para
             inpSA = ggml_get_rows(ctx0, inpSA, inp_out_ids);
         }
 
+        // Tensor parallel: cur is this rank's partial sum of the row-parallel output projection
+        // (ssm_out or wo). Complete it across the two ranks before the residual add.
+        if (hparams.tp_world > 1) {
+            cur = ggml_tp_allreduce(ctx0, cur);
+            cb(cur, "tp_ar_attn", il);
+        }
+
         // Residual connection (an f32 projection on the cropped last layer joins a bf16 stream)
         if (cur->type != inpSA->type) {
             cur = ggml_cast(ctx0, cur, inpSA->type);
@@ -553,6 +560,13 @@ llama_model_qwen35::graph::graph(const llama_model & model, const llm_graph_para
         // Dense FFN layer - without residual connection
         cur = build_layer_ffn(attn_post_norm, il);
         cb(cur, "ffn_out", il);
+
+        // Tensor parallel: ffn_down output is a partial sum (both build_ffn and the bf16 FFN
+        // path return through here), complete it before the residual add.
+        if (hparams.tp_world > 1) {
+            cur = ggml_tp_allreduce(ctx0, cur);
+            cb(cur, "tp_ar_ffn", il);
+        }
 
         // Residual connection for FFN - add to the tensor from before post_attention_layernorm
         if (cur->type != ffn_residual->type) {

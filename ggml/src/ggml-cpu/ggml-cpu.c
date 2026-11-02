@@ -2080,6 +2080,10 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
             {
                 ggml_compute_forward_dflash_conv(params, tensor);
             } break;
+        case GGML_OP_TP_ALLREDUCE:
+            {
+                GGML_ABORT("TP_ALLREDUCE has no CPU implementation");
+            } break;
         case GGML_OP_MUL_MAT:
             {
                 ggml_compute_forward_mul_mat(params, tensor);
@@ -2699,6 +2703,7 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
         case GGML_OP_GET_REL_POS:
         case GGML_OP_WAIT_ADD:
         case GGML_OP_DFLASH_CONV:
+        case GGML_OP_TP_ALLREDUCE:
             {
                 n_tasks = 1;
             } break;

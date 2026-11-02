@@ -96,6 +96,18 @@ enum pipe_tp_ctrl_op : uint8_t {
     PIPE_TP_CTRL_SEQ_ADD   = 5, // llama_memory_seq_add (mem, a, b, c, d)
     PIPE_TP_CTRL_SEQ_DIV   = 6, // llama_memory_seq_div (mem, a, b, c, d)
     PIPE_TP_CTRL_SHUTDOWN  = 7, // leader is going away; follower exits 0
+    // Memory ops that the server reaches through llama_memory_* calls outside the six above.
+    PIPE_TP_CTRL_RS_VIEW_SET    = 8,  // llama_memory_rs_view_set  (mem, a = seq_id, b = rollback) -> bool
+    PIPE_TP_CTRL_RS_VIEW_CLEAR  = 9,  // llama_memory_rs_view_clear(mem, a = seq_id)
+    PIPE_TP_CTRL_PAGED_EVICT    = 10, // llama_memory_paged_evict_seq(mem, a = seq_id) -> int
+    // Context settings that change the graph the rank builds. The leader sets them while it
+    // arms a speculative draft; the follower never runs that setup, so they must be mirrored.
+    // Ops from EMBD_INP upward are CONTEXT ops and take no memory argument.
+    PIPE_TP_CTRL_EMBD_INP        = 11, // llama_set_embeddings_layer_inp(ctx, a = lid, b0 = value)
+    PIPE_TP_CTRL_EMBD_INP_EXT    = 12, // llama_set_embeddings_layer_inp_external(ctx, a = lid, b0 = value)
+    PIPE_TP_CTRL_LAYER_INP_TAIL  = 13, // llama_set_layer_inp_tail(ctx, a = n_tail)
+    PIPE_TP_CTRL_EMBD_NEXTN      = 14, // llama_set_embeddings_nextn(ctx, b0 = value, c = masked)
+    PIPE_TP_CTRL_LAST            = PIPE_TP_CTRL_EMBD_NEXTN,
 };
 
 struct pipe_tp_ctrl {

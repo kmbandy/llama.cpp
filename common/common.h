@@ -680,6 +680,7 @@ struct common_params {
     // tp_peer   = "host:port" of the other rank. Rank 0 (tp_rank == 0) listens, the rest connect.
     int32_t     tp_world = 0;
     int32_t     tp_rank  = 0;
+    bool        tp_rank_set = false; // --tp-rank / LLAMA_ARG_TP_RANK was given explicitly
     int32_t     tp_head_devices = 0; // 0 = derive (LM head on rank 0 only)
     std::string tp_peer;
     // Socket role, independent of rank. -1 auto (rank 0 binds if tp_peer is an address it can
@@ -1188,6 +1189,12 @@ struct common_gguf_info {
 };
 
 common_gguf_info common_get_gguf_info(const std::string & fname);
+
+// Tensor-parallel SHARD files (tp.world / tp.rank in the GGUF, loaded with -sm none). Reads those
+// two keys and fills params.tp_rank from the file when --tp-rank was not given; returns false with
+// a message when the file and the flags disagree, or when --tp-world is given for a non-shard file.
+// A no-op unless params.tp_world > 1.
+bool common_tp_resolve_shard_rank(common_params & params, std::string & err);
 
 // note: defines the model, context, samplers, ets. lifetimes
 struct common_init_result {

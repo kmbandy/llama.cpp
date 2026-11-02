@@ -234,7 +234,7 @@ struct llama_context {
     bool is_embeddings_layer_inp_external(uint32_t lid) const;
     // Install [n_tokens][n_embd] F32 row-major rows, in batch order, for an armed layer.
     // see llama_set_layer_inp_tail (llama-ext.h)
-    void set_layer_inp_tail(int32_t n_tail) { layer_inp_tail = n_tail > 0 ? n_tail : 0; }
+    void set_layer_inp_tail(int32_t n_tail);
     bool set_layer_inp_data(uint32_t lid, const float * data, int32_t n_tokens);
     void set_nextn_layer_offset(int32_t offset);
     void set_causal_attn(bool value);
@@ -434,6 +434,21 @@ private:
     } wp_lazy_logits;
     void wp_materialize_logits();
     void wp_flush_lazy_logits();
+
+    // LLAMA_GPU_ARGMAX under tensor split: one tiny argmax graph per local vocab shard (see wp_tp_argmax_read)
+    struct wp_tp_shard {
+        ggml_backend_t          backend = nullptr;
+        ggml_context_ptr        ctx;
+        ggml_backend_buffer_ptr buf;
+        ggml_cgraph *           gf    = nullptr;
+        ggml_tensor *           in    = nullptr; // the shard tensor this graph reads (not owned)
+        void *                  in_data = nullptr; // in->data when the graph was built (cache key)
+        int64_t                 in_ne1  = -1;      // in->ne[1] when the graph was built (cache key)
+        ggml_tensor *           out   = nullptr;
+        int64_t                 n_tok = -1;
+    };
+    std::vector<wp_tp_shard> wp_tp_shards;
+    bool wp_tp_argmax_read(ggml_tensor * t_logits, ggml_backend_t backend_res, int64_t n_copy, int64_t dst_row);
 
 public:
     llama_token get_argmax_ith(int32_t i);
@@ -772,6 +787,9 @@ private:
     // Second graph slot for the gated two-ubatch meta overlap path.
     // Created only when a decode batch actually uses that path.
     ggml_backend_sched_ptr sched_overlap;
+    // Shard TP rolling with LLAMA_TP_ROLLING_SLOTS > 2: schedulers (and graph results) for slots 2..N-1.
+    std::vector<ggml_backend_sched_ptr> sched_tp_extra;
+    std::vector<llm_graph_result_ptr>   gf_res_tp_extra;
     bool sched_rolling_parallel = false; // scheds created with rotating input copies (meta overlap)
     // NOTE: the worst-case reservation is deliberately NOT parameterized by
     // whether the overlap is active. The overlap only ever makes ubatches
