@@ -78,6 +78,7 @@ static mmq_q8_1_ds_layout mmq_get_q8_1_ds_layout(const ggml_type type_x) {
             return MMQ_Q8_1_DS_LAYOUT_D4;
         case GGML_TYPE_MXFP4:
         case GGML_TYPE_ML8_4:
+        case GGML_TYPE_ML8_3:
             return MMQ_Q8_1_DS_LAYOUT_D4;
         case GGML_TYPE_NVFP4:
             return MMQ_Q8_1_DS_LAYOUT_D4;
@@ -404,6 +405,7 @@ static constexpr __host__ __device__ tile_x_sizes mmq_get_dp4a_tile_x_sizes(ggml
         case GGML_TYPE_Q8_0:    return MMQ_DP4A_TXS_Q8_0;
         case GGML_TYPE_MXFP4:   return MMQ_DP4A_TXS_Q8_1;
         case GGML_TYPE_ML8_4:   return MMQ_DP4A_TXS_Q8_1;
+        case GGML_TYPE_ML8_3:   return MMQ_DP4A_TXS_Q8_1;
         case GGML_TYPE_NVFP4:   return MMQ_DP4A_TXS_Q8_0_16;
         case GGML_TYPE_Q2_K:    return MMQ_DP4A_TXS_Q2_K;
         case GGML_TYPE_Q3_K:    return MMQ_DP4A_TXS_Q3_K;
@@ -679,6 +681,12 @@ static constexpr __device__ ggml_cuda_mmq_util_funcs ggml_cuda_mmq_get_util_func
                     ggml_cuda_mmq_load_tiles_mxfp4<type, J, fallback>,
                     ggml_cuda_mmq_vec_dot_q8_0_q8_1_dp4a<type, J, fallback>,
                     ggml_cuda_mmq_write_back_dp4a<type, J, fallback, prec_src1>);
+            case GGML_TYPE_ML8_3:   // tiles loaded by ggml_cuda_mmq_load_tiles_ml8_3 (in-place layout, 8-entry codebook)
+                return ggml_cuda_mmq_util_funcs(
+                    VDR_MXFP4_Q8_1_MMQ,
+                    ggml_cuda_mmq_load_tiles_mxfp4<type, J, fallback>,
+                    ggml_cuda_mmq_vec_dot_q8_0_q8_1_dp4a<type, J, fallback>,
+                    ggml_cuda_mmq_write_back_dp4a<type, J, fallback, prec_src1>);
             case GGML_TYPE_NVFP4:
                 return ggml_cuda_mmq_util_funcs(
                     VDR_NVFP4_Q8_1_MMQ,
@@ -855,6 +863,12 @@ static constexpr __device__ ggml_cuda_mmq_util_funcs ggml_cuda_mmq_get_util_func
                 ggml_cuda_mmq_load_tiles_mxfp4<type, J, fallback>,
                 ggml_cuda_mmq_vec_dot_q8_0_q8_1_mma<type, J, fallback, MMQ_Q8_1_DS_LAYOUT_D4>,
                 ggml_cuda_mmq_write_back_mma<type, J, fallback, prec_src1>);
+        case GGML_TYPE_ML8_3:   // tiles loaded by ggml_cuda_mmq_load_tiles_ml8_3 (in-place layout, 8-entry codebook)
+            return ggml_cuda_mmq_util_funcs(
+                -1,
+                ggml_cuda_mmq_load_tiles_mxfp4<type, J, fallback>,
+                ggml_cuda_mmq_vec_dot_q8_0_q8_1_mma<type, J, fallback, MMQ_Q8_1_DS_LAYOUT_D4>,
+                ggml_cuda_mmq_write_back_mma<type, J, fallback, prec_src1>);
         case GGML_TYPE_NVFP4:
             return ggml_cuda_mmq_util_funcs(
                 -1,
@@ -895,7 +909,7 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
         const float * __restrict__ y_scale,
         const int stride_row_x, const int ncols_y, const int stride_col_dst,
         const int tile_x_max_i, const int tile_y_max_j, const int kb0_start, const int kb0_stop,
-        const int8_t * __restrict__ ml8_lut_q, const float * __restrict__ ml8_lut_d) {
+        const int8_t * __restrict__ ml8_lut_q, const float * __restrict__ ml8_lut_d, const int ml8_n) {
 
     constexpr int              warp_size  = ggml_cuda_get_physical_warp_size();
     constexpr int              nwarps     = ggml_cuda_mmq_get_nthreads(type, J, fallback, prec_src1) / warp_size;
@@ -928,6 +942,8 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
     for (int kb0 = kb0_start; kb0 < kb0_stop; kb0 += blocks_per_iter) {
         if constexpr (type == GGML_TYPE_ML8_4) {
             ggml_cuda_mmq_load_tiles_ml8_4<type, J, fallback>(x, tile_x, offset_x + kb0, tile_x_max_i, stride_row_x, ml8_lut_q, ml8_lut_d);
+        } else if constexpr (type == GGML_TYPE_ML8_3) {
+            ggml_cuda_mmq_load_tiles_ml8_3<type, J, fallback>(x, tile_x, offset_x + kb0, tile_x_max_i, stride_row_x, ml8_lut_q, ml8_lut_d, ml8_n);
         } else {
             load_tiles(x, tile_x, offset_x + kb0, tile_x_max_i, stride_row_x);
         }
@@ -987,7 +1003,7 @@ static __global__ void mul_mat_q(
         const uint3 sample_ratio, const uint3 nsamples_y, const int stride_sample_x, const int stride_sample_y, const int stride_sample_dst,
         const uint3 ntx,
         const void * const * __restrict__ expert_ptrs,
-        const int8_t * __restrict__ ml8_lut_q, const float * __restrict__ ml8_lut_d) {
+        const int8_t * __restrict__ ml8_lut_q, const float * __restrict__ ml8_lut_d, const int ml8_n) {
 
     // Skip unused template specializations for faster compilation:
     if (ggml_cuda_mmq_get_config(type, J, fallback, prec_src1).type == GGML_TYPE_COUNT) {
@@ -1097,7 +1113,7 @@ static __global__ void mul_mat_q(
         mul_mat_q_process_tile<type, J, fallback, fixup, prec_src1>
             (x_for_channel, offset_x, y + offset_y, ids_dst_shared, dst + offset_dst, tmp_fixup, y_scale_tile,
              stride_row_x, ncols_y, stride_col_dst,
-             tile_x_max_i, tile_y_max_j, 0, blocks_per_ne00.z, ml8_lut_q, ml8_lut_d);
+             tile_x_max_i, tile_y_max_j, 0, blocks_per_ne00.z, ml8_lut_q, ml8_lut_d, ml8_n);
         return;
     }
 
@@ -1202,7 +1218,7 @@ static __global__ void mul_mat_q(
         mul_mat_q_process_tile<type, J, fallback, fixup, prec_src1>
             (x_for_channel, offset_x, y + offset_y, ids_dst_shared, dst + offset_dst, tmp_fixup, y_scale_tile,
              stride_row_x, ncols_y, stride_col_dst,
-             tile_x_max_i, tile_y_max_j, kb0_start, kb0_stop, ml8_lut_q, ml8_lut_d);
+             tile_x_max_i, tile_y_max_j, kb0_start, kb0_stop, ml8_lut_q, ml8_lut_d, ml8_n);
 
         kbc += blocks_per_ne00.z;
         kbc -= fastmodulo(kbc, blocks_per_ne00);
@@ -1297,7 +1313,7 @@ static __global__ void mul_mat_q(
     mul_mat_q_process_tile<type, J, fallback, fixup, prec_src1>
         (x_for_channel_tail, offset_x, y + offset_y, ids_dst_shared, dst + offset_dst, tmp_fixup, y_scale_tile,
          stride_row_x, ncols_y, stride_col_dst,
-         tile_x_max_i, tile_y_max_j, kb0_start, kb0_stop, ml8_lut_q, ml8_lut_d);
+         tile_x_max_i, tile_y_max_j, kb0_start, kb0_stop, ml8_lut_q, ml8_lut_d, ml8_n);
 }
 
 template <ggml_type type, int J, bool fallback, ggml_prec prec_src1>
@@ -1456,6 +1472,9 @@ struct mmq_args {
     // GGML_TYPE_ML8_4 only: per-K-group codebook, int8 [ncols_x/64][16] + fp32 scale
     const int8_t * ml8_lut_q = nullptr;
     const float  * ml8_lut_d = nullptr;
+    // GGML_TYPE_ML8_3 only: weight rows N (the in-place layout is tiled by 16 rows); the lo/hi/scale
+    // planes are at x, x + N*K/4 and x + N*K*3/8 (ml8_3_common.cu layout), K = ncols_x.
+    int ml8_n = 0;
 };
 
 static size_t mmq_get_nbytes_shared(const ggml_cuda_mmq_config & config, const int cc) {
@@ -1513,7 +1532,7 @@ static void launch_mul_mat_q(ggml_backend_cuda_context & ctx, const mmq_args & a
              blocks_per_ne00_fd, args.nrows_x, args.ncols_dst, args.stride_row_x, args.ncols_y, args.nrows_dst,
              channel_ratio_fd, nchannels_y_fd, args.stride_channel_x, args.stride_channel_y, args.stride_channel_dst,
              sample_ratio_fd, nsamples_y_fd, args.stride_sample_x, args.stride_sample_y, args.stride_sample_dst,
-             ntx_fd, args.expert_ptrs, args.ml8_lut_q, args.ml8_lut_d);
+             ntx_fd, args.expert_ptrs, args.ml8_lut_q, args.ml8_lut_d, args.ml8_n);
         return;
     }
 
@@ -1542,7 +1561,7 @@ static void launch_mul_mat_q(ggml_backend_cuda_context & ctx, const mmq_args & a
          blocks_per_ne00_fd, args.nrows_x, args.ncols_dst, args.stride_row_x, args.ncols_y, args.nrows_dst,
          channel_ratio_fd, nchannels_y_fd, args.stride_channel_x, args.stride_channel_y, args.stride_channel_dst,
          sample_ratio_fd, nsamples_y_fd, args.stride_sample_x, args.stride_sample_y, args.stride_sample_dst,
-         ntx_fd, args.expert_ptrs, args.ml8_lut_q, args.ml8_lut_d);
+         ntx_fd, args.expert_ptrs, args.ml8_lut_q, args.ml8_lut_d, args.ml8_n);
 
     if (!fixup_needed) {
         return;
@@ -1664,6 +1683,7 @@ extern DECL_MMQ_CASE(GGML_TYPE_IQ4_XS);
 // -----------------------------------------
 extern DECL_MMQ_CASE(GGML_TYPE_MXFP4);
 extern DECL_MMQ_CASE(GGML_TYPE_ML8_4);
+extern DECL_MMQ_CASE(GGML_TYPE_ML8_3);
 extern DECL_MMQ_CASE(GGML_TYPE_NVFP4);
 extern DECL_MMQ_CASE_W4A4(GGML_TYPE_MXFP4);
 extern DECL_MMQ_CASE_W4A4(GGML_TYPE_NVFP4);
@@ -1714,6 +1734,16 @@ void * ggml_cuda_get_wp_compute_stream(int device);
 // quantized here with mmq's own q8_1 layout; lut: the per-K-group e4m3 codebook
 // [ncols_x/64][16] (already offset by lut_group_off). dst column stride in floats.
 void ggml_cuda_ml8_4_mul_mat_q(
+        ggml_backend_cuda_context & ctx, const void * vx, const uint8_t * lut,
+        const float * x, int64_t x_stride, float * dst, int64_t dst_stride,
+        int64_t ncols_x, int64_t nrows_x, int64_t ncols_y);
+
+// GGML_TYPE_ML8_3 weights through mmq (any batch width M > 8 on the generic route): vx is the
+// in-place packed weight (ml8_3_common.cu layout: lo N*K/4 | hi N*K/8 | fp32 scale [K/64][N], the
+// tile loader reads it directly), x is F32 [ncols_y][x_stride] (quantized here to mmq's q8_1 layout),
+// lut: the per-K-group e4m3 codebook [ncols_x/64][8] (already offset by lut_group_off).
+// dst is F32 [ncols_y][nrows_x] (dst_stride in floats).
+void ggml_cuda_ml8_3_mul_mat_q(
         ggml_backend_cuda_context & ctx, const void * vx, const uint8_t * lut,
         const float * x, int64_t x_stride, float * dst, int64_t dst_stride,
         int64_t ncols_x, int64_t nrows_x, int64_t ncols_y);

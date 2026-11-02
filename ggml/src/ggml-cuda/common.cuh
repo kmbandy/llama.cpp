@@ -1092,6 +1092,16 @@ struct ggml_cuda_type_traits<GGML_TYPE_ML8_4> {
     static constexpr int bs = sizeof(block_ml8_4);
 };
 
+// ML8_3 through mmq: 64 weights per K-group; the weight is read from the in-place packed layout
+// (ml8_3_common.cu), so bs is the AOS size only (not used by the tile loader).
+template<>
+struct ggml_cuda_type_traits<GGML_TYPE_ML8_3> {
+    static constexpr int qk = QK_ML8;
+    static constexpr int qr = 2;
+    static constexpr int qi = QK_ML8 / (4 * 2);
+    static constexpr int bs = sizeof(block_ml8_3);
+};
+
 template<>
 struct ggml_cuda_type_traits<GGML_TYPE_NVFP4> {
     static constexpr int qk = QK_NVFP4;

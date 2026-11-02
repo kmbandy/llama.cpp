@@ -337,6 +337,9 @@ static void run_shape(ggml_backend_t gpu, ggml_backend_dev_t dev, int64_t N, int
     const bool force_generic = std::getenv("MT_ML8_3_FORCE_GENERIC") != nullptr &&
                                std::atoi(std::getenv("MT_ML8_3_FORCE_GENERIC")) != 0;
     const std::vector<float> Wg = force_generic ? dequant_host_int8lut(W) : Wf;
+    // MT_ML8_3_GENERIC_CUBLAS=1: the generic route keeps the fp32 (dequant + f16 cuBLAS) path for M > 8.
+    const bool generic_cublas = std::getenv("MT_ML8_3_GENERIC_CUBLAS") != nullptr &&
+                                std::atoi(std::getenv("MT_ML8_3_GENERIC_CUBLAS")) != 0;
 
     // Native CPU ML8_3 path (small shape only; the f32 reference below is the one used for GPU).
     if ((int64_t) N * K <= (1 << 20)) {
@@ -373,10 +376,11 @@ static void run_shape(ggml_backend_t gpu, ggml_backend_dev_t dev, int64_t N, int
         // gfx1201 route: e4m3 activations against the exact LUT dequant. Generic (int8) route:
         // q8 of the f32 activations (mode 0) or of the fp8 round trip (mode 1), against the int8-LUT dequant.
         const std::vector<float> xq = act_fp8_roundtrip_host(x, M, K);
-        // Generic M <= 8 is the int8 route (q8 activations, int8 LUT); its mode-1 reference is rebuilt
-        // from the I8 bytes the device consumed (see below). Generic M > 8 and the gfx1201 route use the
-        // exact-LUT dequant (fp32 / f16 cuBLAS), as before.
-        const bool q8_route = force_generic && M <= 8;
+        // Generic route, every M (int8 GEMV for M <= 8, int8 mmq for M > 8): q8 activations, int8 LUT;
+        // its mode-1 reference is rebuilt from the I8 bytes the device consumed (see below). Generic
+        // with MT_ML8_3_GENERIC_CUBLAS=1 (M > 8) and the gfx1201 route use the exact-LUT dequant
+        // (fp32 / f16 cuBLAS), as before.
+        const bool q8_route = force_generic && (M <= 8 || !generic_cublas);
         const std::vector<float> ref_fp8 = cpu_ref_matmul(Wf, xq, N, K, M);
         std::vector<float> ref_f32x = ref_fp8;
         if (q8_route) {

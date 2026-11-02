@@ -9,9 +9,10 @@
 //     (ML8_4 does the same with 16 entries).
 //   * M <= ML83_GEN_MAX_M : int8 GEMV, dp4a over 4 consecutive weights per quad, read straight from
 //                           the in-place packed layout (ML8_4: mmvq with the ML8_4 dot).
-//   * M  > ML83_GEN_MAX_M : the fp32 route below (dequant + f16 cuBLAS). ML8_4 uses an int8 mmq here;
-//                           a naive int8 tiled GEMM for ML8_3 measured 2.2x slower than f16 cuBLAS at
-//                           M=64, so it was not kept.
+//   * M  > ML83_GEN_MAX_M : the same int8 mmq template ML8_4 uses (ggml_cuda_ml8_3_mul_mat_q in mmq.cu,
+//                           tile loader ggml_cuda_mmq_load_tiles_ml8_3 reads the in-place layout
+//                           directly; no unpack). MT_ML8_3_GENERIC_CUBLAS=1 selects the fp32 route
+//                           below (dequant + f16 cuBLAS) for M > 8 instead, as the fallback / A-B.
 // MT_ML8_3_GENERIC_FP32=1 selects the fp32 route for every M (fp32 GEMV for M <= 8, dequant + f16
 // cuBLAS above): kept as the fallback and for A/B benchmarking.
 //
@@ -24,6 +25,7 @@
 
 #include "ml8_3.cuh"
 #include "ml8.cuh"
+#include "mmq.cuh"   // ggml_cuda_ml8_3_mul_mat_q
 
 #include <algorithm>
 #include <cstdlib>
@@ -447,6 +449,44 @@ static bool ml83_gen_int8_route(ggml_backend_cuda_context & ctx, ggml_tensor * d
     return true;
 }
 
+// MT_ML8_3_GENERIC_CUBLAS=1: M > ML83_GEN_MAX_M uses the dequant + f16 cuBLAS route (fp32 route)
+// instead of the int8 mmq route. Read once.
+static bool ml83_gen_cublas_forced(void) {
+    static const bool force = [] {
+        const char * e = std::getenv("MT_ML8_3_GENERIC_CUBLAS");
+        return e != nullptr && std::atoi(e) != 0;
+    }();
+    return force;
+}
+
+// int8 mmq route for M > ML83_GEN_MAX_M: the ML8_4 mmq template with the ML8_3 tile loader, reading
+// the in-place packed weight (v.b_lo is the packed base). I8 activations are dequantized to f32
+// first, since the mmq q8 quantizer takes f32 rows.
+static bool ml83_gen_mmq_route(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const ggml_tensor * x,
+                               const ml8_3_weight_view & v, int64_t M) {
+    const int64_t K = v.K;
+    const int64_t N = v.N;
+    cudaStream_t  stream = ctx.stream();
+    float *       y      = (float *) dst->data;
+
+    ggml_cuda_pool_alloc<float> xf(ctx.pool());
+    const float * xin = (const float *) x->data;
+    if (x->type == GGML_TYPE_I8) {
+        const uint8_t * A       = (const uint8_t *) x->data;
+        const float   * a_scale = (const float *) (A + (size_t) M * (size_t) K);
+        xf.alloc((size_t) M * (size_t) K);
+        const int64_t total = M * K;
+        ml83_gen_act_e4m3_to_f32_kernel<<<(unsigned) ((total + 255) / 256), 256, 0, stream>>>(
+            A, a_scale, xf.get(), K, total);
+        CUDA_CHECK(cudaGetLastError());
+        xin = xf.get();
+    }
+    // dst is [M][N] (N contiguous), x is [M][K] (K contiguous): dst stride N, x stride K
+    ggml_cuda_ml8_3_mul_mat_q(ctx, v.b_lo, v.lut, xin, K, y, N, K, N, M);
+    CUDA_CHECK(cudaGetLastError());
+    return true;
+}
+
 bool ggml_cuda_ml8_3_generic(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const ggml_tensor * x) {
     ml8_3_weight_view v;
     int64_t M = 0;
@@ -460,10 +500,16 @@ bool ggml_cuda_ml8_3_generic(ggml_backend_cuda_context & ctx, ggml_tensor * dst,
     if (!ggml_is_contiguous(x) || !ggml_is_contiguous(dst)) {
         return false;
     }
-    // int8 for decode widths (M <= ML83_GEN_MAX_M, the ML8_4 threshold); wider batches and the
-    // MT_ML8_3_GENERIC_FP32 knob use the fp32 route (dequant + f16 cuBLAS above M = 8).
-    if (ml83_gen_fp32_forced() || M > ML83_GEN_MAX_M) {
+    if (ml83_gen_fp32_forced()) {
         return ml83_gen_fp32_route(ctx, dst, x, v, M);
+    }
+    // int8 GEMV for decode widths (M <= ML83_GEN_MAX_M, the ML8_4 MMVQ threshold); wider batches
+    // use the int8 mmq (ML8_4's prefill route) unless MT_ML8_3_GENERIC_CUBLAS=1 keeps the f16 cuBLAS route.
+    if (M > ML83_GEN_MAX_M) {
+        if (ml83_gen_cublas_forced()) {
+            return ml83_gen_fp32_route(ctx, dst, x, v, M);
+        }
+        return ml83_gen_mmq_route(ctx, dst, x, v, M);
     }
     return ml83_gen_int8_route(ctx, dst, x, v, M);
 }

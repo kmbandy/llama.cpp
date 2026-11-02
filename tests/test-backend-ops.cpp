@@ -11716,6 +11716,18 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_ml8_apply_rotation(/*a_dim=*/98, /*b_dim=*/128,  /*with_h_a=*/false, /*n_tokens=*/4)); // ne0=12544
     test_cases.emplace_back(new test_ml8_apply_rotation(/*a_dim=*/4,  /*b_dim=*/16,   /*with_h_a=*/false, /*n_tokens=*/5)); // small block_hadamard
 
+    // ML8 GEMM bench shapes (M in {16,64,256,1024}, (N,K) in {(5120,5120),(17408,5120),(5120,17408)}):
+    // ML8_3 (generic mmq for M>8 under MT_ML8_3_FORCE_GENERIC=1) and ML8_4 (MT_ML8_4_GENERIC=1 for the
+    // generic mmq route). Perf-tracked with `perf -o ML8_MUL_MAT -p <name>`.
+    for (ggml_type wt : { GGML_TYPE_ML8_3, GGML_TYPE_ML8_4 }) {
+        for (int64_t M : { 16, 64, 256, 1024 }) {
+            for (auto nk : std::vector<std::pair<int64_t, int64_t>>{ { 5120, 5120 }, { 17408, 5120 }, { 5120, 17408 } }) {
+                test_cases.emplace_back(new test_ml8_mul_mat(/*m=N*/ nk.first, /*n=M*/ M, /*k=K*/ nk.second,
+                    0, 0, 1, false, GGML_TYPE_F32, wt));
+            }
+        }
+    }
+
     // GGML_OP_ML8_GET_ROWS on ML8_3 token-embedding tables (in-place repack on HIP, any arch).
     test_cases.emplace_back(new test_ml8_3_get_rows(/*k=*/128,  /*n_vocab=*/1008, /*n_ids=*/4));
     test_cases.emplace_back(new test_ml8_3_get_rows(/*k=*/5120, /*n_vocab=*/1008, /*n_ids=*/4));
@@ -13368,6 +13380,16 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
 // Test cases for performance evaluation: should be representative of real-world use cases
 static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     std::vector<std::unique_ptr<test_case>> test_cases;
+
+    // ML8 bench shapes (see make_test_cases_eval): ML8_3 and ML8_4 at M in {16,64,256,1024}.
+    for (ggml_type wt : { GGML_TYPE_ML8_3, GGML_TYPE_ML8_4 }) {
+        for (int64_t M : { 16, 64, 256, 1024 }) {
+            for (auto nk : std::vector<std::pair<int64_t, int64_t>>{ { 5120, 5120 }, { 17408, 5120 }, { 5120, 17408 } }) {
+                test_cases.emplace_back(new test_ml8_mul_mat(/*m=N*/ nk.first, /*n=M*/ M, /*k=K*/ nk.second,
+                    0, 0, 1, false, GGML_TYPE_F32, wt));
+            }
+        }
+    }
 
     // ML8_4 (4.5 bpw LUT) dense GEMM at the same ffn_gate/ffn_down shapes:
     // M=1 is the ml8 GEMV, M<=16 the Triton decode tier, 2048 the prefill

@@ -1739,6 +1739,133 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
     }
 }
 
+// one 8-entry codebook group (e4m3) -> int8 table against the group absmax; returns absmax/127
+// (ML8_3's counterpart of ml8_4_group_to_q8; same rounding rule as ml8_3_generic.cu's int8 route)
+static __device__ __forceinline__ float ml8_3_group_to_q8(const uint8_t * __restrict__ lut_g, int8_t * tbl) {
+    float v[8];
+    float amx = 0.0f;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        v[j] = ml8_4_e4m3_to_f32(lut_g[j]);
+        amx  = fmaxf(amx, fabsf(v[j]));
+    }
+    const float id = amx == 0.0f ? 0.0f : 127.0f / amx;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        tbl[j] = (int8_t) __float2int_rn(v[j] * id);
+    }
+    return amx / 127.0f;
+}
+
+// 4 consecutive K-elements of one 8-entry codebook group: element j = table[lo_j | hi_j << 2], with
+// lo_j = 2-bit field j of lb and hi_j = bit j of hb (hb < 16). t0 / t1 = int8 table bytes 0..3 / 4..7.
+// Selector nibbles are 0..7, so __byte_perm never takes its sign-replicate mode.
+static __device__ __forceinline__ int ml8_3_quad_q8(const uint32_t lb, const uint32_t hb, const int t0, const int t1) {
+    uint32_t sel = 0;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const uint32_t idx = ((lb >> (2 * j)) & 3u) | (((hb >> j) & 1u) << 2);
+        sel |= idx << (4 * j);
+    }
+    return (int) __byte_perm((uint32_t) t0, (uint32_t) t1, sel);
+}
+
+// GGML_TYPE_ML8_3: reads the in-place packed weight directly (ml8_3_common.cu layout), no unpack.
+// Planes from x: lo N*K/4 bytes | hi N*K/8 bytes | fp32 scale [K/64][N]. A 16-row x 64-K tile with
+// group g and tile column nt = n/16 is the 32 lane records at tile = g*(N/16) + nt, record
+// lane = (n&15) | c<<4 with c = bit 3 of the K index: 8 lo bytes (2 per 16-K step s) and 4 hi bytes
+// (one per step s, bit i = K index bit i of the 8-chunk). One thread decodes the 8 consecutive
+// K-elements kk = 8*kqsx .. 8*kqsx+7 of one group: c = kqsx & 1, s = kqsx >> 1, lo bytes 2s and 2s+1,
+// hi byte s. The output is natural K order (ML8_4 needs its even/odd permute; ML8_3 does not).
+// As in ML8_4, kbx0 = (first row) * stride + (first K-group), stride = K/64; N is the weight row count.
+template <ggml_type type, int J, bool fallback> static __device__ __forceinline__ void ggml_cuda_mmq_load_tiles_ml8_3(
+        const char * __restrict__ x, int * __restrict__ x_tile, const int kbx0, const int i_max, const int stride,
+        const int8_t * __restrict__ lut_q, const float * __restrict__ lut_d, const int N) {
+    constexpr int warp_size   = ggml_cuda_get_physical_warp_size();
+    constexpr int nwarps      = ggml_cuda_mmq_get_nthreads(type, J, fallback, GGML_PREC_Q8) / warp_size;
+    constexpr int I           = ggml_cuda_mmq_get_I(type, J, fallback, GGML_PREC_Q8);
+    constexpr int sram_stride = ggml_cuda_mmq_get_sram_stride(type, J, fallback, GGML_PREC_Q8);
+    constexpr int QI_ML8      = ggml_cuda_type_traits<GGML_TYPE_ML8_3>::qi;   // 8 threads per 64-K group
+
+#if defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
+    int   * x_qs = (int   *)  x_tile;
+    float * x_df = (float *) (x_qs + MMQ_TILE_NE_K*2);
+#else
+    constexpr tile_x_sizes txs = mmq_get_dp4a_tile_x_sizes(GGML_TYPE_ML8_3, I);
+    int   * x_qs = (int   *)  x_tile;
+    float * x_df = (float *) (x_qs + txs.qs);
+#endif // defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
+
+    const int NG  = stride;                                      // K/64 groups per row
+    const int NT  = N / 16;                                      // 16-row tile columns
+    const uint8_t * lo_p = (const uint8_t *) x;
+    const uint8_t * hi_p = lo_p + (int64_t) N * NG * 16;         // + N*K/4
+    const float   * sc_p = (const float *) (lo_p + (int64_t) N * NG * 24);   // + N*K/4 + N*K/8
+    const int g0 = kbx0 % stride;                                // first K-group of this k-iteration
+    const int n0 = kbx0 / stride;                                // first weight row of this tile
+
+    constexpr int threads_per_row = MMQ_ITER_K / (4 * 2);
+    constexpr int nrows = warp_size / threads_per_row;
+    const int txi  = warp_size > threads_per_row ? threadIdx.x % threads_per_row : threadIdx.x;
+    const int kbx  = txi / QI_ML8;                               // group within this k-iteration
+    const int kqsx = txi % QI_ML8;                               // 8-element chunk within the group
+    const int c    = kqsx & 1;                                   // lane half (K bit 3)
+    const int s    = kqsx >> 1;                                  // 16-K step (K bits 4..5)
+
+    const int g = g0 + kbx;
+    const int t0 = *(const int *) (lut_q + (int64_t) g * 8);
+    const int t1 = *(const int *) (lut_q + (int64_t) g * 8 + 4);
+
+#pragma unroll
+    for (int i0 = 0; i0 < I; i0 += nrows*nwarps) {
+        int i = i0 + (nrows == 1 ? threadIdx.y : threadIdx.y*nrows + threadIdx.x/threads_per_row);
+
+        if (fallback) {
+            i = min(i, i_max);
+        }
+
+        const int n = n0 + i;
+        const int64_t r = ((int64_t) g * NT + (n >> 4)) * 32 + ((n & 15) | (c << 4));
+        const uint32_t lo0 = lo_p[r * 8 + 2 * s];
+        const uint32_t lo1 = lo_p[r * 8 + 2 * s + 1];
+        const uint32_t hb  = hi_p[r * 4 + s];
+        const int w0 = ml8_3_quad_q8(lo0, hb & 0xFu,        t0, t1);
+        const int w1 = ml8_3_quad_q8(lo1, (hb >> 4) & 0xFu, t0, t1);
+        const int k0 = kbx * (2 * QI_ML8) + kqsx * 2;
+
+#if defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
+        x_qs[i*sram_stride + k0 + 0] = w0;
+        x_qs[i*sram_stride + k0 + 1] = w1;
+#else
+        x_qs[i*(2*MMQ_TILE_NE_K + 1) + k0 + 0] = w0;
+        x_qs[i*(2*MMQ_TILE_NE_K + 1) + k0 + 1] = w1;
+#endif // defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE)  || defined(AMD_WMMA_AVAILABLE)
+    }
+
+    // one fp32 scale per 32 elements: the 64-K group's block scale times its codebook scale
+    constexpr int blocks_per_tile_x_row = MMQ_TILE_NE_K / QI_MXFP4;
+    constexpr int rows_per_warp = warp_size / blocks_per_tile_x_row;
+    const int kbxd = threadIdx.x % blocks_per_tile_x_row;
+    const int gs   = g0 + kbxd / 2;
+
+#pragma unroll
+    for (int i0 = 0; i0 < I; i0 += nwarps * rows_per_warp) {
+        int i = i0 + threadIdx.y * rows_per_warp + threadIdx.x / blocks_per_tile_x_row;
+
+        if (fallback) {
+            i = min(i, i_max);
+        }
+
+        const float v = sc_p[(int64_t) gs * N + (n0 + i)] * lut_d[gs];
+
+#if defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
+        x_df[i*sram_stride                           + kbxd] = v;
+#else
+        x_df[i*(MMQ_TILE_NE_K/QI_MXFP4) + i/QI_MXFP4 + kbxd] = v;
+#endif // defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
+    }
+}
+
 template <ggml_type type, int J, bool fallback> static __device__ __forceinline__ void ggml_cuda_mmq_load_tiles_mxfp4_fp4(
         const char * __restrict__ x, int * __restrict__ x_tile, const int kbx0, const int i_max, const int stride) {
     constexpr int warp_size   = ggml_cuda_get_physical_warp_size();
