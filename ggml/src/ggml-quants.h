@@ -177,6 +177,33 @@ GGML_API void dequantize_row_ml8_4_with_lut(const block_ml8_4 * GGML_RESTRICT x,
                                             float * GGML_RESTRICT y,
                                             int64_t k);
 
+// ml8-3 (block_ml8_3): same contract as ml8-4 but 3-bit indices and an 8-entry
+// centroid LUT per K-group. The generic (block*, float*, n) entry points abort.
+GGML_API void quantize_row_ml8_3_ref(const float * GGML_RESTRICT x, block_ml8_3 * GGML_RESTRICT y, int64_t k);
+GGML_API void dequantize_row_ml8_3(const block_ml8_3 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k);
+
+//   x        : [k / QK_ML8] block_ml8_3 — one row's worth of indices + scales
+//   lut      : [(k / QK_ML8) * 8] uint8 fp8 e4m3 — per-K-group centroid table
+//   y        : [k] float output
+//   k        : row length, must be a multiple of QK_ML8
+GGML_API void dequantize_row_ml8_3_with_lut(const block_ml8_3 * GGML_RESTRICT x,
+                                            const uint8_t * GGML_RESTRICT lut,
+                                            float * GGML_RESTRICT y,
+                                            int64_t k);
+
+// Index accessors for ml8-3 (e in [0, QK_ML8), idx in [0, 8)). set_idx only
+// ORs/clears its own bits, so other elements of the block are left unchanged.
+static inline int ml8_3_get_idx(const block_ml8_3 * b, int e) {
+    return ((b->lo[e >> 2] >> (2 * (e & 3))) & 3) | (((b->hi[e >> 3] >> (e & 7)) & 1) << 2);
+}
+
+static inline void ml8_3_set_idx(block_ml8_3 * b, int e, int idx) {
+    const int sh_lo = 2 * (e & 3);
+    b->lo[e >> 2] = (uint8_t) ((b->lo[e >> 2] & ~(3u << sh_lo)) | (((unsigned) idx & 3u) << sh_lo));
+    const int sh_hi = e & 7;
+    b->hi[e >> 3] = (uint8_t) ((b->hi[e >> 3] & ~(1u << sh_hi)) | ((((unsigned) idx >> 2) & 1u) << sh_hi));
+}
+
 GGML_API void quantize_row_f8_e4m3_ref(const float * GGML_RESTRICT x, uint8_t * GGML_RESTRICT y, int64_t k);
 GGML_API void dequantize_row_f8_e4m3(const uint8_t * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k);
 

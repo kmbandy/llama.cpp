@@ -1452,6 +1452,36 @@ void dequantize_row_ml8_4_with_lut(const block_ml8_4 * GGML_RESTRICT x,
     }
 }
 
+// ── ml8_3 ─────────────────────────────────────────────────────────────────
+
+void quantize_row_ml8_3_ref(const float * GGML_RESTRICT x, block_ml8_3 * GGML_RESTRICT y, int64_t k) {
+    (void) x; (void) y; (void) k;
+    GGML_ABORT("ml8_3: quantize_row_ref not supported — calibration is offline");
+}
+
+void dequantize_row_ml8_3(const block_ml8_3 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
+    (void) x; (void) y; (void) k;
+    GGML_ABORT("ml8_3: generic dequantize_row not supported — use dequantize_row_ml8_3_with_lut (requires per-K-group centroid LUT sidecar)");
+}
+
+void dequantize_row_ml8_3_with_lut(const block_ml8_3 * GGML_RESTRICT x,
+                                   const uint8_t * GGML_RESTRICT lut,
+                                   float * GGML_RESTRICT y,
+                                   int64_t k) {
+    GGML_ASSERT(k % QK_ML8 == 0);
+    ml8_init_fp8_e4m3_lut();
+    const int64_t n_groups = k / QK_ML8;
+    for (int64_t g = 0; g < n_groups; g++) {
+        const block_ml8_3 * blk   = &x[g];
+        const uint8_t     * lut_g = &lut[g * 8];
+        const float         scale = blk->scale;
+        float             * out   = &y[g * QK_ML8];
+        for (int e = 0; e < QK_ML8; e++) {
+            out[e] = g_fp8_e4m3_lut[lut_g[ml8_3_get_idx(blk, e)]] * scale;
+        }
+    }
+}
+
 // ── f8_e4m3 ───────────────────────────────────────────────────────────────
 
 void dequantize_row_f8_e4m3(const uint8_t * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {

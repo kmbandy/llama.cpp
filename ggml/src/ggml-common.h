@@ -521,6 +521,16 @@ typedef struct {
 } block_ml8_4;
 static_assert(sizeof(block_ml8_4) == 4 + 32, "wrong block_ml8_4 size/padding");
 
+// ml8-3: 3-bit centroid indices split into two planes. Element e in [0,64):
+//   idx(e) = ((lo[e>>2] >> (2*(e&3))) & 3) | (((hi[e>>3] >> (e&7)) & 1) << 2)
+// Centroid LUT is an 8-entry F8_E4M3 table per K-group (sidecar tensor, ne0 = 8).
+typedef struct {
+    float   scale;                  // per-block fp32 scale
+    uint8_t lo[QK_ML8 / 4];         // 64 × 2-bit low index planes, 4 per byte, LSB-first
+    uint8_t hi[QK_ML8 / 8];         // 64 × 1-bit high index plane, 8 per byte, LSB-first
+} block_ml8_3;
+static_assert(sizeof(block_ml8_3) == 4 + 16 + 8, "wrong block_ml8_3 size/padding");
+
 // MAD Task 9: ml8-fp8 weight quantization block.
 // 32 elements per block, matching gguf-py ML8_FP8 registration (id=51, block_size=32, type_size=34).
 // Each block: fp16 per-block scale (2 bytes) + 32 × uint8 e4m3 weights = 34 bytes, tightly packed.

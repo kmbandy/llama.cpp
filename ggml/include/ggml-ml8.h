@@ -59,6 +59,8 @@ extern "C" {
 //     only a K-slice — see lut_group_off below)
 //   - centroids ne0 must equal 16
 //   - when x is I8 (pre-quantized): x->ne[0] == K + 4 exactly
+// ML8_3 (GGML_TYPE_ML8_3, 8-entry centroid LUT: centroids ne0 == 8) is accepted
+// here and in ggml_ml8_get_rows; ggml_ml8_mul_mat_id rejects it.
 GGML_API struct ggml_tensor * ggml_ml8_mul_mat(
         struct ggml_context * ctx,
         struct ggml_tensor  * w,

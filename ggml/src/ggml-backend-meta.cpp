@@ -1628,7 +1628,7 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
                 // partial tile. Pin the N-split granularity to 16 for this type instead of the
                 // generic "1" so a bad N-split aborts here too.
                 const int64_t granularity = tensor->type == GGML_TYPE_FP8_B128 ? 128
-                    : tensor->type == GGML_TYPE_ML8_4 ? (ret.axis == GGML_BACKEND_SPLIT_AXIS_0 ? ggml_blck_size(tensor->type) : 16)
+                    : (tensor->type == GGML_TYPE_ML8_4 || tensor->type == GGML_TYPE_ML8_3) ? (ret.axis == GGML_BACKEND_SPLIT_AXIS_0 ? ggml_blck_size(tensor->type) : 16)
                     : (ret.axis == GGML_BACKEND_SPLIT_AXIS_0 ? ggml_blck_size(tensor->type) : 1);
                 int64_t ne_sum = 0;
                 for (size_t s = 0; s < ret.n_segments; s++) {

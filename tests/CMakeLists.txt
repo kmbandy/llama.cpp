@@ -873,6 +873,10 @@ endif()
 llama_build_and_test(test-ml8-dequant.cpp)
 target_include_directories(test-ml8-dequant PRIVATE ${CMAKE_SOURCE_DIR}/ggml/src)
 
+# ml8-3 weight type: block layout, index round trip, CPU dequant/mul_mat/get_rows.
+llama_build_and_test(test-ml8-3.cpp)
+target_include_directories(test-ml8-3 PRIVATE ${CMAKE_SOURCE_DIR}/ggml/src)
+
 # CPU-only numerical audit for the non-paged turbo4 KV representation.
 llama_build_and_test(test-turbo4-kv.cpp)
 target_include_directories(test-turbo4-kv PRIVATE ${CMAKE_SOURCE_DIR}/ggml/src)

@@ -12625,7 +12625,7 @@ void ggml_compute_forward_ml8_mul_mat(const ggml_compute_params * params, ggml_t
     const ggml_tensor * lut = dst->src[1];
     const ggml_tensor * x   = dst->src[2];
     GGML_ASSERT(w   && lut && x);
-    GGML_ASSERT(w->type   == GGML_TYPE_ML8_4);
+    GGML_ASSERT(w->type   == GGML_TYPE_ML8_4 || w->type == GGML_TYPE_ML8_3);
     GGML_ASSERT(lut->type == GGML_TYPE_F8_E4M3);
     GGML_ASSERT(x->type == GGML_TYPE_F32 || x->type == GGML_TYPE_I8);
     // LLAMA_ACT_BF16 safety net: dst may be bf16 (f32 accumulate, one RNE
@@ -12658,11 +12658,15 @@ void ggml_compute_forward_ml8_mul_mat(const ggml_compute_params * params, ggml_t
     // default 0). Under tensor parallelism w holds only a K-slice while
     // centroids is mirrored in full, so lut->ne[1] may exceed n_groups_k.
     const int32_t lut_group_off = ggml_get_op_params_i32(dst, 0);
-    GGML_ASSERT(lut->ne[0] == 16);
+    // ml8-4: 16 centroids per K-group LUT row; ml8-3: 8.
+    const bool     is_ml8_3   = w->type == GGML_TYPE_ML8_3;
+    const int64_t  lut_width  = is_ml8_3 ? 8 : 16;
+    GGML_ASSERT(lut->ne[0] == lut_width);
     GGML_ASSERT(lut_group_off >= 0 && lut_group_off + n_groups_k <= lut->ne[1]);
 
-    const block_ml8_4 * w_blocks = (const block_ml8_4 *) w->data;
-    const uint8_t     * lut_fp8  = (const uint8_t     *) lut->data + (size_t) lut_group_off * 16;
+    const char      * w_bytes  = (const char *) w->data;
+    const size_t      w_blk_sz = ggml_type_size(w->type);
+    const uint8_t   * lut_fp8  = (const uint8_t *) lut->data + (size_t) lut_group_off * lut_width;
     const float       * x_data   = x_prequant ? NULL : (const float *) x->data;
     const bool          y_bf16   = dst->type == GGML_TYPE_BF16;
     float             * y_data   = y_bf16 ? NULL : (float *) dst->data;
@@ -12704,8 +12708,12 @@ void ggml_compute_forward_ml8_mul_mat(const ggml_compute_params * params, ggml_t
     }
 
     for (int64_t n = n_start; n < n_end; n++) {
-        const block_ml8_4 * w_row = &w_blocks[n * n_groups_k];
-        dequantize_row_ml8_4_with_lut(w_row, lut_fp8, w_row_fp32, K);
+        const void * w_row = w_bytes + (size_t) n * (size_t) n_groups_k * w_blk_sz;
+        if (is_ml8_3) {
+            dequantize_row_ml8_3_with_lut((const block_ml8_3 *) w_row, lut_fp8, w_row_fp32, K);
+        } else {
+            dequantize_row_ml8_4_with_lut((const block_ml8_4 *) w_row, lut_fp8, w_row_fp32, K);
+        }
         for (int64_t m = 0; m < M; m++) {
             const float * x_col;
             if (x_prequant) {
@@ -12752,7 +12760,7 @@ void ggml_compute_forward_ml8_get_rows(const ggml_compute_params * params, ggml_
     const ggml_tensor * lut = dst->src[1];
     const ggml_tensor * ids = dst->src[2];
     GGML_ASSERT(w && lut && ids);
-    GGML_ASSERT(w->type   == GGML_TYPE_ML8_4);
+    GGML_ASSERT(w->type   == GGML_TYPE_ML8_4 || w->type == GGML_TYPE_ML8_3);
     GGML_ASSERT(lut->type == GGML_TYPE_F8_E4M3);
     GGML_ASSERT(ids->type == GGML_TYPE_I32);
     GGML_ASSERT(dst->type == GGML_TYPE_F32);
@@ -12762,7 +12770,8 @@ void ggml_compute_forward_ml8_get_rows(const ggml_compute_params * params, ggml_
     GGML_ASSERT(dst->ne[0] == K);
     GGML_ASSERT(K % QK_ML8 == 0);
     const int64_t n_groups_k = K / QK_ML8;
-    GGML_ASSERT(lut->ne[0] == 16 && lut->ne[1] == n_groups_k);
+    const bool    is_ml8_3   = w->type == GGML_TYPE_ML8_3;
+    GGML_ASSERT(lut->ne[0] == (is_ml8_3 ? 8 : 16) && lut->ne[1] == n_groups_k);
 
     const uint8_t * lut_fp8 = (const uint8_t *) lut->data;
 
@@ -12787,11 +12796,14 @@ void ggml_compute_forward_ml8_get_rows(const ggml_compute_params * params, ggml_
                               + i10 * ids->nb[0] + i11 * ids->nb[1] + i12 * ids->nb[2]);
         GGML_ASSERT(row >= 0 && row < N);
 
-        const block_ml8_4 * w_row =
-            (const block_ml8_4 *) ((const char *) w->data + row * w->nb[1]);
+        const char * w_row_bytes = (const char *) w->data + row * w->nb[1];
         float * y_row = (float *) ((char *) dst->data
                           + i10 * dst->nb[1] + i11 * dst->nb[2] + i12 * dst->nb[3]);
-        dequantize_row_ml8_4_with_lut(w_row, lut_fp8, y_row, K);
+        if (is_ml8_3) {
+            dequantize_row_ml8_3_with_lut((const block_ml8_3 *) w_row_bytes, lut_fp8, y_row, K);
+        } else {
+            dequantize_row_ml8_4_with_lut((const block_ml8_4 *) w_row_bytes, lut_fp8, y_row, K);
+        }
     }
 }
 

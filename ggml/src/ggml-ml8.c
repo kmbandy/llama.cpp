@@ -267,7 +267,7 @@ static struct ggml_tensor * ggml_ml8_mul_mat_impl(
     GGML_ASSERT(w         != NULL);
     GGML_ASSERT(centroids != NULL);
     GGML_ASSERT(x         != NULL);
-    GGML_ASSERT(w->type         == GGML_TYPE_ML8_4);
+    GGML_ASSERT(w->type == GGML_TYPE_ML8_4 || w->type == GGML_TYPE_ML8_3);
     GGML_ASSERT(centroids->type == GGML_TYPE_F8_E4M3);
     GGML_ASSERT(x->type == GGML_TYPE_F32 || x->type == GGML_TYPE_I8);
     GGML_ASSERT(out_type == GGML_TYPE_F32 || out_type == GGML_TYPE_BF16);
@@ -286,7 +286,8 @@ static struct ggml_tensor * ggml_ml8_mul_mat_impl(
     GGML_ASSERT(K % QK_ML8 == 0 && "K must be a multiple of QK_ML8=64");
 
     const int64_t n_groups_k = K / QK_ML8;
-    GGML_ASSERT(centroids->ne[0] == 16);
+    // ml8-4: 16-entry centroid LUT per K-group; ml8-3: 8-entry.
+    GGML_ASSERT(centroids->ne[0] == (w->type == GGML_TYPE_ML8_3 ? 8 : 16));
     // Under tensor parallelism the centroid LUT is mirrored in full on every
     // device while w may hold only a K-slice, so centroids can carry more
     // groups than this node needs — see lut_group_off below.
@@ -344,7 +345,9 @@ struct ggml_tensor * ggml_ml8_mul_mat_id(
     GGML_ASSERT(centroids != NULL);
     GGML_ASSERT(x         != NULL);
     GGML_ASSERT(ids       != NULL);
-    GGML_ASSERT(w->type == GGML_TYPE_ML8_4 || w->type == GGML_TYPE_ML8_4_SOA);
+    // ml8-3 is intentionally not supported on the MoE path (no per-expert ml8-3 kernels yet).
+    GGML_ASSERT((w->type == GGML_TYPE_ML8_4 || w->type == GGML_TYPE_ML8_4_SOA) &&
+                "ggml_ml8_mul_mat_id: ML8_3 weights are not supported (dense ML8_MUL_MAT / ML8_GET_ROWS only)");
     GGML_ASSERT(centroids->type == GGML_TYPE_F8_E4M3);
     GGML_ASSERT(x->type         == GGML_TYPE_F32);
     GGML_ASSERT(ids->type       == GGML_TYPE_I32);
@@ -387,7 +390,7 @@ struct ggml_tensor * ggml_ml8_get_rows(
     GGML_ASSERT(w         != NULL);
     GGML_ASSERT(centroids != NULL);
     GGML_ASSERT(ids       != NULL);
-    GGML_ASSERT(w->type         == GGML_TYPE_ML8_4);
+    GGML_ASSERT(w->type == GGML_TYPE_ML8_4 || w->type == GGML_TYPE_ML8_3);
     GGML_ASSERT(centroids->type == GGML_TYPE_F8_E4M3);
     GGML_ASSERT(ids->type       == GGML_TYPE_I32);
 
@@ -396,7 +399,7 @@ struct ggml_tensor * ggml_ml8_get_rows(
     GGML_ASSERT(K % QK_ML8 == 0 && "K must be a multiple of QK_ML8=64");
 
     const int64_t n_groups_k = K / QK_ML8;
-    GGML_ASSERT(centroids->ne[0] == 16);
+    GGML_ASSERT(centroids->ne[0] == (w->type == GGML_TYPE_ML8_3 ? 8 : 16));
     GGML_ASSERT(centroids->ne[1] == n_groups_k);
 
     // Output mirrors ggml_get_rows: [K, ids->ne[0], ids->ne[1], ids->ne[2]].

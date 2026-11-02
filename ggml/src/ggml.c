@@ -867,6 +867,16 @@ static const struct ggml_type_traits type_traits[GGML_TYPE_COUNT] = {
         .to_float                 = (ggml_to_float_t) dequantize_row_ml8_4,
         .from_float_ref           = (ggml_from_float_t) quantize_row_ml8_4_ref,
     },
+    // ml8-3 weight quantization (3-bit idx, 8-entry centroid LUT). Like ML8_4,
+    // standard to_float/from_float abort; dequant lives in the matmul/get_rows node.
+    [GGML_TYPE_ML8_3] = {
+        .type_name                = "ml8_3",
+        .blck_size                = QK_ML8,
+        .type_size                = sizeof(block_ml8_3),
+        .is_quantized             = true,
+        .to_float                 = (ggml_to_float_t) dequantize_row_ml8_3,
+        .from_float_ref           = (ggml_from_float_t) quantize_row_ml8_3_ref,
+    },
     // MAD-223 Phase G.7 / MAD-244: same per-element math as ML8_4, but stored
     // in stored-as-repacked SOA layout (b_packed[K/2,N,n_experts] followed by
     // b_scale[n_groups_k,N,n_experts]) so the MoE GEMM kernel can read it
