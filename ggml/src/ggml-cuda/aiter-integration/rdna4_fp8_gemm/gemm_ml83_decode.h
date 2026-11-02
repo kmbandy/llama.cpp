@@ -42,22 +42,21 @@
 // The pack runs on the host (or once at load time); it is not a per-call cost.
 //
 // ---- Launch contract ------------------------------------------------------
-// Returns false (no kernel launched, no side effects other than possibly
-// allocating scratch) for unsupported arguments; the caller must then fall back:
+// Returns false (no kernel launched, no side effects) for unsupported arguments;
+// the caller must then fall back:
 //   - M < 1 or M > 64
 //   - M_pad < M
 //   - N <= 0 or N % 16 != 0
 //   - K <= 0 or K % 64 != 0
 //   - any of A, B_lo, B_hi, lut, C_f32, a_scale, b_scale_g is null
-//   - scratch needed for split-K cannot be allocated, or the stream is capturing
-//     with no pre-allocated scratch (call with a non-capturing stream first)
 // After a `true` return, launch errors are asynchronous; check hipGetLastError().
 //
-// n_splits: 0 lets the launcher pick split-K with the same fill law as
-//   gemm_ml84_decode_v2 (110 blocks at M<=24, else 78; narrowest of {1,2} that
-//   clears it, else 4; capped at the number of K-slabs). >0 forces that split
-//   count, clamped to {1,2,4}. Split-K partial sums are fp32 and reduced in a
-//   fixed order by the last-arriving block, so results are deterministic.
+// n_splits: split-K width, realized as K-split wave groups inside one block (no
+//   global partials, no scratch, safe under stream capture). 0 lets the launcher
+//   pick it with the fill law of gemm_ml84_decode_v2 (block target 110 at M<=24,
+//   else 78; narrowest of {1,2} that clears it, else 4; capped at the number of
+//   K-slabs). >0 forces that width, clamped to {1,2,4}. Splits are summed in a
+//   fixed order, so results are deterministic.
 #pragma once
 #include <hip/hip_runtime.h>
 #include <stdint.h>
@@ -71,6 +70,19 @@ bool rdna4_gemm_ml83_decode(int M, const void* A, const uint8_t* B_lo, const uin
                             const uint8_t* lut, float* C_f32, const float* a_scale,
                             const float* b_scale_g, int M_pad, int N, int K, int n_splits,
                             hipStream_t stream);
+
+// Pair launch: two GEMMs with the same N and K that share A and a_scale, in one
+// kernel launch (grid.y = 2). Same M/M_pad/N/K decline rules as the single
+// entry (M in 1..64). Each set keeps its own B_lo/B_hi/lut/b_scale and output
+// (row stride N). Each output equals rdna4_gemm_ml83_decode for that set with
+// n_splits = 0, bit for bit.
+bool rdna4_gemm_ml83_decode_pair_m64(int M, const void* A,
+                                     const uint8_t* B_lo0, const uint8_t* B_hi0, const uint8_t* lut0,
+                                     float* C0, const float* b_scale0,
+                                     const uint8_t* B_lo1, const uint8_t* B_hi1, const uint8_t* lut1,
+                                     float* C1, const float* b_scale1,
+                                     const float* a_scale, int M_pad, int N, int K,
+                                     hipStream_t stream);
 
 // Planar -> packed conversion for B_lo / B_hi (host-side). N % 16 == 0, K % 64 == 0.
 void rdna4_ml83_decode_pack(const uint8_t* lo_planar, const uint8_t* hi_planar,
