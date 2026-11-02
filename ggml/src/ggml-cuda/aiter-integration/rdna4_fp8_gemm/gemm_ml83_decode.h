@@ -72,16 +72,16 @@ bool rdna4_gemm_ml83_decode(int M, const void* A, const uint8_t* B_lo, const uin
                             hipStream_t stream);
 
 // Pair launch: two GEMMs with the same N and K that share A and a_scale, in one
-// kernel launch (grid.y = 2). Same M/M_pad/N/K decline rules as the single
-// entry (M in 1..64). Each set keeps its own B_lo/B_hi/lut/b_scale and output
-// (row stride N). Each output equals rdna4_gemm_ml83_decode for that set with
-// n_splits = 0, bit for bit.
+// kernel launch (grid.y = 2). Same M/M_pad/N/K/n_splits decline rules as the
+// single entry (M in 1..64). Each set keeps its own B_lo/B_hi/lut/b_scale and
+// output (row stride N). Each output equals rdna4_gemm_ml83_decode for that set
+// with the SAME n_splits, bit for bit (the pair uses the same split width).
 bool rdna4_gemm_ml83_decode_pair_m64(int M, const void* A,
                                      const uint8_t* B_lo0, const uint8_t* B_hi0, const uint8_t* lut0,
                                      float* C0, const float* b_scale0,
                                      const uint8_t* B_lo1, const uint8_t* B_hi1, const uint8_t* lut1,
                                      float* C1, const float* b_scale1,
-                                     const float* a_scale, int M_pad, int N, int K,
+                                     const float* a_scale, int M_pad, int N, int K, int n_splits,
                                      hipStream_t stream);
 
 // Planar -> packed conversion for B_lo / B_hi (host-side). N % 16 == 0, K % 64 == 0.

@@ -9737,6 +9737,10 @@ static int ggml_cuda_try_ml8_pair_gemm(ggml_backend_cuda_context * ctx, ggml_cgr
     if (d0->data == d1->data || d0->data == x->data || d1->data == x->data) {
         return 0;
     }
+    // ML8_3 gate/up pairs: same adjacency/alias rules above, ML8_3 pair launch (ml8_3_decode.cu).
+    if (d0->src[0] != nullptr && d0->src[0]->type == GGML_TYPE_ML8_3) {
+        return ggml_cuda_ml8_3_mul_mat_pair_m64(*ctx, d0, d1) ? 1 : 0;
+    }
     if (ggml_cuda_ml8_mul_mat_pair_m64(*ctx, d0, d1)) {
         return 1;
     }

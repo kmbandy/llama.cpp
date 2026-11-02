@@ -27,6 +27,9 @@ GGML_BACKEND_API bool ggml_backend_cuda_wp_graph_counts(
         ggml_backend_t backend,
         uint64_t * captures, uint64_t * replays, uint64_t * fallbacks,
         uint64_t * cap_newkey, uint64_t * cap_lru);
+// Process-wide count of ML8_3 gate/up pair launches (LLAMA_ML8_PAIR_GEMM graph fusion).
+// Debug/test observability only; LLAMA_ML8_3_PAIR_LOG=1 additionally logs each launch.
+GGML_BACKEND_API int64_t ggml_backend_cuda_ml8_3_pair_fused_count(void);
 // PRINT-ONLY diagnostic: dumps the internal-AllReduce pipeline's host-side
 // state (call_count, pool slot/token, spin-watchdog fields, etc.) to stderr.
 // No-op if no internal-AllReduce pipeline was ever created in this process

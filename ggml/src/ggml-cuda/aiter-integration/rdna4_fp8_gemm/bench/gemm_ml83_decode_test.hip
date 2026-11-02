@@ -232,7 +232,7 @@ int main() {
                 CHECK(hipMalloc(&dP1, (size_t) M * N * sizeof(float)));
                 const bool lp = rdna4_gemm_ml83_decode_pair_m64(M, dA, d0.lo, d0.hi, d0.lut, dP0, d0.bs,
                                                                 d1.lo, d1.hi, d1.lut, dP1, d1.bs, dAs, M_pad, N, K,
-                                                                0);
+                                                                /*n_splits=*/0, 0);
                 CHECK(hipDeviceSynchronize());
                 CHECK(hipGetLastError());
                 CHECK(hipMemcpy(P0.data(), dP0, P0.size() * sizeof(float), hipMemcpyDeviceToHost));
@@ -339,7 +339,7 @@ int main() {
                     const DevSet& d0 = rot[it % nrot];
                     const DevSet& d1 = rot[(it + 1) % nrot];
                     rdna4_gemm_ml83_decode_pair_m64(M, dA, d0.lo, d0.hi, d0.lut, dC, d0.bs, d1.lo, d1.hi, d1.lut, dC,
-                                                    d1.bs, dAs, M_pad, N, K, 0);
+                                                    d1.bs, dAs, M_pad, N, K, /*n_splits=*/0, 0);
                 });
                 printf("BENCH-PAIR N=%d K=%d M=%d: median %.1f us for 2 GEMMs (%.2f x single, %.1f GB/s on 2 sets)\n",
                        N, K, M, pair_us, pair_us / med_us, 2.0 * wbytes / (pair_us * 1e-6) / 1e9);

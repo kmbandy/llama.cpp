@@ -898,6 +898,9 @@ target_include_directories(test-ml8-3-registry PRIVATE ${CMAKE_SOURCE_DIR}/ggml/
 if (GGML_HIP)
     llama_build_and_test(test-ml8-3-gpu.cpp)
     target_include_directories(test-ml8-3-gpu PRIVATE ${CMAKE_SOURCE_DIR}/ggml/src)
+    # ML8_3 decode graph: gate/up pair + swiglu + down under HIP graphs, pair vs single bit-exact.
+    llama_build_and_test(test-ml8-3-gpu-decode.cpp)
+    target_include_directories(test-ml8-3-gpu-decode PRIVATE ${CMAKE_SOURCE_DIR}/ggml/src)
 endif()
 
 # MAD-137: mt:: tier primitive unit tests

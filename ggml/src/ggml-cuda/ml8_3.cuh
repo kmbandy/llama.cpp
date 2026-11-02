@@ -55,9 +55,12 @@ bool ggml_cuda_ml8_3_device_supported(int device);
 // supports_op for GGML_OP_ML8_MUL_MAT / GGML_OP_ML8_GET_ROWS with an ML8_3 weight.
 bool ggml_cuda_ml8_3_supports_op(int device, const ggml_tensor * op);
 
-// Warm the per-(device, stream) split-K scratch of the ML8_3 decode GEMM before graph
-// capture (the scratch cannot be allocated mid-capture). Call on a non-capturing stream.
-void ggml_cuda_ml8_3_prewarm_for_capture(int device, cudaStream_t stream);
+// Graph-fusion pair entry (LLAMA_ML8_PAIR_GEMM): dst0/dst1 are adjacent ML8_MUL_MAT nodes on
+// ML8_3 weights with the same I8 activation (gate/up). Writes both dsts with ONE launch and
+// returns true, or returns false with nothing launched (caller runs both nodes). Gated like the
+// ML8_4 pair: MT_ML8_4_DECODE_V2_M64=1 and 16 < M <= 64. Each output is bit-identical to the
+// single decode route for that node (same split width).
+bool ggml_cuda_ml8_3_mul_mat_pair_m64(ggml_backend_cuda_context & ctx, ggml_tensor * dst0, ggml_tensor * dst1);
 
 // Shared shape/type validation for the ML8_3 routes. Returns false on any decline (no side
 // effects). On success fills *v (lut already advanced by dst's lut_group_off) and *M.
@@ -84,20 +87,11 @@ static inline bool ml8_3_route_check(const ggml_tensor * dst, const ggml_tensor 
     return true;
 }
 
-// Widest (largest N) ML8_3 weight packed so far on `device`, for prewarming.
-struct ml8_3_packed_info {
-    const uint8_t * b_lo;
-    const uint8_t * b_hi;
-    const float   * b_scale;
-    int32_t N, K;
-};
-bool ml8_3_packed_widest(int device, ml8_3_packed_info * out);
-
 // In-place load-time repack (called from ml8.cu's inplace set/get, which owns staging).
 // staging: AOS block_ml8_3 bytes [N][K/64] (= ggml_nbytes). packed_base: the tensor's own
 // buffer; writes [lo N*K/4][hi N*K/8][b_scale fp32 K/64*N] (total 7*N*K/16 bytes).
-void ml8_3_pack_for_layout  (cudaStream_t stream, const uint8_t * staging, uint8_t * packed_base, int32_t N, int32_t K);
-// Pack + register as the device's prewarm candidate (what ml8.cu's pack-on-complete calls).
-void ml8_3_pack_and_register(cudaStream_t stream, const uint8_t * staging, uint8_t * packed_base, int32_t N, int32_t K);
+void ml8_3_pack_for_layout(cudaStream_t stream, const uint8_t * staging, uint8_t * packed_base, int32_t N, int32_t K);
+// Pack-on-complete entry used by ml8.cu's inplace set (same as ml8_3_pack_for_layout).
+void ml8_3_pack_on_complete(cudaStream_t stream, const uint8_t * staging, uint8_t * packed_base, int32_t N, int32_t K);
 // Inverse: packed_base -> AOS block_ml8_3 bytes [N][K/64] into aos_out (readback path).
 void ml8_3_unpack_for_layout(cudaStream_t stream, const uint8_t * packed_base, uint8_t * aos_out, int32_t N, int32_t K);

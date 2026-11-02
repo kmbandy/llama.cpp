@@ -169,47 +169,10 @@ void ml8_3_unpack_for_layout(cudaStream_t stream, const uint8_t * packed_base, u
     ml83_unpack_aos_kernel<<<blocks, threads, 0, stream>>>(lo, hi, sc, (block_ml8_3 *) aos_out, N, K);
 }
 
-// ---------------------------------------------------------------------------
-// Registry of packed weights per device (prewarm needs the widest one).
-// ---------------------------------------------------------------------------
-namespace {
-std::mutex g_ml83_reg_mu;
-std::map<int, ml8_3_packed_info> g_ml83_widest;   // device -> widest packed weight
-}  // namespace
-
-// Called by the pack path (ml8.cu) after a weight is fully packed. Pointers are the
-// tensor's own buffer, so they remain valid for the life of the weight.
-static void ml83_register_packed(const uint8_t * packed_base, int32_t N, int32_t K) {
-    int device = 0;
-    CUDA_CHECK(cudaGetDevice(&device));
-    std::lock_guard<std::mutex> lock(g_ml83_reg_mu);
-    auto it = g_ml83_widest.find(device);
-    if (it != g_ml83_widest.end() && it->second.N >= N) {
-        return;
-    }
-    ml8_3_packed_info info;
-    info.b_lo    = packed_base;
-    info.b_hi    = packed_base + (size_t) N * K / 4;
-    info.b_scale = (const float *) (packed_base + (size_t) N * K / 4 + (size_t) N * K / 8);
-    info.N = N;
-    info.K = K;
-    g_ml83_widest[device] = info;
-}
-
-bool ml8_3_packed_widest(int device, ml8_3_packed_info * out) {
-    std::lock_guard<std::mutex> lock(g_ml83_reg_mu);
-    auto it = g_ml83_widest.find(device);
-    if (it == g_ml83_widest.end() || out == nullptr) {
-        return false;
-    }
-    *out = it->second;
-    return true;
-}
-
-// Hook for ml8.cu's pack-on-complete path: packs and registers in one call.
-void ml8_3_pack_and_register(cudaStream_t stream, const uint8_t * staging, uint8_t * packed_base, int32_t N, int32_t K) {
+// Hook for ml8.cu's pack-on-complete path. The decode GEMM keeps no per-weight state
+// (no scratch, no registry), so packing is the whole job.
+void ml8_3_pack_on_complete(cudaStream_t stream, const uint8_t * staging, uint8_t * packed_base, int32_t N, int32_t K) {
     ml8_3_pack_for_layout(stream, staging, packed_base, N, K);
-    ml83_register_packed(packed_base, N, K);
 }
 
 // ---------------------------------------------------------------------------

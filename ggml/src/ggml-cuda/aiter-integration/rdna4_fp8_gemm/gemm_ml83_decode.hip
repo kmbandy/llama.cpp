@@ -352,18 +352,18 @@ extern "C" bool rdna4_gemm_ml83_decode(int M, const void* A, const uint8_t* B_lo
 
 // Pair launch: two GEMMs of identical N and K that share A and a_scale, in one
 // kernel launch (grid.y = 2). Each set's output equals rdna4_gemm_ml83_decode
-// for that set with n_splits = 0.
+// for that set with the same n_splits.
 extern "C" bool rdna4_gemm_ml83_decode_pair_m64(int M, const void* A,
                                                 const uint8_t* B_lo0, const uint8_t* B_hi0, const uint8_t* lut0,
                                                 float* C0, const float* b_scale0,
                                                 const uint8_t* B_lo1, const uint8_t* B_hi1, const uint8_t* lut1,
                                                 float* C1, const float* b_scale1,
-                                                const float* a_scale, int M_pad, int N, int K,
+                                                const float* a_scale, int M_pad, int N, int K, int n_splits,
                                                 hipStream_t stream) {
     ml83_grp grp = {};
     grp.B_lo[0] = B_lo0; grp.B_hi[0] = B_hi0; grp.lut[0] = lut0; grp.b_scale_g[0] = b_scale0; grp.C[0] = C0;
     grp.B_lo[1] = B_lo1; grp.B_hi[1] = B_hi1; grp.lut[1] = lut1; grp.b_scale_g[1] = b_scale1; grp.C[1] = C1;
-    return ml83_launch(2, M, A, grp, a_scale, M_pad, N, K, /*n_splits=*/0, stream);
+    return ml83_launch(2, M, A, grp, a_scale, M_pad, N, K, n_splits, stream);
 }
 
 // Planar (lo [N][K/4], hi [N][K/8]) -> packed layout documented in the header.

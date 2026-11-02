@@ -555,7 +555,7 @@ static const ml8_weight_repack_t * ml8_repack_ephemeral_get(
 }
 
 void ggml_cuda_ml8_prewarm_for_capture(int device, cudaStream_t stream) {
-    ggml_cuda_ml8_3_prewarm_for_capture(device, stream);   // no-op unless ML8_3 weights are packed
+    // ML8_3 needs no prewarm: its decode GEMM keeps no scratch (split-K is in-block).
 #if defined(GGML_HIP_AITER) && ML8_4_DECODE_V2_AVAILABLE
     static const bool v2_enabled = [] {
         const char * e  = std::getenv("MT_ML8_4_DECODE_V2");
@@ -1926,7 +1926,7 @@ void ggml_cuda_ml8_inplace_set(
             CUDA_CHECK(cudaGetLastError());
         } else if (is_ml8_3) {
             // ML8_3: AOS staging -> canonical in-place layout (ml8_3_common.cu).
-            ml8_3_pack_and_register(stream, staging, (uint8_t *) e.info.b_packed, N, K);
+            ml8_3_pack_on_complete(stream, staging, (uint8_t *) e.info.b_packed, N, K);
             CUDA_CHECK(cudaGetLastError());
         } else {
             // GGML_TYPE_ML8_FP8: layout-aware (MAD-305 Phase 5) -- TRITON packs
@@ -4552,6 +4552,11 @@ bool ggml_cuda_ml8_can_fuse_rot_mm(
     // rot->src[1] as H_a and would silently drop the rotation if it were
     // NULL (ml8_mul_mat_core's `if (h_a != nullptr)` quantize branch).
     if (rot->src[1] == nullptr) {
+        return false;
+    }
+    // ML8_3 weights have no fused-rotation path (ml8_mul_mat_core asserts h_a == nullptr for
+    // them): decline so the rotation runs as its own op and the GEMM takes plain F32 x.
+    if (mm->src[0] == nullptr || mm->src[0]->type == GGML_TYPE_ML8_3) {
         return false;
     }
     const ggml_tensor * x = rot->src[0];
