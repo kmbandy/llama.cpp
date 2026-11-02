@@ -20,7 +20,8 @@ source tensors plus their quantized forms, whatever the model's size.
 
 Quantizers:
   ggml types    ggml_quant.quantize (libggml-base's ggml_quantize_chunk)
-  ml8_4/ml8_3   ml8.quantize_experts_ml8_4 (a dense weight is a 1-expert stack)
+  ml8_4          ml8.quantize_experts_ml8_4 (a dense weight is a 1-expert stack)
+  ml8_3          ml8.quantize_experts_ml8_3 (dense only, packed by ml8_to_gguf.pack_ml8_3_blocks)
   ml8_fp8       ml8.quantize_experts_ml8_fp8
 Rotations for ml8 follow convert_fp8_rotated.py, the runtime's contract:
 dense roles are block-Hadamard (attn_output/ffn_down/ssm_out, b = local_b)
@@ -225,6 +226,9 @@ class Engine:
         d = Decision(p.name, p.shape, p.src_qtype.name.lower(), asked, asked, rule)
         if asked in ("keep", "drop"):
             return d
+        if asked == "ml8_3" and _EXPS_RE.match(p.name):
+            raise RulesError(f"{p.name}: ml8_3 has no MoE layout (the runtime rejects ML8_3 expert "
+                             "tensors); use ml8_4 for routed experts")
         n_per_row = p.shape[-1]
         if asked in ML8_TYPES:
             why = self._ml8_unsupported(p, kv, asked)
@@ -344,6 +348,8 @@ class Engine:
             if d.type == "ml8_fp8":
                 packed = ml8mod.quantize_experts_ml8_fp8(stack, rot)
                 cents = None
+            elif d.type == "ml8_3":
+                packed, cents = ml8mod.quantize_experts_ml8_3(stack, rot, o.fit_rows)
             else:
                 packed, cents = ml8mod.quantize_experts_ml8_4(stack, rot, o.fit_rows, n_centroids=n_c)
             del stack, f32
@@ -361,12 +367,14 @@ class Engine:
 
         if d.type == "ml8_fp8":
             qt, row_b = GQT.ML8_FP8, k // 32 * 34
+        elif d.type == "ml8_3":
+            qt, row_b = GQT.ML8_3, k // 64 * 28
         else:
             qt, row_b = GQT.ML8_4, k // 64 * 36
         specs: list[tuple[str, tuple[int, ...], Any, GQT | None]] = [
             (p.name, (*p.shape[:-1], row_b), np.uint8, qt)]
         if d.type != "ml8_fp8":
-            cshape = (n_e, k // 64, 16) if experts else (k // 64, 16)
+            cshape = (n_e, k // 64, n_c) if experts else (k // 64, n_c)
             specs.append((f"{base}.centroids", cshape, np.uint8, GQT.F8_E4M3))
         if kind == "kronecker":
             specs.append((f"{base}.rotation_h_a", (a, a), np.float32, None))

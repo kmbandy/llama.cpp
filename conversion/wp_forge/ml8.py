@@ -449,6 +449,34 @@ def quantize_experts_ml8_4(stack: np.ndarray, rotation, fit_rows: int,
     return np.ascontiguousarray(np.concatenate(packed, axis=0)), np.ascontiguousarray(np.concatenate(cents, axis=0))
 
 
+# --- ML8_3 ------------------------------------------------------------------
+
+def quantize_experts_ml8_3(stack: np.ndarray, rotation, fit_rows: int) -> tuple[np.ndarray, np.ndarray]:
+    """stack: [n_expert, rows, K] f32 (a dense weight is n_expert=1). 8-entry
+    Lloyd-Max codebook per (expert, K-group), same fit and rotation as ML8_4.
+    Returns (packed GGML_TYPE_ML8_3 [n_expert, rows, (K/64)*28] uint8,
+             centroids [n_expert, K/64, 8] uint8 F8_E4M3).
+    The runtime has no ML8_3 MoE layout: callers must only pass dense weights."""
+    _ensure_paths()
+    import torch
+    from ml8_to_gguf import pack_ml8_3_blocks, cast_centroids_to_fp8, QK_ML8, N_CENTROIDS_3  # noqa: E402
+
+    if stack.ndim != 3:
+        raise Ml8Error(f"ml8_3: expected 3D (n_expert, rows, cols), got {stack.shape}")
+    n_e, rows, k = stack.shape
+    if k % QK_ML8 != 0:
+        raise Ml8Error(f"ml8_3: cols {k} not a multiple of QK_ML8={QK_ML8}")
+    w = torch.from_numpy(np.ascontiguousarray(stack.reshape(n_e * rows, k), dtype=np.float32))
+    w_rot = (rotation.forward(w) if rotation is not None else w).view(n_e, rows, k).contiguous()
+    centroids = _fit_centroids_multi(w_rot, QK_ML8, N_CENTROIDS_3, fit_rows)
+    indices, scale = _assign_ml8_indices_multi(w_rot, centroids, group_size=QK_ML8)
+    n_g = k // QK_ML8
+    packed = pack_ml8_3_blocks(indices.reshape(n_e * rows, k), scale.reshape(n_e * rows, n_g))
+    cents = cast_centroids_to_fp8(centroids.reshape(n_e * n_g, N_CENTROIDS_3), N_CENTROIDS_3)
+    return (np.ascontiguousarray(packed.reshape(n_e, rows, packed.shape[-1])),
+            np.ascontiguousarray(cents.reshape(n_e, n_g, N_CENTROIDS_3)))
+
+
 def _quantize_experts_ml8_4_reference(stack: np.ndarray, rotation, fit_rows: int) -> tuple[np.ndarray, np.ndarray]:
     """Original per-expert Python-loop implementation, kept for tests."""
     if stack.ndim != 3:

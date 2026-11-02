@@ -152,11 +152,14 @@ def test_ml8_3_uses_eight_levels(tmp_path: Path) -> None:
     src = tmp_path / "src.gguf"
     _source(src)
     out = tmp_path / "out.gguf"
-    convert(f"gguf:{src}", out, QuantRules.parse({"default": "ml8_3"}), Ml8Opts(fit_rows=4096))
+    convert(f"gguf:{src}", out, QuantRules.parse({"default": "ml8_3", "rules": [
+        {"match": r"_exps\.weight$", "type": "ml8_4"}]}), Ml8Opts(fit_rows=4096))
     t = {x.name: x for x in gguf.GGUFReader(str(out)).tensors}
-    from gguf_state import unpack_ml8_blocks
-    idx, _ = unpack_ml8_blocks(np.asarray(t["blk.0.attn_qkv.weight"].data).reshape(128, -1), 128, 256)
+    from ml8_to_gguf import unpack_ml8_3_blocks
+    assert t["blk.0.attn_qkv.weight"].tensor_type == GQT.ML8_3
+    idx, _ = unpack_ml8_3_blocks(np.asarray(t["blk.0.attn_qkv.weight"].data).reshape(128, -1))
     assert int(idx.max()) <= 7
+    assert t["blk.0.ffn_gate_exps.weight"].tensor_type == GQT.ML8_4
 
 
 @needs_lib

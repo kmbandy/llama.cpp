@@ -14,8 +14,12 @@ Types:
   drop            the tensor is not written at all
   <ggml type>     any type ggml_quantize_chunk produces (ggml_quant.QUANTIZABLE):
                   f16, bf16, q8_0, q4_k, iq4_xs, ...
-  ml8_4 / ml8_3   rotated codebook 4-bit; ml8_3 fits an 8-entry codebook and
-                  stores it as ML8_4 (ml8.py)
+  ml8_4           rotated 16-entry codebook, 4-bit, stored as GGML_TYPE_ML8_4
+                  (36 B per 64 weights, 4.5 bpv), F8 sidecar [K/64, 16]
+  ml8_3           rotated 8-entry codebook, 3-bit, stored as GGML_TYPE_ML8_3
+                  (28 B per 64 weights, 3.5 bpv), F8 sidecar [K/64, 8]. Dense
+                  only: an expert stack (blk.N.ffn_*_exps.weight) is a
+                  RulesError at decide time, the runtime has no ML8_3 MoE layout
   ml8_fp8         rotated per-32 scaled e4m3
 
 ``default`` applies only to tensors the converter itself would quantize: 2+
