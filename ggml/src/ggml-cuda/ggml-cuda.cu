@@ -6691,8 +6691,11 @@ static bool ggml_cuda_can_fuse(const struct ggml_cgraph *                cgraph,
             add = cgraph->nodes[node_idx+2];
         }
 
-        GGML_ASSERT(rms_norm->src[0]->type == GGML_TYPE_F32);
-        GGML_ASSERT(rms_norm->type == GGML_TYPE_F32);
+        // the fused rms_norm+mul(+add) kernel is F32-only; a bf16 residual (LLAMA_RESID_BF16)
+        // can reach here when the radiance pattern declines the chain, so decline, don't abort
+        if (rms_norm->src[0]->type != GGML_TYPE_F32 || rms_norm->type != GGML_TYPE_F32) {
+            return false;
+        }
 
         //rms norm only supports F32
         if (mul->src[0]->type != GGML_TYPE_F32 ||
