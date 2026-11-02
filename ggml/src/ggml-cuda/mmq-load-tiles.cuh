@@ -1758,9 +1758,20 @@ static __device__ __forceinline__ float ml8_3_group_to_q8(const uint8_t * __rest
 }
 
 // 4 consecutive K-elements of one 8-entry codebook group: element j = table[lo_j | hi_j << 2], with
-// lo_j = 2-bit field j of lb and hi_j = bit j of hb (hb < 16). t0 / t1 = int8 table bytes 0..3 / 4..7.
-// Selector nibbles are 0..7, so __byte_perm never takes its sign-replicate mode.
+// lo_j = 2-bit field j of lb (bits 0..7) and hi_j = bit j of hb (bits 0..3). t0 / t1 = int8 table bytes 0..3 / 4..7.
+// On HIP the selector is built directly as v_perm_b32 byte selectors (byte j = index j), so the lookup is one
+// builtin perm. HIP's __byte_perm indexes a union by selector bits and goes through private memory, so the nibble
+// form stays only for other backends.
 static __device__ __forceinline__ int ml8_3_quad_q8(const uint32_t lb, const uint32_t hb, const int t0, const int t1) {
+#if defined(GGML_USE_HIP)
+    uint32_t sel = 0;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const uint32_t idx = ((lb >> (2 * j)) & 3u) | (((hb >> j) & 1u) << 2);
+        sel |= idx << (8 * j);
+    }
+    return (int) __builtin_amdgcn_perm((uint32_t) t1, (uint32_t) t0, sel);
+#else
     uint32_t sel = 0;
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
@@ -1768,6 +1779,7 @@ static __device__ __forceinline__ int ml8_3_quad_q8(const uint32_t lb, const uin
         sel |= idx << (4 * j);
     }
     return (int) __byte_perm((uint32_t) t0, (uint32_t) t1, sel);
+#endif
 }
 
 // GGML_TYPE_ML8_3: reads the in-place packed weight directly (ml8_3_common.cu layout), no unpack.
@@ -1816,7 +1828,7 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
     const int t0 = *(const int *) (lut_q + (int64_t) g * 8);
     const int t1 = *(const int *) (lut_q + (int64_t) g * 8 + 4);
 
-#pragma unroll
+#pragma unroll 8
     for (int i0 = 0; i0 < I; i0 += nrows*nwarps) {
         int i = i0 + (nrows == 1 ? threadIdx.y : threadIdx.y*nrows + threadIdx.x/threads_per_row);
 
@@ -1825,12 +1837,14 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
         }
 
         const int n = n0 + i;
-        const int64_t r = ((int64_t) g * NT + (n >> 4)) * 32 + ((n & 15) | (c << 4));
-        const uint32_t lo0 = lo_p[r * 8 + 2 * s];
-        const uint32_t lo1 = lo_p[r * 8 + 2 * s + 1];
-        const uint32_t hb  = hi_p[r * 4 + s];
-        const int w0 = ml8_3_quad_q8(lo0, hb & 0xFu,        t0, t1);
-        const int w1 = ml8_3_quad_q8(lo1, (hb >> 4) & 0xFu, t0, t1);
+        const int r = (g * NT + (n >> 4)) * 32 + ((n & 15) | (c << 4));   // record index (< N*K/32, 32-bit)
+        // lo bytes 2s and 2s+1 in one 2-byte load (r*8 + 2s is even), then the hi byte s
+        const uint32_t lo01 = *(const uint16_t *) (lo_p + r * 8 + 2 * s);
+        const uint32_t lo0  = lo01 & 0xFFu;
+        const uint32_t lo1  = lo01 >> 8;
+        const uint32_t hb   = hi_p[r * 4 + s];
+        const int w0 = ml8_3_quad_q8(lo0, hb,      t0, t1);
+        const int w1 = ml8_3_quad_q8(lo1, hb >> 4, t0, t1);
         const int k0 = kbx * (2 * QI_ML8) + kqsx * 2;
 
 #if defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
@@ -1847,6 +1861,7 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
     constexpr int rows_per_warp = warp_size / blocks_per_tile_x_row;
     const int kbxd = threadIdx.x % blocks_per_tile_x_row;
     const int gs   = g0 + kbxd / 2;
+    const float gd = lut_d[gs];                                  // per-group codebook scale, once per thread
 
 #pragma unroll
     for (int i0 = 0; i0 < I; i0 += nwarps * rows_per_warp) {
@@ -1856,7 +1871,7 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
             i = min(i, i_max);
         }
 
-        const float v = sc_p[(int64_t) gs * N + (n0 + i)] * lut_d[gs];
+        const float v = sc_p[(int64_t) gs * N + (n0 + i)] * gd;
 
 #if defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
         x_df[i*sram_stride                           + kbxd] = v;
