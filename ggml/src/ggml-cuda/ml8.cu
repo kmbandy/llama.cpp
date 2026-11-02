@@ -4646,9 +4646,9 @@ bool ggml_cuda_ml8_can_fuse_rot_mm(
         mm->src[2] != rot) {
         return false;
     }
-    // ML8_4-only: the fused path is the ML8_4 h_a GEMM; ML8_3 has no fused-rotation route
-    // (ml8_mul_mat_core asserts h_a == nullptr for ML8_3). ML8_3 keeps the unfused rotation.
-    if (mm->src[0] == nullptr || mm->src[0]->type != GGML_TYPE_ML8_4) {
+    // ML8_4 (h_a GEMM) and ML8_3 (ml8_3_rot_mul_mat: fused rot+quant into I8 x) only.
+    if (mm->src[0] == nullptr ||
+        (mm->src[0]->type != GGML_TYPE_ML8_4 && mm->src[0]->type != GGML_TYPE_ML8_3)) {
         return false;
     }
     // block_hadamard (h_a == NULL) never feeds an ML8_MUL_MAT in practice —
