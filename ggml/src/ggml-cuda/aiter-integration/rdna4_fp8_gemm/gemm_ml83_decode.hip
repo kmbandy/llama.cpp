@@ -259,11 +259,42 @@ const ml83_tune& ml83_env_tune() {
 }
 }  // namespace
 
-// K-splits per block. Forced (env or n_splits) wins. Otherwise the fill law: the
+// Measured default (RX 9070 XT, DBK=128, bench/gemm_ml83_decode_test sweep of the Qwen3.8-27B
+// ML8_3 shapes plus the 5120-class bench shapes): best forced KW per output width N, per M band.
+// Bands: small M<=16, mid 17..40, large 41..64. KW 4 / 2 / 1 as in the table; DBK=64 never won.
+// Keyed on N only (K was 5120, 6144 or 17408 for the measured N=5120 rows, and 5120 otherwise).
+// N not listed -> 0 -> the fill law below.
+struct ml83_kw_row {
+    int N;
+    int kw[3];   // [small, mid, large]
+};
+static const ml83_kw_row ml83_kw_table[] = {
+    {1024,   {4, 4, 4}},
+    {5120,   {4, 4, 4}},
+    {6144,   {4, 4, 2}},
+    {10240,  {2, 2, 2}},
+    {12288,  {2, 2, 2}},
+    {17408,  {1, 2, 2}},
+    {248320, {4, 1, 1}},   // lm_head
+};
+
+static int ml83_table_kw(int N, int M) {
+    const int band = M <= 16 ? 0 : (M <= 40 ? 1 : 2);
+    for (const ml83_kw_row& row : ml83_kw_table) {
+        if (row.N == N) return row.kw[band];
+    }
+    return 0;
+}
+
+// K-splits per block. Forced (MT_ML8_3_DECODE_KW or n_splits) wins. Then, unless
+// MT_ML8_3_DECODE_FILL is set, the measured table above. Otherwise the fill law: the
 // narrowest split count whose block count reaches the target (110 at M<=24, else
 // 78), else 4. Clamped to {1,2,4} and to the number of K-slabs.
 static int ml83_pick_kw(int N, int M, int n_splits, const ml83_tune& t, int slabs) {
     int kw = t.kw > 0 ? t.kw : n_splits;
+    if (kw <= 0 && t.fill <= 0) {
+        kw = ml83_table_kw(N, M);
+    }
     if (kw <= 0) {
         const int fill = t.fill > 0 ? t.fill : ((M <= 24) ? 110 : 78);
         const int NT = N / 16;

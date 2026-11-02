@@ -2871,6 +2871,13 @@ static __global__ void ml8_fused_blockhad_quant_kernel(
 // GGML_OP_ML8_MUL_MAT HIP dispatch.
 // ─────────────────────────────────────────────────────────────────────
 
+// Process-wide count of ML8_3 rot->mm fused launches (ml8_3_rot_mul_mat). Debug/test only.
+static std::atomic<int64_t> g_ml83_rot_fused{0};
+
+int64_t ggml_backend_cuda_ml8_3_rot_fused_count(void) {
+    return g_ml83_rot_fused.load(std::memory_order_relaxed);
+}
+
 #ifdef GGML_HIP_AITER
 // Shared core for the plain and fused ML8_MUL_MAT dispatch. `x` is the fp32
 // activation input; when `h_a` is non-null, `x` is the PRE-rotation tensor
@@ -3630,6 +3637,61 @@ static bool ml8_4_radiance_gemm_tail(
     return true;
 }
 
+// ML8_3 fused rotation (ML8_APPLY_ROTATION -> ML8_MUL_MAT). Same prologue as the ML8_4 path in
+// ml8_mul_mat_core: ml8_fused_rot_quant_kernel rotates the raw fp32 x by H_a / block-FWHT and
+// quantizes it to e4m3 + per-row scale, written in the ggml_fp8_quant_rot(G=0) I8 layout
+// ([M*K e4m3 bytes | M fp32 scales]). The ML8_3 routes (decode and prefill, ml8_3_*.cu) then
+// consume that as a pre-quantized activation, so they stay unchanged and both get a rotated,
+// quantized x. The rotated view is a stack tensor (I8 [K+4, M], no tiled flag) passed to the
+// shared dispatcher.
+static void ml8_3_rot_mul_mat(
+    ggml_backend_cuda_context & ctx,
+    ggml_tensor *               dst,
+    const ggml_tensor *         x,
+    const ggml_tensor *         h_a,
+    int32_t                     a_dim,
+    int32_t                     b_dim) {
+    const ggml_tensor * w = dst->src[0];
+    GGML_ASSERT(w->type == GGML_TYPE_ML8_3);
+    GGML_ASSERT(h_a->type == GGML_TYPE_F32 && ggml_is_contiguous(h_a));
+    GGML_ASSERT(x->type == GGML_TYPE_F32 && ggml_is_contiguous(x));
+    GGML_ASSERT(a_dim > 0 && a_dim <= 16 && b_dim > 0);
+    const int64_t K = w->ne[0];
+    const int64_t M = x->ne[1] * x->ne[2] * x->ne[3];
+    GGML_ASSERT((int64_t) a_dim * (int64_t) b_dim == K);
+    GGML_ASSERT(x->ne[0] == K);
+    GGML_ASSERT(K % QK_ML8 == 0);
+
+    cudaStream_t stream = ctx.stream();
+    // K % 64 == 0, so the fp32 scales at byte M*K are 4-byte aligned.
+    ggml_cuda_pool_alloc<uint8_t> a_buf(ctx.pool());
+    a_buf.alloc((size_t) M * (size_t) K + (size_t) M * sizeof(float));
+    uint8_t * a_fp8   = a_buf.get();
+    float *   a_scale = reinterpret_cast<float *>(a_fp8 + (size_t) M * (size_t) K);
+
+    const dim3   grid((unsigned) M, 1, 1);
+    const dim3   block((unsigned) b_dim, 1, 1);
+    const size_t lds_bytes = (size_t) K * sizeof(float);
+    ml8_fused_rot_quant_kernel<<<grid, block, lds_bytes, stream>>>(
+        (const float *) x->data, (const float *) h_a->data, a_fp8, a_scale,
+        (int) K, a_dim, b_dim, (int) M);
+    CUDA_CHECK(cudaGetLastError());
+
+    ggml_tensor qv = {};
+    qv.type  = GGML_TYPE_I8;
+    qv.ne[0] = K + 4;
+    qv.ne[1] = M;
+    qv.ne[2] = 1;
+    qv.ne[3] = 1;
+    qv.nb[0] = 1;
+    qv.nb[1] = K + 4;
+    qv.nb[2] = (K + 4) * M;
+    qv.nb[3] = (K + 4) * M;
+    qv.data  = a_fp8;
+    ggml_cuda_ml8_3_mul_mat(ctx, dst, &qv);
+    g_ml83_rot_fused.fetch_add(1, std::memory_order_relaxed);
+}
+
 static void ml8_mul_mat_core(
     ggml_backend_cuda_context & ctx,
     ggml_tensor *               dst,
@@ -3642,10 +3704,13 @@ static void ml8_mul_mat_core(
 
     GGML_ASSERT(w    != nullptr && cent != nullptr && x != nullptr);
     // ML8_3 (3-bit weights, 8-entry LUT): own in-place layout and routes (ml8_3_*.cu).
-    // No fused-rotation (h_a) variant exists for ML8_3.
+    // h_a != nullptr: fused rotation prologue (ml8_3_rot_mul_mat), then the same routes.
     if (w->type == GGML_TYPE_ML8_3) {
-        GGML_ASSERT(h_a == nullptr && "ML8_3 has no fused-rotation path");
-        ggml_cuda_ml8_3_mul_mat(ctx, dst, x);
+        if (h_a != nullptr) {
+            ml8_3_rot_mul_mat(ctx, dst, x, h_a, a_dim, b_dim);
+        } else {
+            ggml_cuda_ml8_3_mul_mat(ctx, dst, x);
+        }
         return;
     }
     GGML_ASSERT(w->type    == GGML_TYPE_ML8_4);
@@ -4594,9 +4659,7 @@ bool ggml_cuda_ml8_can_fuse_rot_mm(
     if (rot->src[1] == nullptr) {
         return false;
     }
-    // ML8_3 weights have no fused-rotation path (ml8_mul_mat_core asserts h_a == nullptr for
-    // them): decline so the rotation runs as its own op and the GEMM takes plain F32 x.
-    if (mm->src[0] == nullptr || mm->src[0]->type == GGML_TYPE_ML8_3) {
+    if (mm->src[0] == nullptr) {
         return false;
     }
     const ggml_tensor * x = rot->src[0];

@@ -57,6 +57,8 @@
 //   else 78; narrowest of {1,2} that clears it, else 4; capped at the number of
 //   K-slabs). >0 forces that width, clamped to {1,2,4}. Splits are summed in a
 //   fixed order, so results are deterministic.
+//   The 0 default first consults a measured per-(N, M band) table (gemm_ml83_decode.hip) and only
+//   falls back to the fill law for widths not in it. MT_ML8_3_DECODE_FILL set -> fill law.
 #pragma once
 #include <hip/hip_runtime.h>
 #include <stdint.h>

@@ -8,9 +8,8 @@
 //              [0, M*K) row-major, a_scale = fp32 at byte M*K.
 // Tiled (radiance) activations are not handled here (prefill only).
 //
-// Split-K width: ml8_3_production_n_splits() maps the production ML8_4 decode knobs onto the
-// ML8_3 kernel (see the comment there). Single and pair calls use the same width, so a fused
-// pair is bit-identical to its two singles.
+// Split-K width: ml8_3_production_n_splits() (normally 0 = the kernel launcher's measured default).
+// Single and pair calls use the same width, so a fused pair is bit-identical to its two singles.
 
 #include "ml8_3.cuh"
 
@@ -30,11 +29,11 @@
 #endif
 
 #ifdef GGML_USE_HIP
-// Split-K width for the ML8_3 decode GEMMs, from the same production switches ML8_4 reads:
-//   MT_ML8_4_DECODE_V2_KS  forced split-K {1,2,4,8} -> ML8_3 {1,2,4} (clamped; ML8_3 caps at 4).
-//   MT_ML8_4_V2_DWN        N strip per block = 16*dwn columns (dwn in {8,4,2}). ML8_3's wave split
-//                          has the same N strip at DWN = 8/KW, so KW = 8/dwn.
-// Neither set -> 0 (the kernel's own fill law). MT_ML8_3_DECODE_KW (kernel env) still wins.
+// Split-K width for the ML8_3 decode GEMMs. MT_ML8_4_DECODE_V2_KS, if set, forces it
+// (clamped to {1,2,4}). Otherwise 0: the kernel launcher picks KW from its measured per-(N, M)
+// table (gemm_ml83_decode.hip), and MT_ML8_3_DECODE_KW / _FILL still override there.
+// MT_ML8_4_V2_DWN is NOT read: it sizes the ML8_4 N strip, and mapping it onto ML8_3 KW=2
+// (the old behaviour) was not the fastest ML8_3 split for most shapes.
 // Read once per process.
 static int ml8_3_production_n_splits() {
     static const int v = [] {
@@ -42,11 +41,6 @@ static int ml8_3_production_n_splits() {
         const int ks = ks_env != nullptr ? std::atoi(ks_env) : 0;
         if (ks > 0) {
             return ks >= 4 ? 4 : (ks >= 2 ? 2 : 1);
-        }
-        const char * dwn_env = std::getenv("MT_ML8_4_V2_DWN");
-        const int dwn = dwn_env != nullptr ? std::atoi(dwn_env) : 0;
-        if (dwn == 2 || dwn == 4 || dwn == 8) {
-            return 8 / dwn;
         }
         return 0;
     }();

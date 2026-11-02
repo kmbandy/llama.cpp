@@ -15,8 +15,10 @@
 //      MT_ML8_4_DECODE_V2_M64=1 and 16 < M <= 64): counted by ggml_backend_cuda_ml8_3_pair_fused_count().
 //   c) pair outputs are BIT-IDENTICAL to the unfused single-node graphs (gate-only and up-only).
 //   d) graph capture/replay counters advance for M <= 32 (the prefill-shaped M > 32 graphs run eager).
-//   e) rot -> ML8_3 mul_mat (ML8_APPLY_ROTATION not fused into ML8_3) runs on GPU and matches the
-//      CPU backend's graph of the same ops (8% of max|ref| tolerance: fp8 activation quantization).
+//   e) rot -> ML8_3 mul_mat (ML8_APPLY_ROTATION fused into the ML8_3 mul_mat) runs on GPU and matches
+//      the CPU backend's graph of the same ops (8% of max|ref| tolerance: fp8 activation quantization).
+//   f) rot+mm fusion fires for M > 1 (ggml_backend_cuda_ml8_3_rot_fused_count) and the fused output
+//      equals the unfused rotate-then-mm output within 2e-3 * max|ref| + 1e-5 (M in {1,8,64,300}).
 //
 // Prints "ML83 GPU DECODE OK" and exits 0 on success.
 
@@ -473,6 +475,131 @@ static void run_rot(ggml_backend_t gpu, const gpu_weights & g, int64_t M) {
     compare(label, y_gpu, y_cpu, 8e-2f);
 }
 
+// ---------------------------------------------------------------------------
+// (f) rot -> ML8_3 mul_mat fusion. The fused graph (ML8_APPLY_ROTATION folded into ML8_MUL_MAT by
+// ggml_cuda_ml8_can_fuse_rot_mm) must match the unfused chain: standalone rotation read back to the
+// host, then ML8_MUL_MAT on that plain F32 x (no rotation node, so it cannot fuse). Tolerance
+// 2e-3 * max|ref| + 1e-5. The fusion counter must advance once per fused graph for M > 1; M == 1
+// stays unfused by design (can_fuse keeps the M == 1 path unfused).
+// ---------------------------------------------------------------------------
+static void run_rot_fused(ggml_backend_t gpu, const gpu_weights & g, int64_t M) {
+    std::printf("\n# rot+mm fusion, M=%lld (gate weights, Hadamard-16 Kronecker rotation)\n", (long long) M);
+    const int64_t a = 16, b = HID / 16;
+    std::vector<float> hA((size_t) a * a);
+    for (int64_t i = 0; i < a; ++i) {
+        for (int64_t j = 0; j < a; ++j) {
+            hA[(size_t) i * a + j] = (__builtin_popcountll((uint64_t) (i & j)) & 1 ? -1.0f : 1.0f) / 4.0f;
+        }
+    }
+    rng_t rng(4242 + (uint64_t) M);
+    std::vector<float> x((size_t) M * HID);
+    for (auto & v : x) v = rng.uniform(-1.0f, 1.0f);
+
+    // Unfused step 1: standalone rotation (no ML8_MUL_MAT consumer), read back.
+    std::vector<float> xr;
+    {
+        ggml_init_params ip = { 8 << 20, nullptr, true };
+        ggml_context * ctx = ggml_init(ip);
+        ggml_tensor * xi  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, HID, M);
+        ggml_tensor * ha  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, a, a);
+        ggml_tensor * rot = ggml_ml8_apply_rotation(ctx, xi, ha, a, b);
+        ggml_cgraph * gf  = ggml_new_graph(ctx);
+        ggml_build_forward_expand(gf, rot);
+        ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, gpu);
+        if (!buf) {
+            std::printf("  [FAIL] rot-only graph allocation\n");
+            n_fail++;
+            ggml_free(ctx);
+            return;
+        }
+        ggml_backend_tensor_set(xi, x.data(), 0, x.size() * sizeof(float));
+        ggml_backend_tensor_set(ha, hA.data(), 0, hA.size() * sizeof(float));
+        if (ggml_backend_graph_compute(gpu, gf) != GGML_STATUS_SUCCESS) {
+            std::printf("  [FAIL] rot-only graph compute\n");
+            n_fail++;
+        } else {
+            xr = read_f32(rot);
+        }
+        ggml_backend_buffer_free(buf);
+        ggml_free(ctx);
+    }
+    if (xr.empty()) return;
+
+    // Unfused step 2: ML8_MUL_MAT on the rotated plain F32 x.
+    std::vector<float> y_ref;
+    {
+        ggml_init_params ip = { 8 << 20, nullptr, true };
+        ggml_context * ctx = ggml_init(ip);
+        ggml_tensor * xi = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, HID, M);
+        ggml_tensor * y  = ggml_ml8_mul_mat(ctx, g.wg, g.cg, xi);
+        ggml_cgraph * gf = ggml_new_graph(ctx);
+        ggml_build_forward_expand(gf, y);
+        ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, gpu);
+        if (!buf) {
+            std::printf("  [FAIL] unfused mm graph allocation\n");
+            n_fail++;
+            ggml_free(ctx);
+            return;
+        }
+        ggml_backend_tensor_set(xi, xr.data(), 0, xr.size() * sizeof(float));
+        if (ggml_backend_graph_compute(gpu, gf) != GGML_STATUS_SUCCESS) {
+            std::printf("  [FAIL] unfused mm graph compute\n");
+            n_fail++;
+        } else {
+            y_ref = read_f32(y);
+        }
+        ggml_backend_buffer_free(buf);
+        ggml_free(ctx);
+    }
+    if (y_ref.empty()) return;
+
+    // Fused graph: rot -> ML8_MUL_MAT. Count the fusion launches it makes.
+    std::vector<float> y_fused;
+    int64_t fired = -1;
+    {
+        ggml_init_params ip = { 8 << 20, nullptr, true };
+        ggml_context * ctx = ggml_init(ip);
+        ggml_tensor * xi  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, HID, M);
+        ggml_tensor * ha  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, a, a);
+        ggml_tensor * rot = ggml_ml8_apply_rotation(ctx, xi, ha, a, b);
+        ggml_tensor * y   = ggml_ml8_mul_mat(ctx, g.wg, g.cg, rot);
+        ggml_cgraph * gf  = ggml_new_graph(ctx);
+        ggml_build_forward_expand(gf, y);
+        ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, gpu);
+        if (!buf) {
+            std::printf("  [FAIL] fused graph allocation\n");
+            n_fail++;
+            ggml_free(ctx);
+            return;
+        }
+        ggml_backend_tensor_set(xi, x.data(), 0, x.size() * sizeof(float));
+        ggml_backend_tensor_set(ha, hA.data(), 0, hA.size() * sizeof(float));
+        const int64_t before = ggml_backend_cuda_ml8_3_rot_fused_count();
+        if (ggml_backend_graph_compute(gpu, gf) != GGML_STATUS_SUCCESS) {
+            std::printf("  [FAIL] fused graph compute\n");
+            n_fail++;
+        } else {
+            fired = ggml_backend_cuda_ml8_3_rot_fused_count() - before;
+            y_fused = read_f32(y);
+        }
+        ggml_backend_buffer_free(buf);
+        ggml_free(ctx);
+    }
+    if (y_fused.empty()) return;
+
+    // (a) fusion fires for M > 1 (exactly once per graph compute), never for M == 1.
+    const int64_t expect = M > 1 ? 1 : 0;
+    const bool fire_ok = fired == expect;
+    std::printf("  %-44s fused launches=%lld expected=%lld %s\n", "ML8_3 rot->mm fusion fired",
+                (long long) fired, (long long) expect, fire_ok ? "ok" : "FAIL");
+    if (!fire_ok) n_fail++;
+
+    // (b) fused output == unfused rotate-then-mm output.
+    char label[96];
+    std::snprintf(label, sizeof(label), "fused rot+ML8_3 vs unfused M=%lld", (long long) M);
+    compare(label, y_fused, y_ref, 2e-3f);
+}
+
 int main() {
     // Forced on for this test unless the caller already chose: HIP graphs, and the ML8_4 m64 band
     // switch that gates the ML8_3 pair (production sets both). Must precede any ggml_cuda call.
@@ -518,8 +645,12 @@ int main() {
     }
     run_rot(gpu, g, 8);
     run_rot(gpu, g, 33);
+    for (int64_t M : {1, 8, 64, 300}) {
+        run_rot_fused(gpu, g, M);
+    }
 
     std::printf("\n# pair fused total (process): %lld\n", (long long) ggml_backend_cuda_ml8_3_pair_fused_count());
+    std::printf("# rot fused total (process): %lld\n", (long long) ggml_backend_cuda_ml8_3_rot_fused_count());
     ggml_backend_buffer_free(g.buf);
     ggml_free(g.ctx);
     ggml_backend_free(gpu);
