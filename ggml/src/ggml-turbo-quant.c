@@ -1386,7 +1386,7 @@ static inline void ml8_init_fp8_e4m3_lut(void) {
             // Renormalize for fp32: find leading bit position in m (3 bits)
             int       lead = (m >= 4) ? 2 : (m >= 2) ? 1 : 0;
             uint32_t  mant_norm = ((m << (3 - lead)) & 0x7u);  // strip leading 1
-            int       exp_un    = -6 - (2 - lead);
+            int       exp_un    = lead - 9;  // 2^-6 * (m/8) = 2^(lead-9) * (1 + frac)
             uint32_t  exp_fp32  = (uint32_t)(exp_un + 127);
             uint32_t  bits      = (s << 31) | (exp_fp32 << 23) | (mant_norm << 20);
             memcpy(&f, &bits, 4);

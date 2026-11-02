@@ -56,6 +56,36 @@ static void test_f8_e4m3_known_values(void) {
     }
 }
 
+static void test_f8_e4m3_subnormals(void) {
+    std::printf("\n# test_f8_e4m3_subnormals (value = 2^-6 * m/8)\n");
+    std::vector<uint8_t> bytes;
+    std::vector<float>   refs;
+    for (int m = 1; m < 8; m++) {
+        bytes.push_back((uint8_t) m);          refs.push_back( std::ldexp((float) m, -9));
+        bytes.push_back((uint8_t) (0x80 | m)); refs.push_back(-std::ldexp((float) m, -9));
+    }
+    bytes.push_back(0x08); refs.push_back(std::ldexp(1.0f, -6));  // smallest normal
+    std::vector<float> y(bytes.size());
+    dequantize_row_f8_e4m3(bytes.data(), y.data(), (int64_t)bytes.size());
+    for (size_t i = 0; i < bytes.size(); i++) {
+        char label[32];
+        std::snprintf(label, sizeof(label), "0x%02X", bytes[i]);
+        check_close(label, y[i], refs[i], 1e-9f);
+    }
+    // Subnormal lattice points must round-trip through the quantizer.
+    std::vector<float> vals;
+    for (int m = 1; m < 8; m++) { vals.push_back(std::ldexp((float) m, -9)); vals.push_back(-std::ldexp((float) m, -9)); }
+    std::vector<uint8_t> q(vals.size());
+    std::vector<float>   back(vals.size());
+    quantize_row_f8_e4m3_ref(vals.data(), q.data(), (int64_t)vals.size());
+    dequantize_row_f8_e4m3(q.data(), back.data(), (int64_t)vals.size());
+    for (size_t i = 0; i < vals.size(); i++) {
+        char label[32];
+        std::snprintf(label, sizeof(label), "rt v=%.4g", vals[i]);
+        check_close(label, back[i], vals[i], 1e-9f);
+    }
+}
+
 static void test_f8_e4m3_roundtrip(void) {
     std::printf("\n# test_f8_e4m3_roundtrip (representable values are exact)\n");
     // Values that lie exactly on the e4m3 lattice — should round-trip exactly.
@@ -152,6 +182,7 @@ static void test_ml8_4_dequant_multi_block(void) {
 int main(void) {
     std::printf("# ml8-4 CPU dequant + f8_e4m3 round-trip tests (MAD-223 Phase G.2)\n");
     test_f8_e4m3_known_values();
+    test_f8_e4m3_subnormals();
     test_f8_e4m3_roundtrip();
     test_f8_e4m3_saturation();
     test_ml8_4_dequant_single_block();
