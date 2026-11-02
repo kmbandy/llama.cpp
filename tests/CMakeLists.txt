@@ -893,6 +893,13 @@ target_include_directories(test-ml8-registry PRIVATE ${CMAKE_SOURCE_DIR}/src)
 llama_build_and_test(test-ml8-3-registry.cpp)
 target_include_directories(test-ml8-3-registry PRIVATE ${CMAKE_SOURCE_DIR}/ggml/src ${CMAKE_SOURCE_DIR}/src)
 
+# ML8_3 HIP route: in-place repack, exact readback, decode/prefill GEMM vs CPU reference and
+# VRAM accounting. HIP only; runs only on the RX 9070 XT (device 0 under HIP_VISIBLE_DEVICES=1).
+if (GGML_HIP)
+    llama_build_and_test(test-ml8-3-gpu.cpp)
+    target_include_directories(test-ml8-3-gpu PRIVATE ${CMAKE_SOURCE_DIR}/ggml/src)
+endif()
+
 # MAD-137: mt:: tier primitive unit tests
 # These compile a small slice of src/memory-tier/ directly into the test
 # binary because the classes aren't exported through the public llama

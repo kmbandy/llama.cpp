@@ -34,6 +34,7 @@
 #include "ggml-cuda/getrows.cuh"
 #include "ggml-cuda/im2col.cuh"
 #include "ggml-cuda/ml8.cuh"
+#include "ggml-cuda/ml8_3.cuh"
 #include "ggml-ml8.h"  // FP8_B128 phase 2: GGML_FP8_QUANT_ROT_KIND_* constants
 
 // MT_ML8_4_RADIANCE_FUSE: ml8-4 activation-pipeline fusion straight into
@@ -4393,7 +4394,7 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
             ggml_cuda_mul_mat_id(ctx, dst);
             break;
         case GGML_OP_ML8_MUL_MAT:
-            if (ggml_cuda_ml8_4_use_generic(ctx.device)) {
+            if (dst->src[0]->type != GGML_TYPE_ML8_3 && ggml_cuda_ml8_4_use_generic(ctx.device)) {
                 ggml_cuda_ml8_mul_mat_generic(ctx, dst);
             } else {
                 ggml_cuda_op_ml8_mul_mat(ctx, dst);
@@ -13631,6 +13632,8 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                 const ggml_tensor * cent = op->src[1];
                 const ggml_tensor * x    = op->src[2];
                 if (!w || !cent || !x) return false;
+                // ML8_3 (8-entry LUT, gfx1201 only): own predicate in ml8_3_common.cu.
+                if (w->type == GGML_TYPE_ML8_3) return ggml_cuda_ml8_3_supports_op(dev_ctx->device, op);
                 if (w->type    != GGML_TYPE_ML8_4)    return false;
                 if (cent->type != GGML_TYPE_F8_E4M3)  return false;
                 if (x->type != GGML_TYPE_F32 && x->type != GGML_TYPE_I8) return false;
@@ -13708,6 +13711,8 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                 const ggml_tensor * cent = op->src[1];
                 const ggml_tensor * ids  = op->src[2];
                 if (!w || !cent || !ids) return false;
+                // ML8_3 (8-entry LUT, gfx1201 only): accepted by the ML8_3 predicate.
+                if (w->type == GGML_TYPE_ML8_3) return ggml_cuda_ml8_3_supports_op(dev_ctx->device, op);
                 if (w->type    != GGML_TYPE_ML8_4)   return false;
                 if (cent->type != GGML_TYPE_F8_E4M3) return false;
                 if (ids->type  != GGML_TYPE_I32)     return false;

@@ -137,6 +137,14 @@ list(APPEND GGML_SOURCES_ROCM
         ../ggml-cuda/aiter-integration/rdna4_fp8_gemm/radiance_quant.hip
         ../ggml-cuda/aiter-integration/rdna4_fp8_gemm/gemm_mxfp4_radiance.hip)
 
+# ML8_3 (3-bit weight) decode-band and radiance GEMMs (gemm_ml83_decode.h/.hip,
+# gemm_ml83_radiance.h/.hip). Same gfx1201-only / other-arch-stub guard convention and
+# `-I` (this directory) requirement as the ML8_4 kernels above. Wired into
+# ggml-cuda/ml8_3_decode.cu (decode) and ml8_3_prefill.cu (interim prefill).
+list(APPEND GGML_SOURCES_ROCM
+    ../ggml-cuda/aiter-integration/rdna4_fp8_gemm/gemm_ml83_decode.hip
+    ../ggml-cuda/aiter-integration/rdna4_fp8_gemm/gemm_ml83_radiance.hip)
+
 # R4D vendored attention kernels (ggml-cuda/r4d/, see r4d/README-ORIGIN.txt for provenance --
 # radiance-libr4d commit b9e42ab-rx6). fp8-KV and bf16-KV paged, causal, GQA-6 attention at
 # head_dim 256: r4d_attn_{prefill,decode}_h256_gqa6_{fp8kv,bf16kv} plus
@@ -225,6 +233,8 @@ if (GGML_HIP_R4D)
         ../ggml-cuda/aiter-integration/rdna4_fp8_gemm/gemm_ml84_prod.hip
         ../ggml-cuda/aiter-integration/rdna4_fp8_gemm/gemm_trfeed_prod.hip
         ../ggml-cuda/aiter-integration/rdna4_fp8_gemm/gemm_blockscale.hip
+        ../ggml-cuda/aiter-integration/rdna4_fp8_gemm/gemm_ml83_decode.hip
+        ../ggml-cuda/aiter-integration/rdna4_fp8_gemm/gemm_ml83_radiance.hip
         PROPERTIES COMPILE_OPTIONS "-O3")
 endif()
 

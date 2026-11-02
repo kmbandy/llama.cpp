@@ -2,6 +2,7 @@
 // See ml8.cuh for the contract and motivation. MAD-223 Phase G.4.d.
 
 #include "ml8.cuh"
+#include "ml8_3.cuh"       // ML8_3 in-place pack/unpack + dispatch (ml8_3_common.cu)
 #include "unary.cuh"
 
 #define GGML_COMMON_DECL_CUDA
@@ -554,6 +555,7 @@ static const ml8_weight_repack_t * ml8_repack_ephemeral_get(
 }
 
 void ggml_cuda_ml8_prewarm_for_capture(int device, cudaStream_t stream) {
+    ggml_cuda_ml8_3_prewarm_for_capture(device, stream);   // no-op unless ML8_3 weights are packed
 #if defined(GGML_HIP_AITER) && ML8_4_DECODE_V2_AVAILABLE
     static const bool v2_enabled = [] {
         const char * e  = std::getenv("MT_ML8_4_DECODE_V2");
@@ -1738,17 +1740,24 @@ bool ggml_cuda_ml8_inplace_eligible(const ggml_tensor * t) {
     if (disabled || t == nullptr || t->view_src != nullptr) {
         return false;
     }
-    if (t->type != GGML_TYPE_ML8_FP8 && t->type != GGML_TYPE_ML8_4 && t->type != GGML_TYPE_FP8_B128) {
+    if (t->type != GGML_TYPE_ML8_FP8 && t->type != GGML_TYPE_ML8_4 && t->type != GGML_TYPE_FP8_B128 &&
+        t->type != GGML_TYPE_ML8_3) {
         return false;
     }
     const bool is_fp8_b128 = t->type == GGML_TYPE_FP8_B128;
     const int    qk  = t->type == GGML_TYPE_ML8_4 ? QK_ML8
+                      : t->type == GGML_TYPE_ML8_3 ? QK_ML8
                       : is_fp8_b128               ? FP8_B128_BLOCK_SIZE
                                                     : QK_ML8_FP8;
     const size_t bsz = t->type == GGML_TYPE_ML8_4 ? sizeof(block_ml8_4)
+                      : t->type == GGML_TYPE_ML8_3 ? sizeof(block_ml8_3)
                       : is_fp8_b128               ? (size_t) FP8_B128_BLOCK_BYTES
                                                     : (size_t) ML8_FP8_BLOCK_BYTES;
     if (t->ne[2] != 1 || t->ne[3] != 1 || t->ne[0] <= 0 || t->ne[1] <= 0 || t->ne[0] % qk != 0) {
+        return false;
+    }
+    // ML8_3 in-place layout (ml8_3_common.cu) needs whole 16-column tiles.
+    if (t->type == GGML_TYPE_ML8_3 && t->ne[1] % 16 != 0) {
         return false;
     }
     if (t->ne[0] > INT32_MAX || t->ne[1] > INT32_MAX) {
@@ -1780,6 +1789,10 @@ bool ggml_cuda_ml8_inplace_eligible(const ggml_tensor * t) {
 size_t ggml_cuda_ml8_inplace_alloc_size(const ggml_tensor * t) {
     const size_t K = (size_t) t->ne[0];
     const size_t N = (size_t) t->ne[1];
+    if (t->type == GGML_TYPE_ML8_3) {
+        // lo [N*K/4] + hi [N*K/8] + fp32 scales [K/64, N] == 28 B per 64 weights == ggml_nbytes
+        return K * N / 4 + K * N / 8 + (K / QK_ML8) * N * sizeof(float);
+    }
     if (t->type == GGML_TYPE_ML8_4) {
         // nibbles [K/2, N] + fp32 scales [K/64, N] == 4.5 bpw, same as on disk
         return K * N / 2 + (K / QK_ML8) * N * sizeof(float);
@@ -1844,14 +1857,17 @@ void ggml_cuda_ml8_inplace_set(
 
     GGML_ASSERT(ggml_cuda_ml8_inplace_eligible(t));
     const bool    is_ml8_4    = t->type == GGML_TYPE_ML8_4;
+    const bool    is_ml8_3    = t->type == GGML_TYPE_ML8_3;
     const bool    is_fp8_b128 = t->type == GGML_TYPE_FP8_B128;
     const int32_t K          = (int32_t) t->ne[0];
     const int32_t N          = (int32_t) t->ne[1];
-    const int32_t group_size = is_ml8_4 ? QK_ML8 : is_fp8_b128 ? FP8_B128_BLOCK_SIZE : QK_ML8_FP8;
+    const int32_t group_size = (is_ml8_4 || is_ml8_3) ? QK_ML8 : is_fp8_b128 ? FP8_B128_BLOCK_SIZE : QK_ML8_FP8;
     const int32_t n_groups_k = K / group_size;
     // FP8_B128's preshuffled bytes are also K*N (a byte permutation, same
     // count as raw e4m3 [K,N]) — same packed_sz formula as ML8_FP8.
-    const size_t  packed_sz  = is_ml8_4 ? (size_t) K * (size_t) N / 2 : (size_t) K * (size_t) N;
+    // ML8_3: lo [K*N/4] then hi [K*N/8]; b_scale follows at 3*K*N/8 (ml8_3_common.cu).
+    const size_t  packed_sz  = is_ml8_3 ? (size_t) K * (size_t) N / 4 + (size_t) K * (size_t) N / 8
+                             : is_ml8_4 ? (size_t) K * (size_t) N / 2 : (size_t) K * (size_t) N;
     const size_t  nbytes     = ggml_nbytes(t);
     GGML_ASSERT(n_copies >= 1);
     GGML_ASSERT(offset + (n_copies - 1) * stride_tensor + size <= nbytes);
@@ -1908,6 +1924,10 @@ void ggml_cuda_ml8_inplace_set(
                 stream, staging, (uint8_t *) e.info.b_packed, (float *) e.info.b_scale,
                 N, K, n_groups_k, e.info.layout);
             CUDA_CHECK(cudaGetLastError());
+        } else if (is_ml8_3) {
+            // ML8_3: AOS staging -> canonical in-place layout (ml8_3_common.cu).
+            ml8_3_pack_and_register(stream, staging, (uint8_t *) e.info.b_packed, N, K);
+            CUDA_CHECK(cudaGetLastError());
         } else {
             // GGML_TYPE_ML8_FP8: layout-aware (MAD-305 Phase 5) -- TRITON packs
             // straight into e.info.b_packed; RDNA4 stages through a temp [K,N]
@@ -1960,6 +1980,9 @@ void ggml_cuda_ml8_inplace_get(
     } else if (type == GGML_TYPE_ML8_4) {
         ml8_4_unpack_for_layout(stream, (const uint8_t *) info.b_packed, (const float *) info.b_scale, tmp,
             info.N, info.K, info.n_groups_k, info.layout);
+    } else if (type == GGML_TYPE_ML8_3) {
+        // Readback returns the ORIGINAL AOS block bytes (exact inverse of the pack).
+        ml8_3_unpack_for_layout(stream, (const uint8_t *) info.b_packed, tmp, info.N, info.K);
     } else {
         // GGML_TYPE_ML8_FP8: layout-aware (MAD-305 Phase 5).
         ml8_fp8_unpack_for_layout(
@@ -3586,6 +3609,13 @@ static void ml8_mul_mat_core(
     const ggml_tensor * cent = dst->src[1];
 
     GGML_ASSERT(w    != nullptr && cent != nullptr && x != nullptr);
+    // ML8_3 (3-bit weights, 8-entry LUT): own in-place layout and routes (ml8_3_*.cu).
+    // No fused-rotation (h_a) variant exists for ML8_3.
+    if (w->type == GGML_TYPE_ML8_3) {
+        GGML_ASSERT(h_a == nullptr && "ML8_3 has no fused-rotation path");
+        ggml_cuda_ml8_3_mul_mat(ctx, dst, x);
+        return;
+    }
     GGML_ASSERT(w->type    == GGML_TYPE_ML8_4);
     GGML_ASSERT(cent->type == GGML_TYPE_F8_E4M3);
     GGML_ASSERT(x->type == GGML_TYPE_F32 || x->type == GGML_TYPE_I8);
@@ -4892,6 +4922,12 @@ void ggml_cuda_op_ml8_get_rows(
     const ggml_tensor * ids  = dst->src[2];
 
     GGML_ASSERT(w != nullptr && cent != nullptr && ids != nullptr);
+    if (w->type == GGML_TYPE_ML8_3) {
+        if (!ggml_cuda_ml8_3_get_rows(ctx, dst)) {
+            GGML_ABORT("ml8-3 GET_ROWS: no GPU route yet (ggml_cuda_ml8_3_get_rows declined)");
+        }
+        return;
+    }
     GGML_ASSERT(w->type    == GGML_TYPE_ML8_4);
     GGML_ASSERT(cent->type == GGML_TYPE_F8_E4M3);
     GGML_ASSERT(ids->type  == GGML_TYPE_I32);
