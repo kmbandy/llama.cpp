@@ -2,24 +2,35 @@
 // See gemm_ml83_radiance.h for the format and API.
 //
 // Base: gemm_ml84_radiance.hip (radiance atiled WPERM=1 kernel). Changed:
-//   - weight staging: 3-bit idx -> 8-entry table via one v_perm per dword
+//   - weight source: the canonical decode-pack layout (gemm_ml83_decode.h),
+//     read directly. No second weight copy is built.
 //   - table: T[g][n][8], built by prep (no per-slab LDS table build)
-//   - packing: 2-bit lo fields + 1-bit hi fields, 12 bytes per 32 k
+//   - output: fp32 or bf16 (same epilogue as the ml8-4 port)
 // WMMA loop, A tiling, barriers and epilogue are the ml8-4 port's.
 //
-// STAGING LAYOUT (the fix for the ml8-4 byte-order trap):
-//   Output dword q (q=0..7) of a 32-k block holds k = 4q..4q+3 as bytes
-//   0..3 (byte i = k 4q+i). Written as-is to sW, so sW[k] = byte k, which
-//   is the k-order the WMMA read assumes. There is NO even/odd interleave.
+// CANONICAL SOURCE (per gemm_ml83_decode.h): lane record L of tile (g, nt) is
+//   B_lo 8 bytes: lo16(s) at bytes 2s,2s+1 (s = 0..3), element i of step s at
+//                 bits 2*(i&3) of byte 2s+(i>>2)
+//   B_hi 4 bytes: byte s = hi bit of step s, element i at bit i
+// where lane L = c*16 + (n&15) (c = k-half) and step s element i is
+// k_local = 16s + 8c + i within group g = k/64.
+// Each thread stages one (row n, group g, k-half c) unit = 32 weights.
 //
-// PACKING (per row n, per 32-k block b; prep builds it):
-//   w[h] (h=0,1) bit (8i + 2s) = lo2 of k = 16h + 4s + i  (s = 0..3)
-//   w[2] bit (8i + q)          = hi  of k = 4q + i         (q = 0..7)
-// Decode for output dword q:
-//   lo = (w[q>>2] >> 2*(q&3)) & 0x03030303
-//   hi = ((w[2] >> q) & 0x01010101) << 2
-//   idx = lo | hi   (byte i = idx of k = 4q+i, 0..7)
-//   out = v_perm(T1, T0, idx)   -> byte i = T[idx_i]
+// STAGING (the byte-order trap): the LDS row is natural k order (sW[k] = byte
+// k), which is what the WMMA B fragment read assumes (lane col = L&15, k =
+// 16 step + 8 (L>>4) + i). Per step s, the 8 output bytes go to sW at
+// row + gl*64 + 16 s + 8 c, i.e. one uint2 store, no interleave.
+//   per step: lo16 = lo record word for s; xa = lo16 & 0xff (i=0..3),
+//             xb = lo16 >> 8 (i=4..7); h8 = hi byte s.
+//   spread2(x): 4 two-bit fields -> bytes (m3_spread2):
+//       u = (x * 0x1001) & 0x000f000f;  spread2 = (u | (u << 6)) & 0x03030303
+//       (x*0x1001 = x | x<<12 with no carries; u = e0 | e1<<2 | e2<<16 | e3<<18;
+//        the <<6 copy puts e1 at bit 8, e3 at bit 24; e0 and e2 stay at bytes 0, 2)
+//   hi bits (m3_spread1_hi): bit i of h -> bit 8i+2 of its byte: (x * 0x810204) & 0x04040404
+//       (positions i+7j are distinct, so no carries)
+//   idx_A = spread2(xa) | spread1_hi(h8 & 0xf)     (elements 0..3)
+//   idx_B = spread2(xb) | spread1_hi(h8 >> 4)      (elements 4..7)
+//   out   = v_perm(T1, T0, idx)   -> byte i = T[idx_i]
 #if defined(__HIP_DEVICE_COMPILE__) && !defined(__gfx1201__)
 #error "gemm_ml83_radiance requires gfx1201"
 #endif
@@ -46,28 +57,46 @@ static __device__ __forceinline__ void m3_lds_barrier() {
     __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
 }
 
-// One staging unit per thread: weight row (tid / NB), 32-k block (tid % NB),
-// NB = LBK/32. Covers BNF rows x LBK k with 256 threads.
+// Two-bit fields (x: 8 bits, x <= 255, 4 fields) -> one per byte, bytes 0..3.
+// x * 0x1001 = x | (x << 12) with no carries (x occupies bits 0..7, x<<12 bits
+// 12..19), so the mask keeps the low nibble (bits 0..3) and the high nibble
+// (bits 16..19) as u = e0 | e1<<2 | e2<<16 | e3<<18.
+static __device__ __forceinline__ uint32_t m3_spread2(uint32_t x) {
+    const uint32_t u = (x * 0x1001u) & 0x000f000fu;
+    return (u | (u << 6)) & 0x03030303u;
+}
+
+// One-bit fields (x: 4 bits) -> one per byte, bit 2 of bytes 0..3 (the hi
+// bit of the 3-bit index). Bit i -> bit 8i+2; positions i+7j are distinct, so
+// the multiply has no carries.
+static __device__ __forceinline__ uint32_t m3_spread1_hi(uint32_t x) {
+    return (x * 0x810204u) & 0x04040404u;
+}
+
+// One staging unit per thread: weight row (tid / NB), (group gl, k-half c)
+// with bl = tid % NB = gl*2 + c, NB = LBK/32.
 struct M3Slab {
-    uint32_t w0, w1, h;
-    uint2_m3 t;
+    uint32_t d0, d1, h;   // lane record: lo bytes 0..3, lo bytes 4..7, hi bytes 0..3
+    uint2_m3 t;           // T[g][n][0..7]
 };
 
 template <int LBK>
-static __device__ __forceinline__ M3Slab m3_load(const uint32_t* __restrict__ P, const uint8_t* __restrict__ T,
-                                                  int N, int K, int n0, int k0, int tid) {
+static __device__ __forceinline__ M3Slab m3_load(const uint8_t* __restrict__ BL, const uint8_t* __restrict__ BH,
+                                                  const uint8_t* __restrict__ T, int N, int k0, int n0, int tid) {
     constexpr int NB = LBK / 32;
     const int r = tid / NB, bl = tid % NB;
+    const int gl = bl >> 1, c = bl & 1;
     int rc = n0 + r;
     rc = rc < N ? rc : N - 1;
-    const int KB = K >> 5;
-    const int kb = (k0 >> 5) + bl;
-    const int g = (k0 + bl * 32) >> 6;
-    const uint32_t* p = P + ((size_t)rc * KB + kb) * 3;
+    const int g = (k0 >> 6) + gl;
+    const size_t tile = (size_t)g * (size_t)(N >> 4) + (size_t)(rc >> 4);
+    const size_t lane = (size_t)((c << 4) | (rc & 15));
+    const size_t rec = tile * 32 + lane;
+    const uint2_m3 lo = *(const uint2_m3*)(BL + rec * 8);
     M3Slab s;
-    s.w0 = p[0];
-    s.w1 = p[1];
-    s.h = p[2];
+    s.d0 = lo[0];
+    s.d1 = lo[1];
+    s.h = *(const uint32_t*)(BH + rec * 4);
     s.t = *(const uint2_m3*)(T + ((size_t)g * N + rc) * 8);
     return s;
 }
@@ -77,28 +106,45 @@ static __device__ __forceinline__ void m3_store(unsigned char* sW, const M3Slab&
     constexpr int NB = LBK / 32;
     constexpr int LWSTR = LBK + M3_PAD;
     const int r = tid / NB, bl = tid % NB;
-    unsigned char* dst = sW + r * LWSTR + bl * 32;
-    const unsigned int T0 = s.t.x, T1 = s.t.y;
-    uint32_t d[8];
+    const int gl = bl >> 1, c = bl & 1;
+    unsigned char* dst = sW + r * LWSTR + gl * 64 + 8 * c;
+    const uint32_t T0 = s.t.x, T1 = s.t.y;
 #pragma unroll
-    for (int q = 0; q < 8; ++q) {
-        const uint32_t wsel = (q < 4) ? s.w0 : s.w1;
-        const uint32_t lo = (wsel >> (2 * (q & 3))) & 0x03030303u;
-        const uint32_t hi = ((s.h >> q) & 0x01010101u) << 2;
-        d[q] = __builtin_amdgcn_perm(T1, T0, lo | hi);
-    }
-#pragma unroll
-    for (int q = 0; q < 4; ++q) {
-        const uint2_m3 v = {d[2 * q], d[2 * q + 1]};
-        *(uint2_m3*)(dst + 8 * q) = v;
+    for (int st = 0; st < 4; ++st) {
+        const uint32_t w = ((st < 2) ? s.d0 : s.d1) >> (16 * (st & 1));
+        const uint32_t xa = w & 0xffu;
+        const uint32_t xb = (w >> 8) & 0xffu;
+        const uint32_t h8 = (s.h >> (8 * st)) & 0xffu;
+        const uint32_t ia = m3_spread2(xa) | m3_spread1_hi(h8 & 0xfu);
+        const uint32_t ib = m3_spread2(xb) | m3_spread1_hi(h8 >> 4);
+        const uint2_m3 v = {__builtin_amdgcn_perm(T1, T0, ia), __builtin_amdgcn_perm(T1, T0, ib)};
+        *(uint2_m3*)(dst + 16 * st) = v;
     }
 }
 
-template <int TN>
+// bf16 bits, round-to-nearest-even; same rule as gemm_ml84_radiance.hip's radp_store_out.
+static __device__ __forceinline__ uint32_t m3_bf16_bits(float v) {
+    uint32_t u = __builtin_bit_cast(uint32_t, v);
+    if ((u & 0x7fffffffu) > 0x7f800000u) return (u >> 16) | 0x0040u;
+    u += 0x7fffu + ((u >> 16) & 1u);
+    return u >> 16;
+}
+
+// Store helper, same rounding as gemm_ml84_radiance.hip's radp_store_out.
+template <typename OutT>
+static __device__ __forceinline__ void m3_store_out(OutT* p, float v) {
+    if constexpr (sizeof(OutT) == 4) {
+        *p = v;
+    } else {
+        *p = (uint16_t)m3_bf16_bits(v);
+    }
+}
+
+template <int TN, typename OutT>
 __global__ __launch_bounds__(M3_NTHREADS) void m3_gemm(
-    const unsigned char* __restrict__ AT, const uint32_t* __restrict__ P,
+    const unsigned char* __restrict__ AT, const uint8_t* __restrict__ BL, const uint8_t* __restrict__ BH,
     const uint8_t* __restrict__ T, const float* __restrict__ colscale,
-    const float* __restrict__ As, float* __restrict__ C, int M, int N, int K) {
+    const float* __restrict__ As, OutT* __restrict__ C, int M, int N, int K) {
     constexpr int LBK = (TN == 4) ? 64 : 128;
     constexpr int NS = LBK / 16;
     constexpr int LWSTR = LBK + M3_PAD;
@@ -132,10 +178,10 @@ __global__ __launch_bounds__(M3_NTHREADS) void m3_gemm(
 
     // Slab k0 is loaded one iteration ahead (nxt) so global latency hides
     // behind the A loads and WMMA of the current slab.
-    M3Slab cur = m3_load<LBK>(P, T, N, K, n0, 0, tid);
+    M3Slab cur = m3_load<LBK>(BL, BH, T, N, 0, n0, tid);
     for (int k0 = 0; k0 < K; k0 += LBK) {
         M3Slab nxt = cur;
-        if (k0 + LBK < K) nxt = m3_load<LBK>(P, T, N, K, n0, k0 + LBK, tid);
+        if (k0 + LBK < K) nxt = m3_load<LBK>(BL, BH, T, N, k0 + LBK, n0, tid);
 
         int2_m3 af[M3_TM][NS];
 #pragma unroll
@@ -176,7 +222,7 @@ __global__ __launch_bounds__(M3_NTHREADS) void m3_gemm(
         rf[j] = (n < N) ? colscale[n] : 0.f;
     }
     {
-        float* __restrict__ Cb = C + (size_t)(m0 + wm * M3_TM * 16) * N;
+        OutT* __restrict__ Cb = C + (size_t)(m0 + wm * M3_TM * 16) * N;
         const float* __restrict__ Asb = As + m0 + wm * M3_TM * 16;
         const bool full = (m0 + wm * M3_TM * 16 + (M3_TM - 1) * 16 + kb8 + 7 < M) &&
                           (n0 + wn * TN * 16 + (TN - 1) * 16 + col < N);
@@ -189,7 +235,7 @@ __global__ __launch_bounds__(M3_NTHREADS) void m3_gemm(
                     for (int e = 0; e < 8; ++e) {
                         const int r = i * 16 + kb8 + e;
                         const int n = n0 + wn * TN * 16 + j * 16 + col;
-                        Cb[(size_t)r * N + n] = acc[i][j][e] * rf[j] * Asb[r];
+                        m3_store_out<OutT>(Cb + (size_t)r * N + n, acc[i][j][e] * rf[j] * Asb[r]);
                     }
             return;
         }
@@ -202,20 +248,20 @@ __global__ __launch_bounds__(M3_NTHREADS) void m3_gemm(
             for (int e = 0; e < 8; ++e) {
                 const int m = m0 + wm * M3_TM * 16 + i * 16 + kb8 + e;
                 const int n = n0 + wn * TN * 16 + j * 16 + col;
-                if (m < M && n < N) C[(size_t)m * N + n] = acc[i][j][e] * rf[j] * As[m];
+                if (m < M && n < N) m3_store_out<OutT>(C + (size_t)m * N + n, acc[i][j][e] * rf[j] * As[m]);
             }
 }
 
 // Stage-check kernel: same load/store as the GEMM, LDS copied out.
 template <int LBK>
 __global__ __launch_bounds__(M3_NTHREADS) void m3_stage_dump_kernel(
-    const uint32_t* __restrict__ P, const uint8_t* __restrict__ T, int N, int K, int n0, int k0,
-    uint8_t* __restrict__ out) {
+    const uint8_t* __restrict__ BL, const uint8_t* __restrict__ BH, const uint8_t* __restrict__ T,
+    int N, int K, int n0, int k0, uint8_t* __restrict__ out) {
     constexpr int BNF = 8192 / LBK;
     constexpr int LWSTR = LBK + M3_PAD;
     __shared__ unsigned char sW[BNF * LWSTR];
     const int tid = threadIdx.x;
-    const M3Slab s = m3_load<LBK>(P, T, N, K, n0, k0, tid);
+    const M3Slab s = m3_load<LBK>(BL, BH, T, N, k0, n0, tid);
     m3_store<LBK>(sW, s, tid);
     __syncthreads();
     for (int i = tid; i < BNF * LBK; i += M3_NTHREADS) out[i] = sW[(i / LBK) * LWSTR + (i % LBK)];
@@ -263,29 +309,6 @@ __global__ void m3_table_kernel(const float* __restrict__ b_scale_g, const uint8
     *(uint2_m3*)(T + ((size_t)g * N + n) * 8) = v;
 }
 
-__global__ void m3_pack_kernel(const uint8_t* __restrict__ B_lo, const uint8_t* __restrict__ B_hi,
-                                uint32_t* __restrict__ P, int N, int K) {
-    const int KB = K >> 5;
-    const int t = blockIdx.x * blockDim.x + threadIdx.x;
-    if (t >= N * KB) return;
-    const int n = t / KB, b = t % KB;
-    const uint8_t* lo = B_lo + (size_t)n * (K / 4) + b * 8;
-    const uint8_t* hi = B_hi + (size_t)n * (K / 8) + b * 4;
-    uint32_t w0 = 0, w1 = 0, h = 0;
-    for (int k = 0; k < 32; ++k) {
-        const uint32_t l2 = ((uint32_t)lo[k >> 2] >> (2 * (k & 3))) & 3u;
-        const uint32_t h1 = ((uint32_t)hi[k >> 3] >> (k & 7)) & 1u;
-        const int i = k & 3, sp = (k >> 2) & 3;
-        if (k < 16) w0 |= l2 << (8 * i + 2 * sp);
-        else        w1 |= l2 << (8 * i + 2 * sp);
-        h |= h1 << (8 * i + (k >> 2));
-    }
-    uint32_t* out = P + (size_t)t * 3;
-    out[0] = w0;
-    out[1] = w1;
-    out[2] = h;
-}
-
 // ---------------------------------------------------------------------------
 // Retile A: ported from gemm_ml84_radiance.hip (radp_retile_a_kernel).
 // ---------------------------------------------------------------------------
@@ -322,29 +345,20 @@ size_t rdna4_gemm_ml83_radiance_table_bytes(int N, int K) {
     return (size_t)(K / 64) * (size_t)N * 8;
 }
 
-size_t rdna4_gemm_ml83_radiance_packed_bytes(int N, int K) {
-    if (N <= 0 || K <= 0) return 0;
-    return (size_t)N * (size_t)(K / 32) * 12;
-}
-
 size_t rdna4_gemm_ml83_radiance_retile_bytes(int M, int K) {
     if (M <= 0 || K <= 0) return 0;
     return (size_t)((M + 15) / 16) * 16 * (size_t)K;
 }
 
-bool rdna4_gemm_ml83_radiance_prep(const uint8_t* B_lo, const uint8_t* B_hi,
-                                    const uint8_t* lut, const float* b_scale_g,
+bool rdna4_gemm_ml83_radiance_prep(const uint8_t* lut, const float* b_scale_g,
                                     int N, int K, float* colscale_out,
-                                    uint8_t* T_out, uint32_t* B_packed_out,
-                                    hipStream_t stream) {
+                                    uint8_t* T_out, hipStream_t stream) {
     if (N <= 0 || K <= 0 || (K % 64) != 0 || (N % 16) != 0) return false;
-    if (!B_lo || !B_hi || !lut || !b_scale_g || !colscale_out || !T_out || !B_packed_out) return false;
+    if (!lut || !b_scale_g || !colscale_out || !T_out) return false;
     const int G = K / 64;
     constexpr int TPB = 256;
     m3_colscale_kernel<<<(N + TPB - 1) / TPB, TPB, 0, stream>>>(b_scale_g, lut, colscale_out, N, G);
     m3_table_kernel<<<(G * N + TPB - 1) / TPB, TPB, 0, stream>>>(b_scale_g, lut, colscale_out, T_out, N, G);
-    const int NKB = N * (K / 32);
-    m3_pack_kernel<<<(NKB + TPB - 1) / TPB, TPB, 0, stream>>>(B_lo, B_hi, B_packed_out, N, K);
     return hipGetLastError() == hipSuccess;
 }
 
@@ -364,34 +378,57 @@ bool rdna4_gemm_ml83_radiance_retile_a(int M, int K, const uint8_t* A_rowmajor_f
     return hipGetLastError() == hipSuccess;
 }
 
-bool rdna4_gemm_ml83_radiance(int M, const void* A_tiled_fp8, const float* a_scale,
-                               const uint32_t* B_packed, const uint8_t* T,
-                               const float* colscale, float* C_f32,
-                               int N, int K, hipStream_t stream) {
+static bool m3_launch(int M, const void* A_tiled_fp8, const float* a_scale, const uint8_t* B_lo,
+                      const uint8_t* B_hi, const uint8_t* T, const float* colscale, void* C,
+                      bool bf16, int N, int K, hipStream_t stream) {
     if (M <= 0 || N <= 0 || K <= 0 || (N % 16) != 0 || (K % 128) != 0) return false;
-    if (!A_tiled_fp8 || !a_scale || !B_packed || !T || !colscale || !C_f32) return false;
+    if (!A_tiled_fp8 || !a_scale || !B_lo || !B_hi || !T || !colscale || !C) return false;
     const auto* AT = static_cast<const unsigned char*>(A_tiled_fp8);
     const dim3 block(M3_NTHREADS);
     if (M >= M3_TN4_MIN_M) {
         const dim3 grid((N + 127) / 128, (M + M3_BMF - 1) / M3_BMF);
-        hipLaunchKernelGGL((m3_gemm<4>), grid, block, 0, stream, AT, B_packed, T, colscale, a_scale, C_f32, M, N, K);
+        if (bf16)
+            hipLaunchKernelGGL((m3_gemm<4, uint16_t>), grid, block, 0, stream, AT, B_lo, B_hi, T, colscale, a_scale,
+                               static_cast<uint16_t*>(C), M, N, K);
+        else
+            hipLaunchKernelGGL((m3_gemm<4, float>), grid, block, 0, stream, AT, B_lo, B_hi, T, colscale, a_scale,
+                               static_cast<float*>(C), M, N, K);
     } else {
         const dim3 grid((N + 63) / 64, (M + M3_BMF - 1) / M3_BMF);
-        hipLaunchKernelGGL((m3_gemm<2>), grid, block, 0, stream, AT, B_packed, T, colscale, a_scale, C_f32, M, N, K);
+        if (bf16)
+            hipLaunchKernelGGL((m3_gemm<2, uint16_t>), grid, block, 0, stream, AT, B_lo, B_hi, T, colscale, a_scale,
+                               static_cast<uint16_t*>(C), M, N, K);
+        else
+            hipLaunchKernelGGL((m3_gemm<2, float>), grid, block, 0, stream, AT, B_lo, B_hi, T, colscale, a_scale,
+                               static_cast<float*>(C), M, N, K);
     }
     return hipGetLastError() == hipSuccess;
 }
 
-bool rdna4_gemm_ml83_radiance_stage_dump(int tn, const uint32_t* B_packed, const uint8_t* T,
-                                          int N, int K, int n0, int k0,
+bool rdna4_gemm_ml83_radiance(int M, const void* A_tiled_fp8, const float* a_scale,
+                               const uint8_t* B_lo, const uint8_t* B_hi, const uint8_t* T,
+                               const float* colscale, float* C_f32,
+                               int N, int K, hipStream_t stream) {
+    return m3_launch(M, A_tiled_fp8, a_scale, B_lo, B_hi, T, colscale, C_f32, false, N, K, stream);
+}
+
+bool rdna4_gemm_ml83_radiance_bf16(int M, const void* A_tiled_fp8, const float* a_scale,
+                                    const uint8_t* B_lo, const uint8_t* B_hi, const uint8_t* T,
+                                    const float* colscale, uint16_t* C_bf16,
+                                    int N, int K, hipStream_t stream) {
+    return m3_launch(M, A_tiled_fp8, a_scale, B_lo, B_hi, T, colscale, C_bf16, true, N, K, stream);
+}
+
+bool rdna4_gemm_ml83_radiance_stage_dump(int tn, const uint8_t* B_lo, const uint8_t* B_hi,
+                                          const uint8_t* T, int N, int K, int n0, int k0,
                                           uint8_t* out, hipStream_t stream) {
-    if (N <= 0 || K <= 0 || (K % 128) != 0 || (N % 16) != 0 || !B_packed || !T || !out) return false;
+    if (N <= 0 || K <= 0 || (K % 128) != 0 || (N % 16) != 0 || !B_lo || !B_hi || !T || !out) return false;
     if (tn == 4) {
         hipLaunchKernelGGL((m3_stage_dump_kernel<64>), dim3(1), dim3(M3_NTHREADS), 0, stream,
-                           B_packed, T, N, K, n0, k0, out);
+                           B_lo, B_hi, T, N, K, n0, k0, out);
     } else if (tn == 2) {
         hipLaunchKernelGGL((m3_stage_dump_kernel<128>), dim3(1), dim3(M3_NTHREADS), 0, stream,
-                           B_packed, T, N, K, n0, k0, out);
+                           B_lo, B_hi, T, N, K, n0, k0, out);
     } else {
         return false;
     }
