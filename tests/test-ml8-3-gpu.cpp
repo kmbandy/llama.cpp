@@ -183,17 +183,26 @@ static std::vector<float> act_fp8_roundtrip_host(const std::vector<float> & x, i
 // ---------------------------------------------------------------------------
 // Comparison.
 // ---------------------------------------------------------------------------
-static void compare(const char * label, const std::vector<float> & got, const std::vector<float> & ref) {
+// tol_rel: max-abs bound relative to max|ref|. The interim/decode routes read the LUT exactly
+// (2e-3). The radiance route re-rounds each dequantized weight to e4m3 in its T table (up to
+// 2^-4 relative per element), so it gets 4e-2; NMSE is printed so that bound can be checked.
+static void compare(const char * label, const std::vector<float> & got, const std::vector<float> & ref,
+                    float tol_rel = 2e-3f) {
     float maxd = 0.0f, maxr = 0.0f;
+    double se = 0.0, sr = 0.0;
     size_t n_nan = 0;
     for (size_t i = 0; i < ref.size(); ++i) {
         if (!std::isfinite(got[i])) { n_nan++; continue; }
-        maxd = std::fmax(maxd, std::fabs(got[i] - ref[i]));
+        const double d = (double) got[i] - (double) ref[i];
+        maxd = std::fmax(maxd, std::fabs((float) d));
         maxr = std::fmax(maxr, std::fabs(ref[i]));
+        se += d * d;
+        sr += (double) ref[i] * (double) ref[i];
     }
-    const float tol = 2e-3f * maxr + 1e-5f;
+    const float tol = tol_rel * maxr + 1e-5f;
     const bool ok = n_nan == 0 && maxd <= tol;
-    std::printf("  %-34s max|diff|=%.4e max|ref|=%.4e tol=%.4e %s\n", label, maxd, maxr, tol,
+    const double nmse = sr > 0.0 ? se / sr : 0.0;
+    std::printf("  %-34s max|diff|=%.4e max|ref|=%.4e tol=%.4e nmse=%.2e %s\n", label, maxd, maxr, tol, nmse,
                 ok ? "ok" : "FAIL");
     if (!ok) n_fail++;
 }
@@ -336,7 +345,13 @@ static void run_shape(ggml_backend_t gpu, ggml_backend_dev_t dev, int64_t N, int
                 } else {
                     std::vector<float> out((size_t) N * M);
                     ggml_backend_tensor_get(y_g, out.data(), 0, out.size() * sizeof(float));
-                    compare(label, out, mode == 0 ? ref_f32x : ref);
+                    // Radiance route (MT_ML8_4_PREFILL_RADIANCE != 0, M above the decode band, K%128==0).
+                    static const bool radiance_on = [] {
+                        const char * e = std::getenv("MT_ML8_4_PREFILL_RADIANCE");
+                        return e != nullptr && std::atoi(e) != 0;
+                    }();
+                    const bool radiance_shape = radiance_on && M > 32 && K % 128 == 0;
+                    compare(label, out, mode == 0 ? ref_f32x : ref, radiance_shape ? 4e-2f : 2e-3f);
                     if (mode == 1) {
                         // Diagnostic (reported, not gated): the fp8_quant_rot G=0 bytes and per-row scales
                         // the GEMM consumed vs the host quantizer. Rows with a scale mismatch point at the

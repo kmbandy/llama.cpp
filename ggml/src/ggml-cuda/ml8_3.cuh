@@ -58,6 +58,15 @@ void ggml_cuda_ml8_3_mul_mat(ggml_backend_cuda_context & ctx, ggml_tensor * dst,
 // True iff the device is one the ML8_3 GEMM kernels run on (gfx1201 with AITER/HIP build).
 bool ggml_cuda_ml8_3_device_supported(int device);
 
+// bf16 dst gate for ML8_3 (analog of ggml_cuda_ml8_4_mul_mat_supports_bf16_out): the radiance
+// bf16 epilogue is used only on the radiance prefill route, i.e. M above the ML8_4 decode band,
+// MT_ML8_4_PREFILL_RADIANCE != 0 and K % 128 == 0.
+bool ggml_cuda_ml8_3_mul_mat_supports_bf16_out(int64_t K, int64_t M);
+
+// Drops every ML8_3 radiance table (colscale + T) cached per weight. Called from
+// ggml_cuda_ml8_clear_cache() on every device buffer teardown (ml8.cu).
+void ggml_cuda_ml8_3_clear_radiance_cache(void);
+
 // supports_op for GGML_OP_ML8_MUL_MAT / GGML_OP_ML8_GET_ROWS with an ML8_3 weight.
 bool ggml_cuda_ml8_3_supports_op(int device, const ggml_tensor * op);
 
@@ -75,7 +84,7 @@ static inline bool ml8_3_route_check(const ggml_tensor * dst, const ggml_tensor 
     const ggml_tensor * w    = dst->src[0];
     const ggml_tensor * cent = dst->src[1];
     if (w == nullptr || cent == nullptr || x == nullptr) return false;
-    if (dst->type != GGML_TYPE_F32) return false;
+    if (dst->type != GGML_TYPE_F32 && dst->type != GGML_TYPE_BF16) return false;
     if (x->type != GGML_TYPE_F32 && x->type != GGML_TYPE_I8) return false;
     if (!ggml_cuda_ml8_3_weight_view(w, cent, v)) return false;
     const int64_t m = x->ne[1] * x->ne[2] * x->ne[3];

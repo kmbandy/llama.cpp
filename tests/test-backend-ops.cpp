@@ -2483,12 +2483,24 @@ struct test_ml8_mul_mat : public test_case {
     // and stores through the BF16 dst tensor, so it's still a valid (if not
     // perf-representative) correctness check off that shape.
     const ggml_type out_type;
+    // Weight type: GGML_TYPE_ML8_4 (16-entry LUT, 36-byte blocks) or GGML_TYPE_ML8_3 (8-entry
+    // LUT, 28-byte blocks, in-place repacked at upload). Same numerics contract either way.
+    const ggml_type w_type;
 
     std::string vars() override {
-        return VARS_TO_STR8(m, n, k, k_world, lut_group_off, ne2, prequant, out_type);
+        return VARS_TO_STR9(m, n, k, k_world, lut_group_off, ne2, prequant, out_type, w_type);
     }
 
     double max_nmse_err() override {
+        if (w_type == GGML_TYPE_ML8_3) {
+            // ml8-3 radiance prefill (n > ml8-4 decode band, K%128==0) re-rounds each
+            // dequantized element to e4m3 in its table, same as the ML8_4 RDNA4 prefill
+            // tile. Untiled decode/interim paths read the LUT directly and keep the tight bound.
+            if (n > 32 && k % 128 == 0) {
+                return out_type == GGML_TYPE_BF16 ? 3e-2 : 2e-2;
+            }
+            return 5e-3;
+        }
         // MAD-305: on gfx1201, N%128==0 && M>32 dispatches through the
         // RDNA4_TRFEED prefill path (ml8_4_layout_for_tensor picks
         // RDNA4_TRFEED whenever N%128==0; ml8_mul_mat_core's M_pad>32 branch
@@ -2508,15 +2520,18 @@ struct test_ml8_mul_mat : public test_case {
 
     test_ml8_mul_mat(int64_t m = 64, int64_t n = 16, int64_t k = 256,
                       int64_t k_world = 0, int64_t lut_group_off = 0, int64_t ne2 = 1,
-                      bool prequant = false, ggml_type out_type = GGML_TYPE_F32)
+                      bool prequant = false, ggml_type out_type = GGML_TYPE_F32,
+                      ggml_type w_type = GGML_TYPE_ML8_4)
         : m(m), n(n), k(k),
           k_world(k_world != 0 ? k_world : k),
-          lut_group_off(lut_group_off), ne2(ne2), prequant(prequant), out_type(out_type) {}
+          lut_group_off(lut_group_off), ne2(ne2), prequant(prequant), out_type(out_type),
+          w_type(w_type) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
-        ggml_tensor * w = ggml_new_tensor_2d(ctx, GGML_TYPE_ML8_4, k, m);
+        ggml_tensor * w = ggml_new_tensor_2d(ctx, w_type, k, m);
         ggml_set_name(w, "w");
-        ggml_tensor * cent = ggml_new_tensor_2d(ctx, GGML_TYPE_F8_E4M3, 16, k_world / 64);
+        const int64_t n_cent = w_type == GGML_TYPE_ML8_3 ? 8 : 16;
+        ggml_tensor * cent = ggml_new_tensor_2d(ctx, GGML_TYPE_F8_E4M3, n_cent, k_world / 64);
         ggml_set_name(cent, "centroids");
         ggml_tensor * x = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, k, n, ne2);
         ggml_set_name(x, "x");
@@ -2543,16 +2558,18 @@ struct test_ml8_mul_mat : public test_case {
 
     void initialize_tensors(ggml_context * ctx) override {
         for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
-            if (t->type == GGML_TYPE_ML8_4) {
-                // {float scale; uint8_t qs[32]} blocks: scale in [0.5, 1.5], random nibbles.
+            if (t->type == GGML_TYPE_ML8_4 || t->type == GGML_TYPE_ML8_3) {
+                // ml8-4: {float scale; uint8_t qs[32]} (36 B). ml8-3: {float scale; uint8_t lo[16];
+                // uint8_t hi[8]} (28 B). scale in [0.5, 1.5], random payload (any pattern is valid).
+                const size_t bsz = t->type == GGML_TYPE_ML8_3 ? 28 : 36;
                 const size_t nbytes = ggml_nbytes(t);
                 std::vector<uint8_t> data(nbytes);
-                const size_t nblk = nbytes / 36;
+                const size_t nblk = nbytes / bsz;
                 for (size_t b = 0; b < nblk; b++) {
                     const float scale = 0.5f + (float) (rand() % 1000) / 1000.0f;
-                    memcpy(data.data() + b * 36, &scale, sizeof(float));
-                    for (int j = 0; j < 32; j++) {
-                        data[b * 36 + 4 + j] = (uint8_t) (rand() & 0xFF);
+                    memcpy(data.data() + b * bsz, &scale, sizeof(float));
+                    for (size_t j = 4; j < bsz; j++) {
+                        data[b * bsz + j] = (uint8_t) (rand() & 0xFF);
                     }
                 }
                 ggml_backend_tensor_set(t, data.data(), 0, nbytes);
@@ -2596,9 +2613,10 @@ struct test_ml8_ffn_gate_up_swiglu : public test_case {
     const int64_t n;        // M (tokens)
     const int64_t k;        // K (in features), multiple of 64
     const bool    prequant; // x is the FP8_QUANT_ROT(kind=NONE, G=0) I8 output
+    const ggml_type w_type;  // GGML_TYPE_ML8_4 or GGML_TYPE_ML8_3 (both gate and up)
 
     std::string vars() override {
-        return VARS_TO_STR4(n_half, n, k, prequant);
+        return VARS_TO_STR4(n_half, n, k, prequant) + "," + VAR_TO_STR(w_type);
     }
 
     double max_nmse_err() override {
@@ -2610,17 +2628,19 @@ struct test_ml8_ffn_gate_up_swiglu : public test_case {
         return 2e-2;
     }
 
-    test_ml8_ffn_gate_up_swiglu(int64_t n_half = 256, int64_t n = 64, int64_t k = 256, bool prequant = false)
-        : n_half(n_half), n(n), k(k), prequant(prequant) {}
+    test_ml8_ffn_gate_up_swiglu(int64_t n_half = 256, int64_t n = 64, int64_t k = 256, bool prequant = false,
+                                ggml_type w_type = GGML_TYPE_ML8_4)
+        : n_half(n_half), n(n), k(k), prequant(prequant), w_type(w_type) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
-        ggml_tensor * w_gate = ggml_new_tensor_2d(ctx, GGML_TYPE_ML8_4, k, n_half);
+        const int64_t n_cent = w_type == GGML_TYPE_ML8_3 ? 8 : 16;
+        ggml_tensor * w_gate = ggml_new_tensor_2d(ctx, w_type, k, n_half);
         ggml_set_name(w_gate, "w_gate");
-        ggml_tensor * w_up = ggml_new_tensor_2d(ctx, GGML_TYPE_ML8_4, k, n_half);
+        ggml_tensor * w_up = ggml_new_tensor_2d(ctx, w_type, k, n_half);
         ggml_set_name(w_up, "w_up");
-        ggml_tensor * cent_gate = ggml_new_tensor_2d(ctx, GGML_TYPE_F8_E4M3, 16, k / 64);
+        ggml_tensor * cent_gate = ggml_new_tensor_2d(ctx, GGML_TYPE_F8_E4M3, n_cent, k / 64);
         ggml_set_name(cent_gate, "cent_gate");
-        ggml_tensor * cent_up = ggml_new_tensor_2d(ctx, GGML_TYPE_F8_E4M3, 16, k / 64);
+        ggml_tensor * cent_up = ggml_new_tensor_2d(ctx, GGML_TYPE_F8_E4M3, n_cent, k / 64);
         ggml_set_name(cent_up, "cent_up");
         ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, n);
         ggml_set_name(x, "x");
@@ -2644,16 +2664,18 @@ struct test_ml8_ffn_gate_up_swiglu : public test_case {
 
     void initialize_tensors(ggml_context * ctx) override {
         for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
-            if (t->type == GGML_TYPE_ML8_4) {
-                // {float scale; uint8_t qs[32]} blocks: scale in [0.5, 1.5], random nibbles.
+            if (t->type == GGML_TYPE_ML8_4 || t->type == GGML_TYPE_ML8_3) {
+                // ml8-4: {float scale; uint8_t qs[32]} (36 B). ml8-3: {float scale; uint8_t lo[16];
+                // uint8_t hi[8]} (28 B). scale in [0.5, 1.5], random payload (any pattern is valid).
+                const size_t bsz = t->type == GGML_TYPE_ML8_3 ? 28 : 36;
                 const size_t nbytes = ggml_nbytes(t);
                 std::vector<uint8_t> data(nbytes);
-                const size_t nblk = nbytes / 36;
+                const size_t nblk = nbytes / bsz;
                 for (size_t b = 0; b < nblk; b++) {
                     const float scale = 0.5f + (float) (rand() % 1000) / 1000.0f;
-                    memcpy(data.data() + b * 36, &scale, sizeof(float));
-                    for (int j = 0; j < 32; j++) {
-                        data[b * 36 + 4 + j] = (uint8_t) (rand() & 0xFF);
+                    memcpy(data.data() + b * bsz, &scale, sizeof(float));
+                    for (size_t j = 4; j < bsz; j++) {
+                        data[b * bsz + j] = (uint8_t) (rand() & 0xFF);
                     }
                 }
                 ggml_backend_tensor_set(t, data.data(), 0, nbytes);
@@ -11621,6 +11643,50 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_ml8_ffn_gate_up_swiglu(/*n_half=*/ 256, /*n=M*/ 300, /*k=K*/ 1024));
     test_cases.emplace_back(new test_ml8_ffn_gate_up_swiglu(/*n_half=*/ 256, /*n=M*/ 300, /*k=K*/ 1024,
         /*prequant=*/ true));
+
+    // ml8-3 (3-bit, 8-entry LUT) GEMM: decode tiers, multi-group K, prefill shapes with M >= 513
+    // (radiance route when MT_ML8_4_PREFILL_RADIANCE != 0; interim chunked decode otherwise),
+    // pre-quantized I8 x, bf16 dst, a K-split TP weight, a 3D batch and the gate+up+swiglu subgraph.
+    for (int M : { 1, 8, 16, 32 }) {
+        test_cases.emplace_back(new test_ml8_mul_mat(/*m=N*/ 64, /*n=M*/ M, /*k=K*/ 256,
+            0, 0, 1, false, GGML_TYPE_F32, GGML_TYPE_ML8_3));
+    }
+    test_cases.emplace_back(new test_ml8_mul_mat(/*m=N*/ 256, /*n=M*/ 16, /*k=K*/ 512,
+        0, 0, 1, false, GGML_TYPE_F32, GGML_TYPE_ML8_3));
+    test_cases.emplace_back(new test_ml8_mul_mat(/*m=N*/ 256, /*n=M*/ 513, /*k=K*/ 256,
+        0, 0, 1, false, GGML_TYPE_F32, GGML_TYPE_ML8_3));
+    test_cases.emplace_back(new test_ml8_mul_mat(/*m=N*/ 400, /*n=M*/ 513, /*k=K*/ 256,
+        0, 0, 1, false, GGML_TYPE_F32, GGML_TYPE_ML8_3));   // N%128 != 0 (ragged tile)
+    test_cases.emplace_back(new test_ml8_mul_mat(/*m=N*/ 5120, /*n=M*/ 513, /*k=K*/ 5120,
+        0, 0, 1, false, GGML_TYPE_F32, GGML_TYPE_ML8_3));
+    test_cases.emplace_back(new test_ml8_mul_mat(/*m=N*/ 3072, /*n=M*/ 2048, /*k=K*/ 5120,
+        0, 0, 1, false, GGML_TYPE_F32, GGML_TYPE_ML8_3));
+    test_cases.emplace_back(new test_ml8_mul_mat(/*m=N*/ 256, /*n=M*/ 513, /*k=K*/ 256,
+        0, 0, 1, false, GGML_TYPE_BF16, GGML_TYPE_ML8_3));
+    test_cases.emplace_back(new test_ml8_mul_mat(/*m=N*/ 3072, /*n=M*/ 2048, /*k=K*/ 5120,
+        0, 0, 1, false, GGML_TYPE_BF16, GGML_TYPE_ML8_3));
+    // pre-quantized I8 x (FP8_QUANT_ROT kind=NONE, G=0)
+    for (int M : { 1, 8, 16, 32 }) {
+        test_cases.emplace_back(new test_ml8_mul_mat(/*m=N*/ 64, /*n=M*/ M, /*k=K*/ 256,
+            0, 0, 1, /*prequant=*/ true, GGML_TYPE_F32, GGML_TYPE_ML8_3));
+    }
+    test_cases.emplace_back(new test_ml8_mul_mat(/*m=N*/ 256, /*n=M*/ 513, /*k=K*/ 256,
+        0, 0, 1, /*prequant=*/ true, GGML_TYPE_F32, GGML_TYPE_ML8_3));
+    test_cases.emplace_back(new test_ml8_mul_mat(/*m=N*/ 3072, /*n=M*/ 2048, /*k=K*/ 5120,
+        0, 0, 1, /*prequant=*/ true, GGML_TYPE_F32, GGML_TYPE_ML8_3));
+    // K-split TP weight (k_world mirrored LUT, nonzero lut_group_off) at a radiance-sized M
+    test_cases.emplace_back(new test_ml8_mul_mat(/*m=N*/ 5120, /*n=M*/ 513, /*k=K*/ 8704,
+        /*k_world=*/ 17408, /*lut_group_off=*/ 136, /*ne2=*/ 1, /*prequant=*/ false, GGML_TYPE_F32, GGML_TYPE_ML8_3));
+    test_cases.emplace_back(new test_ml8_mul_mat(/*m=N*/ 5120, /*n=M*/ 33, /*k=K*/ 8704,
+        /*k_world=*/ 17408, /*lut_group_off=*/ 136, /*ne2=*/ 1, /*prequant=*/ true, GGML_TYPE_F32, GGML_TYPE_ML8_3));
+    // 3D batch (qwen35 ssm_out-style)
+    test_cases.emplace_back(new test_ml8_mul_mat(/*m=N*/ 5120, /*n=M*/ 7, /*k=K*/ 5120,
+        0, 0, /*ne2=*/ 3, false, GGML_TYPE_F32, GGML_TYPE_ML8_3));
+    // gate+up+swiglu subgraph (fusion is ML8_4-only; ML8_3 runs the unfused GEMMs + GLU)
+    test_cases.emplace_back(new test_ml8_ffn_gate_up_swiglu(/*n_half=*/ 256, /*n=M*/ 513, /*k=K*/ 256,
+        /*prequant=*/ false, GGML_TYPE_ML8_3));
+    test_cases.emplace_back(new test_ml8_ffn_gate_up_swiglu(/*n_half=*/ 256, /*n=M*/ 300, /*k=K*/ 1024,
+        /*prequant=*/ true, GGML_TYPE_ML8_3));
 
     // GGML_OP_ML8_APPLY_ROTATION (MAD-266 adds block_hadamard alongside the
     // existing kronecker kind — see ggml-ml8.h). kronecker: h_a present,

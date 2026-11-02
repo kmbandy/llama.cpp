@@ -9738,8 +9738,14 @@ static int ggml_cuda_try_ml8_pair_gemm(ggml_backend_cuda_context * ctx, ggml_cgr
         return 0;
     }
     // ML8_3 gate/up pairs: same adjacency/alias rules above, ML8_3 pair launch (ml8_3_decode.cu).
-    if (d0->src[0] != nullptr && d0->src[0]->type == GGML_TYPE_ML8_3) {
+    if (d0->src[0] != nullptr && d1->src[0] != nullptr &&
+        d0->src[0]->type == GGML_TYPE_ML8_3 && d1->src[0]->type == GGML_TYPE_ML8_3) {
         return ggml_cuda_ml8_3_mul_mat_pair_m64(*ctx, d0, d1) ? 1 : 0;
+    }
+    // ML8_4-only kernel (decode-v2 m64 pair): never hand it an ML8_3 weight.
+    if (d0->src[0] == nullptr || d1->src[0] == nullptr ||
+        d0->src[0]->type != GGML_TYPE_ML8_4 || d1->src[0]->type != GGML_TYPE_ML8_4) {
+        return 0;
     }
     if (ggml_cuda_ml8_mul_mat_pair_m64(*ctx, d0, d1)) {
         return 1;
@@ -9797,6 +9803,7 @@ static int ggml_cuda_try_ml8_group_fuse(ggml_backend_cuda_context * ctx, ggml_cg
         if (c->op != GGML_OP_CONT || (g > 0 && c->src[0] != cgraph->nodes[j - 1])) return 0;
         if (q->op != GGML_OP_FP8_QUANT_ROT || q->src[0] != c) return 0;
         if (m->op != GGML_OP_ML8_MUL_MAT || m->src[2] != q) return 0;
+        if (m->src[0] == nullptr || m->src[0]->type != GGML_TYPE_ML8_4) return 0;   // ML8_4-only grouped kernel
         if (rs->op != GGML_OP_RESHAPE || rs->src[0] != m) return 0;
         if (!ggml_node_has_n_uses(cgraph, j, 1) || !ggml_node_has_n_uses(cgraph, j + 1, 1) ||
             !ggml_node_has_n_uses(cgraph, j + 2, 1)) return 0;

@@ -77,6 +77,9 @@ bool ggml_cuda_ml8_3_decode(ggml_backend_cuda_context & ctx, ggml_tensor * dst, 
     if (!ml8_3_route_check(dst, x, &v, &M)) {
         return false;
     }
+    if (dst->type != GGML_TYPE_F32) {   // bf16 dst is radiance-prefill only
+        return false;
+    }
     if (M > 64) {
         return false;
     }

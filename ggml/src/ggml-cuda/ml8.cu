@@ -832,6 +832,7 @@ void ggml_cuda_ml8_clear_cache(void) {
         g_ml8_fp8_triton_view.clear();
     }
     ml8_4_radiance_cache_clear_all();
+    ggml_cuda_ml8_3_clear_radiance_cache();   // ML8_3 colscale+T tables (ml8_3_prefill.cu)
 #ifdef GGML_HIP_AITER
     // Weight paging / buffer reload: a cached expand-cache entry's w_data key
     // could otherwise alias a freshly-loaded weight at the same address.
@@ -2276,7 +2277,7 @@ static void ml8_gemm_log_once(const char * path, int64_t M, int32_t N, int32_t K
 // env var -- the qrot side only sets ML8_QROT_FLAG_TILED when this is
 // nonzero, and the consumer side only trusts that bit when this is nonzero
 // too, so the two can never disagree about whether radiance routing is on.
-static int ggml_cuda_ml8_4_prefill_radiance_mode() {
+int ggml_cuda_ml8_4_prefill_radiance_mode() {
     static const int mode = [] {
         const char * e = std::getenv("MT_ML8_4_PREFILL_RADIANCE");
         return e ? std::atoi(e) : 0;
@@ -4549,8 +4550,9 @@ bool ggml_cuda_ml8_can_fuse_rot_mm(
         mm->src[2] != rot) {
         return false;
     }
-    // ML8_3 weights have no fused-rotation kernel (ml8_mul_mat_core asserts h_a == nullptr).
-    if (mm->src[0] != nullptr && mm->src[0]->type == GGML_TYPE_ML8_3) {
+    // ML8_4-only: the fused path is the ML8_4 h_a GEMM; ML8_3 has no fused-rotation route
+    // (ml8_mul_mat_core asserts h_a == nullptr for ML8_3). ML8_3 keeps the unfused rotation.
+    if (mm->src[0] == nullptr || mm->src[0]->type != GGML_TYPE_ML8_4) {
         return false;
     }
     // block_hadamard (h_a == NULL) never feeds an ML8_MUL_MAT in practice —

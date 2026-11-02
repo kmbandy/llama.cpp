@@ -250,19 +250,21 @@ bool ggml_cuda_ml8_3_supports_op(int device, const ggml_tensor * op) {
         if (w->type != GGML_TYPE_ML8_3) return false;
         if (cent->type != GGML_TYPE_F8_E4M3 || cent->ne[0] != 8) return false;
         if (x->type != GGML_TYPE_F32 && x->type != GGML_TYPE_I8) return false;
-        if (op->type != GGML_TYPE_F32) return false;
         if (!ggml_is_contiguous(w) || !ggml_is_contiguous(cent) || !ggml_is_contiguous(x)) return false;
         if (!ggml_is_contiguous(op)) return false;   // dense [N, M] dst (both routes)
         const int64_t K = w->ne[0];
         const int64_t N = w->ne[1];
         if (K % 64 != 0 || N % 16 != 0) return false;
-        if (x->type == GGML_TYPE_I8 && x->ne[0] != K + 4) return false;
-        if (x->type == GGML_TYPE_F32 && x->ne[0] != K) return false;
-        // Tiled (radiance) activations have no interim route; decline so the scheduler
-        // falls back instead of the dispatcher aborting.
-        if (x->type == GGML_TYPE_I8 && (ggml_get_op_params_i32(x, ML8_QROT_OP_PARAM_FLAGS) & ML8_QROT_FLAG_TILED)) {
+        // bf16 dst only on the radiance prefill route (same as ML8_4's supports_bf16_out gate).
+        if (op->type == GGML_TYPE_BF16) {
+            if (!ggml_cuda_ml8_3_mul_mat_supports_bf16_out(K, x->ne[1] * x->ne[2] * x->ne[3])) return false;
+        } else if (op->type != GGML_TYPE_F32) {
             return false;
         }
+        if (x->type == GGML_TYPE_I8 && x->ne[0] != K + 4) return false;
+        if (x->type == GGML_TYPE_F32 && x->ne[0] != K) return false;
+        // Tiled (radiance-A) activations are consumed by the radiance route; no decline here
+        // (the producer sets the flag at run time, like ML8_4's supports_op).
         const int32_t off = ggml_get_op_params_i32(op, 0);
         if (off < 0 || (int64_t) off + K / 64 > cent->ne[1]) return false;
         return true;
@@ -287,15 +289,24 @@ bool ggml_cuda_ml8_3_supports_op(int device, const ggml_tensor * op) {
 // ---------------------------------------------------------------------------
 // Dispatcher (called from ml8_mul_mat_core for ML8_3 weights, before the ML8_4 path).
 // ---------------------------------------------------------------------------
+bool ggml_cuda_ml8_3_mul_mat_supports_bf16_out(int64_t K, int64_t M) {
+    return M > ggml_cuda_ml8_4_decode_band_max_m() &&
+           ggml_cuda_ml8_4_prefill_radiance_mode() != 0 &&
+           K % 128 == 0;
+}
+
 void ggml_cuda_ml8_3_mul_mat(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const ggml_tensor * x) {
     const ggml_tensor * w = dst->src[0];
     GGML_ASSERT(w != nullptr && dst->src[1] != nullptr && x != nullptr);
     GGML_ASSERT(w->type == GGML_TYPE_ML8_3);
-    GGML_ASSERT(dst->type == GGML_TYPE_F32 && "ml8-3 GEMM writes F32 only");
+    GGML_ASSERT((dst->type == GGML_TYPE_F32 || dst->type == GGML_TYPE_BF16) &&
+                "ml8-3 GEMM writes F32 or BF16 (BF16 only on the radiance prefill route)");
 
     const bool    tiled = x->type == GGML_TYPE_I8 &&
         (ggml_get_op_params_i32(x, ML8_QROT_OP_PARAM_FLAGS) & ML8_QROT_FLAG_TILED);
     const int64_t M     = x->ne[1] * x->ne[2] * x->ne[3];
+    // Same M gate as ML8_4's prefill (decode band), so producer (qrot TILED) and GEMM agree.
+    const bool    prefill_m = M > ggml_cuda_ml8_4_decode_band_max_m();
 
     // Generic devices (and MT_ML8_3_FORCE_GENERIC=1) try the generic route first; the gfx1201
     // devices try decode/prefill first and fall back to generic. Tiled activations are
@@ -307,7 +318,7 @@ void ggml_cuda_ml8_3_mul_mat(ggml_backend_cuda_context & ctx, ggml_tensor * dst,
             done = ggml_cuda_ml8_3_generic(ctx, dst, x);
         }
     } else if (ggml_cuda_ml8_3_device_supported(ctx.device)) {
-        if (tiled || M > 64) {
+        if (tiled || prefill_m || dst->type == GGML_TYPE_BF16) {
             done = ggml_cuda_ml8_3_prefill(ctx, dst, x);
         } else {
             done = ggml_cuda_ml8_3_decode(ctx, dst, x);

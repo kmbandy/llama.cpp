@@ -262,6 +262,10 @@ bool ggml_cuda_ml8_4_mul_mat_supports_bf16_out(int64_t N, int64_t M);
 // else 32. Every decode/prefill M gate must use this so producer and GEMM agree on the A layout.
 int64_t ggml_cuda_ml8_4_decode_band_max_m();
 
+// MT_ML8_4_PREFILL_RADIANCE value (0 = off, 1 = per-call table, 2 = cached table). Shared by
+// the ML8_4 and ML8_3 prefill routes and the qrot TILED producers so they agree on routing.
+int ggml_cuda_ml8_4_prefill_radiance_mode();
+
 // MT_ML8_4_RADIANCE_FUSE: pre-quantized-A entry point for the ML8_4 GEMM,
 // used by ggml-cuda.cu's graph fusion (add+rms_norm+quant / silu+mul+quant /
 // gdn_norm+quant, each producing radiance's tiled fp8 activation directly
