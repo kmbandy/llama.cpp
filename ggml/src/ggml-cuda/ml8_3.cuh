@@ -41,7 +41,7 @@ bool ggml_cuda_ml8_3_weight_view(const ggml_tensor * w, const ggml_tensor * cent
 // Routes. Implemented in ml8_3_decode.cu / ml8_3_prefill.cu / ml8_3_generic.cu.
 bool ggml_cuda_ml8_3_decode (ggml_backend_cuda_context & ctx, ggml_tensor * dst, const ggml_tensor * x);  // M in 1..64
 bool ggml_cuda_ml8_3_prefill(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const ggml_tensor * x);  // any M (interim: decode in 64-row chunks)
-bool ggml_cuda_ml8_3_generic(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const ggml_tensor * x);  // fp32 GEMV / dequant+cuBLAS (any HIP arch)
+bool ggml_cuda_ml8_3_generic(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const ggml_tensor * x);  // int8 GEMV/GEMM (q8 act, int8 LUT; any HIP arch); MT_ML8_3_GENERIC_FP32=1: fp32 route
 bool ggml_cuda_ml8_3_get_rows(ggml_backend_cuda_context & ctx, ggml_tensor * dst);                         // GET_ROWS gather, f32 dst (any HIP arch)
 
 // The generic route is compiled into this build (HIP only).

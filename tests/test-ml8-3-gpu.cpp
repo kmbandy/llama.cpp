@@ -207,6 +207,61 @@ static void compare(const char * label, const std::vector<float> & got, const st
     if (!ok) n_fail++;
 }
 
+// Int8 generic route reference (ml8_3_generic.cu, the ML8_4-style int8 path). Each K-group's 8-entry
+// e4m3 table becomes an int8 table (round-half-even of v * 127/absmax) with scale absmax/127, the
+// weight is that table value * the block scale. Same float rules as the device.
+static std::vector<float> dequant_host_int8lut(const weights_t & W) {
+    const int64_t NG = W.K / QK_ML8;
+    std::vector<float> lut_val((size_t) NG * 8);   // int8 table value * its group scale
+    for (int64_t g = 0; g < NG; ++g) {
+        float v[8];
+        float amx = 0.0f;
+        for (int j = 0; j < 8; ++j) {
+            v[j] = host_e4m3_to_f32(W.lut[(size_t) g * 8 + j]);
+            amx = std::fmax(amx, std::fabs(v[j]));
+        }
+        const float d = amx / 127.0f;
+        for (int j = 0; j < 8; ++j) {
+            const float lq = amx == 0.0f ? 0.0f : std::nearbyint(v[j] * (127.0f / amx));
+            lut_val[(size_t) g * 8 + j] = lq * d;
+        }
+    }
+    std::vector<float> out((size_t) W.N * W.K);
+    for (int64_t n = 0; n < W.N; ++n) {
+        for (int64_t g = 0; g < NG; ++g) {
+            const uint8_t * p = W.aos.data() + (size_t) (n * NG + g) * sizeof(block_ml8_3);
+            float scale;
+            std::memcpy(&scale, p, 4);
+            const uint8_t * lo = p + 4;
+            const uint8_t * hi = p + 20;
+            for (int e = 0; e < QK_ML8; ++e) {
+                const int idx = ((lo[e >> 2] >> (2 * (e & 3))) & 3) | (((hi[e >> 3] >> (e & 7)) & 1) << 2);
+                out[(size_t) n * W.K + g * QK_ML8 + e] = lut_val[(size_t) g * 8 + idx] * scale;
+            }
+        }
+    }
+    return out;
+}
+
+// Int8 generic route activations: q8 per 32 values (scale absmax/127, q = rint(x * 127/absmax)).
+// Returns the dequantized values q * scale, i.e. what the device multiplies.
+static std::vector<float> act_q8_roundtrip_host(const std::vector<float> & x, int64_t M, int64_t K) {
+    std::vector<float> out((size_t) M * K);
+    for (int64_t m = 0; m < M; ++m) {
+        for (int64_t b = 0; b < K; b += 32) {
+            const float * v = x.data() + (size_t) m * K + b;
+            float amx = 0.0f;
+            for (int j = 0; j < 32; ++j) amx = std::fmax(amx, std::fabs(v[j]));
+            const float d  = amx / 127.0f;
+            const float id = amx == 0.0f ? 0.0f : 127.0f / amx;
+            for (int j = 0; j < 32; ++j) {
+                out[(size_t) m * K + b + j] = std::nearbyint(v[j] * id) * d;
+            }
+        }
+    }
+    return out;
+}
+
 // CPU f32 reference: y[m*N + n] = sum_k Wf[n][k] * xq[m][k]  (ggml_mul_mat on the CPU backend).
 static std::vector<float> cpu_ref_matmul(const std::vector<float> & Wf, const std::vector<float> & xq,
                                          int64_t N, int64_t K, int64_t M) {
@@ -277,6 +332,11 @@ static void run_shape(ggml_backend_t gpu, ggml_backend_dev_t dev, int64_t N, int
 
     // Host references.
     const std::vector<float> Wf = dequant_host(W);
+    // The generic route (MT_ML8_3_FORCE_GENERIC=1, or a non-gfx1201 device) runs the int8 path:
+    // its reference applies the int8 codebook and the q8 activation quantization.
+    const bool force_generic = std::getenv("MT_ML8_3_FORCE_GENERIC") != nullptr &&
+                               std::atoi(std::getenv("MT_ML8_3_FORCE_GENERIC")) != 0;
+    const std::vector<float> Wg = force_generic ? dequant_host_int8lut(W) : Wf;
 
     // Native CPU ML8_3 path (small shape only; the f32 reference below is the one used for GPU).
     if ((int64_t) N * K <= (1 << 20)) {
@@ -309,14 +369,21 @@ static void run_shape(ggml_backend_t gpu, ggml_backend_dev_t dev, int64_t N, int
         rng_t rng(seed * 131 + (uint64_t) M);
         std::vector<float> x((size_t) M * K);
         for (auto & v : x) v = rng.uniform(-1.0f, 1.0f);
+        // Reference per activation path (mode 0 = f32 x, mode 1 = I8 x = fp8 round trip of x).
+        // gfx1201 route: e4m3 activations against the exact LUT dequant. Generic (int8) route:
+        // q8 of the f32 activations (mode 0) or of the fp8 round trip (mode 1), against the int8-LUT dequant.
         const std::vector<float> xq = act_fp8_roundtrip_host(x, M, K);
-        const std::vector<float> ref = cpu_ref_matmul(Wf, xq, N, K, M);
-        // The generic route (MT_ML8_3_FORCE_GENERIC=1, or a non-gfx1201 device) consumes F32
-        // activations raw, while the gfx1201 route re-quantizes them to e4m3 first. Compare the
-        // f32-x case against the matching reference for whichever route is under test.
-        const bool force_generic = std::getenv("MT_ML8_3_FORCE_GENERIC") != nullptr &&
-                                   std::atoi(std::getenv("MT_ML8_3_FORCE_GENERIC")) != 0;
-        const std::vector<float> ref_f32x = force_generic ? cpu_ref_matmul(Wf, x, N, K, M) : ref;
+        // Generic M <= 8 is the int8 route (q8 activations, int8 LUT); its mode-1 reference is rebuilt
+        // from the I8 bytes the device consumed (see below). Generic M > 8 and the gfx1201 route use the
+        // exact-LUT dequant (fp32 / f16 cuBLAS), as before.
+        const bool q8_route = force_generic && M <= 8;
+        const std::vector<float> ref_fp8 = cpu_ref_matmul(Wf, xq, N, K, M);
+        std::vector<float> ref_f32x = ref_fp8;
+        if (q8_route) {
+            ref_f32x = cpu_ref_matmul(Wg, act_q8_roundtrip_host(x, M, K), N, K, M);
+        } else if (force_generic) {
+            ref_f32x = cpu_ref_matmul(Wf, x, N, K, M);
+        }
 
         for (int mode = 0; mode < 2; ++mode) {
             char label[96];
@@ -351,7 +418,23 @@ static void run_shape(ggml_backend_t gpu, ggml_backend_dev_t dev, int64_t N, int
                         return e != nullptr && std::atoi(e) != 0;
                     }();
                     const bool radiance_shape = radiance_on && M > 32 && K % 128 == 0;
-                    compare(label, out, mode == 0 ? ref_f32x : ref, radiance_shape ? 4e-2f : 2e-3f);
+                    std::vector<float> ref_now = mode == 0 ? ref_f32x : ref_fp8;
+                    if (q8_route && mode == 1) {
+                        // The generic route q8-quantizes the fp8 values it reads. The host fp8 quantizer
+                        // can differ from the device on e4m3 rounding ties (a flipped byte moves one q8
+                        // step), so the reference uses the I8 bytes the device actually consumed.
+                        std::vector<uint8_t> xb((size_t) (K + 4) * M);
+                        ggml_backend_tensor_get(x_in, xb.data(), 0, xb.size());
+                        const float * scv = (const float *) (xb.data() + (size_t) M * K);
+                        std::vector<float> xdev((size_t) M * K);
+                        for (int64_t m = 0; m < M; ++m) {
+                            for (int64_t k = 0; k < K; ++k) {
+                                xdev[(size_t) m * K + k] = host_e4m3_to_f32(xb[(size_t) m * K + k]) * scv[m];
+                            }
+                        }
+                        ref_now = cpu_ref_matmul(Wg, act_q8_roundtrip_host(xdev, M, K), N, K, M);
+                    }
+                    compare(label, out, ref_now, radiance_shape ? 4e-2f : 2e-3f);
                     if (mode == 1) {
                         // Diagnostic (reported, not gated): the fp8_quant_rot G=0 bytes and per-row scales
                         // the GEMM consumed vs the host quantizer. Rows with a scale mismatch point at the

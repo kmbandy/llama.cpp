@@ -222,7 +222,7 @@ bool ggml_cuda_ml8_3_device_supported(int device) {
 
 bool ggml_cuda_ml8_3_generic_compiled(void) {
 #ifdef GGML_USE_HIP
-    return true;   // ml8_3_generic.cu (fp32 GEMV / dequant + cuBLAS / GET_ROWS)
+    return true;   // ml8_3_generic.cu (int8 GEMV, fp32 / dequant + cuBLAS fallback, GET_ROWS)
 #else
     return false;
 #endif
