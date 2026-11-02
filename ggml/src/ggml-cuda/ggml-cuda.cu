@@ -12665,9 +12665,11 @@ static enum ggml_status ggml_backend_cuda_graph_compute_impl(ggml_backend_t back
 
         // Warm per-(device,stream) ML8 decode scratch while the stream is still eager (it
         // cannot be allocated mid-capture; the capture-time fallback kernel differs).
+        // Only ML8_4 weights use that scratch (~240 MiB); ML8_3's decode GEMM keeps none.
         for (int i = 0; i < cgraph->n_nodes; ++i) {
-            const ggml_op op = cgraph->nodes[i]->op;
-            if (op == GGML_OP_ML8_MUL_MAT || op == GGML_OP_ML8_MUL_MAT_ID) {
+            const ggml_tensor * n = cgraph->nodes[i];
+            if ((n->op == GGML_OP_ML8_MUL_MAT || n->op == GGML_OP_ML8_MUL_MAT_ID) && n->src[0] != nullptr &&
+                (n->src[0]->type == GGML_TYPE_ML8_4 || n->src[0]->type == GGML_TYPE_ML8_4_SOA)) {
                 ggml_cuda_ml8_prewarm_for_capture(cuda_ctx->device, cuda_ctx->stream());
                 break;
             }
