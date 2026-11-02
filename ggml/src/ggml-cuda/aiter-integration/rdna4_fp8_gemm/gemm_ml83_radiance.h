@@ -48,6 +48,14 @@ size_t rdna4_gemm_ml83_radiance_colscale_floats(int N);
 size_t rdna4_gemm_ml83_radiance_table_bytes(int N, int K);
 size_t rdna4_gemm_ml83_radiance_retile_bytes(int M, int K);
 
+// The two halves of rdna4_gemm_ml83_radiance_prep, for callers that cache colscale (2N floats,
+// cheap to keep) but rebuild T (N*K/8 bytes) per call. prep_table reads the colscale it is given.
+bool rdna4_gemm_ml83_radiance_prep_colscale(const uint8_t* lut, const float* b_scale_g,
+                                             int N, int K, float* colscale_out, hipStream_t stream);
+bool rdna4_gemm_ml83_radiance_prep_table(const uint8_t* lut, const float* b_scale_g,
+                                          int N, int K, const float* colscale,
+                                          uint8_t* T_out, hipStream_t stream);
+
 // Load-time prep: colscale and the T table from lut + b_scale_g. No weight copy.
 // Call once per weight. Returns false (nothing launched) on bad shape.
 bool rdna4_gemm_ml83_radiance_prep(const uint8_t* lut, const float* b_scale_g,

@@ -52,6 +52,15 @@ using ml83_table_key = std::pair<const void *, const void *>;
 std::mutex                                  g_ml83_rad_mu;
 std::map<ml83_table_key, ml83_radiance_table> g_ml83_rad_cache;
 
+// Mode 1 keeps only colscale (2N floats per weight) and rebuilds T per call: colscale is the
+// expensive half of the prep (a reduction over K per column) and costs ~nothing to keep, while
+// T is N*K/8 bytes per weight (~1.7 GB for a 27B model), which a 16 GB card cannot hold.
+struct ml83_colscale_entry {
+    float * colscale = nullptr;
+    int32_t N = 0, K = 0;
+};
+std::map<ml83_table_key, ml83_colscale_entry> g_ml83_cs_cache;
+
 #ifdef GGML_USE_HIP
 bool ml83_stream_capturing(cudaStream_t stream) {
     cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
@@ -147,6 +156,69 @@ static bool ml83_radiance_cache_get_or_build(
 #endif
 }
 
+// Cached colscale for one weight (built on first use, never inside graph capture).
+static const float * ml83_colscale_cached(const ml8_3_weight_view & v, const void * w_key, cudaStream_t stream) {
+#ifdef GGML_USE_HIP
+    const ml83_table_key key{w_key, (const void *) v.lut};
+    {
+        std::lock_guard<std::mutex> lock(g_ml83_rad_mu);
+        auto it = g_ml83_cs_cache.find(key);
+        if (it != g_ml83_cs_cache.end()) {
+            return it->second.N == v.N && it->second.K == v.K ? it->second.colscale : nullptr;
+        }
+    }
+    if (ml83_stream_capturing(stream)) {
+        return nullptr;
+    }
+    float * d_cs = nullptr;
+    if (cudaMalloc((void **) &d_cs, rdna4_gemm_ml83_radiance_colscale_floats(v.N) * sizeof(float)) != cudaSuccess) {
+        return nullptr;
+    }
+    if (!rdna4_gemm_ml83_radiance_prep_colscale(v.lut, v.b_scale, v.N, v.K, d_cs, stream)) {
+        cudaFree(d_cs);
+        return nullptr;
+    }
+    CUDA_CHECK(cudaGetLastError());
+    std::lock_guard<std::mutex> lock(g_ml83_rad_mu);
+    auto res = g_ml83_cs_cache.emplace(key, ml83_colscale_entry{d_cs, v.N, v.K});
+    if (!res.second) {
+        cudaFree(d_cs);   // raced with another builder: keep theirs
+    }
+    return res.first->second.N == v.N && res.first->second.K == v.K ? res.first->second.colscale : nullptr;
+#else
+    GGML_UNUSED(v); GGML_UNUSED(w_key); GGML_UNUSED(stream);
+    return nullptr;
+#endif
+}
+
+// colscale + T into pool scratch, with colscale taken from the per-weight cache when possible.
+static bool ml83_tables_scratch(const ml8_3_weight_view & v, const ggml_tensor * w, cudaStream_t stream,
+                                ggml_cuda_pool_alloc<float> & cs_scratch, ggml_cuda_pool_alloc<uint8_t> & t_scratch,
+                                const float ** out_cs, const uint8_t ** out_T) {
+#ifdef GGML_USE_HIP
+    t_scratch.alloc(rdna4_gemm_ml83_radiance_table_bytes((int) v.N, (int) v.K));
+    const float * cs = (w->flags & GGML_TENSOR_FLAG_ML8_PACKED) ? nullptr : ml83_colscale_cached(v, w->data, stream);
+    bool ok;
+    if (cs != nullptr) {
+        ok = rdna4_gemm_ml83_radiance_prep_table(v.lut, v.b_scale, (int) v.N, (int) v.K, cs, t_scratch.get(), stream);
+    } else {
+        cs_scratch.alloc((size_t) rdna4_gemm_ml83_radiance_colscale_floats((int) v.N));
+        ok = rdna4_gemm_ml83_radiance_prep(v.lut, v.b_scale, (int) v.N, (int) v.K, cs_scratch.get(), t_scratch.get(), stream);
+        cs = cs_scratch.get();
+    }
+    if (ok) {
+        CUDA_CHECK(cudaGetLastError());
+        *out_cs = cs;
+        *out_T  = t_scratch.get();
+    }
+    return ok;
+#else
+    GGML_UNUSED(v); GGML_UNUSED(w); GGML_UNUSED(stream); GGML_UNUSED(cs_scratch); GGML_UNUSED(t_scratch);
+    GGML_UNUSED(out_cs); GGML_UNUSED(out_T);
+    return false;
+#endif
+}
+
 void ggml_cuda_ml8_3_clear_radiance_cache(void) {
     std::lock_guard<std::mutex> lock(g_ml83_rad_mu);
     for (auto & kv : g_ml83_rad_cache) {
@@ -154,6 +226,10 @@ void ggml_cuda_ml8_3_clear_radiance_cache(void) {
         cudaFree(kv.second.T);
     }
     g_ml83_rad_cache.clear();
+    for (auto & kv : g_ml83_cs_cache) {
+        cudaFree(kv.second.colscale);
+    }
+    g_ml83_cs_cache.clear();
 }
 
 #ifdef GGML_USE_HIP
@@ -176,15 +252,7 @@ static bool ml83_prefill_radiance(
         ready = ml83_radiance_cache_get_or_build(v, w->data, stream, &colscale, &T);
     }
     if (!ready) {
-        cs_scratch.alloc((size_t) rdna4_gemm_ml83_radiance_colscale_floats((int) N));
-        t_scratch.alloc(rdna4_gemm_ml83_radiance_table_bytes((int) N, (int) K));
-        ready = rdna4_gemm_ml83_radiance_prep(v.lut, v.b_scale, (int) N, (int) K,
-                                              cs_scratch.get(), t_scratch.get(), stream);
-        if (ready) {
-            CUDA_CHECK(cudaGetLastError());
-            colscale = cs_scratch.get();
-            T        = t_scratch.get();
-        }
+        ready = ml83_tables_scratch(v, w, stream, cs_scratch, t_scratch, &colscale, &T);
     }
     if (!ready) {
         return false;
@@ -369,19 +437,11 @@ static bool ml83_pair_tables(
     const float ** out_cs, const uint8_t ** out_T) {
     cudaStream_t stream = ctx.stream();
     bool ready = false;
-    if (!(w->flags & GGML_TENSOR_FLAG_ML8_PACKED)) {
+    if (ggml_cuda_ml8_4_prefill_radiance_mode() == 2 && !(w->flags & GGML_TENSOR_FLAG_ML8_PACKED)) {
         ready = ml83_radiance_cache_get_or_build(v, w->data, stream, out_cs, out_T);
     }
     if (!ready) {
-        cs_scratch.alloc((size_t) rdna4_gemm_ml83_radiance_colscale_floats((int) v.N));
-        t_scratch.alloc(rdna4_gemm_ml83_radiance_table_bytes((int) v.N, (int) v.K));
-        ready = rdna4_gemm_ml83_radiance_prep(v.lut, v.b_scale, (int) v.N, (int) v.K,
-                                              cs_scratch.get(), t_scratch.get(), stream);
-        if (ready) {
-            CUDA_CHECK(cudaGetLastError());
-            *out_cs = cs_scratch.get();
-            *out_T  = t_scratch.get();
-        }
+        ready = ml83_tables_scratch(v, w, stream, cs_scratch, t_scratch, out_cs, out_T);
     }
     return ready;
 }

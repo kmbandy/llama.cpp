@@ -486,6 +486,26 @@ bool rdna4_gemm_ml83_radiance_prep(const uint8_t* lut, const float* b_scale_g,
     return hipGetLastError() == hipSuccess;
 }
 
+bool rdna4_gemm_ml83_radiance_prep_colscale(const uint8_t* lut, const float* b_scale_g,
+                                             int N, int K, float* colscale_out, hipStream_t stream) {
+    if (N <= 0 || K <= 0 || (K % 64) != 0 || (N % 16) != 0) return false;
+    if (!lut || !b_scale_g || !colscale_out) return false;
+    constexpr int TPB = 256;
+    m3_colscale_kernel<<<(N + TPB - 1) / TPB, TPB, 0, stream>>>(b_scale_g, lut, colscale_out, N, K / 64);
+    return hipGetLastError() == hipSuccess;
+}
+
+bool rdna4_gemm_ml83_radiance_prep_table(const uint8_t* lut, const float* b_scale_g,
+                                          int N, int K, const float* colscale,
+                                          uint8_t* T_out, hipStream_t stream) {
+    if (N <= 0 || K <= 0 || (K % 64) != 0 || (N % 16) != 0) return false;
+    if (!lut || !b_scale_g || !colscale || !T_out) return false;
+    const int G = K / 64;
+    constexpr int TPB = 256;
+    m3_table_kernel<<<(G * N + TPB - 1) / TPB, TPB, 0, stream>>>(b_scale_g, lut, colscale, T_out, N, G);
+    return hipGetLastError() == hipSuccess;
+}
+
 bool rdna4_gemm_ml83_radiance_retile_a(int M, int K, const uint8_t* A_rowmajor_fp8,
                                         uint8_t* AT_out, hipStream_t stream) {
     if (M <= 0 || K <= 0 || (K % 128) != 0) return false;
