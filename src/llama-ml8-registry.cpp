@@ -210,7 +210,7 @@ struct ggml_tensor * build_ml8_or_mul_mat(
 
     // The in-kernel gate exists only on the ML8_4 per-row quant_rot path; every
     // other path gets the explicit ops (identical math, three extra launches).
-    const bool gate_in_kernel = gate && weight->type == GGML_TYPE_ML8_4 && !ml8_4_act_legacy_enabled();
+    const bool gate_in_kernel = gate && llama_ml8_is_idx_type(weight->type) && !ml8_4_act_legacy_enabled();
     if (gate && !gate_in_kernel) {
         struct ggml_tensor * g = ggml_cont_2d(ctx, gate, x->ne[0], ggml_nelements(gate) / x->ne[0]);
         x = ggml_mul(ctx, x, ggml_sigmoid(ctx, g));

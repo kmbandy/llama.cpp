@@ -441,13 +441,27 @@ static int64_t qwen35_ml8_decode_band() {
     return band;
 }
 
+static bool qwen35_ml8_radiance_on() {
+    static const bool on = [] {
+        const char * e = std::getenv("MT_ML8_4_PREFILL_RADIANCE");
+        return e != nullptr && std::atoi(e) != 0;
+    }();
+    return on;
+}
+
 static bool qwen35_ml8_bf16_out_ok(const ggml_tensor * w, int64_t rows) {
     static const bool ml8_layout_triton = [] {
         const char * e = std::getenv("MT_ML8_4_LAYOUT");
         return e != nullptr && std::strcmp(e, "triton") == 0;
     }();
-    return w != nullptr && w->type == GGML_TYPE_ML8_4 && w->ne[1] % 128 == 0 && rows > qwen35_ml8_decode_band() &&
-           !ml8_layout_triton;
+    if (w == nullptr || rows <= qwen35_ml8_decode_band()) {
+        return false;
+    }
+    if (w->type == GGML_TYPE_ML8_3) {
+        // mirrors ggml_cuda_ml8_3_mul_mat_supports_bf16_out: radiance prefill route, K % 128 == 0
+        return qwen35_ml8_radiance_on() && w->ne[0] % 128 == 0;
+    }
+    return w->type == GGML_TYPE_ML8_4 && w->ne[1] % 128 == 0 && !ml8_layout_triton;
 }
 
 enum ggml_type llama_model_qwen35::graph::proj_out_type(const ggml_tensor * w, const ggml_tensor * x) const {
@@ -950,13 +964,11 @@ ggml_tensor * llama_model_qwen35::graph::build_layer_ffn(ggml_tensor * cur, cons
         const char * e = std::getenv("MT_ML8_4_LAYOUT");
         return e != nullptr && std::strcmp(e, "triton") == 0;
     }();
-    const bool use_bf16_ffn = act_bf16_env && n_ffn_rows > qwen35_ml8_decode_band() && !ml8_layout_triton &&
-        layer.ffn_up->type   == GGML_TYPE_ML8_4 &&
-        layer.ffn_gate->type == GGML_TYPE_ML8_4 &&
-        layer.ffn_down->type == GGML_TYPE_ML8_4 &&
-        layer.ffn_up->ne[1]   % 128 == 0 &&
-        layer.ffn_gate->ne[1] % 128 == 0 &&
-        !layer.ffn_up_s && !layer.ffn_gate_s && !layer.ffn_down_s;
+    const bool use_bf16_ffn = act_bf16_env && !layer.ffn_up_s && !layer.ffn_gate_s && !layer.ffn_down_s &&
+        layer.ffn_up->type == layer.ffn_gate->type && layer.ffn_up->type == layer.ffn_down->type &&
+        (layer.ffn_up->type == GGML_TYPE_ML8_3 || layer.ffn_up->type == GGML_TYPE_ML8_4) &&
+        qwen35_ml8_bf16_out_ok(layer.ffn_up, n_ffn_rows) &&
+        qwen35_ml8_bf16_out_ok(layer.ffn_gate, n_ffn_rows);
 
     if (use_bf16_ffn) {
         ggml_tensor * up_b = build_lora_mm(layer.ffn_up, cur, nullptr, GGML_TYPE_BF16);
@@ -1032,7 +1044,14 @@ llama_model_qwen35::graph_mtp::graph_mtp(const llama_model & model, const llm_gr
     if (ubatch.token) {
         ggml_tensor * tok_embd_w = layer.nextn.embed_tokens ? layer.nextn.embed_tokens : model.tok_embd;
 
-        tok_embd = ggml_get_rows(ctx0, tok_embd_w, inp->tokens);
+        if (llama_ml8_is_idx_type(tok_embd_w->type)) {
+            // ML8_3/ML8_4 table: plain get_rows has no LUT dequant (it would land on CPU and abort)
+            const ml8_sidecars * sc = ml8_reg ? ml8_reg->find(tok_embd_w) : nullptr;
+            GGML_ASSERT(sc && sc->centroids && "ML8_3/ML8_4 nextn token table requires registered centroids");
+            tok_embd = ggml_ml8_get_rows(ctx0, tok_embd_w, sc->centroids, inp->tokens);
+        } else {
+            tok_embd = ggml_get_rows(ctx0, tok_embd_w, inp->tokens);
+        }
 
         // a Hadamard-latent table stores rotated rows; restore the primal basis
         if (hdmd) {
