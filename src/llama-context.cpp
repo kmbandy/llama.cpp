@@ -5508,6 +5508,14 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         }
     }
 
+    // The draft-mtp prefill pipeline issues back-to-back decodes on this context without
+    // reading outputs in between, so set_input() for this call would overwrite input tensors
+    // (positions, masks, paged block tables / context_lens) of the previous, possibly still
+    // queued graph. Drain this context's own work first; the target keeps overlapping.
+    if (cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP) {
+        synchronize();
+    }
+
     if (!memory) {
         LLAMA_LOG_DEBUG("%s: cannot decode batches with this context (calling encode() instead)\n", __func__);
         return encode(batch_inp);
