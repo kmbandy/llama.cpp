@@ -33,6 +33,14 @@ GGML_BACKEND_API int64_t ggml_backend_cuda_ml8_3_pair_fused_count(void);
 // Process-wide count of ML8_3 rotation->mul_mat fused launches (ML8_APPLY_ROTATION folded into
 // ML8_MUL_MAT). Debug/test observability only.
 GGML_BACKEND_API int64_t ggml_backend_cuda_ml8_3_rot_fused_count(void);
+// Process-wide count of radiance producer fusions detected (MT_ML8_4_RADIANCE_FUSE): pattern 0 = A
+// (ADD/RMS_NORM/MUL/FP8_QUANT_ROT -> ML8_MUL_MAT consumers), 1 = B(split) (GLU(swiglu) -> FP8_QUANT_ROT
+// -> ML8_MUL_MAT), 2 = C (GDN output gated norm -> FP8_QUANT_ROT -> ML8_MUL_MAT), 3 = qrot scratch->node
+// redirects taken (MT_ML8_4_RADIANCE_REDIRECT, default on). Any other value -> 0.
+// Weight-type agnostic; the test diffs it around a graph run. Debug/test observability only.
+GGML_BACKEND_API int64_t ggml_backend_cuda_ml8_radiance_fused_count(int pattern);
+// Process-wide count of ML8_4 gate/up pair launches (LLAMA_ML8_PAIR_GEMM, decode-v2 m64 kernel).
+GGML_BACKEND_API int64_t ggml_backend_cuda_ml8_4_pair_fused_count(void);
 // PRINT-ONLY diagnostic: dumps the internal-AllReduce pipeline's host-side
 // state (call_count, pool slot/token, spin-watchdog fields, etc.) to stderr.
 // No-op if no internal-AllReduce pipeline was ever created in this process

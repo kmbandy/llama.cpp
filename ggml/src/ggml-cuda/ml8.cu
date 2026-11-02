@@ -4515,6 +4515,10 @@ bool ggml_cuda_ml8_mul_mat_pair_m64(
         ws[k] = w;
     }
     if (dst0->data == dst1->data) return false;
+    // Kernel-entry guard: the decode-v2 m64 pair kernel is ML8_4-only. The caller (ggml-cuda.cu
+    // ggml_cuda_try_ml8_pair_gemm) routes ML8_3 pairs to ml8_3_decode.cu before reaching here.
+    GGML_ASSERT(ws[0]->type == GGML_TYPE_ML8_4 && ws[1]->type == GGML_TYPE_ML8_4 &&
+                "ml8-4 decode-v2 pair kernel received a non-ML8_4 weight");
 
     cudaStream_t stream = ctx.stream();
     repack[0] = ggml_cuda_ml8_get_or_repack(stream, ws[0]);

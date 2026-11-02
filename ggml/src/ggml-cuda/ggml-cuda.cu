@@ -7022,6 +7022,8 @@ static int ggml_cuda_try_fuse_bcast_mul_add(ggml_backend_cuda_context * cuda_ctx
 // Cleared at the start of each host-side graph walk. thread_local: two GPUs
 // can evaluate on two host threads.
 static thread_local std::unordered_set<const ggml_tensor *> g_fused_qrot_skip;
+// Process-wide count of qrot scratch->node redirects (MT_ML8_4_RADIANCE_REDIRECT); test observability only.
+static std::atomic<int64_t> g_ml8_4_radiance_qrot_redirect_count{0};
 
 // Per-walk index for ggml_cuda_find_qrot_consumer: (src[0], node index) of every FP8_QUANT_ROT
 // node, sorted by src[0] then index. Built once before the host node loop of
@@ -7157,27 +7159,18 @@ static ggml_tensor * ggml_cuda_find_qrot_consumer(const ggml_cgraph * cgraph, in
 // true when cgraph's ML8 GEMMs run above the decode band (see ggml_cuda_ml8_4_decode_band_max_m), i.e. the
 // radiance prefill fusions can apply; cached per graph (node array, node count, first node's row count)
 static bool ml8_4_radiance_graph_is_prefill(const ggml_cgraph * cgraph) {
-    thread_local const void * key_nodes = nullptr;
-    thread_local int          key_n     = -1;
-    thread_local int64_t      key_rows  = -1;
-    thread_local bool         res       = true;
-    const int64_t rows0 = cgraph->n_nodes > 0 ? cgraph->nodes[0]->ne[1] : -1;
-    if (key_nodes == (const void *) cgraph->nodes && key_n == cgraph->n_nodes && key_rows == rows0) {
-        return res;
-    }
-    res = true; // no ML8 GEMM found: keep the patterns' own checks
+    // No cache. The old cache keyed on (node array pointer, n_nodes, nodes[0]->ne[1]); that key does not
+    // carry M (nodes[0] need not be an M-row tensor, e.g. a head-major RMS_NORM), so a later graph built
+    // at the same allocation with the same node count could inherit a stale decode/prefill answer. The
+    // scan stops at the first ML8_MUL_MAT, so it costs nothing next to the per-node fusion walk.
     for (int j = 0; j < cgraph->n_nodes; ++j) {
         const ggml_tensor * n = cgraph->nodes[j];
         if (n->op == GGML_OP_ML8_MUL_MAT && n->src[2] != nullptr) {
             const int64_t m = n->src[2]->ne[1] * n->src[2]->ne[2] * n->src[2]->ne[3];
-            res = m > ggml_cuda_ml8_4_decode_band_max_m();
-            break;
+            return m > ggml_cuda_ml8_4_decode_band_max_m();
         }
     }
-    key_nodes = (const void *) cgraph->nodes;
-    key_n     = cgraph->n_nodes;
-    key_rows  = rows0;
-    return res;
+    return true; // no ML8 GEMM found: keep the patterns' own checks
 }
 
 static int ml8_4_radiance_fuse_mask() {
@@ -8077,6 +8070,7 @@ static int ggml_cuda_try_ml8_radiance_exec_copy(
             node->data = const_cast<uint8_t *>(src);
             ggml_set_op_params_i32(node, ML8_QROT_OP_PARAM_FLAGS, ML8_QROT_FLAG_TILED);
             g_fused_qrot_skip.insert(node);
+            g_ml8_4_radiance_qrot_redirect_count.fetch_add(1, std::memory_order_relaxed);
             return 0;
         }
     }
@@ -8394,6 +8388,21 @@ static int ggml_cuda_try_ml8_radiance_exec_verify(ggml_backend_cuda_context * cu
 static int g_ml8_4_radiance_pattern_a_count = 0;
 static int g_ml8_4_radiance_pattern_b_count = 0;
 static int g_ml8_4_radiance_pattern_c_count = 0;
+static std::atomic<int64_t> g_ml8_4_pair_fused_count{0};
+
+int64_t ggml_backend_cuda_ml8_radiance_fused_count(int pattern) {
+    switch (pattern) {
+        case 0: return g_ml8_4_radiance_pattern_a_count;
+        case 1: return g_ml8_4_radiance_pattern_b_count;
+        case 2: return g_ml8_4_radiance_pattern_c_count;
+        case 3: return g_ml8_4_radiance_qrot_redirect_count.load(std::memory_order_relaxed);
+        default: return 0;
+    }
+}
+
+int64_t ggml_backend_cuda_ml8_4_pair_fused_count(void) {
+    return g_ml8_4_pair_fused_count.load(std::memory_order_relaxed);
+}
 
 // Pattern A. `anchor_idx` (the chain's HEAD) is either an ADD node
 // (residual form) or a RMS_NORM node (no-residual form, e.g. first layer,
@@ -9748,6 +9757,7 @@ static int ggml_cuda_try_ml8_pair_gemm(ggml_backend_cuda_context * ctx, ggml_cgr
         return 0;
     }
     if (ggml_cuda_ml8_mul_mat_pair_m64(*ctx, d0, d1)) {
+        g_ml8_4_pair_fused_count.fetch_add(1, std::memory_order_relaxed);
         return 1;
     }
     return 0;

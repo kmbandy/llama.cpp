@@ -905,6 +905,10 @@ if (GGML_HIP)
     # ML8_3 decode graph: gate/up pair + swiglu + down under HIP graphs, pair vs single bit-exact.
     llama_build_and_test(test-ml8-3-gpu-decode.cpp)
     target_include_directories(test-ml8-3-gpu-decode PRIVATE ${CMAKE_SOURCE_DIR}/ggml/src)
+    # Graph-level radiance fusion (pattern A / B(split) / C, production env) for ML8_4 (control) and ML8_3
+    # weights: HIP vs CPU outputs, plus fire counters vs the environment-derived expectation. RX 9070 XT only.
+    llama_build_and_test(test-ml8-3-gpu-fuse.cpp)
+    target_include_directories(test-ml8-3-gpu-fuse PRIVATE ${CMAKE_SOURCE_DIR}/ggml/src)
     # OCP e4m3fn device codecs (verbatim copies of the production __device__ helpers): every decoder over
     # all 256 bytes and every encoder over midpoints/saturation/random vs the exact reference. RX 9070 XT only.
     enable_language(HIP)
