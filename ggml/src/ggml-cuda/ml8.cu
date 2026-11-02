@@ -4355,9 +4355,12 @@ void ggml_cuda_op_ml8_mul_mat(
     ggml_backend_cuda_context & ctx,
     ggml_tensor *               dst) {
 #ifndef GGML_HIP_AITER
-    // ml8 inference dispatches through the AITER Triton-AOT GEMM, only built with
-    // -DGGML_HIP_AITER=ON. Without it ml8 inference is unavailable (the box that
-    // calibrates ml8 weights and the box that runs them can differ — gfx1201 runs).
+    // ML8_3 has its own routes (ml8_3_generic.cu needs no AITER); ML8_4 inference dispatches
+    // through the AITER Triton-AOT GEMM, only built with -DGGML_HIP_AITER=ON.
+    if (dst->src[0]->type == GGML_TYPE_ML8_3) {
+        ggml_cuda_ml8_3_mul_mat(ctx, dst, dst->src[2]);
+        return;
+    }
     GGML_UNUSED(ctx); GGML_UNUSED(dst);
     GGML_ABORT("ml8 mul_mat inference requires ggml-hip built with -DGGML_HIP_AITER=ON");
 #else
@@ -4546,6 +4549,10 @@ bool ggml_cuda_ml8_can_fuse_rot_mm(
         mm->src[2] != rot) {
         return false;
     }
+    // ML8_3 weights have no fused-rotation kernel (ml8_mul_mat_core asserts h_a == nullptr).
+    if (mm->src[0] != nullptr && mm->src[0]->type == GGML_TYPE_ML8_3) {
+        return false;
+    }
     // block_hadamard (h_a == NULL) never feeds an ML8_MUL_MAT in practice —
     // that op family is ML8_4-only, block_hadamard targets ML8_FP8's plain
     // MUL_MAT — but guard explicitly: the fused path unconditionally reads
@@ -4636,6 +4643,10 @@ bool ggml_cuda_ml8_can_fuse_ffn_swiglu(
         return false;
     }
     if (mm_gate->op != GGML_OP_ML8_MUL_MAT || mm_up->op != GGML_OP_ML8_MUL_MAT || glu->op != GGML_OP_GLU) {
+        return false;
+    }
+    // ML8_3 weights never take the ML8_4 fused SwiGLU kernel (they use their own routes).
+    if (mm_gate->src[0]->type == GGML_TYPE_ML8_3 || mm_up->src[0]->type == GGML_TYPE_ML8_3) {
         return false;
     }
     if (ggml_get_glu_op(glu) != GGML_GLU_OP_SWIGLU) {

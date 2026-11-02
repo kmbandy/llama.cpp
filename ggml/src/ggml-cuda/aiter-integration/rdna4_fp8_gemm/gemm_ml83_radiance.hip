@@ -31,9 +31,10 @@
 //   idx_A = spread2(xa) | spread1_hi(h8 & 0xf)     (elements 0..3)
 //   idx_B = spread2(xb) | spread1_hi(h8 >> 4)      (elements 4..7)
 //   out   = v_perm(T1, T0, idx)   -> byte i = T[idx_i]
-#if defined(__HIP_DEVICE_COMPILE__) && !defined(__gfx1201__)
-#error "gemm_ml83_radiance requires gfx1201"
-#endif
+// Device bodies are gfx1201-only (v_perm / WMMA builtins). On other arches the device pass
+// compiles to nothing, as gemm_ml83_decode.hip does; the host launcher is always built and
+// the ML8_3 prefill route only calls it on gfx1201 (ggml_cuda_ml8_3_device_supported).
+#if defined(__gfx1201__) || !defined(__HIP_DEVICE_COMPILE__)
 #include <hip/hip_runtime.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -436,3 +437,5 @@ bool rdna4_gemm_ml83_radiance_stage_dump(int tn, const uint8_t* B_lo, const uint
 }
 
 }  // extern "C"
+
+#endif  // __gfx1201__ || host pass

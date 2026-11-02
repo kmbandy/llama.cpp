@@ -41,6 +41,7 @@
 #include "ggml-common.h"
 #include "ggml.h"
 
+#include <cstdlib>
 #include <cstring>
 #include <map>
 #include <mutex>
@@ -219,8 +220,26 @@ bool ggml_cuda_ml8_3_device_supported(int device) {
 #endif
 }
 
+bool ggml_cuda_ml8_3_generic_compiled(void) {
+#ifdef GGML_USE_HIP
+    return true;   // ml8_3_generic.cu (fp32 GEMV / dequant + cuBLAS / GET_ROWS)
+#else
+    return false;
+#endif
+}
+
+// True when the generic route serves this device: any HIP device that is not the gfx1201
+// AITER decode/prefill device, or every device when MT_ML8_3_FORCE_GENERIC=1 (test knob).
+bool ggml_cuda_ml8_3_use_generic(int device) {
+    static const bool force = [] {
+        const char * e = std::getenv("MT_ML8_3_FORCE_GENERIC");
+        return e != nullptr && std::atoi(e) != 0;
+    }();
+    return ggml_cuda_ml8_3_generic_compiled() && (force || !ggml_cuda_ml8_3_device_supported(device));
+}
+
 bool ggml_cuda_ml8_3_supports_op(int device, const ggml_tensor * op) {
-    if (op == nullptr || !ggml_cuda_ml8_3_device_supported(device)) {
+    if (op == nullptr || !(ggml_cuda_ml8_3_device_supported(device) || ggml_cuda_ml8_3_generic_compiled())) {
         return false;
     }
     if (op->op == GGML_OP_ML8_MUL_MAT) {
@@ -233,6 +252,7 @@ bool ggml_cuda_ml8_3_supports_op(int device, const ggml_tensor * op) {
         if (x->type != GGML_TYPE_F32 && x->type != GGML_TYPE_I8) return false;
         if (op->type != GGML_TYPE_F32) return false;
         if (!ggml_is_contiguous(w) || !ggml_is_contiguous(cent) || !ggml_is_contiguous(x)) return false;
+        if (!ggml_is_contiguous(op)) return false;   // dense [N, M] dst (both routes)
         const int64_t K = w->ne[0];
         const int64_t N = w->ne[1];
         if (K % 64 != 0 || N % 16 != 0) return false;
@@ -256,6 +276,7 @@ bool ggml_cuda_ml8_3_supports_op(int device, const ggml_tensor * op) {
         if (cent->type != GGML_TYPE_F8_E4M3 || cent->ne[0] != 8) return false;
         if (ids->type != GGML_TYPE_I32) return false;
         if (op->type != GGML_TYPE_F32) return false;
+        if (!ggml_is_contiguous(ids) || !ggml_is_contiguous(op)) return false;
         if (w->ne[0] % 64 != 0) return false;
         if (cent->ne[1] != w->ne[0] / 64) return false;
         return true;
@@ -276,20 +297,28 @@ void ggml_cuda_ml8_3_mul_mat(ggml_backend_cuda_context & ctx, ggml_tensor * dst,
         (ggml_get_op_params_i32(x, ML8_QROT_OP_PARAM_FLAGS) & ML8_QROT_FLAG_TILED);
     const int64_t M     = x->ne[1] * x->ne[2] * x->ne[3];
 
+    // Generic devices (and MT_ML8_3_FORCE_GENERIC=1) try the generic route first; the gfx1201
+    // devices try decode/prefill first and fall back to generic. Tiled activations are
+    // prefill-only, so they never reach generic.
     bool done = false;
-    if (ggml_cuda_ml8_3_device_supported(ctx.device)) {
+    const bool generic_first = ggml_cuda_ml8_3_use_generic(ctx.device);
+    if (generic_first) {
+        if (!tiled) {
+            done = ggml_cuda_ml8_3_generic(ctx, dst, x);
+        }
+    } else if (ggml_cuda_ml8_3_device_supported(ctx.device)) {
         if (tiled || M > 64) {
             done = ggml_cuda_ml8_3_prefill(ctx, dst, x);
         } else {
             done = ggml_cuda_ml8_3_decode(ctx, dst, x);
         }
     }
-    if (!done && !tiled) {
+    if (!done && !tiled && !generic_first) {
         done = ggml_cuda_ml8_3_generic(ctx, dst, x);
     }
     if (!done) {
         GGML_ABORT("ml8-3 GEMM: no route accepted M=%lld N=%lld K=%lld tiled=%d on device %d "
-                   "(gfx1201 decode/prefill declined and the generic path is not implemented)",
+                   "(no ML8_3 route accepted it: gfx1201 decode/prefill and the generic route all declined)",
                    (long long) M, (long long) dst->ne[0], (long long) w->ne[0], (int) tiled, ctx.device);
     }
 }

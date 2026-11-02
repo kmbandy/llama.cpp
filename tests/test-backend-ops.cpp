@@ -2672,6 +2672,72 @@ struct test_ml8_ffn_gate_up_swiglu : public test_case {
     }
 };
 
+// GGML_OP_ML8_GET_ROWS on an ML8_3 token-embedding (3-bit index, 8-entry F8_E4M3 LUT per
+// K-group). The weight is raw AOS blocks {float scale; lo[16]; hi[8]} with a valid fp32 scale;
+// HIP repacks it in place at upload, CPU reads the AOS bytes; ids cover the first and last row.
+// N must be a multiple of 16 (the in-place ML8_3 layout needs whole 16-column tiles).
+struct test_ml8_3_get_rows : public test_case {
+    const int64_t k;       // K (embedding width), multiple of 64
+    const int64_t n_vocab; // N (rows), multiple of 16
+    const int64_t n_ids;   // gathered rows
+
+    std::string vars() override {
+        return VARS_TO_STR3(k, n_vocab, n_ids);
+    }
+
+    test_ml8_3_get_rows(int64_t k = 128, int64_t n_vocab = 1008, int64_t n_ids = 4)
+        : k(k), n_vocab(n_vocab), n_ids(n_ids) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * w = ggml_new_tensor_2d(ctx, GGML_TYPE_ML8_3, k, n_vocab);
+        ggml_set_name(w, "w");
+        ggml_tensor * cent = ggml_new_tensor_2d(ctx, GGML_TYPE_F8_E4M3, 8, k / 64);
+        ggml_set_name(cent, "centroids");
+        ggml_tensor * ids = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_ids);
+        ggml_set_name(ids, "ids");
+        ggml_tensor * out = ggml_ml8_get_rows(ctx, w, cent, ids);
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->type == GGML_TYPE_ML8_3) {
+                // block_ml8_3 = 28 bytes: fp32 scale in [0.5, 1.5], random lo/hi bit planes.
+                const size_t nbytes = ggml_nbytes(t);
+                std::vector<uint8_t> data(nbytes);
+                const size_t nblk = nbytes / 28;
+                for (size_t b = 0; b < nblk; b++) {
+                    const float scale = 0.5f + (float) (rand() % 1000) / 1000.0f;
+                    memcpy(data.data() + b * 28, &scale, sizeof(float));
+                    for (int j = 4; j < 28; j++) {
+                        data[b * 28 + j] = (uint8_t) (rand() & 0xFF);
+                    }
+                }
+                ggml_backend_tensor_set(t, data.data(), 0, nbytes);
+            } else if (t->type == GGML_TYPE_F8_E4M3) {
+                const size_t nbytes = ggml_nbytes(t);
+                std::vector<uint8_t> data(nbytes);
+                for (size_t i = 0; i < nbytes; i++) {
+                    data[i] = (uint8_t) ((rand() & 0x80) | (rand() % 0x40)); // magnitude <= 1.875
+                }
+                ggml_backend_tensor_set(t, data.data(), 0, nbytes);
+            } else if (t->type == GGML_TYPE_I32) {
+                // first row, last row, then random rows
+                std::vector<int32_t> ids(ggml_nelements(t));
+                for (size_t i = 0; i < ids.size(); i++) {
+                    ids[i] = (int32_t) (rand() % n_vocab);
+                }
+                if (!ids.empty()) ids[0] = 0;
+                if (ids.size() > 1) ids[1] = (int32_t) (n_vocab - 1);
+                ggml_backend_tensor_set(t, ids.data(), 0, ids.size() * sizeof(int32_t));
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+};
+
 // GGML_OP_ML8_APPLY_ROTATION — two rotation kinds selected by whether h_a is
 // present (see ggml-ml8.h / MAD-266):
 //   with_h_a=true  -> kronecker_orth_sylvester, Q = H_a ⊗ H_b (a_dim <= 16
@@ -11569,6 +11635,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_ml8_apply_rotation(/*a_dim=*/38, /*b_dim=*/128,  /*with_h_a=*/false, /*n_tokens=*/4)); // ne0=4864
     test_cases.emplace_back(new test_ml8_apply_rotation(/*a_dim=*/98, /*b_dim=*/128,  /*with_h_a=*/false, /*n_tokens=*/4)); // ne0=12544
     test_cases.emplace_back(new test_ml8_apply_rotation(/*a_dim=*/4,  /*b_dim=*/16,   /*with_h_a=*/false, /*n_tokens=*/5)); // small block_hadamard
+
+    // GGML_OP_ML8_GET_ROWS on ML8_3 token-embedding tables (in-place repack on HIP, any arch).
+    test_cases.emplace_back(new test_ml8_3_get_rows(/*k=*/128,  /*n_vocab=*/1008, /*n_ids=*/4));
+    test_cases.emplace_back(new test_ml8_3_get_rows(/*k=*/5120, /*n_vocab=*/1008, /*n_ids=*/4));
+    test_cases.emplace_back(new test_ml8_3_get_rows(/*k=*/5120, /*n_vocab=*/1008, /*n_ids=*/1));
     test_cases.emplace_back(new test_ml8_apply_rotation(
         /*a_dim=*/5, /*b_dim=*/128, /*with_h_a=*/true, /*n_tokens=*/3, /*ne2=*/2, /*ne3=*/1));  // 3D batch, kronecker
     test_cases.emplace_back(new test_ml8_apply_rotation(

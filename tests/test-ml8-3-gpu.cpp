@@ -30,6 +30,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -301,6 +302,12 @@ static void run_shape(ggml_backend_t gpu, ggml_backend_dev_t dev, int64_t N, int
         for (auto & v : x) v = rng.uniform(-1.0f, 1.0f);
         const std::vector<float> xq = act_fp8_roundtrip_host(x, M, K);
         const std::vector<float> ref = cpu_ref_matmul(Wf, xq, N, K, M);
+        // The generic route (MT_ML8_3_FORCE_GENERIC=1, or a non-gfx1201 device) consumes F32
+        // activations raw, while the gfx1201 route re-quantizes them to e4m3 first. Compare the
+        // f32-x case against the matching reference for whichever route is under test.
+        const bool force_generic = std::getenv("MT_ML8_3_FORCE_GENERIC") != nullptr &&
+                                   std::atoi(std::getenv("MT_ML8_3_FORCE_GENERIC")) != 0;
+        const std::vector<float> ref_f32x = force_generic ? cpu_ref_matmul(Wf, x, N, K, M) : ref;
 
         for (int mode = 0; mode < 2; ++mode) {
             char label[96];
@@ -329,7 +336,7 @@ static void run_shape(ggml_backend_t gpu, ggml_backend_dev_t dev, int64_t N, int
                 } else {
                     std::vector<float> out((size_t) N * M);
                     ggml_backend_tensor_get(y_g, out.data(), 0, out.size() * sizeof(float));
-                    compare(label, out, ref);
+                    compare(label, out, mode == 0 ? ref_f32x : ref);
                     if (mode == 1) {
                         // Diagnostic (reported, not gated): the fp8_quant_rot G=0 bytes and per-row scales
                         // the GEMM consumed vs the host quantizer. Rows with a scale mismatch point at the

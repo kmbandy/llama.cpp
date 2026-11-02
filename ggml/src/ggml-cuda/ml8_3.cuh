@@ -41,8 +41,14 @@ bool ggml_cuda_ml8_3_weight_view(const ggml_tensor * w, const ggml_tensor * cent
 // Routes. Implemented in ml8_3_decode.cu / ml8_3_prefill.cu / ml8_3_generic.cu.
 bool ggml_cuda_ml8_3_decode (ggml_backend_cuda_context & ctx, ggml_tensor * dst, const ggml_tensor * x);  // M in 1..64
 bool ggml_cuda_ml8_3_prefill(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const ggml_tensor * x);  // any M (interim: decode in 64-row chunks)
-bool ggml_cuda_ml8_3_generic(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const ggml_tensor * x);  // stub: declines
-bool ggml_cuda_ml8_3_get_rows(ggml_backend_cuda_context & ctx, ggml_tensor * dst);                         // stub: declines
+bool ggml_cuda_ml8_3_generic(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const ggml_tensor * x);  // fp32 GEMV / dequant+cuBLAS (any HIP arch)
+bool ggml_cuda_ml8_3_get_rows(ggml_backend_cuda_context & ctx, ggml_tensor * dst);                         // GET_ROWS gather, f32 dst (any HIP arch)
+
+// The generic route is compiled into this build (HIP only).
+bool ggml_cuda_ml8_3_generic_compiled(void);
+// True when the generic route is the first choice on `device`: any non-gfx1201 device, or every
+// device with MT_ML8_3_FORCE_GENERIC=1.
+bool ggml_cuda_ml8_3_use_generic(int device);
 
 // Dispatcher used by ml8_mul_mat_core for ML8_3 weights (ml8_3_common.cu). Routes:
 // gfx1201: tiled x -> prefill; M > 64 -> prefill; M <= 64 -> decode; then generic.
