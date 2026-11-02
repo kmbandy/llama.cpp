@@ -798,6 +798,7 @@ static void ml8_4_radiance_cache_clear_all(void) {
 // prefill expander below) but must be invoked from
 // ggml_cuda_ml8_clear_cache() here, on every CUDA device buffer teardown.
 static void ml8_expand_cache_clear_all(void);
+static void ml8_expand_prefetch_clear_all(void);
 
 void ggml_cuda_ml8_clear_cache(void) {
     {
@@ -838,6 +839,9 @@ void ggml_cuda_ml8_clear_cache(void) {
     // could otherwise alias a freshly-loaded weight at the same address.
     ml8_expand_cache_clear_all();
 #endif
+    // Expander prefetch successor/slot state holds ggml_tensor* and
+    // ml8_weight_repack_t* keys/values into the repack maps torn down above.
+    ml8_expand_prefetch_clear_all();
 }
 
 // ─────────────────────────────────────────────────────────────────────
@@ -2921,6 +2925,8 @@ struct ml8_expand_prefetch_state {
     std::unordered_map<const void *, ml8_expand_prefetch_src> next_of;
 };
 
+static ml8_expand_prefetch_state g_ml8_expand_prefetch_states[GGML_CUDA_MAX_DEVICES];
+
 static ml8_expand_prefetch_state * ml8_expand_prefetch_get(int device) {
     // Default: ON for a single GPU (hides the 0.4 s expander behind the GEMMs on the R9700),
     // OFF for multi-GPU tensor parallelism: the side stream is a third stream per device and
@@ -2942,9 +2948,8 @@ static ml8_expand_prefetch_state * ml8_expand_prefetch_get(int device) {
     if (disabled) {
         return nullptr;
     }
-    static ml8_expand_prefetch_state states[GGML_CUDA_MAX_DEVICES];
     GGML_ASSERT(device >= 0 && device < GGML_CUDA_MAX_DEVICES);
-    ml8_expand_prefetch_state & st = states[device];
+    ml8_expand_prefetch_state & st = g_ml8_expand_prefetch_states[device];
     if (st.device < 0) {
         st.device = device;
         CUDA_CHECK(cudaStreamCreateWithFlags(&st.side, cudaStreamNonBlocking));
@@ -3554,6 +3559,32 @@ static void ml8_expand_cache_clear_all(void) {
         // weight at the same address after paging, exactly like the entries
         // above -- drop the learned successors along with them.
         st.last_w_data = nullptr;
+        st.next_of.clear();
+    }
+}
+
+// Invalidate the expander prefetch state (ml8_expand_prefetch_get). Called from
+// ggml_cuda_ml8_clear_cache() on every weight-buffer teardown, after the repack
+// caches / in-place registry it points into have been freed or erased.
+// next_of[w] keys on ggml_tensor* (test-backend-ops and any per-graph rebuild
+// reuse the same tensor address for a different weight) and its values carry
+// repack pointers into those freed maps, so a successor predicted from a
+// previous graph would dereference freed host memory and feed garbage pointers
+// to rdna4_expand_ml84_to_trfeed on the side stream. Drain the side stream first
+// (its in-flight expands read the repack buffers being freed), then forget the
+// learned successors and slot ownership. The slot buffers themselves are kept.
+static void ml8_expand_prefetch_clear_all(void) {
+    for (int d = 0; d < GGML_CUDA_MAX_DEVICES; d++) {
+        ml8_expand_prefetch_state & st = g_ml8_expand_prefetch_states[d];
+        if (st.device < 0) {
+            continue;
+        }
+        CUDA_CHECK(cudaStreamSynchronize(st.side));
+        for (auto & sl : st.slot) {
+            sl.w       = nullptr;
+            sl.pending = false;
+        }
+        st.last_w = nullptr;
         st.next_of.clear();
     }
 }
