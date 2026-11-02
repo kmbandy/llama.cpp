@@ -253,6 +253,15 @@ LLAMA_API int llama_get_embd_nextn_stage_index(struct llama_context * ctx);
 // GPU work rather than serialized in front of it.
 LLAMA_API const float * llama_get_embeddings_nextn_staged_at(struct llama_context * ctx, int slot, uint32_t * n_tokens);
 
+// Device-resident copy of a staged slot (single-device draft-mtp prefill handoff): F32
+// [n_embd, n_batch] tensor in the target's VRAM, or NULL when that slot was staged via the host.
+// Call after llama_get_embeddings_nextn_staged_at() for the same slot (which waits for it).
+LLAMA_API struct ggml_tensor * llama_get_nextn_stage_device(struct llama_context * ctx, int slot);
+
+// Draft side: for the NEXT llama_decode() only, embd_state batch rows >= shift are read from
+// `src` row (row - shift) on the device; rows below shift come from the batch. NULL clears.
+LLAMA_API void llama_set_embd_state_device(struct llama_context * ctx, struct ggml_tensor * src, int32_t shift);
+
 // Wall time (ns) spent issuing the nextn staging copy during the MOST
 // RECENT llama_decode(ctx, ...) call (0 if staging isn't enabled or
 // WP_SPEC_PREFILL_STATS isn't set -- the timer isn't taken at all then).
