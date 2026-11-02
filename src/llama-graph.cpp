@@ -135,6 +135,7 @@ static int64_t llm_graph_n_tok_rows(const llama_ubatch & ubatch) {
 bool llm_graph_input_embd::can_reuse(const llm_graph_params & params) {
     bool res = true;
 
+    res &= tok_only == (params.ubatch.token != nullptr && params.ubatch.embd == nullptr && !params.ubatch.is_mixed());
     res &= (!params.ubatch.token) || (tokens && tokens->ne[0] == params.ubatch.n_tokens);
     res &= (!params.ubatch.embd)  || (embd   &&   embd->ne[1] == params.ubatch.n_tokens);
     res &= (!mixed_tokens) || mixed_tokens->ne[0] == llm_graph_n_tok_rows(params.ubatch);
@@ -3622,6 +3623,10 @@ ggml_tensor * llm_graph_context::build_inp_embd(ggml_tensor * tok_embd, float to
 
     // mixed path (ubatch.is_mixed()): set_rows the token rows into a copy of the embd rows, with its own inputs as select branches must not share tensors
     // TODO: use inp->tokens and inp->embd once ggml_build_forward_select allows it
+    // the scheduler only uploads inputs of the selected branch (see ggml_backend_sched_split_graph),
+    // so a reused graph must keep the selection it was split with
+    inp->tok_only = ubatch.token != nullptr && ubatch.embd == nullptr && !ubatch.is_mixed();
+
     const bool has_mixed = llm_arch_supports_mixed_batch(arch) && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT;
 
     const int64_t n_tok_rows = has_mixed ? llm_graph_n_tok_rows(ubatch) : 0;

@@ -1360,6 +1360,15 @@ struct ggml_backend_sched {
     // ggml_backend_sched_compute_runner::stage_user_input). n_copies > 1 only.
     ggml_backend_buffer_t input_staging[GGML_SCHED_MAX_COPIES];
     size_t                input_staging_size[GGML_SCHED_MAX_COPIES];
+    // Staging-slot rotation independent of cur_copy (which only advances on alloc, i.e. not across
+    // reused graphs), plus one event per slot recorded after that slot's last H2D: reusing a slot
+    // only has to wait for its own copies from GGML_SCHED_MAX_COPIES computes ago, not for the
+    // previous compute's whole graph. input_cpy itself needs no host wait: it is overwritten by
+    // an H2D on the same stream that reads it.
+    int                  input_staging_rot;
+    ggml_backend_event_t input_staging_ev[GGML_SCHED_MAX_COPIES];
+    int                  input_staging_ev_backend[GGML_SCHED_MAX_COPIES];
+    bool                 input_staging_ev_rec[GGML_SCHED_MAX_COPIES];
 
     // Pinned host arena for async H2D of CPU-split outputs (WP_SCHED_ASYNC_H2D),
     // one per backend. Slices are bump-allocated per compute and never reused
@@ -3136,8 +3145,30 @@ static void wp_st_split_rec(const wp_st_cur & c, const struct ggml_backend_sched
     }
 }
 
+// true if a computed node of the split reads `cpy` (directly or through a view of it)
+static bool wp_sched_input_consumed(const struct ggml_backend_sched_split * split, const struct ggml_tensor * cpy) {
+    static const bool off = [] { const char * e = getenv("WP_SCHED_SKIP_UNUSED_INPUTS"); return e != NULL && e[0] == '0'; }();
+    if (off || cpy == NULL) {
+        return true;
+    }
+    for (int n = 0; n < split->graph.n_nodes; n++) {
+        const struct ggml_tensor * node = split->graph.nodes[n];
+        if ((node->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
+            continue;
+        }
+        for (int j = 0; j < GGML_MAX_SRC; j++) {
+            const struct ggml_tensor * src = node->src[j];
+            if (src != NULL && (src == cpy || src->view_src == cpy)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 template<bool collect_split_stats>
 static enum ggml_status ggml_backend_sched_compute_splits_impl(ggml_backend_sched_t sched) {
+    sched->input_staging_rot = (sched->input_staging_rot + 1) % GGML_SCHED_MAX_COPIES;
     GGML_ASSERT(sched);
     struct ggml_backend_sched_split * splits = sched->splits;
     wp_sched_split_stats split_stats;
@@ -3177,6 +3208,7 @@ static enum ggml_status ggml_backend_sched_compute_splits_impl(ggml_backend_sche
         } else {
             ggml_backend_synchronize(sched->backends[backend_id]);
         }
+
         if (trace) {
             trace_ev(ev, tr_start, backend_id);
         }
@@ -3203,7 +3235,21 @@ static enum ggml_status ggml_backend_sched_compute_splits_impl(ggml_backend_sche
         }
         const size_t nbytes = ggml_nbytes(input);
         if (staged_synced_backend != split_backend_id) {
-            sync_backend(split_backend_id, WP_STE_SYNC_EVENT);
+            // one staging slot per compute, rotated in ggml_backend_sched_graph_compute_async
+            const int slot = sched->input_staging_rot;
+            if (sched->input_staging_ev[slot] == NULL && split_backend->device != NULL) {
+                sched->input_staging_ev[slot] = ggml_backend_event_new(split_backend->device);
+                sched->input_staging_ev_backend[slot] = split_backend_id;
+            }
+            if (staged_synced_backend == -1 && sched->input_staging_ev[slot] != NULL &&
+                    sched->input_staging_ev_backend[slot] == split_backend_id) {
+                if (sched->input_staging_ev_rec[slot]) {
+                    ggml_backend_event_synchronize(sched->input_staging_ev[slot]);
+                    sched->input_staging_ev_rec[slot] = false;
+                }
+            } else {
+                sync_backend(split_backend_id, WP_STE_SYNC_EVENT);
+            }
             staged_synced_backend = split_backend_id;
         }
         if (nbytes == 0) {
@@ -3211,7 +3257,7 @@ static enum ggml_status ggml_backend_sched_compute_splits_impl(ggml_backend_sche
         }
         const size_t align = 256;
         const size_t off   = (staging_used + align - 1) / align * align;
-        const int    c     = sched->cur_copy;
+        const int    c     = sched->input_staging_rot;
         if (sched->input_staging[c] == NULL || sched->input_staging_size[c] < off + nbytes) {
             ggml_backend_buffer_type_t host_buft = ggml_backend_dev_host_buffer_type(split_backend->device);
             if (host_buft == NULL) {
@@ -3235,6 +3281,10 @@ static enum ggml_status ggml_backend_sched_compute_splits_impl(ggml_backend_sche
         char * stage = (char *) ggml_backend_buffer_get_base(sched->input_staging[c]) + off;
         memcpy(stage, input->data, nbytes);
         ggml_backend_tensor_set_async(split_backend, input_cpy, stage, 0, nbytes);
+        if (sched->input_staging_ev[c] != NULL && sched->input_staging_ev_backend[c] == split_backend_id) {
+            ggml_backend_event_record(sched->input_staging_ev[c], split_backend);
+            sched->input_staging_ev_rec[c] = true;
+        }
         staging_used = off + nbytes;
         return true;
     };
@@ -3370,6 +3420,14 @@ static enum ggml_status ggml_backend_sched_compute_splits_impl(ggml_backend_sche
                 }
                 return ok;
             };
+
+            // A user input read only by unselected ggml_build_forward_select branches (no
+            // GGML_TENSOR_FLAG_COMPUTE consumer in this split) is never used: skip the upload.
+            // llama's token-batch graph carries the raw-embedding and mixed-batch branches, an
+            // n_embd x n_tokens f32 input each -- tens of MB per prefill ubatch over the host link.
+            if ((input->flags & GGML_TENSOR_FLAG_INPUT) && !wp_sched_input_consumed(split, input_cpy)) {
+                continue;
+            }
 
             if (input->flags & GGML_TENSOR_FLAG_INPUT) {
                 // inputs from the user must be copied immediately to prevent the user overwriting the data before the copy is done
@@ -3734,6 +3792,9 @@ void ggml_backend_sched_free(ggml_backend_sched_t sched) {
     for (int c = 0; c < GGML_SCHED_MAX_COPIES; c++) {
         if (sched->input_staging[c] != NULL) {
             ggml_backend_buffer_free(sched->input_staging[c]);
+        }
+        if (sched->input_staging_ev[c] != NULL) {
+            ggml_backend_event_free(sched->input_staging_ev[c]);
         }
     }
     for (int b = 0; b < GGML_SCHED_MAX_BACKENDS; b++) {

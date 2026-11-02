@@ -159,6 +159,10 @@ public:
 
     float scale_tok = 1.0f;
 
+    // the graph was split with the token branch selected (pure token ubatch): the scheduler then
+    // skips the unselected branches' inputs (an n_embd x n_tokens f32 upload each per ubatch)
+    bool tok_only = false;
+
     const int64_t n_embd = 0;
 };
 
