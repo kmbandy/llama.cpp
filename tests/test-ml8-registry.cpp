@@ -108,11 +108,14 @@ int main(void) {
 
         struct ggml_tensor * result = build_ml8_or_mul_mat(ctx, reg, w, x);
         CHECK(result != nullptr, "Case C: result must not be null");
-        CHECK(result->op == GGML_OP_MUL_MAT, "Case C: ML8_FP8 weight must produce GGML_OP_MUL_MAT");
+        // Default (WP_ML8_FP8_LEGACY unset) registry miss: the memoized quant_rot
+        // + fp8_mul_mat path (see llama-ml8-registry.h). Plain GGML_OP_MUL_MAT is
+        // only produced under WP_ML8_FP8_LEGACY=1, which this test does not set.
+        CHECK(result->op == GGML_OP_FP8_MUL_MAT, "Case C: ML8_FP8 registry miss must produce GGML_OP_FP8_MUL_MAT (default path)");
         (void)result;
 
         ggml_free(ctx);
-        std::printf("  [PASS] Case C: ML8_FP8 weight + empty registry → GGML_OP_MUL_MAT\n");
+        std::printf("  [PASS] Case C: ML8_FP8 weight + empty registry → GGML_OP_FP8_MUL_MAT (default path)\n");
     }
 
     // ─── Case D: regression guard — fallback is byte-identical to mul_mat ─
@@ -177,6 +180,78 @@ int main(void) {
 
         ggml_free(ctx);
         std::printf("  [PASS] Case E: register_weight + find round-trips sidecars\n");
+    }
+
+    // ─── Case F: ML8_3 weight + 8-wide centroids → ml8 op (default path) ─
+    // ML8_3 dispatches exactly like ML8_4: the default (non-MT_ML8_4_ACT=legacy)
+    // path is the memoized GGML_OP_FP8_QUANT_ROT(G=0) feeding a pre-quantized I8
+    // activation into GGML_OP_ML8_MUL_MAT, so src[1] must be an I8 tensor.
+    {
+        struct ggml_context * ctx = make_ctx();
+
+        struct ggml_tensor * w         = ggml_new_tensor_2d(ctx, GGML_TYPE_ML8_3,   K, N);
+        struct ggml_tensor * centroids = ggml_new_tensor_2d(ctx, GGML_TYPE_F8_E4M3, 8, n_groups_k);
+        struct ggml_tensor * x         = ggml_new_tensor_2d(ctx, GGML_TYPE_F32,     K, M);
+
+        ml8_registry reg;
+        ml8_sidecars sc {};
+        sc.centroids = centroids;
+        reg.register_weight(w, sc);
+
+        struct ggml_tensor * result = build_ml8_or_mul_mat(ctx, reg, w, x);
+        CHECK(result != nullptr, "Case F: result must not be null");
+        CHECK(result->op == GGML_OP_ML8_MUL_MAT, "Case F: ML8_3 weight + 8-wide centroids must produce GGML_OP_ML8_MUL_MAT");
+        CHECK(result->src[0] == w, "Case F: src[0] must be the ML8_3 weight");
+        // ggml_ml8_mul_mat wiring: src[0]=w, src[1]=centroids, src[2]=activation.
+        CHECK(result->src[1] == centroids, "Case F: src[1] must be the centroid sidecar");
+        CHECK(result->src[2] != nullptr && result->src[2]->type == GGML_TYPE_I8,
+              "Case F: default ML8_3 path must feed a pre-quantized I8 activation (quant_rot)");
+        CHECK(result->ne[0] == N && result->ne[1] == M, "Case F: result shape must be [N, M]");
+
+        ggml_free(ctx);
+        std::printf("  [PASS] Case F: ML8_3 weight + 8-wide centroids → GGML_OP_ML8_MUL_MAT (quant_rot)\n");
+    }
+
+    // ─── Case G: centroid width is validated per weight type ────────────
+    // ML8_3 requires ne0 == 8 and ML8_4 requires ne0 == 16. A mismatched width
+    // makes the sidecars invalid (build_ml8_or_mul_mat asserts on this). Checked
+    // through llama_ml8_sidecars_valid so the rejection is observable without
+    // aborting the test process.
+    {
+        struct ggml_context * ctx = make_ctx();
+
+        struct ggml_tensor * w3   = ggml_new_tensor_2d(ctx, GGML_TYPE_ML8_3,   K, N);
+        struct ggml_tensor * w4   = ggml_new_tensor_2d(ctx, GGML_TYPE_ML8_4,   K, N);
+        struct ggml_tensor * wfp8 = ggml_new_tensor_2d(ctx, GGML_TYPE_ML8_FP8, K, N);
+        struct ggml_tensor * c8   = ggml_new_tensor_2d(ctx, GGML_TYPE_F8_E4M3, 8,  n_groups_k);
+        struct ggml_tensor * c16  = ggml_new_tensor_2d(ctx, GGML_TYPE_F8_E4M3, 16, n_groups_k);
+
+        ml8_sidecars s8  {}; s8.centroids  = c8;
+        ml8_sidecars s16 {}; s16.centroids = c16;
+        ml8_sidecars snull {};
+
+        CHECK(llama_ml8_sidecars_valid(w3, s8),   "Case G: ML8_3 + 8-wide centroids must be valid");
+        CHECK(!llama_ml8_sidecars_valid(w3, s16), "Case G: ML8_3 + 16-wide centroids must be rejected");
+        CHECK(!llama_ml8_sidecars_valid(w3, snull), "Case G: ML8_3 with no centroids must be rejected");
+        CHECK(llama_ml8_sidecars_valid(w4, s16),  "Case G: ML8_4 + 16-wide centroids must be valid");
+        CHECK(!llama_ml8_sidecars_valid(w4, s8),  "Case G: ML8_4 + 8-wide centroids must be rejected");
+        CHECK(llama_ml8_sidecars_valid(wfp8, snull), "Case G: ML8_FP8 (no LUT) is always valid");
+
+        ggml_free(ctx);
+        std::printf("  [PASS] Case G: centroid ne0 validated per type (ML8_3 = 8, ML8_4 = 16)\n");
+    }
+
+    // ─── Case H: LUT-family type table ──────────────────────────────────
+    {
+        CHECK(llama_ml8_is_idx_type(GGML_TYPE_ML8_3), "Case H: ML8_3 must be an idx (LUT) type");
+        CHECK(llama_ml8_is_idx_type(GGML_TYPE_ML8_4), "Case H: ML8_4 must be an idx (LUT) type");
+        CHECK(!llama_ml8_is_idx_type(GGML_TYPE_ML8_4_SOA), "Case H: ML8_4_SOA is MoE-only, not an idx type");
+        CHECK(!llama_ml8_is_idx_type(GGML_TYPE_ML8_FP8), "Case H: ML8_FP8 has no LUT");
+        CHECK(!llama_ml8_is_idx_type(GGML_TYPE_F32), "Case H: F32 is not an idx type");
+        CHECK(llama_ml8_centroid_ne0(GGML_TYPE_ML8_3) == 8,  "Case H: ML8_3 centroid ne0 must be 8");
+        CHECK(llama_ml8_centroid_ne0(GGML_TYPE_ML8_4) == 16, "Case H: ML8_4 centroid ne0 must be 16");
+
+        std::printf("  [PASS] Case H: LUT-family type table (ML8_3 / ML8_4)\n");
     }
 
     std::printf("\n=== PASS: ml8 registry path-selection contract verified ===\n");

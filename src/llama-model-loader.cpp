@@ -5,6 +5,7 @@
 #include "ggml-ml8.h"
 #include "gguf.h"
 #include "llama-hparams.h"
+#include "llama-ml8-registry.h"
 #include "llama.h"
 
 #include <algorithm>
@@ -1028,7 +1029,7 @@ static bool weight_buft_supported(const llama_hparams & hparams, ggml_tensor * w
     // MUL_MAT (right for every other weight type), so without this swap the
     // backend probe asks the wrong question and ml8_4 weights get kicked off
     // GPU buffers despite the HIP backend supporting ML8_MUL_MAT.
-    if (op == GGML_OP_MUL_MAT && w->type == GGML_TYPE_ML8_4) {
+    if (op == GGML_OP_MUL_MAT && llama_ml8_is_idx_type(w->type)) {
         op = GGML_OP_ML8_MUL_MAT;
     }
     // MAD-223 G.7: same trick for the MoE path. LLM_TENSOR_INFOS tags
@@ -1043,7 +1044,7 @@ static bool weight_buft_supported(const llama_hparams & hparams, ggml_tensor * w
     // GGML_OP_ML8_GET_ROWS — the generic get_rows aborts on ML8_4 (it needs the
     // centroid LUT). LLM_TENSOR_INFOS tags TOKEN_EMBD with GET_ROWS; swap so the
     // backend probe asks the right question and token_embd stays on a GPU buffer.
-    if (op == GGML_OP_GET_ROWS && w->type == GGML_TYPE_ML8_4) {
+    if (op == GGML_OP_GET_ROWS && llama_ml8_is_idx_type(w->type)) {
         op = GGML_OP_ML8_GET_ROWS;
     }
 
@@ -1078,7 +1079,7 @@ static bool weight_buft_supported(const llama_hparams & hparams, ggml_tensor * w
                 // activation (F32 [K, 512]) so backends can answer
                 // "can I host this ml8_4 weight?" via supports_op.
                 const int64_t K = w->ne[0];
-                ggml_tensor * centroids = ggml_new_tensor_2d(ctx, GGML_TYPE_F8_E4M3, 16, K / 64);
+                ggml_tensor * centroids = ggml_new_tensor_2d(ctx, GGML_TYPE_F8_E4M3, llama_ml8_centroid_ne0(w->type), K / 64);
                 ggml_tensor * b         = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, K, 512);
                 op_tensor = ggml_ml8_mul_mat(ctx, w, centroids, b);
             } break;
@@ -1101,7 +1102,7 @@ static bool weight_buft_supported(const llama_hparams & hparams, ggml_tensor * w
                 // with dummy centroids (F8_E4M3 [16, K/QK_ML8]) + i32 ids so the
                 // backend can answer "can I host this ml8_4 embed weight?".
                 const int64_t K = w->ne[0];
-                ggml_tensor * centroids = ggml_new_tensor_2d(ctx, GGML_TYPE_F8_E4M3, 16, K / 64);
+                ggml_tensor * centroids = ggml_new_tensor_2d(ctx, GGML_TYPE_F8_E4M3, llama_ml8_centroid_ne0(w->type), K / 64);
                 ggml_tensor * ids       = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 512);
                 op_tensor = ggml_ml8_get_rows(ctx, w, centroids, ids);
             } break;

@@ -3445,6 +3445,8 @@ ggml_tensor * llm_graph_context::build_moe_ffn_ml8(
     auto is_ml8 = [](const ggml_tensor * t) {
         return t && (t->type == GGML_TYPE_ML8_4 || t->type == GGML_TYPE_ML8_4_SOA);
     };
+    GGML_ASSERT(!(up_exps && up_exps->type == GGML_TYPE_ML8_3) &&
+                "ml8 moe: ML8_3 expert weights are not supported (dense ML8_MUL_MAT / ML8_GET_ROWS only)");
     GGML_ASSERT(is_ml8(up_exps)   && "ml8 moe: up_exps must be ml8 (AOS or SOA)");
     GGML_ASSERT(is_ml8(gate_exps) && "ml8 moe: gate_exps must be ml8 (AOS or SOA)");
     GGML_ASSERT(is_ml8(down_exps) && "ml8 moe: down_exps must be ml8 (AOS or SOA)");
@@ -3658,11 +3660,12 @@ ggml_tensor * llm_graph_context::build_inp_embd(ggml_tensor * tok_embd, float to
         // get_rows (its to_float aborts — it needs the per-K-group centroid
         // LUT). Route through ggml_ml8_get_rows, which dequantizes natively via
         // the registered centroid sidecar. Stays 4-bit; no inline bf16 dequant.
+        // ML8_3 token_embd (8-entry LUT) takes the same path.
         auto get_tok_rows = [&](ggml_tensor * ids) {
-            if (tok_embd->type == GGML_TYPE_ML8_4) {
+            if (llama_ml8_is_idx_type(tok_embd->type)) {
                 const ml8_sidecars * tok_sc = ml8_reg ? ml8_reg->find(tok_embd) : nullptr;
                 GGML_ASSERT(tok_sc && tok_sc->centroids &&
-                            "ML8_4 token_embd requires registered centroids for ggml_ml8_get_rows");
+                            "ML8_3/ML8_4 token_embd requires registered centroids for ggml_ml8_get_rows");
                 return ggml_ml8_get_rows(ctx0, tok_embd, tok_sc->centroids, ids);
             }
             return ggml_get_rows(ctx0, tok_embd, ids);

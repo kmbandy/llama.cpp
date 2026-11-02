@@ -105,7 +105,7 @@ void llama_model_qwen35::load_arch_tensors(llama_model_loader & ml) {
     // below) — the converter and the split-granularity regex in
     // llama-model.cpp already treat them identically.
     auto is_ml8_sidecar_weight = [](const struct ggml_tensor * w) {
-        return w && (w->type == GGML_TYPE_ML8_4 || w->type == GGML_TYPE_ML8_FP8 || w->type == GGML_TYPE_FP8_B128);
+        return w && (llama_ml8_is_idx_type(w->type) || w->type == GGML_TYPE_ML8_FP8 || w->type == GGML_TYPE_FP8_B128);
     };
 
     // ml8-4 / ml8-fp8 / fp8_b128 sidecar loader (MAD-223; MAD-266 extended to
@@ -135,9 +135,9 @@ void llama_model_qwen35::load_arch_tensors(llama_model_loader & ml) {
         if (!is_ml8_sidecar_weight(weight)) {
             return;
         }
-        if (weight->type == GGML_TYPE_ML8_4) {
+        if (llama_ml8_is_idx_type(weight->type)) {
             *out_centroids = create_tensor(tn(tensor_id, "centroids", il_),
-                                           { 16, k_dim / 64 }, TENSOR_NOT_REQUIRED);
+                                           { llama_ml8_centroid_ne0(weight->type), k_dim / 64 }, TENSOR_NOT_REQUIRED);
             *out_awq_scale = create_tensor(tn(tensor_id, "awq_scale", il_),
                                            { k_dim }, TENSOR_NOT_REQUIRED);
         }
@@ -244,14 +244,14 @@ void llama_model_qwen35::load_arch_tensors(llama_model_loader & ml) {
                             struct ggml_tensor * rotation_meta,
                             struct ggml_tensor * awq_scale,
                             llm_tensor tensor_id, int il_) {
-        if (!weight || (weight->type != GGML_TYPE_ML8_4 && weight->type != GGML_TYPE_ML8_FP8 && weight->type != GGML_TYPE_FP8_B128)) {
+        if (!is_ml8_sidecar_weight(weight)) {
             return;
         }
-        if (weight->type == GGML_TYPE_ML8_4) {
-            GGML_ASSERT(centroids && "ML8_4 FFN weight missing centroids sidecar");
+        const bool lut = llama_ml8_is_idx_type(weight->type);
+        if (lut) {
+            GGML_ASSERT(centroids && "ML8_3/ML8_4 FFN weight missing centroids sidecar");
         }
-        ml8_sidecars sc{ weight->type == GGML_TYPE_ML8_4 ? centroids : nullptr, rotation_h_a,
-                         weight->type == GGML_TYPE_ML8_4 ? awq_scale : nullptr };
+        ml8_sidecars sc{ lut ? centroids : nullptr, rotation_h_a, lut ? awq_scale : nullptr };
         fill_rotation_meta(sc, rotation_meta, tensor_id, il_);
         ml8_reg.register_weight(weight, sc);
     };
@@ -266,7 +266,7 @@ void llama_model_qwen35::load_arch_tensors(llama_model_loader & ml) {
         struct ggml_tensor * te_rot = nullptr, * te_rmeta = nullptr, * te_awq = nullptr;
         load_ml8_sidecars(tok_embd, LLM_TENSOR_TOKEN_EMBD, -1, n_embd,
                           &tok_embd_centroids, &te_rot, &te_rmeta, &te_awq);
-        if (tok_embd && tok_embd->type == GGML_TYPE_ML8_4) {
+        if (tok_embd && llama_ml8_is_idx_type(tok_embd->type)) {
             ml8_reg.register_weight(tok_embd, { tok_embd_centroids, te_rot, te_awq });
         }
     }
@@ -276,7 +276,7 @@ void llama_model_qwen35::load_arch_tensors(llama_model_loader & ml) {
     // LUT — there is no separate output.centroids in the GGUF, so reuse the
     // token_embd LUT. When untied, load the output's own sidecars.
     if (output_tied) {
-        if (output && output->type == GGML_TYPE_ML8_4) {
+        if (output && llama_ml8_is_idx_type(output->type)) {
             ml8_reg.register_weight(output, { tok_embd_centroids, nullptr, nullptr });
         }
     } else {

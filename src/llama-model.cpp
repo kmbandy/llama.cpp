@@ -1147,8 +1147,8 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
                                 "get_split_granularity must lcm this tensor's granularity with 128");
                     }
                 }
-            } else if (tensor->type == GGML_TYPE_ML8_4) {
-                // ML8_4 (block_ml8_4, blck_size QK_ML8=64) packs 64 CONTIGUOUS elements sharing
+            } else if (llama_ml8_is_idx_type(tensor->type)) {
+                // ML8_4 / ML8_3 (blck_size QK_ML8=64) pack 64 CONTIGUOUS elements sharing
                 // one 4-bit-index block, on whichever axis this tensor is split -- a K-split
                 // (AXIS_0) boundary not aligned to 64 would cut a block in half. An N-split
                 // (AXIS_1) instead feeds the HIP fp8-WMMA GEMM (mt_ml8_gemm), whose N tile is 16
@@ -2119,7 +2119,7 @@ static void llama_model_validate_fp8_rotation_groups(llama_model & model) {
     const auto fp8_or_ml8_rotated_weight = [&](const std::string & name) -> const ggml_tensor * {
         const ggml_tensor * t = model.get_tensor(name.c_str());
         return (t && (t->type == GGML_TYPE_FP8_B128 || t->type == GGML_TYPE_ML8_FP8 ||
-                      t->type == GGML_TYPE_ML8_4)) ? t : nullptr;
+                      llama_ml8_is_idx_type(t->type))) ? t : nullptr;
     };
 
     // Bytewise-compare two tensors' resident data. Reads through
@@ -2962,6 +2962,20 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         }
 
         layers.resize(n_layer_all);
+
+        // ML8_3 is dense-only (ML8_MUL_MAT / ML8_GET_ROWS). The MoE architectures
+        // have no ML8_3 expert path, and their dense graph does not register ML8_3
+        // sidecars, so reject the file here with a clear error instead of letting
+        // a plain mul_mat abort later in graph compute.
+        if (arch == LLM_ARCH_QWEN35MOE || arch == LLM_ARCH_QWEN35MOE_MTP || arch == LLM_ARCH_DEEPSEEK41) {
+            for (const auto & kv : ml.weights_map) {
+                if (kv.second.tensor && kv.second.tensor->type == GGML_TYPE_ML8_3) {
+                    throw std::runtime_error(format(
+                        "ML8_3 tensor '%s' is not supported by architecture '%s' (ML8_3 is dense-only; "
+                        "MoE / deepseek41 ml8 paths are ML8_4)", kv.first.c_str(), llm_arch_name(arch)));
+                }
+            }
+        }
 
         // call the per-model loading function
         load_arch_tensors(ml);

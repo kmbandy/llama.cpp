@@ -190,6 +190,13 @@ static struct ggml_tensor * build_ml8_quant_rot_mul_mat(
         : ggml_ml8_mul_mat(ctx, weight, sc->centroids, qrot);
 }
 
+bool llama_ml8_sidecars_valid(const struct ggml_tensor * w, const ml8_sidecars & sc) {
+    if (!llama_ml8_is_idx_type(w->type)) {
+        return true;
+    }
+    return sc.centroids != nullptr && sc.centroids->ne[0] == llama_ml8_centroid_ne0(w->type);
+}
+
 struct ggml_tensor * build_ml8_or_mul_mat(
         struct ggml_context  * ctx,
         const ml8_registry   & reg,
@@ -214,12 +221,14 @@ struct ggml_tensor * build_ml8_or_mul_mat(
         return build_fp8_quant_rot_mul_mat(ctx, weight, x, sc, qrot_memo, fp8_b128_layout_G(), out_type);
     }
 
-    if (weight->type == GGML_TYPE_ML8_4) {
-        // ML8_4 weights MUST have a centroids sidecar — plain mul_mat cannot
+    if (llama_ml8_is_idx_type(weight->type)) {
+        // ML8_4/ML8_3 weights MUST have a centroids sidecar — plain mul_mat cannot
         // handle them. Assert loudly rather than falling through to a cryptic
         // backend abort. This mirrors the assertion style in qwen35.cpp:540-544.
-        GGML_ASSERT(sc           && "ML8_4 weight has no registry entry — missing centroids sidecar");
-        GGML_ASSERT(sc->centroids && "ML8_4 weight registry entry has null centroids");
+        GGML_ASSERT(sc           && "ML8_3/ML8_4 weight has no registry entry — missing centroids sidecar");
+        GGML_ASSERT(sc->centroids && "ML8_3/ML8_4 weight registry entry has null centroids");
+        GGML_ASSERT(llama_ml8_sidecars_valid(weight, *sc) &&
+                    "ml8 centroids ne0 does not match the weight type (ML8_3: 8, ML8_4: 16)");
 
         if (ml8_4_act_legacy_enabled()) {
             // Pre-existing behavior, kept for A/B comparison (MT_ML8_4_ACT=legacy).

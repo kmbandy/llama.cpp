@@ -889,6 +889,10 @@ target_include_directories(test-ml8-mul-mat PRIVATE ${CMAKE_SOURCE_DIR}/ggml/src
 llama_build_and_test(test-ml8-registry.cpp)
 target_include_directories(test-ml8-registry PRIVATE ${CMAKE_SOURCE_DIR}/src)
 
+# ML8_3 dense weights through build_ml8_or_mul_mat: CPU graph vs naive dequant reference.
+llama_build_and_test(test-ml8-3-registry.cpp)
+target_include_directories(test-ml8-3-registry PRIVATE ${CMAKE_SOURCE_DIR}/ggml/src ${CMAKE_SOURCE_DIR}/src)
+
 # MAD-137: mt:: tier primitive unit tests
 # These compile a small slice of src/memory-tier/ directly into the test
 # binary because the classes aren't exported through the public llama

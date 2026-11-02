@@ -448,15 +448,15 @@ void llama_model_dflash::load_arch_tensors(llama_model_loader &) {
         }
     }
 
-    // ML8_4 decoder weights (convert_fp8_rotated.py --format ml8_4): register their
-    // centroids / rotation sidecars so build_lora_mm routes them through the ml8 path.
+    // ML8_4 / ML8_3 decoder weights (convert_fp8_rotated.py --format ml8_4 / ml8_3): register
+    // their centroids / rotation sidecars so build_lora_mm routes them through the ml8 path.
     // Same sidecar layout and registration as qwen35's load_arch_tensors.
     auto register_ml8_weight = [&](ggml_tensor * weight, llm_tensor tensor_id, int il, int64_t k_dim) {
-        if (weight == nullptr || weight->type != GGML_TYPE_ML8_4) {
+        if (weight == nullptr || !llama_ml8_is_idx_type(weight->type)) {
             return;
         }
         ml8_sidecars sc{};
-        sc.centroids = create_tensor(tn(tensor_id, "centroids", il), { 16, k_dim / 64 }, 0);
+        sc.centroids = create_tensor(tn(tensor_id, "centroids", il), { llama_ml8_centroid_ne0(weight->type), k_dim / 64 }, 0);
         sc.awq_scale = create_tensor(tn(tensor_id, "awq_scale", il), { k_dim }, TENSOR_NOT_REQUIRED);
         if (const auto * h_a = ml->get_tensor_meta(tn(tensor_id, "rotation_h_a", il).str().c_str())) {
             sc.rotation_h_a = create_tensor(tn(tensor_id, "rotation_h_a", il), { h_a->ne[0], h_a->ne[0] }, 0);

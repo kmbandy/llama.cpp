@@ -59,7 +59,28 @@ struct ml8_sidecars {
     bool rotation_block_hadamard = false;
 };
 
+// ─── LUT-family weight types ─────────────────────────────────────────────────
+
+// Dense weight types whose sidecars are the centroid LUT family: ML8_4 (4-bit
+// index, 16-entry centroid LUT per K-group) and ML8_3 (3-bit index, 8-entry
+// LUT). Both share sidecar names, rotation and AWQ layout; only the centroid
+// width (ne0) differs. ML8_4_SOA is MoE-only and deliberately NOT included.
+static inline bool llama_ml8_is_idx_type(enum ggml_type t) {
+    return t == GGML_TYPE_ML8_3 || t == GGML_TYPE_ML8_4;
+}
+
+// Required centroids ne0 (LUT entries per K-group) for an
+// llama_ml8_is_idx_type weight: 8 for ML8_3, 16 for ML8_4.
+static inline int64_t llama_ml8_centroid_ne0(enum ggml_type t) {
+    return t == GGML_TYPE_ML8_3 ? 8 : 16;
+}
+
 // ─── registry ────────────────────────────────────────────────────────────────
+
+// True iff the sidecars are consistent with weight `w`'s type: for an
+// llama_ml8_is_idx_type weight the centroids are present and their ne0 equals
+// llama_ml8_centroid_ne0(w->type). Any other weight type is always consistent.
+bool llama_ml8_sidecars_valid(const struct ggml_tensor * w, const ml8_sidecars & sc);
 
 // Thin, non-owning mapping from weight tensor pointer to calibration sidecars.
 // No global instance — callers (T13 model graphs) own one and pass it in.
@@ -148,6 +169,11 @@ using fp8_qrot_memo = std::unordered_map<fp8_qrot_key, struct ggml_tensor *, fp8
 // Build a matmul graph node, dispatching to the ml8 path when appropriate.
 //
 // Dispatch logic:
+//   - GGML_TYPE_ML8_3 (dense only): same dispatch as ML8_4 below (including
+//     MT_ML8_4_ACT=legacy), with centroids ne0 == 8 (llama_ml8_centroid_ne0).
+//     The in-kernel sigmoid-gate fusion is ML8_4-only (ML8_3 takes the explicit
+//     gate path), and callers' bf16-dst requests stay gated to ML8_4 (ML8_3
+//     callers request F32).
 //   - GGML_TYPE_ML8_4 + registry entry with non-null centroids (default,
 //     MT_ML8_4_ACT unset/not "legacy", read once via getenv):
 //       Same memoized quant_rot + ML8_MUL_MAT(prequantized) shape as the
