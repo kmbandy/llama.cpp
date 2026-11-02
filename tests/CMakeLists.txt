@@ -376,6 +376,13 @@ endif()
 
 llama_build(test-backend-ops.cpp LINK ggml)
 if (GGML_HIP)
+    # q8_0 chunked-kernel AllReduce wire: bit-exactness vs host reference on two HIP devices.
+    # Needs two GPUs; built but not registered with ctest (run by hand, see the source header).
+    set(LLAMA_TEST_NAME test-ar-chunk-q8)
+    llama_build(test-ar-chunk-q8.hip.cpp LINK ggml ggml-hip)
+    unset(LLAMA_TEST_NAME)
+endif()
+if (GGML_HIP)
     # rdna4 radiance MXFP4 MUL_MAT / MUL_MAT_ID on the R9700 (gfx1201). Needs the GPU, so it is built but
     # not registered with ctest: run it by hand with HIP_VISIBLE_DEVICES selecting the R9700.
     llama_build(test-mxfp4-radiance.cpp LINK ggml)

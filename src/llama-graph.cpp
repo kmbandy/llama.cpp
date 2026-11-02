@@ -5694,7 +5694,8 @@ void llm_graph_context::build_argmax() const {
     // the target context only (a draft context's "logits" are its own head/selector output), and not
     // alongside backend sampling, which has its own sampled-token outputs
     // (and not under tensor parallelism: the logits are split by vocab row across devices, and ARGMAX is a
-    // per-row op the meta backend cannot run on a row split -- greedy sampling reads the gathered logits)
+    // per-row op the meta backend cannot run on a row split -- under tensor split the argmax runs per vocab
+    // shard from llama-context (wp_tp_argmax_read) instead of as a graph op)
     if (!llama_gpu_argmax_enabled() || cparams.tensor_split || cparams.ctx_other != nullptr || !samplers.empty() || !res->t_logits ||
             res->t_logits->type != GGML_TYPE_F32 || !ggml_is_matrix(res->t_logits)) {
         return;

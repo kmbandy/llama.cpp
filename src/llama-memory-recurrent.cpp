@@ -5,6 +5,7 @@
 #include "llama-io.h"
 #include "llama-batch.h"
 #include "llama-model.h"
+#include "llama-tp-split.h"
 
 #include <algorithm>
 #include <cassert>
@@ -40,9 +41,18 @@ llama_memory_recurrent::llama_memory_recurrent(
         gdn_replay = e != nullptr && e[0] == '1' && n_rs_seq > 0 && hparams.ssm_n_group > 0 && hparams.ssm_dt_rank > 0 &&
                      hparams.n_embd_s() == hparams.ssm_d_state * hparams.ssm_d_state * hparams.ssm_dt_rank;
         // the replay log ([k | v | g | b] per row, read through per-column views) has no tensor-parallel split
+        // unless WP_TP_GDN_REPLAY=1 splits it head-wise like cache_s_l* (llama_meta_device_get_split_state)
         if (gdn_replay && model.split_mode() == LLAMA_SPLIT_MODE_TENSOR) {
-            LLAMA_LOG_WARN("%s: LLAMA_GDN_REPLAY disabled under --split-mode tensor (the replay log has no TP split)\n", __func__);
-            gdn_replay = false;
+            if (!llama_tp_gdn_replay_enabled()) {
+                LLAMA_LOG_WARN("%s: LLAMA_GDN_REPLAY disabled under --split-mode tensor (the replay log has no TP split; set WP_TP_GDN_REPLAY=1)\n", __func__);
+                gdn_replay = false;
+            } else {
+                static bool logged = false;
+                if (!logged) {
+                    logged = true;
+                    LLAMA_LOG_INFO("%s: LLAMA_GDN_REPLAY kept under --split-mode tensor (WP_TP_GDN_REPLAY=1: head-split replay log)\n", __func__);
+                }
+            }
         }
         if (gdn_replay) {
             gdn_log_row = hparams.ssm_d_state * hparams.ssm_n_group + hparams.ssm_d_state * hparams.ssm_dt_rank +
@@ -499,6 +509,10 @@ void llama_memory_recurrent::rs_view_clear(llama_seq_id seq_id) {
     }
 
     set_rs_idx(seq_id, 0);
+}
+
+bool llama_memory_recurrent::rs_pending(llama_seq_id seq_id) const {
+    return gdn_replay && seq_id >= 0 && (size_t) seq_id < rs_idx.size() && rs_idx[seq_id] != 0;
 }
 
 std::map<ggml_backend_buffer_type_t, size_t> llama_memory_recurrent::memory_breakdown() const {

@@ -408,6 +408,23 @@ extern "C" {
             ggml_backend_sched_t sched, size_t i_slot, int i_op, bool * pending, bool * finished);
     GGML_API enum ggml_status     ggml_backend_sched_graph_compute_async_meta_end(
             ggml_backend_sched_t sched, size_t i_slot, int i_op);
+
+    // Segmented execution of the single split that holds the GGML_OP_TP_ALLREDUCE nodes (shard TP,
+    // rolling overlap). Usage per allocated graph:
+    //   n = _setup(sched)            -> number of segments, or -1 (unsupported: no AR split, several AR
+    //                                   splits, callbacks installed, or the CUDA TP hooks are missing)
+    //   _begin(sched)                -> runs the splits before the AR split, copies the AR split's inputs
+    //   _step(sched, slot, &fin)     -> computes the next segment (sets the deferred AR slot first)
+    //   _end(sched, slot)            -> finishes the AR of the slot's last segment; after the last
+    //                                   segment, runs the splits after the AR split
+    //   _defer_off(sched)            -> clears the deferred AR slot
+    GGML_API int                  ggml_backend_sched_graph_compute_async_segments_setup(ggml_backend_sched_t sched);
+    GGML_API enum ggml_status     ggml_backend_sched_graph_compute_async_segments_begin(ggml_backend_sched_t sched);
+    GGML_API enum ggml_status     ggml_backend_sched_graph_compute_async_segments_step(
+            ggml_backend_sched_t sched, size_t i_slot, bool * finished);
+    GGML_API enum ggml_status     ggml_backend_sched_graph_compute_async_segments_end(
+            ggml_backend_sched_t sched, size_t i_slot);
+    GGML_API void                 ggml_backend_sched_graph_compute_async_segments_defer_off(ggml_backend_sched_t sched);
     GGML_API void                 ggml_backend_sched_synchronize(ggml_backend_sched_t sched);
 
     // Reset all assignments and allocators - must be called before changing the node backends or allocating a new graph.

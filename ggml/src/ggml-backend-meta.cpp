@@ -832,6 +832,28 @@ void ggml_backend_meta_buffer_set_op_param_i32(struct ggml_tensor * tensor, int 
     }
 }
 
+// the GDN replay log ([k | v | g | b] per row, llama_memory_recurrent gdn_log_row): split in head-granular
+// segments, see llama_meta_device_get_split_state and handle_gdn_log_view in ggml_backend_meta_get_split_state
+static bool ggml_backend_meta_is_gdn_log(const struct ggml_tensor * t) {
+    return t != nullptr && strncmp(t->name, "cache_gdnlog_l", 14) == 0;
+}
+
+// merged [beta | alpha] projection (ssm_ba_merged, WP_TP_BA_MERGE, llama_model_build_ssm_ba_merged): true for the
+// mul_mat that produces it and for the reshape/view chain over it. Its output is split in two segments (beta, alpha),
+// see llama_meta_device_get_split_state and handle_ba_merged_view in ggml_backend_meta_get_split_state
+static bool ggml_backend_meta_is_ba_merged_out(const struct ggml_tensor * t) {
+    for (int depth = 0; t != nullptr && depth < 4; depth++) {
+        if (t->op == GGML_OP_MUL_MAT) {
+            return t->src[0] != nullptr && strstr(t->src[0]->name, "ssm_ba_merged") != nullptr;
+        }
+        if (t->op != GGML_OP_RESHAPE && t->op != GGML_OP_VIEW) {
+            return false;
+        }
+        t = t->src[0] != nullptr ? t->src[0] : t->view_src;
+    }
+    return false;
+}
+
 static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(const struct ggml_tensor * tensor, bool assume_sync);
 
 static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
@@ -912,10 +934,6 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
 
     // Some ops process data on a per-row bases:
     auto handle_per_row = [&](const std::vector<ggml_backend_meta_split_state> & src_ss) -> ggml_backend_meta_split_state {
-        if (src_ss[0].axis == GGML_BACKEND_SPLIT_AXIS_0) {
-            fprintf(stderr, "meta per-row DIAG: node %s op=%s src0 %s op=%s split on axis 0 ne0=%lld\n", tensor->name, ggml_op_desc(tensor),
-                    tensor->src[0]->name, ggml_op_desc(tensor->src[0]), (long long) tensor->src[0]->ne[0]);
-        }
         GGML_ASSERT(src_ss[0].axis != GGML_BACKEND_SPLIT_AXIS_0);
         return src_ss[0];
     };
@@ -1277,6 +1295,13 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
     };
 
     auto handle_mul_mat = [&](const std::vector<ggml_backend_meta_split_state> & src_ss) -> ggml_backend_meta_split_state {
+        // merged [beta | alpha] weight (two segments, N-split): the output keeps both segments on axis 0
+        if (src_ss[0].n_segments > 1 && src_ss[0].axis == GGML_BACKEND_SPLIT_AXIS_1 &&
+                src_ss[1].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED && ggml_backend_meta_is_ba_merged_out(tensor)) {
+            ggml_backend_meta_split_state ret = src_ss[0];
+            ret.axis = GGML_BACKEND_SPLIT_AXIS_0;
+            return ret;
+        }
         if (src_ss[0].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED && src_ss[1].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED) {
             return {GGML_BACKEND_SPLIT_AXIS_MIRRORED, {0}, {1}, 1};
         }
@@ -1310,6 +1335,10 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
     };
 
     auto handle_reshape = [&](const std::vector<ggml_backend_meta_split_state> & src_ss) -> ggml_backend_meta_split_state {
+        // same-shape reshape of the two-segment merged beta/alpha output: identity, keep both segments
+        if (src_ss[0].n_segments > 1 && ggml_are_same_shape(tensor, tensor->src[0]) && ggml_backend_meta_is_ba_merged_out(tensor->src[0])) {
+            return src_ss[0];
+        }
         switch (src_ss[0].axis) {
             case GGML_BACKEND_SPLIT_AXIS_0:
             case GGML_BACKEND_SPLIT_AXIS_1:
@@ -1350,10 +1379,6 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
                         return {ggml_backend_meta_split_axis(dim), {0}, {1}, 1};
                     }
                 }
-                fprintf(stderr, "meta reshape DIAG: %s op=%s ne=[%lld,%lld,%lld,%lld] src0 %s ne=[%lld,%lld,%lld,%lld] axis=%d n_segments=%u\n",
-                        tensor->name, ggml_op_desc(tensor), (long long) tensor->ne[0], (long long) tensor->ne[1], (long long) tensor->ne[2],
-                        (long long) tensor->ne[3], tensor->src[0]->name, (long long) tensor->src[0]->ne[0], (long long) tensor->src[0]->ne[1],
-                        (long long) tensor->src[0]->ne[2], (long long) tensor->src[0]->ne[3], (int) src_ss[0].axis, (unsigned) src_ss[0].n_segments);
                 GGML_ABORT("shape mismatch for %s", ggml_op_name(tensor->op));
             }
             case GGML_BACKEND_SPLIT_AXIS_MIRRORED:
@@ -1368,10 +1393,119 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
     };
 
     auto handle_cpy = [&](const std::vector<ggml_backend_meta_split_state> & src_ss) -> ggml_backend_meta_split_state {
+        // log_put: the k/v/g/b piece a device holds must land in that device's own log columns
+        const ggml_tensor * dst = tensor->src[1];
+        if (dst != nullptr && ggml_backend_meta_is_gdn_log(dst->view_src)) {
+            const ggml_backend_meta_split_state & a = src_ss[0];
+            const ggml_backend_meta_split_state & b = src_ss[1];
+            // compare what each device holds along the split axis, in split units (heads), summed over
+            // segments and repeats: the log view writes a v/g/b segment as ne/device x nr repeats while the
+            // activation it logs is one contiguous per-device block, so the segment representation can differ
+            // while the per-device element counts agree
+            auto dev_total = [&](const ggml_backend_meta_split_state & ss, size_t j) {
+                int64_t t = 0;
+                for (uint32_t s = 0; s < ss.n_segments; s++) {
+                    t += (int64_t) ss.ne[s*n_bufs + j] * (int64_t) ss.nr[s];
+                }
+                return t;
+            };
+            bool same = a.axis == b.axis;
+            for (size_t j = 0; same && j < n_bufs; j++) {
+                same = dev_total(a, j) == dev_total(b, j);
+            }
+            if (!same) {
+                // per segment and device: the split's ne[] (per repeat) and nr, for both sides
+                auto fmt = [&](const ggml_backend_meta_split_state & ss) {
+                    std::string out;
+                    out += "axis " + std::to_string((int) ss.axis) + " segs " + std::to_string((unsigned) ss.n_segments) + ":";
+                    for (uint32_t s = 0; s < ss.n_segments; s++) {
+                        out += " [seg" + std::to_string(s) + " nr=" + std::to_string((unsigned) ss.nr[s]) + " ne=";
+                        for (size_t j = 0; j < n_bufs; j++) {
+                            out += std::to_string((long long) ss.ne[s*n_bufs + j]) + (j + 1 < n_bufs ? "," : "");
+                        }
+                        out += "]";
+                    }
+                    return out;
+                };
+                GGML_ABORT("gdn replay log put %s (src %s, view_src %s): source split (%s) != log view split (%s)",
+                        tensor->name, src_ss.size() > 0 && tensor->src[0] ? tensor->src[0]->name : "?",
+                        dst->view_src->name, fmt(a).c_str(), fmt(b).c_str());
+            }
+        }
         if (src_ss[0].axis >= 0 && src_ss[0].axis < GGML_MAX_DIMS) {
             return handle_reshape(src_ss);
         }
         return handle_generic(src_ss, /*scalar_only =*/ false);
+    };
+
+    // GDN replay log view (cache_gdnlog_l*): a view covering exactly one whole segment of the log is that
+    // segment's heads. It is split on the view's head axis (1) with the segment's per-device head counts and
+    // repeats, which is the same split the k/v/g/b activation it logs has (src and dst of the log_put cpy).
+    auto handle_gdn_log_view = [&](const ggml_tensor * vsrc, const ggml_backend_meta_split_state & ss) -> ggml_backend_meta_split_state {
+        const size_t f   = ggml_element_size(vsrc);
+        const size_t row = vsrc->nb[1];
+        GGML_ASSERT(tensor->nb[0] == f && tensor->nb[1] == (size_t) tensor->ne[0] * f && tensor->nb[2] == row &&
+                tensor->nb[3] % row == 0 && "gdn replay log view must be whole heads of whole log rows");
+        GGML_ASSERT((tensor->view_offs % row) % f == 0);
+        const int64_t col0 = (int64_t) ((tensor->view_offs % row) / f);  // first column of the view within a row
+        const int64_t w    = tensor->ne[0] * tensor->ne[1];              // columns the view covers within a row
+        int64_t seg_start = 0;
+        for (uint32_t s = 0; s < ss.n_segments; s++) {
+            int64_t seg_ne = 0; // columns per repeat, summed over devices
+            for (size_t j = 0; j < n_bufs; j++) {
+                seg_ne += ss.ne[s*n_bufs + j];
+            }
+            const int64_t seg_w = seg_ne * ss.nr[s];
+            if (col0 < seg_start + seg_w) {
+                if (col0 != seg_start || w != seg_w) {
+                    GGML_ABORT("gdn replay log view %s (cols [%lld,+%lld)) is not exactly segment %u (cols [%lld,+%lld)) of %s",
+                            tensor->name, (long long) col0, (long long) w, s, (long long) seg_start, (long long) seg_w, vsrc->name);
+                }
+                ggml_backend_meta_split_state ret = {GGML_BACKEND_SPLIT_AXIS_1, {0}, {ss.nr[s]}, 1};
+                for (size_t j = 0; j < n_bufs; j++) {
+                    const int64_t ne_j = ss.ne[s*n_bufs + j];
+                    GGML_ASSERT(ne_j % tensor->ne[0] == 0 && "gdn replay log segment is not whole heads");
+                    ret.ne[j] = ne_j / tensor->ne[0];
+                }
+                return ret;
+            }
+            seg_start += seg_w;
+        }
+        GGML_ABORT("gdn replay log view %s starts outside the segments of %s", tensor->name, vsrc->name);
+    };
+
+    // merged [beta | alpha] projection (WP_TP_BA_MERGE): a view covering exactly one whole segment of the merged
+    // output's row axis (0) is that projection's output (beta or alpha). It gets the split the un-merged projection
+    // produced for it: per device, ne per repeat with nr repeats, one segment. Its device-local data is the device's
+    // chunk of that segment, which starts after the device's chunks of the earlier segments (init_tensor_impl).
+    auto handle_ba_merged_view = [&](const ggml_tensor * vsrc, const ggml_backend_meta_split_state & ss) -> ggml_backend_meta_split_state {
+        const size_t f = ggml_element_size(vsrc);
+        GGML_ASSERT(tensor->nb[0] == f && tensor->nb[1] == vsrc->nb[1] && tensor->ne[1] == vsrc->ne[1] &&
+                "ssm_ba_merged view must be a column window of whole rows");
+        GGML_ASSERT(tensor->view_offs % f == 0);
+        const int64_t col0 = (int64_t) (tensor->view_offs / f);
+        const int64_t w    = tensor->ne[0];
+        int64_t seg_start = 0;
+        for (uint32_t s = 0; s < ss.n_segments; s++) {
+            int64_t seg_ne = 0; // columns per repeat, summed over devices
+            for (size_t j = 0; j < n_bufs; j++) {
+                seg_ne += ss.ne[s*n_bufs + j];
+            }
+            const int64_t seg_w = seg_ne * ss.nr[s];
+            if (col0 < seg_start + seg_w) {
+                if (col0 != seg_start || w != seg_w) {
+                    GGML_ABORT("ssm_ba_merged view %s (cols [%lld,+%lld)) is not exactly segment %u (cols [%lld,+%lld)) of %s",
+                            tensor->name, (long long) col0, (long long) w, s, (long long) seg_start, (long long) seg_w, vsrc->name);
+                }
+                ggml_backend_meta_split_state ret = {GGML_BACKEND_SPLIT_AXIS_0, {0}, {ss.nr[s]}, 1};
+                for (size_t j = 0; j < n_bufs; j++) {
+                    ret.ne[j] = ss.ne[s*n_bufs + j];
+                }
+                return ret;
+            }
+            seg_start += seg_w;
+        }
+        GGML_ABORT("ssm_ba_merged view %s starts outside the segments of %s", tensor->name, vsrc->name);
     };
 
     auto handle_view = [&](const std::vector<ggml_backend_meta_split_state> & src_ss) -> ggml_backend_meta_split_state {
@@ -1405,6 +1539,12 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
         const ggml_backend_meta_split_state ss0 = tensor->src[0] != nullptr
             ? src_ss[0]
             : ggml_backend_meta_get_split_state(stc, vsrc, /*assume_sync =*/ true);
+        if (ss0.axis == GGML_BACKEND_SPLIT_AXIS_0 && ss0.n_segments > 1 && ggml_backend_meta_is_gdn_log(vsrc)) {
+            return handle_gdn_log_view(vsrc, ss0);
+        }
+        if (ss0.axis == GGML_BACKEND_SPLIT_AXIS_0 && ss0.n_segments > 1 && ggml_backend_meta_is_ba_merged_out(vsrc)) {
+            return handle_ba_merged_view(vsrc, ss0);
+        }
         if (ggml_is_contiguous(tensor) && ggml_is_contiguous(vsrc)) {
             std::vector<ggml_backend_meta_split_state> vsrc_ss(src_ss);
             vsrc_ss[0] = ss0;
@@ -1911,6 +2051,12 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
             return split_state;
         }
 
+        // merged [beta | alpha] projection: the two-segment mul_mat, its identity reshape and the beta/alpha views
+        // already carry the exact per-device split (handlers above); the ratio epilogue below would fold the segments
+        if (ggml_backend_meta_is_ba_merged_out(tensor) && (split_state.n_segments > 1 || tensor->op == GGML_OP_VIEW)) {
+            return split_state;
+        }
+
         if (split_state.axis >= 0 && split_state.axis < GGML_MAX_DIMS) {
             bool first_src_split_by_axis = true;
             const size_t n_bufs = ggml_backend_meta_buffer_n_world(tensor->buffer); // world stride, see above
@@ -2171,7 +2317,57 @@ static enum ggml_status ggml_backend_meta_buffer_init_tensor_impl(ggml_backend_m
         t_ij->view_offs = tensor->view_offs;
         if (t_ij->view_src != nullptr && ggml_backend_buffer_is_meta(t_ij->view_src->buffer)) {
             t_ij->view_src = ggml_backend_meta_buffer_simple_tensor(tensor->view_src, j);
-            if (t_ij->view_offs > 0 && split_dim >= 0 && split_dim < GGML_MAX_DIMS) {
+            if (ggml_backend_meta_is_gdn_log(tensor->view_src) && split_dim == GGML_BACKEND_SPLIT_AXIS_1) {
+                // GDN replay log view (handle_gdn_log_view): this device's piece of the segment starts at the
+                // device-local column where its segment starts, and the rows stride by the device-local log row.
+                // Not the proportional rescale below: the segment layout is not a single contiguous slice.
+                const size_t   f    = ggml_element_size(tensor->view_src);
+                const size_t   grow = tensor->view_src->nb[1];
+                const ggml_backend_meta_split_state vss = ggml_backend_meta_get_split_state(tensor->view_src, /*assume_sync =*/ true);
+                const int64_t  col0 = (int64_t) ((tensor->view_offs % grow) / f);
+                int64_t local_row = 0, local_start = -1, gstart = 0;
+                for (uint32_t s = 0; s < vss.n_segments; s++) {
+                    int64_t gw = 0;
+                    for (size_t jj = 0; jj < n_world; jj++) {
+                        gw += vss.ne[s*n_world + jj] * vss.nr[s];
+                    }
+                    const int64_t lw = vss.ne[s*n_world + rank_first + j] * vss.nr[s];
+                    if (col0 == gstart) {
+                        local_start = local_row;
+                    }
+                    local_row += lw;
+                    gstart    += gw;
+                }
+                GGML_ASSERT(local_start >= 0 && "gdn replay log view must start at a segment boundary");
+                GGML_ASSERT(t_ij->view_src->nb[1] == (size_t) local_row * f && "gdn replay log: device row != local segment sum");
+                const size_t local_row_bytes = (size_t) local_row * f;
+                t_ij->view_offs = (tensor->view_offs / grow) * local_row_bytes + (size_t) local_start * f;
+                t_ij->nb[2]     = local_row_bytes * (tensor->nb[2] / grow);
+                t_ij->nb[3]     = local_row_bytes * (tensor->nb[3] / grow);
+            } else if (split_dim == GGML_BACKEND_SPLIT_AXIS_0 && ggml_backend_meta_is_ba_merged_out(tensor->view_src)) {
+                // merged [beta | alpha] view (handle_ba_merged_view): this device's piece of the segment starts after its
+                // chunks of the earlier segments, and the rows stride by the device-local merged row
+                const size_t   f    = ggml_element_size(tensor->view_src);
+                const ggml_backend_meta_split_state vss = ggml_backend_meta_get_split_state(tensor->view_src, /*assume_sync =*/ true);
+                const int64_t  col0 = (int64_t) (tensor->view_offs / f);
+                int64_t local_start = -1, local_cum = 0, gstart = 0;
+                for (uint32_t s = 0; s < vss.n_segments; s++) {
+                    int64_t gw = 0;
+                    for (size_t jj = 0; jj < n_world; jj++) {
+                        gw += vss.ne[s*n_world + jj] * vss.nr[s];
+                    }
+                    if (col0 == gstart) {
+                        local_start = local_cum;
+                    }
+                    local_cum += vss.ne[s*n_world + rank_first + j] * vss.nr[s];
+                    gstart    += gw;
+                }
+                GGML_ASSERT(local_start >= 0 && "ssm_ba_merged view must start at a segment boundary");
+                t_ij->view_offs = (size_t) local_start * f;
+                t_ij->nb[1]     = t_ij->view_src->nb[1];
+                t_ij->nb[2]     = t_ij->nb[1] * ne[1];
+                t_ij->nb[3]     = t_ij->nb[2] * ne[2];
+            } else if (t_ij->view_offs > 0 && split_dim >= 0 && split_dim < GGML_MAX_DIMS) {
                 GGML_ASSERT(tensor->ne[split_dim] != 0);
                 const int split_dim_view_src = ggml_backend_meta_get_split_state(tensor->view_src, /*assume_sync =*/ true).axis;
                 if (!(split_dim_view_src >= 0 && split_dim_view_src < GGML_MAX_DIMS)) {

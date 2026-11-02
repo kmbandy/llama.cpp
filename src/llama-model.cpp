@@ -465,13 +465,18 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
     static const std::regex pattern_attn_gate_weight("blk\\.\\d*\\.attn_gate.weight");
 
     static const std::regex pattern_ssm_dt          ("blk\\.\\d*\\.ssm_dt.bias");
-    static const std::regex pattern_ssm_a           ("blk\\.\\d*\\.ssm_a");
+    // ssm_a_log (R4D conv_prep sidecar, llama_model_build_ssm_a_log_sidecars) is ssm_a's shape and split: same head axis
+    static const std::regex pattern_ssm_a           ("blk\\.\\d*\\.ssm_a(_log)?");
     static const std::regex pattern_ssm_alpha       ("blk\\.\\d*\\.ssm_alpha.weight");
     static const std::regex pattern_ssm_beta        ("blk\\.\\d*\\.ssm_beta.weight");
     static const std::regex pattern_ssm_beta_alpha  ("blk\\.\\d*\\.ssm_ba.weight");
+    // merged [beta | alpha] projection (llama_model_build_ssm_ba_merged, WP_TP_BA_MERGE): two segments, each split like ssm_beta / ssm_alpha
+    static const std::regex pattern_ssm_ba_merged   ("blk\\.\\d*\\.ssm_ba_merged(\\.weight)?");
     static const std::regex pattern_r_cache         ("cache_r_l\\d*");
     static const std::regex pattern_ple_r_cache     ("cache_ple_r_l\\d*");
     static const std::regex pattern_s_cache         ("cache_s_l\\d*");
+    // GDN replay log (llama_memory_recurrent, LLAMA_GDN_REPLAY): [k | v | g | b] per row, split head-wise (WP_TP_GDN_REPLAY)
+    static const std::regex pattern_gdnlog_cache    ("cache_gdnlog_l\\d*");
     static const std::regex pattern_ssm_conv1d      ("blk\\.\\d*\\.ssm_conv1d.weight");
     static const std::regex pattern_ssm_out_weight  ("blk\\.\\d*\\.ssm_out.weight");
 
@@ -744,8 +749,12 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
             return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_0, "ssm_out.weight");
         }
         if (std::regex_match(tensor_name, pattern_ssm_alpha) || std::regex_match(tensor_name, pattern_ssm_beta) ||
-                std::regex_match(tensor_name, pattern_ssm_beta_alpha)) {
+                std::regex_match(tensor_name, pattern_ssm_beta_alpha) || std::regex_match(tensor_name, pattern_ssm_ba_merged)) {
             return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_1, "ssm_out.weight");
+        }
+        if (std::regex_match(tensor_name, pattern_gdnlog_cache)) {
+            // same head split as cache_s_l* (the k/v/g/b rows it logs are split the same way)
+            return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_0, "ssm_out.weight");
         }
         if (std::regex_match(tensor_name, pattern_r_cache) || std::regex_match(tensor_name, pattern_s_cache)) {
             if (ud->model->arch == LLM_ARCH_LFM2 || ud->model->arch == LLM_ARCH_LFM2MOE) {
@@ -801,6 +810,20 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
 
     // if a model has fused tensors they need to be separated into "segments", see the comments on ggml_backend_meta_split_state struct
     auto get_split_segments = [&](int axis, uint32_t il) -> std::vector<std::pair<int64_t, uint32_t>> {
+        if (std::regex_match(tensor_name, pattern_gdnlog_cache)) {
+            // [k | v | g | b] per replay-log row, in the same head split as the activations it logs and as
+            // cache_s_l*: the n_k k-heads split contiguously; the n_v = n_k * ratio v-heads are TILED over
+            // them (v head = r*n_k + kh, read by the delta-net kernel as kh = h % n_k), so v, g and b each
+            // repeat `ratio` times over the k-head split. Only that tiling is supported (not Qwen3-Next).
+            GGML_ASSERT(ud->model->arch != LLM_ARCH_QWEN3NEXT &&
+                    "LLAMA_GDN_REPLAY under WP_TP_GDN_REPLAY: the replay log is tiled-v-head only (no qwen3next)");
+            const int64_t S     = hparams.ssm_d_state;
+            const int64_t n_k   = hparams.ssm_n_group;
+            const int64_t n_v   = hparams.ssm_dt_rank;
+            GGML_ASSERT(n_k > 0 && n_v % n_k == 0 && tensor->ne[axis] == S*n_k + S*n_v + 2*n_v);
+            const uint32_t ratio = (uint32_t) (n_v / n_k);
+            return {{S*n_k, 1}, {S*n_k, ratio}, {n_k, ratio}, {n_k, ratio}};
+        }
         // TODO: deduplicate condition [TAG_SPLIT_QGATE_QWEN]
         if (ud->model->arch == LLM_ARCH_QWEN3NEXT || ud->model->arch == LLM_ARCH_QWEN35 || ud->model->arch == LLM_ARCH_QWEN35MOE || ud->model->arch == LLM_ARCH_CLEF ||
                 ud->model->arch == LLM_ARCH_QWEN4EXP) {
@@ -840,6 +863,11 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
                 }
                 if (std::regex_match(tensor_name, pattern_attn_gate_weight) || std::regex_match(tensor_name, pattern_ssm_out_weight)) {
                     return {{key_dim, head_ratio}};
+                }
+                if (std::regex_match(tensor_name, pattern_ssm_ba_merged)) {
+                    // [beta | alpha] (n_v each): two segments, each split exactly like ssm_beta / ssm_alpha
+                    GGML_ASSERT(tensor->ne[axis] == 2 * n_v_heads);
+                    return {{n_k_heads, head_ratio}, {n_k_heads, head_ratio}};
                 }
                 if (std::regex_match(tensor_name, pattern_ssm_dt) || std::regex_match(tensor_name, pattern_ssm_a) ||
                         std::regex_match(tensor_name, pattern_ssm_alpha) || std::regex_match(tensor_name, pattern_ssm_beta)) {
@@ -891,6 +919,11 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
     };
 
     auto get_split_granularity = [&](int64_t blck_size, uint32_t il, const std::vector<std::pair<int64_t, uint32_t>> & segments) -> std::vector<int64_t> {
+        if (std::regex_match(tensor_name, pattern_gdnlog_cache)) {
+            // whole heads: k in S-wide k-heads, v in S-wide v-heads, g and b one value per v-head
+            const int64_t S = hparams.ssm_d_state;
+            return {S, S, 1, 1};
+        }
         // for better performance it may make sense to round up blck_size to a higher power of 2 so that more efficient kernels can be used
         if (hparams.is_recr(il)) {
             // linear attention
@@ -902,7 +935,8 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
                 return std::vector<int64_t>(segments.size(), granularity_qkv);
             }
             if (std::regex_match(tensor_name, pattern_ssm_dt) || std::regex_match(tensor_name, pattern_ssm_a) ||
-                    std::regex_match(tensor_name, pattern_ssm_alpha) || std::regex_match(tensor_name, pattern_ssm_beta)) {
+                    std::regex_match(tensor_name, pattern_ssm_alpha) || std::regex_match(tensor_name, pattern_ssm_beta) ||
+                    std::regex_match(tensor_name, pattern_ssm_ba_merged)) {
                 return std::vector<int64_t>(segments.size(), granularity_qkv / head_dim);
             }
             if (std::regex_match(tensor_name, pattern_ssm_beta_alpha)) {
@@ -1654,6 +1688,13 @@ llama_model::~llama_model() {
     if (ssm_ba_ctx) {
         ggml_free(ssm_ba_ctx);
     }
+    // MAD-LAB: borrowed-head copy (llama_model_localize_borrowed_head)
+    if (borrowed_head_buf) {
+        ggml_backend_buffer_free(borrowed_head_buf);
+    }
+    if (borrowed_head_ctx) {
+        ggml_free(borrowed_head_ctx);
+    }
 }
 
 void llama_model_base::load_stats(llama_model_loader & ml) {
@@ -1680,6 +1721,24 @@ void llama_model_base::load_hparams(llama_model_loader & ml) {
     // get general kv
     ml.get_key(LLM_KV_GENERAL_NAME, name, false);
     ml.get_key("weight_pager.routed_experts_external", routed_experts_external, false);
+
+    // tensor-parallel shard metadata (absent in ordinary models: tp_world stays 1)
+    ml.get_key("tp.world", hparams.tp_world, false);
+    ml.get_key("tp.rank",  hparams.tp_rank,  false);
+    if (hparams.tp_world > 1) {
+        if (hparams.tp_rank >= hparams.tp_world) {
+            throw std::runtime_error(format("tensor-parallel shard: tp.rank=%u must be < tp.world=%u",
+                        hparams.tp_rank, hparams.tp_world));
+        }
+        const char * env_rank = std::getenv("GGML_TP_RANK");
+        if (env_rank == nullptr || *env_rank == '\0' ||
+                (uint32_t) std::strtoul(env_rank, nullptr, 10) != hparams.tp_rank) {
+            throw std::runtime_error(format(
+                        "tensor-parallel shard has tp.rank=%u but GGML_TP_RANK=%s; "
+                        "set GGML_TP_RANK=%u for this process",
+                        hparams.tp_rank, env_rank != nullptr ? env_rank : "(unset)", hparams.tp_rank));
+        }
+    }
 
     // everything past this point is not vocab-related
     // for CLIP models, we only need to load tensors, no hparams
@@ -2230,14 +2289,8 @@ static void llama_model_build_ssm_a_log_sidecars(llama_model & model) {
     if (arch != LLM_ARCH_QWEN35 && arch != LLM_ARCH_QWEN35MOE && arch != LLM_ARCH_QWEN3NEXT) {
         return; // the only arches this sidecar is verified against today
     }
-    // split-mode tensor: ssm_a is head-split, but "ssm_a_log" matches no TP name pattern, so the sidecar would be
-    // mirrored at full size and the R4D conv_prep fusion would decline on its size check; leave it null (the
-    // fusion then declines explicitly)
-    for (const auto & l : model.layers) {
-        if (l.ssm_a != nullptr && l.ssm_a->buffer != nullptr && ggml_backend_buffer_is_meta(l.ssm_a->buffer)) {
-            return;
-        }
-    }
+    // split-mode tensor: the sidecar is allocated from ssm_a's meta buffer type, so blk.N.ssm_a_log is split like
+    // ssm_a (pattern_ssm_a); the gather (get_tensor) of ssm_a and the scatter (set_tensor) of the sidecar are per-device
 
     // Pass 1: which layers actually have a resident ssm_a leaf (recurrent/
     // GDN layers only -- attention layers in these hybrid arches have none).
@@ -2366,12 +2419,22 @@ static void llama_model_build_ssm_ba_merged(llama_model & model) {
         // tensor parallelism (split-mode tensor): the meta buffer splits ssm_alpha/ssm_beta by head per device
         // via the tensor-name patterns; a merged [beta | alpha] weight matches none of them, would be mirrored on
         // every device and leave alpha mirrored next to the split ssm_dt bias (meta split-state assert at the ADD)
-        if (ggml_backend_buffer_is_meta(l.ssm_alpha->buffer) || ggml_backend_buffer_is_meta(l.ssm_beta->buffer)) {
+        // WP_TP_BA_MERGE=1: the merged weight gets its own two-segment split pattern (ssm_ba_merged, see
+        // llama_meta_device_get_split_state), so it is split per device like ssm_beta/ssm_alpha and kept.
+        if ((ggml_backend_buffer_is_meta(l.ssm_alpha->buffer) || ggml_backend_buffer_is_meta(l.ssm_beta->buffer)) &&
+                !llama_tp_ba_merge_enabled()) {
             continue;
         }
         ggml_backend_buffer_type_t lb = ggml_backend_buffer_get_type(l.ssm_alpha->buffer);
         if (lb != ggml_backend_buffer_get_type(l.ssm_beta->buffer)) {
             continue;
+        }
+        if (ggml_backend_buffer_is_meta(l.ssm_alpha->buffer)) {
+            static bool logged = false;
+            if (!logged) {
+                logged = true;
+                LLAMA_LOG_INFO("%s: WP_TP_BA_MERGE=1: merged ssm_beta/ssm_alpha kept under --split-mode tensor (per-device [beta | alpha] split)\n", __func__);
+            }
         }
         if (buft == nullptr) {
             buft = lb;
@@ -2853,7 +2916,8 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     // list), so it behaves exactly like passing -ot 'token_embd\.weight=CPU' by hand. A user
     // override wins: entries the caller supplied are searched first.
     std::vector<llama_model_tensor_buft_override> tp_tensor_buft_overrides;
-    if (params.tp_world > 1) {
+    // Gated on the meta split only: a -sm none shard (tp.world in the GGUF) is an ordinary model.
+    if (params.tp_world > 1 && split_mode == LLAMA_SPLIT_MODE_TENSOR) {
         for (const auto * override = ml.tensor_buft_overrides;
              override != nullptr && override->pattern != nullptr; ++override) {
             tp_tensor_buft_overrides.push_back(*override);
@@ -4413,7 +4477,7 @@ static ggml_type llama_recurrent_state_type(const llama_cparams & cparams, const
     const bool gdn_replay = r != nullptr && r[0] == '1' && cparams.n_rs_seq > 0 && hparams.ssm_n_group > 0 &&
                             hparams.ssm_dt_rank > 0 &&
                             hparams.n_embd_s() == hparams.ssm_d_state * hparams.ssm_d_state * hparams.ssm_dt_rank &&
-                            !cparams.tensor_split;
+                            (!cparams.tensor_split || llama_tp_gdn_replay_enabled());
     const bool rollback_ok = cparams.n_rs_seq == 0 || gdn_replay;
     const ggml_type t = (e == nullptr || !rollback_ok || strcmp(e, "f16") != 0) ? GGML_TYPE_F32 : GGML_TYPE_F16;
     if (e != nullptr) {
@@ -6192,4 +6256,110 @@ uint32_t llama_model_get_tok_embd_rows(const struct llama_model * model, const l
     }
 
     return n_tokens * (uint32_t) tensor->ne[0];
+}
+
+// MAD-LAB: draft-side half of WP_DFLASH_BORROW_META for the LM head.
+//
+// A DFlash2 / shared-head draft has no output.weight and borrows the target's through
+// ctx_other. Under -sm tensor the target's output.weight lives in a Meta buffer (vocab
+// AXIS_1 split), which the draft's single-device scheduler cannot place. Copy the FULL
+// head (gathered by the meta buffer's get_tensor) plus its ml8 sidecars into a buffer on
+// the draft's own device, and point the draft at that copy. The draft then computes its
+// logits in-graph exactly like a model with its own head, and the draft's ml8 registry
+// carries the sidecars. Costs one head's worth of VRAM on the draft device.
+bool llama_model_localize_borrowed_head(llama_model * draft, const llama_model * target) {
+    if (draft == nullptr || target == nullptr) {
+        return false;
+    }
+    if (draft->output != nullptr || target->output == nullptr || target->output->buffer == nullptr) {
+        return false;
+    }
+    if (!ggml_backend_buffer_is_meta(target->output->buffer)) {
+        return false; // target isn't Meta-split: the ctx_other borrow works as before
+    }
+    const char * gate = std::getenv("WP_DFLASH_BORROW_META");
+    if (gate == nullptr || std::strcmp(gate, "1") != 0) {
+        return false;
+    }
+    if (draft->borrowed_head_buf != nullptr) {
+        return true; // already localized
+    }
+    if (draft->output_norm == nullptr || draft->output_norm->buffer == nullptr ||
+            ggml_backend_buffer_is_meta(draft->output_norm->buffer)) {
+        return false;
+    }
+    // The draft's own device: any draft-owned tensor names it (single-device draft).
+    ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(draft->output_norm->buffer);
+
+    // Source tensors: [0] head, [1] output_s (optional), then the ml8 sidecars of the head.
+    std::vector<const ggml_tensor *> src = { target->output };
+    if (target->output_s != nullptr) {
+        src.push_back(target->output_s);
+    }
+    const ml8_sidecars * sc = target->ml8_reg.find(target->output);
+    size_t i_cent = 0, i_rot = 0, i_awq = 0; // 0 = absent
+    if (sc != nullptr) {
+        if (sc->centroids    != nullptr) { src.push_back(sc->centroids);    i_cent = src.size() - 1; }
+        if (sc->rotation_h_a != nullptr) { src.push_back(sc->rotation_h_a); i_rot  = src.size() - 1; }
+        if (sc->awq_scale    != nullptr) { src.push_back(sc->awq_scale);    i_awq  = src.size() - 1; }
+    }
+    for (const ggml_tensor * t : src) {
+        if (!ggml_is_contiguous(t)) {
+            LLAMA_LOG_WARN("%s: borrowed head tensor '%s' is not contiguous; keeping the ctx_other borrow\n",
+                    __func__, t->name);
+            return false;
+        }
+    }
+
+    ggml_init_params ip = {
+        /*.mem_size   =*/ ggml_tensor_overhead() * src.size() + 1024,
+        /*.mem_buffer =*/ nullptr,
+        /*.no_alloc   =*/ true,
+    };
+    ggml_context * ctx = ggml_init(ip);
+    if (ctx == nullptr) {
+        return false;
+    }
+    std::vector<ggml_tensor *> dst;
+    dst.reserve(src.size());
+    for (const ggml_tensor * s : src) {
+        ggml_tensor * d = ggml_new_tensor(ctx, s->type, GGML_MAX_DIMS, s->ne);
+        ggml_set_name(d, s->name);
+        dst.push_back(d);
+    }
+    ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx, buft);
+    if (buf == nullptr) {
+        LLAMA_LOG_WARN("%s: could not allocate %zu bytes for the borrowed head on the draft device\n",
+                __func__, ggml_backend_alloc_ctx_tensors_from_buft_size(ctx, buft));
+        ggml_free(ctx);
+        return false;
+    }
+
+    // Gather through the target's buffers (meta get_tensor reassembles the vocab split).
+    size_t total = 0;
+    for (size_t k = 0; k < src.size(); ++k) {
+        const size_t nb = ggml_nbytes(src[k]);
+        std::vector<uint8_t> host(nb);
+        ggml_backend_tensor_get(src[k], host.data(), 0, nb);
+        ggml_backend_tensor_set(dst[k], host.data(), 0, nb);
+        total += nb;
+    }
+
+    draft->borrowed_head_ctx = ctx;
+    draft->borrowed_head_buf = buf;
+    draft->output   = dst[0];
+    draft->output_s = dst.size() > 1 && target->output_s != nullptr ? dst[1] : nullptr;
+    if (sc != nullptr) {
+        ml8_sidecars local;
+        local.centroids    = i_cent ? dst[i_cent] : nullptr;
+        local.rotation_h_a = i_rot  ? dst[i_rot]  : nullptr;
+        local.awq_scale    = i_awq  ? dst[i_awq]  : nullptr;
+        local.rotation_b_dim            = sc->rotation_b_dim;
+        local.rotation_block_hadamard   = sc->rotation_block_hadamard;
+        draft->ml8_reg.register_weight(dst[0], local);
+    }
+
+    LLAMA_LOG_INFO("%s: localized the borrowed LM head onto the draft device (%.1f MiB, %zu tensors%s)\n",
+            __func__, total / (1024.0 * 1024.0), dst.size(), sc != nullptr ? ", ml8 sidecars" : "");
+    return true;
 }

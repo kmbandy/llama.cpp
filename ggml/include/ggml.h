@@ -755,6 +755,10 @@ extern "C" {
         // DFlash2 block-causal dynamic depthwise conv, see ggml_dflash_conv()
         GGML_OP_DFLASH_CONV,
 
+        // Tensor-parallel 2-rank allreduce (sum of the two processes' partials),
+        // see ggml_tp_allreduce(). CUDA/HIP only.
+        GGML_OP_TP_ALLREDUCE,
+
         GGML_OP_COUNT,
     };
 
@@ -2967,6 +2971,16 @@ extern "C" {
             int                   side,
             int                   group_size,
             int                   block_size);
+
+    // Tensor-parallel allreduce between exactly two processes (rank 0 / rank 1),
+    // each holding one partial sum of a row-parallel projection. Result has the
+    // same type/shape as a: out = a_rank0 + a_rank1 (bf16 on the wire, summed in
+    // rank order so both ranks are bit-identical). Runs on the GPU; the peer
+    // exchange goes through host shared memory configured by the GGML_TP_* env
+    // vars (see ggml-cuda/tp-allreduce.cu). Supported only by the CUDA/HIP backend.
+    GGML_API struct ggml_tensor * ggml_tp_allreduce(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * a);
 
     // TurboQuant Walsh-Hadamard Transform (O(d log d) rotation for KV cache compression)
     // Applies WHT rotation to 128-element groups along ne[0]: sign1 → butterfly → sign2 → normalize

@@ -71,6 +71,12 @@ struct llama_hparams {
     bool norm_before_residual = false;
     bool norm_before_fc       = false;
 
+    // 2-process tensor parallelism: this file is one shard of tp_world shards
+    // (tp_world == 1: unsharded). Each row-parallel projection output is then a
+    // partial sum that GGML_OP_TP_ALLREDUCE completes across the processes.
+    uint32_t tp_world = 1;
+    uint32_t tp_rank  = 0;
+
     uint32_t n_ctx_train; // context size the model was trained on
     uint32_t n_embd;
     uint32_t n_layer_all;

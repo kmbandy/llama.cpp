@@ -187,7 +187,7 @@ bool pipe_tp_decode_ctrl(const uint8_t * data, size_t size, pipe_tp_ctrl * out, 
         if (err) *err = "malformed CTRL frame";
         return false;
     }
-    if (out->op == PIPE_TP_CTRL_NONE || out->op > PIPE_TP_CTRL_SHUTDOWN) {
+    if (out->op == PIPE_TP_CTRL_NONE || out->op > PIPE_TP_CTRL_LAST) {
         if (err) *err = "unknown CTRL op";
         return false;
     }

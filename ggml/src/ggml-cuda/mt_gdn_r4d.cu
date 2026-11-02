@@ -1276,9 +1276,9 @@ bool ggml_cuda_op_gated_delta_net_r4d(ggml_backend_cuda_context & ctx, ggml_tens
     // eager (not under HIP graph capture) so a getenv()-backed memo inside libr4d's launchers (if
     // any) resolves outside capture. This op never mutates persistent state before this check, so
     // deferring here is always a clean, side-effect-free `return false`.
-    static std::atomic<bool> g_r4d_gdn_warmed_up{false};
+    static std::atomic<bool> g_r4d_gdn_warmed_up[GGML_CUDA_MAX_DEVICES] = {};  // per device
     cudaStream_t stream = ctx.stream();
-    if (!g_r4d_gdn_warmed_up.load(std::memory_order_acquire)) {
+    if (!g_r4d_gdn_warmed_up[ctx.device].load(std::memory_order_acquire)) {
         cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
         const bool is_capturing = cudaStreamIsCapturing(stream, &cap) == cudaSuccess
                                    && cap != cudaStreamCaptureStatusNone;
@@ -1386,7 +1386,7 @@ bool ggml_cuda_op_gated_delta_net_r4d(ggml_backend_cuda_context & ctx, ggml_tens
             ht_perm, ht_d, (int) N, (int) H, (int) Hg, R, VK, /*src_is_ggml_order=*/false);
     }
 
-    g_r4d_gdn_warmed_up.store(true, std::memory_order_release);
+    g_r4d_gdn_warmed_up[ctx.device].store(true, std::memory_order_release);
     r4d_gdn_log_once((int) T, (int) N, (int) H, (int) Hg, kkt_rc, scan_rc);
 
     return true;
@@ -1482,8 +1482,8 @@ bool ggml_cuda_gdn_r4d_prefix(
     // Same capture-safety warm-up as ggml_cuda_op_gated_delta_net_r4d -- shared static, since
     // both functions ultimately touch the same libr4d launchers and the memo they warm is
     // process-global, not per-entry-point.
-    static std::atomic<bool> g_r4d_gdn_prefix_warmed_up{false};
-    if (!g_r4d_gdn_prefix_warmed_up.load(std::memory_order_acquire)) {
+    static std::atomic<bool> g_r4d_gdn_prefix_warmed_up[GGML_CUDA_MAX_DEVICES] = {};  // per device
+    if (!g_r4d_gdn_prefix_warmed_up[ctx.device].load(std::memory_order_acquire)) {
         cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
         const bool is_capturing = cudaStreamIsCapturing(stream, &cap) == cudaSuccess
                                    && cap != cudaStreamCaptureStatusNone;
@@ -1625,7 +1625,7 @@ bool ggml_cuda_gdn_r4d_prefix(
             ht_perm, prefix_state_out, (int) n_seqs, (int) H_, (int) Hg, R, VK, /*src_is_ggml_order=*/false);
     }
 
-    g_r4d_gdn_prefix_warmed_up.store(true, std::memory_order_release);
+    g_r4d_gdn_prefix_warmed_up[ctx.device].store(true, std::memory_order_release);
     return true;
 }
 

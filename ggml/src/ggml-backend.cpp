@@ -1381,6 +1381,19 @@ struct ggml_backend_sched {
     int n_graph_inputs;
     int graph_inputs_capacity;
 
+    // Segmented execution of the one split that holds the GGML_OP_TP_ALLREDUCE nodes (shard
+    // tensor-parallel rolling overlap; see ggml_backend_sched_graph_compute_async_segments_*).
+    // seg_bounds[k] is the exclusive end node index of segment k within that split's graph.
+    int    seg_split;            // split index, valid after _setup()
+    int    seg_n;                // number of segments, 0 = not set up
+    int    seg_next;             // next segment to compute
+    bool   seg_pending;          // the last computed segment ends in an AR whose finish is outstanding
+    bool   seg_post_done;        // splits after seg_split have run for this graph
+    int  * seg_bounds;
+    int    seg_bounds_capacity;
+    void * seg_tp_set_deferred;  // ggml_backend_cuda_tp_ar_set_deferred (proc address)
+    void * seg_tp_finish;        // ggml_backend_cuda_tp_ar_finish (proc address)
+
     struct ggml_context * ctx;
 
     ggml_backend_sched_eval_callback callback_eval;
@@ -3802,6 +3815,7 @@ void ggml_backend_sched_free(ggml_backend_sched_t sched) {
             ggml_backend_buffer_free(sched->wp_h2d_arena[b]);
         }
     }
+    free(sched->seg_bounds);
     ggml_gallocr_free(sched->galloc);
     ggml_free(sched->ctx);
     ggml_hash_set_free(&sched->hash_set);
@@ -4086,6 +4100,196 @@ enum ggml_status ggml_backend_sched_graph_compute_async_meta_end(
     GGML_ASSERT(i_split_meta >= 0);
     ggml_backend_t backend = sched->backends[sched->splits[i_split_meta].backend_id];
     return ggml_backend_meta_graph_compute_step_end(backend, i_slot, i_op);
+}
+
+// ---- Segmented execution (shard tensor-parallel rolling overlap) -------------------------------
+//
+// A graph whose GGML_OP_TP_ALLREDUCE nodes all sit in ONE split (the shard TP model: each rank is an
+// ordinary single-device model, so the whole graph is one GPU split) is computed in segments. Segment
+// k covers the split's nodes (previous AR, AR_k]; the last segment also carries any tail after the
+// final AR. Each segment is a node range of the split graph computed with ggml_graph_view on the split
+// backend, so the stream order is exactly the node order. Segment steps for two schedulers (A and B)
+// can be interleaved by the caller: a deferred AR launched by A's segment k is finished (host wait for
+// the peer) only after B's segment k has been enqueued. The deferred slot is passed to the CUDA backend
+// before each segment via ggml_backend_cuda_tp_ar_set_deferred(slot); the finish is
+// ggml_backend_cuda_tp_ar_finish(slot). Both hooks come from the backend registry; without them the
+// segmented path is unsupported and _setup() returns -1.
+
+typedef void (*ggml_backend_tp_ar_set_deferred_fn)(int slot);
+typedef void (*ggml_backend_tp_ar_finish_fn)(int slot);
+
+static int ggml_backend_sched_tp_segment_split(ggml_backend_sched_t sched) {
+    if (sched == nullptr || !sched->is_alloc || sched->n_splits < 1 ||
+            sched->callback_eval != nullptr || sched->callback_split != nullptr) {
+        return -1;
+    }
+    int i_split = -1;
+    for (int i = 0; i < sched->n_splits; i++) {
+        const struct ggml_cgraph * g = &sched->splits[i].graph;
+        bool has_ar = false;
+        for (int j = 0; j < g->n_nodes && !has_ar; j++) {
+            has_ar = g->nodes[j]->op == GGML_OP_TP_ALLREDUCE;
+        }
+        if (!has_ar) {
+            continue;
+        }
+        if (i_split >= 0) {
+            return -1; // AR nodes in more than one split: not segmentable
+        }
+        i_split = i;
+    }
+    return i_split;
+}
+
+int ggml_backend_sched_graph_compute_async_segments_setup(ggml_backend_sched_t sched) {
+    GGML_ASSERT(sched);
+    sched->seg_n = 0;
+    sched->seg_next = 0;
+    sched->seg_pending = false;
+    sched->seg_post_done = false;
+
+    const int i_split = ggml_backend_sched_tp_segment_split(sched);
+    if (i_split < 0) {
+        return -1;
+    }
+    ggml_backend_t backend = sched->backends[sched->splits[i_split].backend_id];
+    ggml_backend_dev_t dev = ggml_backend_get_device(backend);
+    ggml_backend_reg_t reg = dev != nullptr ? ggml_backend_dev_backend_reg(dev) : nullptr;
+    if (reg == nullptr) {
+        return -1;
+    }
+    void * set_deferred = ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_tp_ar_set_deferred");
+    void * finish       = ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_tp_ar_finish");
+    if (set_deferred == nullptr || finish == nullptr) {
+        return -1;
+    }
+
+    const struct ggml_cgraph * g = &sched->splits[i_split].graph;
+    if (sched->seg_bounds_capacity < g->n_nodes + 1) {
+        const int cap = g->n_nodes + 1;
+        int * bounds = (int *) realloc(sched->seg_bounds, cap * sizeof(int));
+        if (bounds == nullptr) {
+            return -1;
+        }
+        sched->seg_bounds = bounds;
+        sched->seg_bounds_capacity = cap;
+    }
+
+    int n = 0;
+    for (int j = 0; j < g->n_nodes; j++) {
+        if (g->nodes[j]->op == GGML_OP_TP_ALLREDUCE) {
+            sched->seg_bounds[n++] = j + 1;
+        }
+    }
+    if (n == 0) {
+        return -1;
+    }
+    if (sched->seg_bounds[n - 1] < g->n_nodes) {
+        sched->seg_bounds[n++] = g->n_nodes; // tail after the last AR: its own segment, no AR
+    }
+
+    sched->seg_split = i_split;
+    sched->seg_n = n;
+    sched->seg_tp_set_deferred = set_deferred;
+    sched->seg_tp_finish = finish;
+    return n;
+}
+
+enum ggml_status ggml_backend_sched_graph_compute_async_segments_begin(ggml_backend_sched_t sched) {
+    GGML_ASSERT(sched);
+    GGML_ASSERT(sched->seg_n > 0 && "ggml_backend_sched_graph_compute_async_segments_setup() first");
+
+    // Splits ahead of the AR split are ordinary work (they feed it).
+    ggml_backend_sched_compute_runner<false> runner(sched);
+    for (int split_id = 0; split_id < sched->seg_split; split_id++) {
+        ggml_status status = runner.prepare(split_id);
+        if (status != GGML_STATUS_SUCCESS) {
+            return status;
+        }
+        status = runner.compute_one(split_id);
+        if (status != GGML_STATUS_SUCCESS) {
+            return status;
+        }
+    }
+    // Copies this split's inputs; the segments are computed later, one by one.
+    const ggml_status status = runner.prepare(sched->seg_split);
+    if (status != GGML_STATUS_SUCCESS) {
+        return status;
+    }
+    sched->seg_next = 0;
+    sched->seg_pending = false;
+    sched->seg_post_done = false;
+    return GGML_STATUS_SUCCESS;
+}
+
+enum ggml_status ggml_backend_sched_graph_compute_async_segments_step(
+        ggml_backend_sched_t sched, size_t i_slot, bool * finished) {
+    GGML_ASSERT(sched);
+    GGML_ASSERT(finished);
+    GGML_ASSERT(sched->seg_next < sched->seg_n);
+
+    struct ggml_backend_sched_split * split = &sched->splits[sched->seg_split];
+    ggml_backend_t backend = sched->backends[split->backend_id];
+
+    const int i0 = sched->seg_next == 0 ? 0 : sched->seg_bounds[sched->seg_next - 1];
+    const int i1 = sched->seg_bounds[sched->seg_next];
+    GGML_ASSERT(i1 > i0);
+
+    ((ggml_backend_tp_ar_set_deferred_fn) sched->seg_tp_set_deferred)((int) i_slot);
+    struct ggml_cgraph gv = ggml_graph_view(&split->graph, i0, i1);
+    const enum ggml_status status = ggml_backend_graph_compute_async(backend, &gv);
+    if (status != GGML_STATUS_SUCCESS) {
+        return status;
+    }
+
+    sched->seg_pending = split->graph.nodes[i1 - 1]->op == GGML_OP_TP_ALLREDUCE;
+    sched->seg_next++;
+    *finished = sched->seg_next == sched->seg_n;
+    return GGML_STATUS_SUCCESS;
+}
+
+enum ggml_status ggml_backend_sched_graph_compute_async_segments_end(ggml_backend_sched_t sched, size_t i_slot) {
+    GGML_ASSERT(sched);
+    GGML_ASSERT(sched->seg_n > 0);
+
+    // Finish the AR launched by this slot's last segment (the peer rank's partial sum must be in).
+    if (sched->seg_pending) {
+        ((ggml_backend_tp_ar_finish_fn) sched->seg_tp_finish)((int) i_slot);
+        sched->seg_pending = false;
+    }
+
+    // Once every segment is enqueued and the AR is finished, the splits that consume the AR split's
+    // output can run, in the same order as the normal path.
+    if (sched->seg_next == sched->seg_n && !sched->seg_post_done) {
+        sched->seg_post_done = true;
+        const int i_split = sched->seg_split;
+        const int backend_id = sched->splits[i_split].backend_id;
+        if (sched->events[backend_id][sched->cur_copy] != nullptr) {
+            ggml_backend_event_record(sched->events[backend_id][sched->cur_copy], sched->backends[backend_id]);
+        }
+        if (i_split + 1 < sched->n_splits) {
+            ggml_backend_sched_compute_runner<false> runner(sched);
+            runner.prev_backend_id = backend_id;
+            for (int split_id = i_split + 1; split_id < sched->n_splits; split_id++) {
+                ggml_status status = runner.prepare(split_id);
+                if (status != GGML_STATUS_SUCCESS) {
+                    return status;
+                }
+                status = runner.compute_one(split_id);
+                if (status != GGML_STATUS_SUCCESS) {
+                    return status;
+                }
+            }
+        }
+    }
+    return GGML_STATUS_SUCCESS;
+}
+
+void ggml_backend_sched_graph_compute_async_segments_defer_off(ggml_backend_sched_t sched) {
+    GGML_ASSERT(sched);
+    if (sched->seg_tp_set_deferred != nullptr) {
+        ((ggml_backend_tp_ar_set_deferred_fn) sched->seg_tp_set_deferred)(-1);
+    }
 }
 
 void ggml_backend_sched_synchronize(ggml_backend_sched_t sched) {

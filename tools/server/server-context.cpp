@@ -5113,6 +5113,14 @@ private:
         wp_ss_timer t_ckpt(&wp_step_stats().tick_sub.ckpt_ns, &wp_step_stats().tick_sub.n_ckpt);
         const int id_task = slot.task->id;
 
+        // MAD-LAB: under LLAMA_GDN_REPLAY a draft rejected by the last verify leaves a rollback that only the
+        // next ubatch applies, so the state at this position does not exist yet; skip rather than abort
+        if (llama_memory_rs_pending(llama_get_memory(slot.ctx_tgt), slot.stream_slot_idx)) {
+            SLT_INF(slot, "checkpoint skipped at n_tokens = %" PRId64 ": recurrent rollback pending\n",
+                    (int64_t) slot.prompt.n_tokens() - n_tokens_cur);
+            return;
+        }
+
         // evict checkpoints within min-step of a previous checkpoint, unless they were
         // created by the current task
         // only when the list is full, otherwise short prompts keep just the oldest checkpoint

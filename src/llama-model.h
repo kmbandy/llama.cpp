@@ -23,6 +23,11 @@ struct llama_ubatch;
 struct llama_model_loader;
 struct llama_model;
 
+// MAD-LAB: give a draft that borrows a Meta-split (-sm tensor) target's LM head its own
+// device-local copy of that head (+ ml8 sidecars). Gated by WP_DFLASH_BORROW_META=1.
+// Returns true when draft->output now names the local copy. llama-model.cpp.
+bool llama_model_localize_borrowed_head(struct llama_model * draft, const struct llama_model * target);
+
 // available models
 enum llm_type {
     LLM_TYPE_UNKNOWN,
@@ -984,6 +989,12 @@ struct llama_model {
     // model has nothing to merge. Freed in ~llama_model; the original weights stay resident.
     struct ggml_context * ssm_ba_ctx = nullptr;
     ggml_backend_buffer_t ssm_ba_buf = nullptr;
+
+    // MAD-LAB: device-local copy of a borrowed target output head (+ ml8 sidecars) for a
+    // draft on the target's Meta buffer under -sm tensor. Owned here; see
+    // llama_model_localize_borrowed_head (llama-model.cpp). Null when unused.
+    struct ggml_context * borrowed_head_ctx = nullptr;
+    ggml_backend_buffer_t borrowed_head_buf = nullptr;
 
     // weight paging for NVMe→VRAM demand paging.
     //

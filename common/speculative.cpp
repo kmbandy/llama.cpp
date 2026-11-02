@@ -5126,6 +5126,11 @@ common_speculative_init_result::common_speculative_init_result(
             // state the whole services path is built on now rides the same guard. A draft
             // context never wants pooling, so this is unconditionally right here.
             cparams.pooling_type = LLAMA_POOLING_TYPE_NONE;
+
+            // MAD-LAB: under -sm tensor the target's head is Meta-split, which this draft's
+            // single-device scheduler cannot place. WP_DFLASH_BORROW_META=1 gives the draft
+            // its own device-local copy of the head (no-op otherwise).
+            llama_model_localize_borrowed_head(model_dft, model_tgt);
         }
 
         llama_context * ctx_dft = llama_init_from_model(model_dft, cparams);

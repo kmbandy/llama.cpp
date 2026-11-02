@@ -1241,6 +1241,66 @@ common_gguf_info common_get_gguf_info(const std::string & fname) {
     return info;
 }
 
+bool common_tp_resolve_shard_rank(common_params & params, std::string & err) {
+    if (params.tp_world <= 1 || params.model.path.empty()) {
+        return true;
+    }
+
+    struct gguf_init_params gguf_params = {
+        /* .no_alloc = */ true,
+        /* .ctx      = */ nullptr,
+    };
+    gguf_context_ptr gguf_ctx(gguf_init_from_file(params.model.path.c_str(), gguf_params));
+    if (!gguf_ctx) {
+        return true; // missing or unreadable: the model loader reports it
+    }
+
+    // Reads an integer metadata value of any width into *out; false when absent or not an integer.
+    auto read_int = [&](const char * key, int64_t * out) -> bool {
+        const int64_t id = gguf_find_key(gguf_ctx.get(), key);
+        if (id < 0) {
+            return false;
+        }
+        switch (gguf_get_kv_type(gguf_ctx.get(), id)) {
+            case GGUF_TYPE_UINT8:  *out = gguf_get_val_u8 (gguf_ctx.get(), id); return true;
+            case GGUF_TYPE_UINT16: *out = gguf_get_val_u16(gguf_ctx.get(), id); return true;
+            case GGUF_TYPE_UINT32: *out = gguf_get_val_u32(gguf_ctx.get(), id); return true;
+            case GGUF_TYPE_INT8:   *out = gguf_get_val_i8 (gguf_ctx.get(), id); return true;
+            case GGUF_TYPE_INT16:  *out = gguf_get_val_i16(gguf_ctx.get(), id); return true;
+            case GGUF_TYPE_INT32:  *out = gguf_get_val_i32(gguf_ctx.get(), id); return true;
+            default:               return false;
+        }
+    };
+
+    int64_t file_world = 0;
+    int64_t file_rank  = 0;
+    const bool is_shard = read_int("tp.world", &file_world);
+    if (!is_shard) {
+        if (params.split_mode != LLAMA_SPLIT_MODE_TENSOR) {
+            err = "--tp-world " + std::to_string(params.tp_world) + " was given, but '" + params.model.path +
+                  "' is not a tensor-parallel shard (no tp.world key) and -sm tensor is not in use";
+            return false;
+        }
+        return true; // a full model under the meta device: the world comes from the flags
+    }
+    if (!read_int("tp.rank", &file_rank)) {
+        err = "'" + params.model.path + "' declares tp.world but no tp.rank";
+        return false;
+    }
+    if (file_world != params.tp_world) {
+        err = "--tp-world " + std::to_string(params.tp_world) + " disagrees with the shard's tp.world " +
+              std::to_string(file_world);
+        return false;
+    }
+    if (params.tp_rank_set && params.tp_rank != file_rank) {
+        err = "--tp-rank " + std::to_string(params.tp_rank) + " disagrees with the shard's tp.rank " +
+              std::to_string(file_rank) + " ('" + params.model.path + "')";
+        return false;
+    }
+    params.tp_rank = (int32_t) file_rank;
+    return true;
+}
+
 common_init_result::common_init_result(common_params & params, bool model_only) :
     pimpl(new impl{}) {
     auto mparams = common_model_params_to_llama(params);
@@ -1813,10 +1873,14 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
     mparams.sidecar_files   = params.model_sidecar_ptrs.empty() ? nullptr : params.model_sidecar_ptrs.data();
     mparams.n_sidecar_files = params.model_sidecar_ptrs.size();
 
-    // cross-machine pipeline band
-    mparams.tp_world        = (uint32_t) std::max(0, params.tp_world);
-    mparams.tp_rank_first   = (uint32_t) std::max(0, params.tp_rank);
-    mparams.tp_head_devices = (uint32_t) std::max(0, params.tp_head_devices);
+    // cross-machine TENSOR parallelism band: the meta device's window only. Under -sm none (or
+    // layer/row) a tp_world > 1 names a shard model, which is an ordinary single-device model and
+    // must not see the meta window: no forced token_embd CPU override, no LM-head device window.
+    // The shard's world and rank come from its GGUF (hparams), not from these fields.
+    const bool tp_meta = params.split_mode == LLAMA_SPLIT_MODE_TENSOR;
+    mparams.tp_world        = tp_meta ? (uint32_t) std::max(0, params.tp_world)       : 0;
+    mparams.tp_rank_first   = tp_meta ? (uint32_t) std::max(0, params.tp_rank)        : 0;
+    mparams.tp_head_devices = tp_meta ? (uint32_t) std::max(0, params.tp_head_devices) : 0;
 
     mparams.pipeline_layer_first = params.pipeline_layer_first;
     mparams.pipeline_layer_last  = params.pipeline_layer_last;

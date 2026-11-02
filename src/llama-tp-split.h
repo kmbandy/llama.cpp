@@ -10,6 +10,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <vector>
 
 // Distribute `ne_s` rows over `n_devices_eff` of `n_devices` devices.
@@ -75,4 +76,21 @@ inline void llama_tp_split_row_range(
     }
     *first = off;
     *last  = off + (jw < n_devices ? ne[jw] : 0);
+}
+
+// WP_TP_GDN_REPLAY=1 lets LLAMA_GDN_REPLAY run under --split-mode tensor: the replay log
+// (cache_gdnlog_l*) is then split head-wise like cache_s_l* (llama_meta_device_get_split_state).
+// Off by default, which keeps the replay forced off under tensor parallelism.
+inline bool llama_tp_gdn_replay_enabled() {
+    static const bool v = [] { const char * e = std::getenv("WP_TP_GDN_REPLAY"); return e != nullptr && e[0] == '1'; }();
+    return v;
+}
+
+// WP_TP_BA_MERGE=1 lets the merged beta/alpha projection (ssm_ba_merged, llama_model_build_ssm_ba_merged)
+// be built under --split-mode tensor: the [beta | alpha] weight is split per device like ssm_beta/ssm_alpha
+// (two segments, llama_meta_device_get_split_state) and its output views map back to the per-segment split.
+// Off by default, which keeps the per-layer skip under tensor parallelism.
+inline bool llama_tp_ba_merge_enabled() {
+    static const bool v = [] { const char * e = std::getenv("WP_TP_BA_MERGE"); return e != nullptr && e[0] == '1'; }();
+    return v;
 }

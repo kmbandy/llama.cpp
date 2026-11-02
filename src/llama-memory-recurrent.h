@@ -113,6 +113,9 @@ public:
     bool rs_view_set(llama_seq_id seq_id, uint32_t rollback);
     void rs_view_clear(llama_seq_id seq_id);
 
+    // LLAMA_GDN_REPLAY: a rollback is pending, so the live state is not materialized until the next ubatch
+    bool rs_pending(llama_seq_id seq_id) const;
+
     // computed before each graph build
     uint32_t n = 0;
 

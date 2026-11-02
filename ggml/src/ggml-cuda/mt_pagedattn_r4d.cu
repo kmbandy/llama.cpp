@@ -766,9 +766,9 @@ bool ggml_cuda_op_paged_attn_mt_r4d(ggml_backend_cuda_context & ctx, ggml_tensor
     // replay. So: the very first call into this function, ever, must be eager (not under
     // capture) — once that eager warm-up call has succeeded, every later call (captured or not)
     // is fine, because the memo is already resolved.
-    static std::atomic<bool> g_r4d_warmed_up{false};
+    static std::atomic<bool> g_r4d_warmed_up[GGML_CUDA_MAX_DEVICES] = {};  // per device: each device's first call must be eager
     cudaStream_t stream = ctx.stream();
-    if (!g_r4d_warmed_up.load(std::memory_order_acquire)) {
+    if (!g_r4d_warmed_up[ctx.device].load(std::memory_order_acquire)) {
         cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
         const bool is_capturing = cudaStreamIsCapturing(stream, &cap) == cudaSuccess
                                    && cap != cudaStreamCaptureStatusNone;
@@ -979,7 +979,7 @@ bool ggml_cuda_op_paged_attn_mt_r4d(ggml_backend_cuda_context & ctx, ggml_tensor
                        kernel_name, rc, q_len, r4d_num_seqs, n_heads, n_kv_heads, args.max_ctx, max_bps);
         }
 
-        g_r4d_warmed_up.store(true, std::memory_order_release);
+        g_r4d_warmed_up[ctx.device].store(true, std::memory_order_release);
 
         // ── 6. Compact slot-indexed bf16 output -> packed F16 dst ─────────────────────────────
         {
@@ -1105,7 +1105,7 @@ bool ggml_cuda_op_paged_attn_mt_r4d(ggml_backend_cuda_context & ctx, ggml_tensor
             }
         }
 
-        g_r4d_warmed_up.store(true, std::memory_order_release);
+        g_r4d_warmed_up[ctx.device].store(true, std::memory_order_release);
         r4d_log_once_per_seq(num_seqs, n_launched, max_ctx);
     }
 
