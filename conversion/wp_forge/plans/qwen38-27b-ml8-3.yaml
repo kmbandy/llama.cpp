@@ -1,0 +1,20 @@
+# Qwen3.8-27B (dense, arch qwen35) at ml8-3, the 3-bit twin of the production
+# /home/kmbandy/models/Qwen3.8-27B-ml8-4.gguf. Text model only (no vision tower).
+# Source revision observed on 2026-11-01: Qwen/Qwen3.8-27B @ 1d4bf0f2ff6012fd82039f2fa52739d0dd7c60c0.
+# The convert path cannot pin a revision (the stock converter streams resolve/main),
+# so this plan follows main; re-check the sha before trusting the output.
+#
+# Type map (production ml8-4 file, 1941 tensors):
+#   every ML8_4 weight            -> ml8_3 (ML8_3 + F8 [K/64, 8] sidecar)
+#   token_embd.weight (Q8_0)      -> q8_0 (rule below; the forge would otherwise take ml8 unrotated)
+#   output.weight (ML8_4)         -> ml8_3 (kronecker role)
+#   blk.64.* MTP/nextn (Q8_0)     -> forge's own nextn fallback to q8_0
+#   ssm_alpha / ssm_beta (Q8_0)   -> forge's own no-rotation-role fallback to q8_0
+#   norms, ssm_a/conv1d/dt/norm   -> keep (F32), as converted
+name: Qwen3.8-27B-ml8-3
+source: hf:Qwen/Qwen3.8-27B
+output: {machine: mad-lab-main, path: /home/kmbandy/models}
+quant:
+  default: ml8_3
+  rules:
+    - {match: '^token_embd\.weight$', type: q8_0}
