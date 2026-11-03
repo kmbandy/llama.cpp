@@ -797,8 +797,10 @@ static void ml8_4_radiance_cache_clear_all(void) {
 // file (it needs ml8_expand_cache_entry, declared alongside the ML8_4
 // prefill expander below) but must be invoked from
 // ggml_cuda_ml8_clear_cache() here, on every CUDA device buffer teardown.
+#ifdef GGML_HIP_AITER
 static void ml8_expand_cache_clear_all(void);
 static void ml8_expand_prefetch_clear_all(void);
+#endif
 
 void ggml_cuda_ml8_clear_cache(void) {
     {
@@ -838,10 +840,10 @@ void ggml_cuda_ml8_clear_cache(void) {
     // Weight paging / buffer reload: a cached expand-cache entry's w_data key
     // could otherwise alias a freshly-loaded weight at the same address.
     ml8_expand_cache_clear_all();
-#endif
     // Expander prefetch successor/slot state holds ggml_tensor* and
     // ml8_weight_repack_t* keys/values into the repack maps torn down above.
     ml8_expand_prefetch_clear_all();
+#endif
 }
 
 // ─────────────────────────────────────────────────────────────────────
