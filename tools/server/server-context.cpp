@@ -7392,9 +7392,8 @@ private:
 
                     SLT_TRC(slot, "cached n_tokens = %d, memory_seq_rm [%d, end)\n", slot.prompt.n_tokens(), p0);
 
-                    const llama_pos cache_pos_max_trim = llama_memory_seq_pos_max(llama_get_memory(slot.ctx_tgt), slot.stream_slot_idx);
                     {
-                        const llama_pos cache_pos_max = cache_pos_max_trim;
+                        const llama_pos cache_pos_max = llama_memory_seq_pos_max(llama_get_memory(slot.ctx_tgt), slot.stream_slot_idx);
                         if (p0 > cache_pos_max + 1) {
                             SLT_WRN(slot, "TOKEN/CACHE DRIFT: p0 = %d, n_tokens = %d, n_prompt_cached = %d, cache_pos_max = %d\n",
                                     p0, slot.prompt.n_tokens(), slot.stats.n_prompt_cached, cache_pos_max);
@@ -7412,13 +7411,7 @@ private:
                     // truncates the KV range it was tracking to p0. It touches no KV
                     // memory, so it's safe to call unconditionally here, and must sit
                     // after the seq_rm so p0 already reflects the trimmed range.
-                    //
-                    // Only when the trim removed cached positions: this runs before EVERY prompt
-                    // chunk, and for a plain continuation (p0 == pos_max + 1) nothing is stale.
-                    // An unconditional reset there resolved the draft-mtp prefill pipeline's
-                    // pending catch-up right after the previous chunk was issued, blocking the
-                    // host on it and serializing target and draft for the whole prompt.
-                    if (slot.can_speculate() && slot.ctx_dft && p0 <= cache_pos_max_trim) {
+                    if (slot.can_speculate() && slot.ctx_dft) {
                         common_speculative_reset(slot.spec, slot.stream_slot_idx);
                         SLT_DBG(slot, "draft cache trimmed to p0=%d\n", p0);
                     }
