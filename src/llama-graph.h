@@ -184,12 +184,6 @@ public:
 };
 
 // similar to llm_graph_input_embd but with an additional hidden state input, fed from ubatch.embd_state
-// Device-resident source for the next decode's embd_state rows (draft-mtp prefill handoff):
-// batch row b >= shift reads row (b - shift) of `src` (a [n_embd_state, n] F32 tensor on the
-// draft's device); rows below `shift` still come from the ubatch's host embd_state. Thread-local,
-// set by llama_context::decode() around one decode call; nullptr disables.
-void llm_graph_set_embd_state_device(struct ggml_tensor * src, int32_t shift);
-
 class llm_graph_input_embd_h : public llm_graph_input_i {
 public:
     llm_graph_input_embd_h(int64_t n_embd, int64_t n_embd_state) : n_embd(n_embd), n_embd_state(n_embd_state) {}

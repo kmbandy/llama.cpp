@@ -2219,14 +2219,6 @@ llama_context::~llama_context() {
             ggml_backend_event_free(nextn_stage_event[slot]);
         }
     }
-    if (nextn_stage_dev_buf != nullptr) {
-        ggml_backend_buffer_free(nextn_stage_dev_buf);
-        nextn_stage_dev_buf = nullptr;
-    }
-    if (nextn_stage_dev_ctx != nullptr) {
-        ggml_free(nextn_stage_dev_ctx);
-        nextn_stage_dev_ctx = nullptr;
-    }
 
     // MAD-LAB (WP_LAYER_INP_NARROW_SYNC): free any per-layer events created
     // by extract_layer_inputs(). No-op unless the env var was set.
@@ -3527,45 +3519,6 @@ void llama_context::nextn_stage_enable() {
         LLAMA_LOG_INFO("%s: nextn staging enabled on ctx=%p (handoff=%s)\n",
                 __func__, (void *) this, nextn_stage_pinned_enabled ? "pinned" : "host");
     }
-}
-
-bool llama_context::nextn_stage_device_ensure(ggml_backend_t backend0, uint32_t n_embd) {
-    if (nextn_stage_dev_failed) {
-        return false;
-    }
-    if (nextn_stage_dev[0] != nullptr) {
-        return nextn_stage_dev[0]->ne[0] == (int64_t) n_embd;
-    }
-    ggml_backend_dev_t dev = ggml_backend_get_device(backend0);
-    if (dev == nullptr || ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_GPU) {
-        nextn_stage_dev_failed = true;
-        return false;
-    }
-    ggml_init_params ip = { 2 * ggml_tensor_overhead(), nullptr, true };
-    nextn_stage_dev_ctx = ggml_init(ip);
-    for (int slot = 0; slot < 2; ++slot) {
-        nextn_stage_dev[slot] = ggml_new_tensor_2d(nextn_stage_dev_ctx, GGML_TYPE_F32, n_embd, std::max<int64_t>(cparams.n_batch, 1));
-        ggml_format_name(nextn_stage_dev[slot], "nextn_stage_dev%d", slot);
-    }
-    nextn_stage_dev_buf = ggml_backend_alloc_ctx_tensors_from_buft(nextn_stage_dev_ctx, ggml_backend_get_default_buffer_type(backend0));
-    if (nextn_stage_dev_buf == nullptr) {
-        LLAMA_LOG_WARN("%s: VRAM nextn stage allocation failed -- staging through the host\n", __func__);
-        ggml_free(nextn_stage_dev_ctx);
-        nextn_stage_dev_ctx = nullptr;
-        nextn_stage_dev[0] = nextn_stage_dev[1] = nullptr;
-        nextn_stage_dev_failed = true;
-        return false;
-    }
-    LLAMA_LOG_INFO("%s: nextn rows handed to the draft in VRAM (%.1f MiB)\n", __func__,
-                   ggml_backend_buffer_get_size(nextn_stage_dev_buf) / (1024.0 * 1024.0));
-    return true;
-}
-
-ggml_tensor * llama_context::get_nextn_stage_device(int slot) const {
-    if (slot < 0 || slot > 1 || !nextn_stage_dev_valid[slot]) {
-        return nullptr;
-    }
-    return nextn_stage_dev[slot];
 }
 
 bool llama_context::nextn_stage_pinned_ensure(ggml_backend_t backend0, uint32_t n_embd) {
@@ -5651,22 +5604,6 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     // wp_input_async_scope
     const wp_input_async_scope input_async_decode(backends);
 
-    // draft-mtp: embd_state rows from the target's VRAM stage for this call only
-    struct embd_state_dev_scope {
-        bool on;
-        embd_state_dev_scope(ggml_tensor * src, int32_t shift) : on(src != nullptr) {
-            if (on) {
-                llm_graph_set_embd_state_device(src, shift);
-            }
-        }
-        ~embd_state_dev_scope() {
-            if (on) {
-                llm_graph_set_embd_state_device(nullptr, 0);
-            }
-        }
-    } embd_state_dev(embd_state_dev_src, embd_state_dev_shift);
-    embd_state_dev_src = nullptr;
-
     if (!memory) {
         LLAMA_LOG_DEBUG("%s: cannot decode batches with this context (calling encode() instead)\n", __func__);
         return encode(batch_inp);
@@ -5955,14 +5892,6 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     if (nextn_stage_enabled) {
         nextn_stage_write = 1 - nextn_stage_write;
         nextn_stage_n_tokens[nextn_stage_write] = 0;
-        // prompt-sized calls stage on the device (the draft reads them there); small verify
-        // calls keep the full host copy. Decided once per call so all its ubatches agree.
-        static const bool dev_handoff = [] {
-            const char * e = getenv("WP_MTP_DEVICE_HANDOFF");
-            return e == nullptr || e[0] != '0';
-        }();
-        nextn_stage_dev_call = dev_handoff && !nextn_stage_dev_failed && n_tokens_all > 32 && cparams.n_seq_max == 1;
-        nextn_stage_dev_valid[nextn_stage_write] = nextn_stage_dev_call;
         nextn_stage_chunk_id++;
         nextn_stage_copy_ns = 0; // reset-then-sum across this call's ubatches, see wp_nextn_stage_copy_ns()
     }
@@ -6377,28 +6306,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                             // the way it does for pageable memory -- see
                             // draft-handoff-device-0912.txt's "PROBLEM" section for the
                             // root cause this directly targets.
-                            if (nextn_stage_dev_call && !is_meta && nextn_stage_device_ensure(dev0_backend, n_embd) &&
-                                    offset + n_rows <= nextn_stage_dev[nextn_stage_write]->ne[1]) {
-                                // rows stay in VRAM for the draft (D2D, cheap); only the last row of
-                                // this ubatch goes to the host slot (pending_h / verify bookkeeping)
-                                ggml_tensor * dslot = nextn_stage_dev[nextn_stage_write];
-                                ggml_init_params vp = { 2 * ggml_tensor_overhead(), nullptr, true };
-                                ggml_context * vctx = ggml_init(vp);
-                                ggml_tensor * dv = ggml_view_2d(vctx, dslot, n_embd, n_rows, dslot->nb[1], offset * dslot->nb[1]);
-                                ggml_backend_view_init(dv);
-                                ggml_tensor * sv = dev0_tensor;
-                                if (dev0_tensor->ne[1] != n_rows) {
-                                    sv = ggml_view_2d(vctx, dev0_tensor, n_embd, n_rows, dev0_tensor->nb[1], 0);
-                                    ggml_backend_view_init(sv);
-                                }
-                                ggml_backend_tensor_copy_async(dev0_backend, dev0_backend, sv, dv);
-                                ggml_free(vctx);
-                                const size_t row_b = (size_t) n_embd * sizeof(float);
-                                ggml_backend_tensor_get_async(dev0_backend, dev0_tensor, dst + (n_rows - 1) * n_embd, (n_rows - 1) * row_b, row_b);
-                            } else {
-                                nextn_stage_dev_valid[nextn_stage_write] = false;
-                                ggml_backend_tensor_get_async(dev0_backend, dev0_tensor, dst, 0, n_rows*n_embd*sizeof(float));
-                            }
+                            ggml_backend_tensor_get_async(dev0_backend, dev0_tensor, dst, 0, n_rows*n_embd*sizeof(float));
 
                             // Record IMMEDIATELY after issuing the copy, on the same
                             // backend -- this is what lets resolve_pending() (one chunk
@@ -10131,14 +10039,6 @@ int llama_get_embd_nextn_stage_index(llama_context * ctx) {
 
 uint64_t llama_get_nextn_stage_copy_ns(llama_context * ctx) {
     return ctx->wp_nextn_stage_copy_ns();
-}
-
-struct ggml_tensor * llama_get_nextn_stage_device(llama_context * ctx, int slot) {
-    return ctx->get_nextn_stage_device(slot);
-}
-
-void llama_set_embd_state_device(llama_context * ctx, struct ggml_tensor * src, int32_t shift) {
-    ctx->set_embd_state_device(src, shift);
 }
 
 const float * llama_get_embeddings_nextn_staged_at(llama_context * ctx, int slot, uint32_t * n_tokens) {

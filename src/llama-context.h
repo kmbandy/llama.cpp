@@ -169,15 +169,6 @@ struct llama_context {
     // never enabled or that slot has not been written yet.
     const float * get_embeddings_nextn_staged_at(int slot, uint32_t * n_tokens_out);
 
-    // Device copy of the same staged rows (WP_MTP_DEVICE_HANDOFF, single device): the F32
-    // [n_embd, n_batch] VRAM slot written by that decode() call, or nullptr if that call staged
-    // through the host only. Only the last row of each ubatch reaches the host slot then.
-    ggml_tensor * get_nextn_stage_device(int slot) const;
-
-    // Draft side: the next decode() reads embd_state batch rows >= shift from `src` rows
-    // (row - shift) on the device instead of the batch's host buffer. One-shot; nullptr clears.
-    void set_embd_state_device(ggml_tensor * src, int32_t shift) { embd_state_dev_src = src; embd_state_dev_shift = shift; }
-
     // dense-segment head: the nextn buffer is filled from the tail segment's
     // wire sideband instead of the local graph, which never sets the width.
     // The wire owner declares it here so *_ith accessors stride correctly.
@@ -717,18 +708,6 @@ private:
     // in ways a plain std::vector never does, so this is a real fallback
     // path, not just defensive code.
     bool nextn_stage_pinned_ensure(ggml_backend_t backend0, uint32_t n_embd);
-
-    // see get_nextn_stage_device()
-    ggml_context *        nextn_stage_dev_ctx      = nullptr;
-    ggml_backend_buffer_t nextn_stage_dev_buf      = nullptr;
-    ggml_tensor *         nextn_stage_dev[2]       = {nullptr, nullptr};
-    bool                  nextn_stage_dev_valid[2] = {false, false};
-    bool                  nextn_stage_dev_call     = false;   // this decode() call stages on the device
-    bool                  nextn_stage_dev_failed   = false;
-    bool nextn_stage_device_ensure(ggml_backend_t backend0, uint32_t n_embd);
-
-    ggml_tensor * embd_state_dev_src   = nullptr;
-    int32_t       embd_state_dev_shift = 0;
 
     // host buffers for output layer input embeddings, per layer
     // populated when cparams.output_layer_inp[il] is true

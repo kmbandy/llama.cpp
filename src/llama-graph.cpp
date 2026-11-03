@@ -167,55 +167,6 @@ bool llm_graph_input_hidden::can_reuse(const llm_graph_params & params) {
     return res;
 }
 
-static thread_local ggml_tensor * g_embd_state_dev_src   = nullptr;
-static thread_local int32_t       g_embd_state_dev_shift = 0;
-
-void llm_graph_set_embd_state_device(ggml_tensor * src, int32_t shift) {
-    g_embd_state_dev_src   = src;
-    g_embd_state_dev_shift = shift;
-}
-
-// Copy this ubatch's embd_state rows from the device source where the batch rows allow it.
-// Returns false (nothing copied) when the rows are not one ascending run or out of range.
-static bool llm_embd_state_from_device(ggml_tensor * h, const llama_ubatch * ubatch, int64_t n_embd_state) {
-    ggml_tensor * src = g_embd_state_dev_src;
-    if (src == nullptr || ubatch->data == nullptr || ubatch->data->batch_idxs.size() != (size_t) ubatch->n_tokens ||
-            src->type != GGML_TYPE_F32 || src->ne[0] != n_embd_state || h->type != GGML_TYPE_F32) {
-        return false;
-    }
-    const auto &  idx   = ubatch->data->batch_idxs;
-    const int64_t n     = ubatch->n_tokens;
-    const int32_t shift = g_embd_state_dev_shift;
-    for (int64_t i = 1; i < n; ++i) {
-        if (idx[i] != idx[0] + (int32_t) i) {
-            return false;
-        }
-    }
-    // host rows (batch idx < shift) come first in an ascending run
-    const int64_t n_host = std::min<int64_t>(std::max<int64_t>(shift - idx[0], 0), n);
-    const int64_t n_dev  = n - n_host;
-    const int64_t dev0   = idx[0] + n_host - shift;
-    if (n_dev > 0 && (dev0 < 0 || dev0 + n_dev > src->ne[1])) {
-        return false;
-    }
-    const size_t row = (size_t) n_embd_state * sizeof(float);
-    if (n_host > 0) {
-        GGML_ASSERT(ubatch->embd_state && "host embd_state rows required below the device shift");
-        ggml_backend_tensor_set(h, ubatch->embd_state, 0, n_host * row);
-    }
-    if (n_dev > 0) {
-        ggml_init_params ip = { 2 * ggml_tensor_overhead(), nullptr, true };
-        ggml_context * vctx = ggml_init(ip);
-        ggml_tensor * sv = ggml_view_2d(vctx, src, n_embd_state, n_dev, src->nb[1], dev0 * src->nb[1]);
-        ggml_tensor * dv = ggml_view_2d(vctx, h, n_embd_state, n_dev, h->nb[1], n_host * h->nb[1]);
-        ggml_backend_view_init(sv);
-        ggml_backend_view_init(dv);
-        ggml_backend_tensor_copy(sv, dv);
-        ggml_free(vctx);
-    }
-    return true;
-}
-
 void llm_graph_input_embd_h::set_input(const llama_ubatch * ubatch) {
     ASSERT_EMBD_OR_TOKEN(*ubatch);
 
@@ -234,9 +185,6 @@ void llm_graph_input_embd_h::set_input(const llama_ubatch * ubatch) {
     GGML_ASSERT(ubatch->embd_state && "this graph requires a state embedding, see llama_batch_ext_set_embd_state()");
     GGML_ASSERT(n_embd_state == h->ne[0]);
 
-    if (llm_embd_state_from_device(h, ubatch, n_embd_state)) {
-        return;
-    }
     ggml_backend_tensor_set(h, ubatch->embd_state, 0, n_tokens*n_embd_state*ggml_element_size(h));
 }
 
