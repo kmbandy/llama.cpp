@@ -8290,9 +8290,7 @@ private:
         // prompt batch followed by at least that many more prompt tokens of the same single slot
         // feeds the draft nothing it keeps: skip its catch-up (and the tap gather behind it).
         bool spec_skip_batch = false;
-        // any impl that keeps the full prompt reports tail 0 (the min across impls), so this
-        // only fires for DFlash or a draft-mtp run with WP_MTP_PREFILL_TAIL set
-        if (spec && !spec_defer_slot &&
+        if (spec && !spec_defer_slot && spec_dflash_only() &&
                 !(segment_client && segment_client->has_remote_segments())) {
             const int32_t tail = common_speculative_prompt_tail(spec);
             server_slot * only = nullptr;
