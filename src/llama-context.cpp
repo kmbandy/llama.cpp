@@ -3584,8 +3584,8 @@ const float * llama_context::get_embeddings_nextn_staged_at(int slot, uint32_t *
         return nullptr;
     }
 
-    if (nextn_stage_pinned_enabled && nextn_stage_pinned_data[slot] != nullptr) {
-        if (nextn_stage_n_tokens[slot] == 0) {
+    if (nextn_stage_pinned_enabled) {
+        if (nextn_stage_pinned_data[slot] == nullptr || nextn_stage_n_tokens[slot] == 0) {
             return nullptr;
         }
 
@@ -6186,14 +6186,9 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                     // 0's simple backend internally -- but gives the caller no way to
                     // record an event on it afterward).
                     bool wrote_pinned = false;
-                    // Single-device (non-meta) backends take the same pinned path on
-                    // backend_h itself; without this the copy fell through to the
-                    // pageable vector while the reader, still in pinned mode, only
-                    // looked at the never-written pinned slot (have=0).
-                    if (nextn_stage_pinned_enabled) {
-                        const bool is_meta = ggml_backend_is_meta(backend_h);
-                        ggml_backend_t dev0_backend = is_meta ? ggml_backend_meta_simple_backend(backend_h, 0) : backend_h;
-                        ggml_tensor  * dev0_tensor  = is_meta ? ggml_backend_meta_get_simple_tensor(t_h_nextn, 0) : t_h_nextn;
+                    if (nextn_stage_pinned_enabled && ggml_backend_is_meta(backend_h)) {
+                        ggml_backend_t dev0_backend = ggml_backend_meta_simple_backend(backend_h, 0);
+                        ggml_tensor  * dev0_tensor  = ggml_backend_meta_get_simple_tensor(t_h_nextn, 0);
                         if (dev0_backend != nullptr && dev0_tensor != nullptr &&
                                 nextn_stage_pinned_ensure(dev0_backend, n_embd)) {
                             float * dst = nextn_stage_pinned_data[nextn_stage_write] + offset*n_embd;
