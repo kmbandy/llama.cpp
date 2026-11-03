@@ -1527,38 +1527,25 @@ static void ggml_backend_cuda_buffer_set_tensor(ggml_backend_buffer_t buffer, gg
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *) buffer->context;
 
     ggml_cuda_set_device(ctx->device);
-    // Bounded: the scope spans a whole decode(), so a prefill ubatch would otherwise stage every
-    // scheduler split input (e.g. the DS4.1 spine's 160 MiB per-layer expert-dispatch outputs) and
-    // grow two pinned halves to many GiB that are never freed. Uploads that do not fit take the
-    // synchronous path below, exactly as before the staging existed.
-    static constexpr size_t k_stage_max_tensor = 16u << 20;
-    static constexpr size_t k_stage_max_half   = 64u << 20;
-    const size_t stage_aligned = (size + 255) & ~(size_t) 255;
-    const bool stage_fits = g_cuda_input_stage_cur != nullptr && stage_aligned <= k_stage_max_tensor &&
-                            g_cuda_input_stage_cur->off + stage_aligned <= k_stage_max_half;
-    const bool input_scope = g_cuda_input_stream != nullptr && g_cuda_input_device == ctx->device &&
-                             !ggml_cuda_ml8_inplace_eligible(tensor);
-    if (input_scope && stage_fits) {
+    if (g_cuda_input_stream != nullptr && g_cuda_input_device == ctx->device && !ggml_cuda_ml8_inplace_eligible(tensor)) {
         ggml_cuda_input_stage * st = g_cuda_input_stage_cur;
-        st->want = std::max(st->want, st->off + stage_aligned);
-        if (st->buf[st->cur] != nullptr && st->off + stage_aligned <= st->cap[st->cur]) {
-            char * src = st->buf[st->cur] + st->off;
-            memcpy(src, data, size);
-            st->off += stage_aligned;
-            CUDA_CHECK(cudaMemcpyAsync((char *) tensor->data + offset, src, size, cudaMemcpyHostToDevice, g_cuda_input_stream));
-            // guard this half by its own copies only (an event at scope end would also cover the
-            // graph enqueued inside a compute scope, and reusing the half would wait for it)
-            CUDA_CHECK(cudaEventRecord(st->ev[st->cur], g_cuda_input_stream));
-            st->rec[st->cur] = true;
-            return;
+        const size_t aligned = (size + 255) & ~(size_t) 255;
+        if (st != nullptr) {
+            st->want = std::max(st->want, st->off + aligned);
+            if (st->buf[st->cur] != nullptr && st->off + aligned <= st->cap[st->cur]) {
+                char * src = st->buf[st->cur] + st->off;
+                memcpy(src, data, size);
+                st->off += aligned;
+                CUDA_CHECK(cudaMemcpyAsync((char *) tensor->data + offset, src, size, cudaMemcpyHostToDevice, g_cuda_input_stream));
+                // guard this half by its own copies only (an event at scope end would also cover the
+                // graph enqueued inside a compute scope, and reusing the half would wait for it)
+                CUDA_CHECK(cudaEventRecord(st->ev[st->cur], g_cuda_input_stream));
+                st->rec[st->cur] = true;
+                return;
+            }
         }
         CUDA_CHECK(cudaMemcpyAsync((char *) tensor->data + offset, data, size, cudaMemcpyHostToDevice, g_cuda_input_stream));
         return;
-    }
-    if (input_scope) {
-        // the host may be ahead of the GPU on this stream (staged uploads above): drain it so the
-        // synchronous copy below cannot overwrite a tensor a still-queued graph reads
-        CUDA_CHECK(cudaStreamSynchronize(g_cuda_input_stream));
     }
 
     // MAD-114: use synchronous cudaMemcpy instead of cudaMemcpyAsync+sync.

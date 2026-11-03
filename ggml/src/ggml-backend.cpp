@@ -1360,12 +1360,12 @@ struct ggml_backend_sched {
     // ggml_backend_sched_compute_runner::stage_user_input). n_copies > 1 only.
     ggml_backend_buffer_t input_staging[GGML_SCHED_MAX_COPIES];
     size_t                input_staging_size[GGML_SCHED_MAX_COPIES];
-    // One event per staging slot, recorded after that slot's last H2D: reusing the slot only has to
-    // wait for its own copies, not for the previous compute's whole graph (the guard used to wait on
-    // events[backend][cur_copy], which the previous split had just recorded). input_cpy itself needs no
-    // host wait: it is overwritten by an H2D on the same stream that reads it. Slot 0 only: rotating
-    // over several slots kept one never-shrinking pinned buffer per slot (each regrowing separately
-    // with a device sync), which cost DS4.1 prefill ~20% for no gain over the single guarded slot.
+    // Staging-slot rotation independent of cur_copy (which only advances on alloc, i.e. not across
+    // reused graphs), plus one event per slot recorded after that slot's last H2D: reusing a slot
+    // only has to wait for its own copies from GGML_SCHED_MAX_COPIES computes ago, not for the
+    // previous compute's whole graph. input_cpy itself needs no host wait: it is overwritten by
+    // an H2D on the same stream that reads it.
+    int                  input_staging_rot;
     ggml_backend_event_t input_staging_ev[GGML_SCHED_MAX_COPIES];
     int                  input_staging_ev_backend[GGML_SCHED_MAX_COPIES];
     bool                 input_staging_ev_rec[GGML_SCHED_MAX_COPIES];
@@ -3181,6 +3181,7 @@ static bool wp_sched_input_consumed(const struct ggml_backend_sched_split * spli
 
 template<bool collect_split_stats>
 static enum ggml_status ggml_backend_sched_compute_splits_impl(ggml_backend_sched_t sched) {
+    sched->input_staging_rot = (sched->input_staging_rot + 1) % GGML_SCHED_MAX_COPIES;
     GGML_ASSERT(sched);
     struct ggml_backend_sched_split * splits = sched->splits;
     wp_sched_split_stats split_stats;
@@ -3247,8 +3248,8 @@ static enum ggml_status ggml_backend_sched_compute_splits_impl(ggml_backend_sche
         }
         const size_t nbytes = ggml_nbytes(input);
         if (staged_synced_backend != split_backend_id) {
-            // single staging slot, guarded by the event of its own last H2D
-            const int slot = 0;
+            // one staging slot per compute, rotated in ggml_backend_sched_graph_compute_async
+            const int slot = sched->input_staging_rot;
             if (sched->input_staging_ev[slot] == NULL && split_backend->device != NULL) {
                 sched->input_staging_ev[slot] = ggml_backend_event_new(split_backend->device);
                 sched->input_staging_ev_backend[slot] = split_backend_id;
@@ -3269,7 +3270,7 @@ static enum ggml_status ggml_backend_sched_compute_splits_impl(ggml_backend_sche
         }
         const size_t align = 256;
         const size_t off   = (staging_used + align - 1) / align * align;
-        const int    c     = 0;
+        const int    c     = sched->input_staging_rot;
         if (sched->input_staging[c] == NULL || sched->input_staging_size[c] < off + nbytes) {
             ggml_backend_buffer_type_t host_buft = ggml_backend_dev_host_buffer_type(split_backend->device);
             if (host_buft == NULL) {

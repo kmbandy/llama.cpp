@@ -2454,7 +2454,35 @@ void llama_context::sched_reserve() {
         sched_rolling_parallel = true;
     }
 
-    sched_new(max_nodes, cparams.pipeline_parallel || sched_rolling_parallel);
+    // WP_SCHED_PARALLEL (default on; =0 disables): give a single-GPU context the scheduler's
+    // multi-copy input mode too. With one copy, every user-input split copy is preceded by a full
+    // ggml_backend_synchronize() of the split backend, so the host cannot build/issue ubatch N+1
+    // (or another context's work, e.g. the draft-mtp catch-up) until ubatch N has finished on the
+    // GPU. With copies, each input copy only waits on the event of its own copy slot.
+    static const bool wp_sched_parallel = [] {
+        const char * e = getenv("WP_SCHED_PARALLEL");
+        return e == nullptr || e[0] != '0';
+    }();
+    bool sched_single_gpu = false;
+    // not for the draft-mtp context: it decodes small catch-up chunks back to back and already
+    // drains itself before each decode (see decode())
+    if (wp_sched_parallel && cparams.ctx_type != LLAMA_CONTEXT_TYPE_MTP) {
+        int n_gpu = 0;
+        bool events_ok = true;
+        for (ggml_backend_t b : backend_ptrs) {
+            ggml_backend_dev_t dev = ggml_backend_get_device(b);
+            if (dev == nullptr || ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU) {
+                continue;
+            }
+            ++n_gpu;
+            ggml_backend_dev_props props;
+            ggml_backend_dev_get_props(dev, &props);
+            events_ok = events_ok && props.caps.async && props.caps.events && !ggml_backend_is_meta(b);
+        }
+        sched_single_gpu = n_gpu == 1 && events_ok;
+    }
+
+    sched_new(max_nodes, cparams.pipeline_parallel || sched_rolling_parallel || sched_single_gpu);
 
     llama_memory_context_ptr mctx;
     if (memory) {
