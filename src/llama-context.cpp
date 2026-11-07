@@ -4420,6 +4420,61 @@ void llama_context::wp_reset_graph_results() {
     }
 }
 
+// While a context sets its graph inputs, route host->device tensor sets onto that context's own
+// GPU stream (ggml_backend_cuda_set_input_backend), so the host does not wait for the device to
+// drain before every ubatch and one context's uploads do not queue behind another context's graph.
+// Only for a context whose whole graph runs on one local GPU (see input_async_eligible());
+// multi-GPU / meta contexts and contexts with expert dispatch or weight paging keep the
+// synchronous path.
+bool llama_context::input_async_eligible() const {
+    return expert_dispatch == nullptr && model.wp_pager == nullptr;
+}
+
+struct wp_input_async_scope {
+    using fn_t = void (*)(ggml_backend_t);
+    fn_t fn = nullptr;
+
+    // nesting-safe: only the outermost scope on a thread switches the upload mode
+    static int & depth() { static thread_local int d = 0; return d; }
+
+    wp_input_async_scope(const std::vector<ggml_backend_ptr> & backends, bool eligible) {
+        if (depth()++ > 0 || !eligible) {
+            return;
+        }
+        static const fn_t s_fn = []() -> fn_t {
+            for (const char * name : { "ROCm", "CUDA" }) {
+                if (ggml_backend_reg_t reg = ggml_backend_reg_by_name(name)) {
+                    return (fn_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_set_input_backend");
+                }
+            }
+            return nullptr;
+        }();
+        if (s_fn == nullptr) {
+            return;
+        }
+        ggml_backend_t gpu = nullptr;
+        for (const auto & b : backends) {
+            ggml_backend_dev_t dev = ggml_backend_get_device(b.get());
+            if (dev != nullptr && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_GPU) {
+                if (gpu != nullptr) {
+                    return;   // more than one GPU backend
+                }
+                gpu = b.get();
+            }
+        }
+        if (gpu != nullptr) {
+            fn = s_fn;
+            fn(gpu);
+        }
+    }
+    ~wp_input_async_scope() {
+        --depth();
+        if (fn != nullptr) {
+            fn(nullptr);
+        }
+    }
+};
+
 // WP_INPUT_HASH_TRACE: 1 = header + per-input readback hash (syncs); 2 = header only
 // (host-side source hashing is not cheaply accessible from the input setters).
 static int wp_input_hash_trace_mode() {
@@ -4622,6 +4677,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 
         // FIXME this call causes a crash if any model inputs were not used in the graph and were therefore not allocated
         const ggml_host_phase_scope host_phase_inputs(GGML_HOST_PHASE_SET_INPUTS);
+        const wp_input_async_scope input_async(backends, input_async_eligible());
         res->set_inputs(&ubatch);
 
         wp_input_hash_trace(this, res->get_gf(), ubatch, n_reused != wp_ih_n_reused0);
@@ -5563,6 +5619,11 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         synchronize();
     }
 
+    // every host->device upload of this decode (paged block tables in the memory apply, the
+    // inputs, the scheduler's split inputs) is staged on this context's stream; see
+    // wp_input_async_scope
+    const wp_input_async_scope input_async_decode(backends, input_async_eligible());
+
     // draft-mtp: embd_state rows from the target's VRAM stage for this call only
     struct embd_state_dev_scope {
         bool on;
@@ -6224,7 +6285,13 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                 float * embd_nextn_out = embd_nextn.data + offset*n_embd;
 
                 GGML_ASSERT((offset + n_rows)*n_embd <= (int64_t) embd_nextn.size);
-                ggml_backend_tensor_get_async(backend_h, t_h_nextn, embd_nextn_out, 0, n_rows*n_embd*sizeof(float));
+                // With draft-mtp prefill staging on, prompt-sized chunks are read only from the stage
+                // slot below (resolve_pending); the live embd_nextn copy is for small verify batches.
+                // Skipping it halves the hidden-state D2H, which is expensive on a narrow host link.
+                const bool skip_live_nextn = nextn_stage_enabled && !masked && n_rows > 32;
+                if (!skip_live_nextn) {
+                    ggml_backend_tensor_get_async(backend_h, t_h_nextn, embd_nextn_out, 0, n_rows*n_embd*sizeof(float));
+                }
 
                 // MAD-LAB: optional second copy into a caller-owned staging slot, so
                 // a caller (draft-mtp prefill pipelining -- see
@@ -7784,6 +7851,10 @@ ggml_status llama_context::graph_compute(
     if (gf_pair != nullptr) {
         GGML_ASSERT(sched_pair != nullptr);
     }
+    // The scheduler's own split-input copies (ggml_backend_tensor_copy from CPU input tensors)
+    // go through the same synchronous upload path as set_inputs(); stage them on this
+    // context's stream too, or the host drains the device at every ubatch's split boundary.
+    const wp_input_async_scope input_async(backends, input_async_eligible());
     auto status = gf_pair != nullptr
         ? ggml_backend_sched_graph_compute_async_pair(sched_active, gf, sched_pair, gf_pair)
         : ggml_backend_sched_graph_compute_async(sched_active, gf);

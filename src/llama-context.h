@@ -727,6 +727,11 @@ private:
     bool                  nextn_stage_dev_failed   = false;
     bool nextn_stage_device_ensure(ggml_backend_t backend0, uint32_t n_embd);
 
+    // Async graph-input uploads (wp_input_async_scope) only where the whole graph is local to
+    // this context's device: an expert-dispatch or weight-paged context moves large per-layer
+    // tensors through the same upload path, and staging those cost it host memory and time.
+    bool input_async_eligible() const;
+
     ggml_tensor * embd_state_dev_src   = nullptr;
     int32_t       embd_state_dev_shift = 0;
 
