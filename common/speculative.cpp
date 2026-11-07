@@ -477,6 +477,11 @@ struct common_speculative_impl {
     // prompt tokens contributes nothing the draft will keep.
     virtual int32_t prompt_tail() const { return 0; }
 
+    // Whether the draft state must be reset before every prompt chunk, including a plain
+    // continuation that removed nothing from the cache. Impls whose reset only drops state
+    // the trim made stale override this with false.
+    virtual bool reset_on_continuation() const { return true; }
+
     virtual void draft(common_speculative_draft_params_vec & dparams) = 0;
 
     virtual void accept(llama_seq_id seq_id, uint16_t n_accepted, bool is_other) = 0;
@@ -2997,6 +3002,11 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
 };
 
 struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+    // A plain continuation leaves nothing stale; resetting there resolves the pipelined
+    // prefill catch-up right after the previous chunk was issued, which blocks the host on it
+    // and serializes target and draft for the whole prompt.
+    bool reset_on_continuation() const override { return false; }
+
     common_params_speculative_draft params; // reuses the draft-model params slot (ctx_tgt/ctx_dft)
 
     llama_batch batch;
@@ -5429,6 +5439,18 @@ bool common_speculative_flush_prefill(common_speculative * spec) {
     }
 
     return result;
+}
+
+bool common_speculative_reset_on_continuation(const common_speculative * spec) {
+    if (spec == nullptr) {
+        return false;
+    }
+    for (const auto & impl : spec->impls) {
+        if (impl->reset_on_continuation()) {
+            return true;
+        }
+    }
+    return false;
 }
 
 int32_t common_speculative_prompt_tail(const common_speculative * spec) {

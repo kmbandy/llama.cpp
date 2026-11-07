@@ -162,6 +162,10 @@ bool common_speculative_flush_prefill(common_speculative * spec);
 // (sliding-window drafts), 0 if any implementation needs the whole prompt.
 int32_t common_speculative_prompt_tail(const common_speculative * spec);
 
+// true if any impl needs its draft state reset before a prompt chunk even when the
+// continuation trim removed no cached positions
+bool common_speculative_reset_on_continuation(const common_speculative * spec);
+
 // generate drafts for the sequences specified with `common_speculative_get_draft_params`
 void common_speculative_draft(common_speculative * spec);
 
