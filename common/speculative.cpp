@@ -3706,7 +3706,26 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             return false;
         }
 
-        std::memcpy(batch.embd + (size_t) 1 * n_embd, h_tgt, row_bytes * (n_tokens - 1));
+        // single-device handoff: the target kept this chunk's rows in VRAM and sent only the
+        // last row of each ubatch to the host; the draft reads rows 1.. from there directly
+        ggml_tensor * h_dev = llama_get_nextn_stage_device(ctx_tgt, pend_stage_slot);
+        if (h_dev != nullptr) {
+            int  n_active = 0;
+            bool whole    = true;
+            for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+                if (pend_i_batch_beg[seq_id] >= 0) {
+                    ++n_active;
+                    whole = whole && pend_i_batch_beg[seq_id] == 0 && pend_i_batch_end[seq_id] == n_tokens - 1;
+                }
+            }
+            if (n_active != 1 || !whole) {
+                SPC_ERR("draft-mtp: device-staged chunk is not one whole sequence (n_active=%d)\n", n_active);
+                return false;
+            }
+            llama_set_embd_state_device(ctx_dft, h_dev, 1);
+        } else {
+            std::memcpy(batch.embd + (size_t) 1 * n_embd, h_tgt, row_bytes * (n_tokens - 1));
+        }
 
         auto set_h = [&](int idx, const float * h_row) {
             std::memcpy(batch.embd + (size_t) idx * n_embd, h_row, row_bytes);
@@ -3743,12 +3762,14 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 continue;
             }
 
-            const int32_t n_rows = pend_i_batch_end[seq_id] - pend_i_batch_beg[seq_id] + 1;
+            // device handoff: only the chunk's last row reached the host (all a prompt chunk needs)
+            const int32_t row0   = h_dev != nullptr ? pend_i_batch_end[seq_id] : pend_i_batch_beg[seq_id];
+            const int32_t n_rows = pend_i_batch_end[seq_id] - row0 + 1;
             verify_h_rows[seq_id] = n_rows;
             verify_h[seq_id].resize((size_t) n_rows * n_embd);
 
             for (int32_t i = 0; i < n_rows; ++i) {
-                const float * h = h_tgt + (size_t) (pend_i_batch_beg[seq_id] + i) * n_embd;
+                const float * h = h_tgt + (size_t) (row0 + i) * n_embd;
                 std::memcpy(verify_h[seq_id].data() + (size_t) i * n_embd, h, row_bytes);
             }
 
