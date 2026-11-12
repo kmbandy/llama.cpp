@@ -238,6 +238,25 @@ if (GGML_HIP_R4D)
         PROPERTIES COMPILE_OPTIONS "-O3")
 endif()
 
+# Radiance ml8_4 ("form 5") routed MoE GEMM for GGML_OP_ML8_MUL_MAT_ID, opt-in at run time with
+# MT_ML8_MOE_R4D=1. Vendored copy in ggml-cuda/r4d-moe/ (radiance commit b4c04b6), separate from
+# ggml-cuda/r4d/ (another radiance version). Same gfx1201-only rule as GGML_HIP_R4D.
+option(GGML_HIP_R4D_MOE "Enable the radiance ml8_4 MoE GEMM (MT_ML8_MOE_R4D=1, gfx1201 only)" ${GGML_HIP_R4D_DEFAULT})
+if (GGML_HIP_R4D_MOE)
+    if (NOT _r4d_targets MATCHES "gfx1201")
+        message(FATAL_ERROR
+            "GGML_HIP_R4D_MOE=ON but gfx1201 is not in AMDGPU_TARGETS/GPU_TARGETS "
+            "('${AMDGPU_TARGETS}' / '${GPU_TARGETS}'). Add gfx1201 or set -DGGML_HIP_R4D_MOE=OFF.")
+    endif()
+    list(APPEND GGML_SOURCES_ROCM
+        ../ggml-cuda/r4d-moe/r4d_moe.hip
+        ../ggml-cuda/r4d-moe/ggml-r4d-moe.cu)
+    add_compile_definitions(GGML_HIP_R4D_MOE)
+    # Radiance builds this unit with -std=c++20 and -ffp-contract=off (tests/test-r4d-moe-ml8.hip).
+    set_source_files_properties(../ggml-cuda/r4d-moe/r4d_moe.hip
+        PROPERTIES COMPILE_OPTIONS "-std=c++20;-ffp-contract=off;-O3;-Wno-unused-result")
+endif()
+
 file(GLOB   SRCS "../ggml-cuda/template-instances/fattn-tile*.cu")
 # dkq640 tile kernels exceed HIP local memory limit (67584 > 65536) at ncols=32
 list(FILTER SRCS EXCLUDE REGEX "dkq640")

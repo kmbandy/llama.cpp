@@ -29,7 +29,10 @@ matches, so a rule can still force one of those.
 
 When a type cannot be stored for a tensor (row length not a multiple of the
 type's block, an ml8 role the runtime has no rotation for), the tensor falls
-back, in order, to q8_0 and then keep; every fallback is reported.
+back and every fallback is reported. An ml8 type stays ml8 with rotation
+"none" (no rotation sidecars) for a role without a runtime rotation; if the row
+is not a multiple of that ml8 block it falls back to ml8_fp8 (block 32), and
+otherwise to keep. Nothing ever falls back to a Q type (q8_0 included).
 """
 from __future__ import annotations
 

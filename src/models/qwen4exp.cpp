@@ -206,16 +206,162 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
 
         // the converter pads the table; a model synthesised from metadata has no tensor to ask
         const std::string ple_name = tn(LLM_TENSOR_PER_LAYER_TOKEN_EMBD, "weight").str();
+        int64_t ple_cols = hparams.ple_head_dim;
         if (const auto * ple_w = ml.get_weight(ple_name.c_str())) {
             if (ple_w->tensor->ne[1] < ple_rows) {
                 throw std::runtime_error(format("%s has %" PRId64 " rows, too few for the PLE head ranges (%" PRId64 ")",
                                                 ple_name.c_str(), ple_w->tensor->ne[1], ple_rows));
             }
             ple_rows = ple_w->tensor->ne[1];
+
+            // ML8_4 rows are whole 64-column blocks: ple_head_dim rounded up to a multiple of 64.
+            // The graph gathers the padded row and views the first ple_head_dim columns.
+            if (ple_w->tensor->type == GGML_TYPE_ML8_4) {
+                const int64_t padded = (hparams.ple_head_dim + 63) / 64 * 64;
+                if (ple_w->tensor->ne[0] != hparams.ple_head_dim && ple_w->tensor->ne[0] != padded) {
+                    throw std::runtime_error(format("%s is ML8_4 with %" PRId64 " columns, expected %" PRId64 " or %" PRId64,
+                                                    ple_name.c_str(), ple_w->tensor->ne[0], (int64_t) hparams.ple_head_dim, padded));
+                }
+                ple_cols = ple_w->tensor->ne[0];
+            }
         }
 
         per_layer_tok_embd = create_tensor(tn(LLM_TENSOR_PER_LAYER_TOKEN_EMBD, "weight"),
-                                           { hparams.ple_head_dim, ple_rows }, TENSOR_READ_LAZY);
+                                           { ple_cols, ple_rows }, TENSOR_READ_LAZY);
+
+        if (per_layer_tok_embd->type == GGML_TYPE_ML8_4) {
+            // same sidecar convention as the other ml8 weights: "<tensor name without .weight>.centroids"
+            ggml_tensor * centroids = create_tensor(tn(LLM_TENSOR_PER_LAYER_TOKEN_EMBD, "centroids"),
+                                                    { 16, ple_cols / 64 }, 0);
+            // no rotation and no AWQ for a gather table
+            ml8_reg.register_weight(per_layer_tok_embd, ml8_sidecars{ centroids, nullptr, nullptr });
+        }
+    }
+
+    // ml8-4 sidecar registration, mirroring llama_model_qwen35::load_arch_tensors
+    // (src/models/qwen35.cpp) and llama_model_qwen35moe::load_arch_tensors for the
+    // routed experts. Every sidecar is TENSOR_NOT_REQUIRED and a non-ml8 weight
+    // returns early, so non-ml8 GGUFs build exactly the graph they did before.
+    // The forge writes, per ML8_4 weight W: W (ML8_4), W.centroids, and when the
+    // rotation is kronecker W.rotation_h_a and W.rotation_meta; block_hadamard
+    // weights (attn_output, ssm_out) carry only W.rotation_meta.
+    auto is_ml8_sidecar_weight = [](const struct ggml_tensor * w) {
+        return w && llama_ml8_is_idx_type(w->type);
+    };
+
+    auto load_ml8_sidecars = [&](
+            struct ggml_tensor * weight,
+            llm_tensor tensor_id,
+            int il_,
+            int64_t k_dim,
+            struct ggml_tensor ** out_centroids,
+            struct ggml_tensor ** out_rotation_h_a,
+            struct ggml_tensor ** out_rotation_meta,
+            struct ggml_tensor ** out_awq_scale) {
+        if (!is_ml8_sidecar_weight(weight)) {
+            return;
+        }
+        *out_centroids = create_tensor(tn(tensor_id, "centroids", il_),
+                                       { llama_ml8_centroid_ne0(weight->type), k_dim / 64 }, TENSOR_NOT_REQUIRED);
+        *out_awq_scale = create_tensor(tn(tensor_id, "awq_scale", il_),
+                                       { k_dim }, TENSOR_NOT_REQUIRED);
+        const auto * h_a_meta = ml.get_tensor_meta(tn(tensor_id, "rotation_h_a", il_).str().c_str());
+        if (h_a_meta != nullptr) {
+            const int64_t a = h_a_meta->ne[0];
+            *out_rotation_h_a = create_tensor(tn(tensor_id, "rotation_h_a", il_),
+                                              { a, a }, TENSOR_NOT_REQUIRED);
+        }
+        const auto * meta_meta = ml.get_tensor_meta(tn(tensor_id, "rotation_meta", il_).str().c_str());
+        if (meta_meta != nullptr) {
+            *out_rotation_meta = create_tensor(tn(tensor_id, "rotation_meta", il_),
+                                               { 4 }, TENSOR_NOT_REQUIRED);
+        }
+    };
+
+    // rotation_meta I32[4] = [a_dim, b_dim, in_features, kind_id], read straight from the
+    // GGUF because load_arch_tensors runs before the backend buffers are populated
+    auto read_rotation_meta = [&](llm_tensor tensor_id, int il_, int32_t (&out)[4]) -> bool {
+        const std::string name = tn(tensor_id, "rotation_meta", il_).str();
+        const auto * w = ml.get_weight(name.c_str());
+        if (w == nullptr) {
+            return false;
+        }
+        GGML_ASSERT(w->idx < ml.files.size());
+        ml.files.at(w->idx)->seek(w->offs, SEEK_SET);
+        ml.files.at(w->idx)->read_raw(out, sizeof(out));
+        return true;
+    };
+
+    auto fill_rotation_meta = [&](ml8_sidecars & sc, struct ggml_tensor * rotation_meta,
+                                  llm_tensor tensor_id, int il_) {
+        if (rotation_meta == nullptr) {
+            return;
+        }
+        int32_t meta[4];
+        if (!read_rotation_meta(tensor_id, il_, meta)) {
+            return;
+        }
+        const int32_t kind_id = meta[3];
+        GGML_ASSERT((kind_id == GGML_ML8_ROTATION_KIND_KRONECKER_ORTH_SYLVESTER ||
+                     kind_id == GGML_ML8_ROTATION_KIND_BLOCK_HADAMARD) &&
+                    "rotation_meta: unrecognized kind_id");
+        GGML_ASSERT((kind_id == GGML_ML8_ROTATION_KIND_KRONECKER_ORTH_SYLVESTER) == (sc.rotation_h_a != nullptr) &&
+                    "rotation_meta kind_id / rotation_h_a presence mismatch");
+        sc.rotation_b_dim          = meta[1];
+        sc.rotation_block_hadamard = (kind_id == GGML_ML8_ROTATION_KIND_BLOCK_HADAMARD);
+    };
+
+    // dense ML8_4 weight: create its sidecars and register (weight -> sidecars) so
+    // build_lora_mm routes the matmul through build_ml8_or_mul_mat. A miss is a plain mul_mat.
+    auto register_ml8_weight = [&](struct ggml_tensor * weight,
+                                   llm_tensor tensor_id, int il_, int64_t k_dim) {
+        if (!is_ml8_sidecar_weight(weight)) {
+            return;
+        }
+        struct ggml_tensor * centroids     = nullptr;
+        struct ggml_tensor * rotation_h_a  = nullptr;
+        struct ggml_tensor * rotation_meta = nullptr;
+        struct ggml_tensor * awq_scale     = nullptr;
+        load_ml8_sidecars(weight, tensor_id, il_, k_dim,
+                          &centroids, &rotation_h_a, &rotation_meta, &awq_scale);
+        ml8_sidecars sc{ centroids, rotation_h_a, awq_scale };
+        fill_rotation_meta(sc, rotation_meta, tensor_id, il_);
+        ml8_reg.register_weight(weight, sc);
+    };
+
+    // routed-expert ML8_4 stacks: centroids are 3D over the expert axis; rotation and
+    // awq are shared per (layer, kind), so one of each per tensor (as qwen35moe)
+    auto load_ml8_moe_sidecars = [&](
+            struct ggml_tensor * weight,
+            llm_tensor tensor_id,
+            int il_,
+            int64_t k_dim,
+            int64_t n_expert_,
+            struct ggml_tensor ** out_centroids,
+            struct ggml_tensor ** out_rotation_h_a,
+            struct ggml_tensor ** out_rotation_meta,
+            struct ggml_tensor ** out_awq_scale) {
+        if (!weight || (weight->type != GGML_TYPE_ML8_4 && weight->type != GGML_TYPE_ML8_4_SOA)) {
+            return;
+        }
+        *out_centroids = create_tensor(tn(tensor_id, "centroids", il_),
+                                       { 16, k_dim / 64, n_expert_ }, TENSOR_NOT_REQUIRED);
+        *out_awq_scale = create_tensor(tn(tensor_id, "awq_scale", il_),
+                                       { k_dim }, TENSOR_NOT_REQUIRED);
+        const auto * h_a_meta = ml.get_tensor_meta(tn(tensor_id, "rotation_h_a", il_).str().c_str());
+        if (h_a_meta != nullptr) {
+            const int64_t a = h_a_meta->ne[0];
+            *out_rotation_h_a  = create_tensor(tn(tensor_id, "rotation_h_a", il_),
+                                               { a, a }, TENSOR_NOT_REQUIRED);
+            *out_rotation_meta = create_tensor(tn(tensor_id, "rotation_meta", il_),
+                                               { 4 }, TENSOR_NOT_REQUIRED);
+        }
+    };
+
+    // untied ML8_4 lm_head: its own sidecars. A tied head (output == token_embd) has no
+    // output.* sidecars in the GGUF and is left unregistered.
+    if (output != tok_embd) {
+        register_ml8_weight(output, LLM_TENSOR_OUTPUT, -1, n_embd);
     }
 
     auto load_block = [&](int il, int flags) {
@@ -258,6 +404,14 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
             layer.index_k_proj = create_tensor(tn(LLM_TENSOR_INDEXER_K_PROJ, "weight", il), { n_embd, idx_dim }, idx_flags);
             layer.index_q_norm = create_tensor(tn(LLM_TENSOR_INDEXER_Q_NORM, "weight", il), { idx_dim }, idx_flags);
             layer.index_k_norm = create_tensor(tn(LLM_TENSOR_INDEXER_K_NORM, "weight", il), { idx_dim }, idx_flags);
+
+            // ML8_4 QSA projections (the indexer projections fall back to q8_0 in the forge and stay plain).
+            // Input dim is n_embd for q/k/v; wo's input is n_embd_head_k * n_head.
+            register_ml8_weight(layer.wqkv, LLM_TENSOR_ATTN_QKV,  il, n_embd);
+            register_ml8_weight(layer.wq,   LLM_TENSOR_ATTN_Q,    il, n_embd);
+            register_ml8_weight(layer.wk,   LLM_TENSOR_ATTN_K,    il, n_embd);
+            register_ml8_weight(layer.wv,   LLM_TENSOR_ATTN_V,    il, n_embd);
+            register_ml8_weight(layer.wo,   LLM_TENSOR_ATTN_OUT,  il, n_embd_head_k * n_head);
         } else {
             layer.wqkv       = create_tensor(tn(LLM_TENSOR_ATTN_QKV,   "weight", il), { n_embd, key_dim * 2 + value_dim }, flags);
             layer.wqkv_gate  = create_tensor(tn(LLM_TENSOR_ATTN_GATE,  "weight", il), { n_embd, value_dim }, flags);
@@ -268,6 +422,12 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
             layer.ssm_alpha  = create_tensor(tn(LLM_TENSOR_SSM_ALPHA,  "weight", il), { n_embd, n_v_heads }, flags);
             layer.ssm_norm   = create_tensor(tn(LLM_TENSOR_SSM_NORM,   "weight", il), { head_v_dim }, flags);
             layer.ssm_out    = create_tensor(tn(LLM_TENSOR_SSM_OUT,    "weight", il), { value_dim, n_embd }, flags);
+
+            // ML8_4 GDN projections. wqkv / wqkv_gate take n_embd; ssm_out takes value_dim.
+            // ssm_beta / ssm_alpha fall back to q8_0 in the forge and are not registered.
+            register_ml8_weight(layer.wqkv,      LLM_TENSOR_ATTN_QKV,  il, n_embd);
+            register_ml8_weight(layer.wqkv_gate, LLM_TENSOR_ATTN_GATE, il, n_embd);
+            register_ml8_weight(layer.ssm_out,   LLM_TENSOR_SSM_OUT,   il, value_dim);
         }
 
         if (hparams.is_ple(il)) {
@@ -287,6 +447,18 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
         const int expert_flags = flags | (routed_experts_external ? TENSOR_SKIP | TENSOR_NOT_REQUIRED : 0);
         layer.ffn_down_exps = create_tensor(tn(LLM_TENSOR_FFN_DOWN_EXPS, "weight", il), { n_ff_exp, n_embd, n_expert }, expert_flags);
         create_tensor_gate_up_exps(layer, il, n_embd, n_ff_exp, n_expert, expert_flags);
+
+        // ML8_4 routed-expert sidecars (no-op unless the expert stacks are ml8-typed).
+        // Rotation and awq are shared per (layer, kind), as in qwen35moe.
+        load_ml8_moe_sidecars(layer.ffn_gate_exps, LLM_TENSOR_FFN_GATE_EXPS, il, n_embd, n_expert,
+                              &layer.ffn_gate_exps_centroids, &layer.ffn_gate_exps_rotation_h_a,
+                              &layer.ffn_gate_exps_rotation_meta, &layer.ffn_gate_exps_awq_scale);
+        load_ml8_moe_sidecars(layer.ffn_up_exps,   LLM_TENSOR_FFN_UP_EXPS,   il, n_embd, n_expert,
+                              &layer.ffn_up_exps_centroids,   &layer.ffn_up_exps_rotation_h_a,
+                              &layer.ffn_up_exps_rotation_meta,   &layer.ffn_up_exps_awq_scale);
+        load_ml8_moe_sidecars(layer.ffn_down_exps, LLM_TENSOR_FFN_DOWN_EXPS, il, n_ff_exp, n_expert,
+                              &layer.ffn_down_exps_centroids, &layer.ffn_down_exps_rotation_h_a,
+                              &layer.ffn_down_exps_rotation_meta, &layer.ffn_down_exps_awq_scale);
 
         layer.ffn_gate_inp_shexp = create_tensor(tn(LLM_TENSOR_FFN_GATE_INP_SHEXP, "weight", il), { n_embd }, flags);
         layer.ffn_gate_shexp     = create_tensor(tn(LLM_TENSOR_FFN_GATE_SHEXP,     "weight", il), { n_embd, n_ff_shexp }, flags);
@@ -536,6 +708,22 @@ ggml_tensor * llama_model_qwen4exp::graph::build_trunk_layer(
         ggml_tensor * res_hc,
         int il) {
     res->t_layer_inp[il] = res_hc;
+
+    // DFlash2 layer-input tap: the drafter was trained on the COMPLETED output of layer il-1
+    // (= this layer's input res_hc), averaged over the hc streams (see the capture patch,
+    // hidden.unflatten(-1,(hc,hidden)).mean(-2)). The tap row is therefore the hc-mean,
+    // n_embd wide, which is the width llama_context_layer_inp_size() sizes host rows to.
+    // Untapped layers keep the raw 4-stream res_hc above, unchanged.
+    if ((size_t) il < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[il]) {
+        ggml_tensor * x = res_hc->type == GGML_TYPE_F32 ? res_hc : ggml_cast(ctx0, res_hc, GGML_TYPE_F32);
+        // [n_embd, hc, n_tokens] -> [hc, n_embd, n_tokens] so the stream axis is ne[0], then mean over it
+        x = ggml_cont(ctx0, ggml_permute(ctx0, x, 1, 0, 2, 3));
+        x = ggml_mean(ctx0, x);                                  // [1, n_embd, n_tokens]
+        x = ggml_reshape_2d(ctx0, x, n_embd, res_hc->ne[2]);     // [n_embd, n_tokens]
+        cb(x, "layer_inp_hc_mean", il);
+        ggml_build_forward_expand(gf, x);
+        res->t_layer_inp[il] = x;
+    }
 
     if (std::getenv("WP_PLE_TRACE") && il <= 2) {
         fprintf(stderr, "ple trace: build_trunk_layer il=%d is_ple=%d ple_n_heads=%u n_tokens=%lld\n",
@@ -1406,21 +1594,43 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
 ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, const int il) {
     GGML_ASSERT(model.layers[il].ffn_gate_inp != nullptr);
 
-    ggml_tensor * moe_out =
-        build_moe_ffn(cur,
-            model.layers[il].ffn_gate_inp,
-            model.layers[il].ffn_up_exps,
-            model.layers[il].ffn_gate_exps,
-            model.layers[il].ffn_down_exps,
+    const auto & layer = model.layers[il];
+    // ML8_4 routed experts (the forge's ml8_4 expert stacks) take the ml8 MoE path, as in qwen35moe;
+    // any other layer, including non-ml8 GGUFs, keeps the plain build_moe_ffn
+    const bool is_ml8_moe = layer.ffn_gate_exps &&
+                            (layer.ffn_gate_exps->type == GGML_TYPE_ML8_4 ||
+                             layer.ffn_gate_exps->type == GGML_TYPE_ML8_4_SOA) &&
+                            layer.ffn_gate_exps_centroids != nullptr;
+
+    ggml_tensor * moe_out;
+    if (is_ml8_moe) {
+        moe_out = build_moe_ffn_ml8(cur,
+            layer.ffn_gate_inp,
+            layer.ffn_up_exps,   layer.ffn_up_exps_centroids,
+            layer.ffn_up_exps_rotation_h_a,   layer.ffn_up_exps_awq_scale,
+            layer.ffn_gate_exps, layer.ffn_gate_exps_centroids,
+            layer.ffn_gate_exps_rotation_h_a, layer.ffn_gate_exps_awq_scale,
+            layer.ffn_down_exps, layer.ffn_down_exps_centroids,
+            layer.ffn_down_exps_rotation_h_a, layer.ffn_down_exps_awq_scale,
+            n_expert, n_expert_used,
+            /* norm_w */ true, hparams.expert_weights_scale,
+            LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX, il);
+    } else {
+        moe_out = build_moe_ffn(cur,
+            layer.ffn_gate_inp,
+            layer.ffn_up_exps,
+            layer.ffn_gate_exps,
+            layer.ffn_down_exps,
             nullptr,
             n_expert, n_expert_used,
             LLM_FFN_SILU, true,
             hparams.expert_weights_scale,
             LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX, il,
-            nullptr, model.layers[il].ffn_gate_up_exps,
-            model.layers[il].ffn_up_exps_s,
-            model.layers[il].ffn_gate_exps_s,
-            model.layers[il].ffn_down_exps_s);
+            nullptr, layer.ffn_gate_up_exps,
+            layer.ffn_up_exps_s,
+            layer.ffn_gate_exps_s,
+            layer.ffn_down_exps_s);
+    }
     cb(moe_out, "ffn_moe_out", il);
 
     // shared experts, as in the Qwen3Next reference
@@ -1645,7 +1855,18 @@ ggml_tensor * llama_model_qwen4exp::graph::build_ple(
     res->add_input(std::move(ple_inp));
 
     // gather then flatten the heads: get_rows lays the head dimension out slowest, as the reference does
-    ggml_tensor * emb = ggml_get_rows(ctx0, model.per_layer_tok_embd, rows);
+    ggml_tensor * emb;
+    if (llama_ml8_is_idx_type(model.per_layer_tok_embd->type)) {
+        // ML8_4 table: dequantize the gathered rows through the centroid sidecar, then keep the
+        // logical ple_head_dim columns of the 64-padded row
+        const ml8_sidecars * ple_sc = model.ml8_reg.find(model.per_layer_tok_embd);
+        GGML_ASSERT(ple_sc && ple_sc->centroids && "ML8_4 PLE table requires its centroids sidecar");
+        emb = ggml_ml8_get_rows(ctx0, model.per_layer_tok_embd, ple_sc->centroids, rows);
+        emb = ggml_view_2d(ctx0, emb, hparams.ple_head_dim, rows->ne[0], emb->nb[1], 0);
+        emb = ggml_cont(ctx0, emb);
+    } else {
+        emb = ggml_get_rows(ctx0, model.per_layer_tok_embd, rows);
+    }
     emb = ggml_reshape_2d(ctx0, emb, hparams.ple_head_dim * n_heads, n_tokens);
     cb(emb, "ple_embd", il);
 

@@ -36,6 +36,18 @@
 #include "ggml-cuda/ml8.cuh"
 #include "ggml-cuda/ml8_3.cuh"
 #include "ggml-ml8.h"  // FP8_B128 phase 2: GGML_FP8_QUANT_ROT_KIND_* constants
+#if defined(GGML_HIP_R4D_MOE)
+#include "ggml-cuda/r4d-moe/ggml-r4d-moe.h"
+
+// MT_ML8_MOE_R4D=1 tries radiance's ml8_4 MoE GEMM before the default ML8_MUL_MAT_ID path.
+static bool ggml_cuda_ml8_moe_r4d_enabled() {
+    static const bool on = [] {
+        const char * e = getenv("MT_ML8_MOE_R4D");
+        return e != nullptr && strcmp(e, "1") == 0;
+    }();
+    return on;
+}
+#endif
 
 // MT_ML8_4_RADIANCE_FUSE: ml8-4 activation-pipeline fusion straight into
 // radiance's tiled fp8 A layout (radiance_quant.h -- another agent's file
@@ -4496,6 +4508,11 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
             ggml_cuda_op_ml8_apply_rotation(ctx, dst);
             break;
         case GGML_OP_ML8_MUL_MAT_ID:
+#if defined(GGML_HIP_R4D_MOE)
+            if (ggml_cuda_ml8_moe_r4d_enabled() && ggml_cuda_r4d_moe_ml8_mul_mat_id(ctx, dst)) {
+                break;
+            }
+#endif
             ggml_cuda_op_ml8_mul_mat_id(ctx, dst);
             break;
         case GGML_OP_ML8_GET_ROWS:

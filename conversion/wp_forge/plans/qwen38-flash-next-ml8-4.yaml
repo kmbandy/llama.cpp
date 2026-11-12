@@ -1,0 +1,13 @@
+# Qwen3.8-Flash-Next (arch qwen4exp) as ONE ml8-4 GGUF: spine + routed experts. No MTP: speculation uses the DFlash2 drafter.
+# The PLE n-gram table is NOT in this file: conversion/qwen38_ple_from_hf.py --qtype ML8_4
+# writes it separately (rows padded 160 -> 192). Vision tower: stock converter --mmproj.
+name: Qwen3.8-Flash-Next-ml8-4
+source: hf:Qwen/Qwen3.8-Flash-Next
+output: {machine: mad-lab-main, path: /home/kmbandy/models}
+quant:
+  default: ml8_4
+  rules:
+    - {match: '^token_embd\.weight$', type: q8_0}
+    - {match: '^per_layer_token_embd\.', type: drop}
+converter:
+  mtp: false

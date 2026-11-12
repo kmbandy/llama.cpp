@@ -29,8 +29,10 @@ or Kronecker (attn_q/k/v/qkv/gate, ffn_gate/up, output; one rotation per
 (layer, input group) so weights reading the same activation share it);
 routed experts use the plan's ml8.rotation per (layer, gate_up|down) exactly
 like ExpertStage. token_embd takes ml8 unrotated (the runtime's MAD-256
-path). Any other tensor asked for ml8 falls back to q8_0 -- the runtime has
-no rotation role for it -- and the fallback is reported.
+path). Any other tensor asked for ml8 stays on that ml8 type but unrotated
+(rotation "none": no rotation sidecars; the runtime has no rotation role for
+it), falling back to ml8_fp8 only if the row is not a multiple of the ml8
+block, and to keep only if neither fits. Never a Q type. Reported as fallback.
 """
 from __future__ import annotations
 
@@ -59,12 +61,184 @@ from gguf.lazy import LazyBase  # noqa: E402
 from . import ggml_quant  # noqa: E402
 from .rules import ML8_TYPES, QuantRules, RulesError, storable  # noqa: E402
 
+
+def _install_parallel_range() -> None:
+    """The stock converter streams every hf: tensor with ONE Range GET
+    (gguf.utility.SafetensorRemote.get_data_by_range). HF serves ~40 MB/s per
+    connection, so split each range over WP_FORGE_CONNS (default 16) parallel
+    Range requests on a shared pooled session, the same scheme as
+    qwen38_ple_from_hf.py's PLE_CONNS. Ranges under 8 MiB stay single."""
+    import requests
+    from requests.adapters import HTTPAdapter
+    from gguf.utility import SafetensorRemote
+
+    if getattr(SafetensorRemote, "_wp_parallel", False):
+        return
+    n = max(1, int(os.environ.get("WP_FORGE_CONNS", "16")))
+    sess = requests.Session()
+    sess.mount("https://", HTTPAdapter(pool_connections=n, pool_maxsize=n * 4))
+    pool = ThreadPoolExecutor(max_workers=n * 2, thread_name_prefix="hf-range")
+    # the consumer's own requests get a separate pool so they never queue behind
+    # read-ahead parts (mid-size dense tensors were waiting 20-30 s for a worker)
+    fg_pool = ThreadPoolExecutor(max_workers=n, thread_name_prefix="hf-range-fg")
+
+    def one(url: str, start: int, size: int, headers: dict) -> bytes:
+        h = dict(headers)
+        h["Range"] = f"bytes={start}-{start + size - 1}"
+        for attempt in range(5):
+            try:
+                r = sess.get(url, headers=h, allow_redirects=True, timeout=600)
+                r.raise_for_status()
+                if len(r.content) != size:
+                    raise IOError(f"short range {len(r.content)} != {size}")
+                return r.content
+            except Exception:
+                if attempt == 4:
+                    raise
+                time.sleep(2 * (attempt + 1))
+        raise AssertionError
+
+    orig = SafetensorRemote.get_data_by_range.__func__
+
+    # The converter splits fused tensors (qwen4exp mlp.experts.gate_up_proj) into
+    # gate and up through two lazy views of ONE remote tensor, and the forge drops
+    # the lazy parent after the first evaluation, so the same multi-GB range would
+    # be fetched twice. Keep the last WP_FORGE_RANGE_CACHE (default 2) big ranges.
+    cache: "list[tuple[tuple[str, int, int], bytes]]" = []
+    n_cache = max(0, int(os.environ.get("WP_FORGE_RANGE_CACHE", "8")))
+    cache_lock = threading.Lock()
+    inflight: "dict[tuple[str, int, int], threading.Event]" = {}
+    inflight_waiters: "set[tuple[str, int, int]]" = set()
+    small_done: "dict[tuple[str, int, int], bytes]" = {}
+
+    # Read-ahead: the converter consumes layers in string order (0, 1, 10, 11, ...)
+    # and only asks for a tensor once the previous one is quantized, so the link
+    # idles during conversion. When any big (>= 256 MiB) tensor of layer L is
+    # requested, fetch L's other big tensors and layer next(L)'s into the cache in
+    # the background. WP_FORGE_READAHEAD=0 disables it.
+    readahead = os.environ.get("WP_FORGE_READAHEAD", "1") != "0"
+    ahead_layers = max(1, int(os.environ.get("WP_FORGE_READAHEAD_LAYERS", "2")))
+    rlog_path = os.environ.get("WP_FORGE_RANGE_LOG")
+    rlog = open(rlog_path, "a", buffering=1) if rlog_path else None
+
+    def log(msg: str) -> None:
+        if rlog:
+            rlog.write(f"{time.time():.2f} {threading.current_thread().name} {msg}\n")
+    big_groups: "dict[str, list[tuple[str, int, int]]]" = {}
+    layer_of: "dict[tuple[str, int, int], str]" = {}
+    next_layer: "dict[str, str]" = {}
+    scheduled: "set[tuple[str, int, int]]" = set()
+    ahead_pool = ThreadPoolExecutor(max_workers=int(os.environ.get("WP_FORGE_READAHEAD_WORKERS", "3")), thread_name_prefix="hf-ahead")
+    orig_list = SafetensorRemote.get_list_tensors_hf_model.__func__
+
+    def get_list_tensors_hf_model(cls, model_id: str):
+        res = orig_list(cls, model_id)
+        groups: "dict[str, list[tuple[str, int, int]]]" = {}
+        for name, rt in res.items():
+            m = re.search(r"language_model\.layers\.(\d+)\.", name) or re.match(r"model\.layers\.(\d+)\.", name)
+            # experts only: block 1 also carries the 102 GB PLE n-gram table
+            # (layers.1.ple...ngram_embedding.shard_*), which the convert plan drops
+            if m and rt.size >= (256 << 20) and ".mlp.experts." in name:
+                groups.setdefault(m.group(1), []).append((rt.url, rt.offset_start, rt.size))
+        order = sorted(groups)
+        with cache_lock:
+            big_groups.update(groups)
+            for L in order:
+                for k in groups[L]:
+                    layer_of[k] = L
+            next_layer.update({order[i]: order[i + 1] for i in range(len(order) - 1)})
+        return res
+
+    def schedule_ahead(cls, key) -> None:
+        with cache_lock:
+            L = layer_of.get(key)
+            if L is None:
+                return
+            want = [k for k in big_groups.get(L, []) if k != key]
+            nl = L
+            for _ in range(ahead_layers):
+                nl = next_layer.get(nl, "")
+                want += big_groups.get(nl, [])
+            todo = [k for k in want if k not in scheduled]
+            scheduled.update(todo)
+        for k in todo:
+            ahead_pool.submit(get_data_by_range, cls, *k)
+
+    def get_data_by_range(cls, url: str, start: int, size: int = -1) -> bytes:
+        if size < (8 << 20) or n == 1:
+            return orig(cls, url, start, size)
+        key = (url, start, size)
+        if readahead:
+            schedule_ahead(cls, key)
+        tag = f"L{layer_of.get(key, '?')} {key[0].rsplit('/', 1)[-1][:22]}@{start} {size >> 20}MiB" if size >= (256 << 20) else None
+        with cache_lock:
+            for k, v in cache:
+                if k == key:
+                    if tag:
+                        log(f"HIT {tag}")
+                    return v
+            # a concurrent request for the same range (prefetch thread vs the
+            # consumer) waits for the one already in flight instead of refetching
+            ev = inflight.get(key)
+            owner = ev is None
+            if owner:
+                ev = inflight[key] = threading.Event()
+        if not owner:
+            with cache_lock:
+                inflight_waiters.add(key)
+            t_w = time.time()
+            ev.wait()
+            if tag:
+                log(f"WAITED {time.time() - t_w:.1f}s {tag}")
+            with cache_lock:
+                for k, v in cache:
+                    if k == key:
+                        return v
+                got = small_done.pop(key, None)
+                inflight_waiters.discard(key)
+            if got is not None:
+                return got
+            return get_data_by_range(cls, url, start, size)
+        try:
+            headers = cls._get_request_headers()
+            step = (size + n - 1) // n
+            parts = [(start + i * step, min(step, size - i * step)) for i in range(n) if i * step < size]
+            t_f = time.time()
+            if tag:
+                log(f"FETCH-START {tag}")
+            use = pool if threading.current_thread().name.startswith("hf-ahead") else fg_pool
+            futs = [use.submit(one, url, s, z, headers) for s, z in parts]
+            data = b"".join(f.result() for f in futs)
+            if tag:
+                dt = time.time() - t_f
+                log(f"FETCH-END {dt:.1f}s {size / dt / 1e6:.0f}MB/s {tag}")
+            # only the big (read-ahead) ranges are cached: the ~10 mid-size
+            # tensors per layer would otherwise evict them before they are read
+            with cache_lock:
+                if size >= (256 << 20):
+                    cache.append((key, data))
+                    del cache[:-max(1, n_cache)]
+                elif key in inflight_waiters:
+                    small_done[key] = data
+            return data
+        finally:
+            with cache_lock:
+                inflight.pop(key, None)
+            ev.set()
+
+    SafetensorRemote.get_data_by_range = classmethod(get_data_by_range)
+    SafetensorRemote.get_list_tensors_hf_model = classmethod(get_list_tensors_hf_model)
+    SafetensorRemote._wp_parallel = True
+
+
+_install_parallel_range()
+
 GQT = gguf.GGMLQuantizationType
 F32_LIKE = {GQT.F32, GQT.F64, GQT.I8, GQT.I16, GQT.I32, GQT.I64}
 # architectures whose llama.cpp loader registers ml8 sidecars today
 # (src/models/*.cpp calling register_ml8_weight / load_ml8_sidecars); an ml8
 # GGUF of any other arch is written fine but will not load until its loader does
-ML8_RUNTIME_ARCHES = {"qwen35", "qwen35moe", "deepseek41"}
+ML8_RUNTIME_ARCHES = {"qwen35", "qwen35moe", "deepseek41", "qwen4exp"}
 _EXPS_RE = re.compile(r"^blk\.(\d+)\.ffn_(gate|up|down)_exps\.weight$")
 
 
@@ -174,7 +348,10 @@ class _Prefetch:
     def __init__(self, pend: list[Pending]):
         self._pend = pend
         self._pos = {p.name: i for i, p in enumerate(pend)}
-        self._ex = ThreadPoolExecutor(max_workers=1, thread_name_prefix="wp-forge-fetch")
+        # WP_FORGE_PREFETCH tensors materialize ahead in parallel (download +
+        # lazy-eval overlap the consumer's quantization); default 1 = old behaviour
+        self._depth = max(1, int(os.environ.get("WP_FORGE_PREFETCH", "1")))
+        self._ex = ThreadPoolExecutor(max_workers=self._depth, thread_name_prefix="wp-forge-fetch")
         self._fut: dict[int, Future] = {}
         self._lock = threading.Lock()
 
@@ -187,7 +364,8 @@ class _Prefetch:
         with self._lock:
             self._start(i)
             fut = self._fut.pop(i)
-            self._start(i + 1)
+            for j in range(i + 1, i + 1 + self._depth):
+                self._start(j)
         arr = fut.result()
         p = self._pend[i]
         # drop the lazy source: after evaluation it holds its parents' eager
@@ -237,15 +415,30 @@ class Engine:
             if why is None:
                 d.rotation = self._ml8_rotation_kind(p)
                 return d
-            return self._fallback(d, n_per_row, why)
+            return self._ml8_fallback(d, n_per_row, why)
         if not storable(asked, n_per_row):
             return self._fallback(d, n_per_row, f"row {n_per_row} not a multiple of {asked}'s block")
         if ggml_quant.requires_imatrix(asked) and self.imatrix_for(p.name) is None:
             raise RulesError(f"{p.name}: {asked} needs an importance matrix entry (quant.imatrix)")
         return d
 
+    def _ml8_fallback(self, d: Decision, n_per_row: int, why: str) -> Decision:
+        """An ml8 type that cannot be used as asked (role has no runtime rotation,
+        or the row is not a multiple of the block). Stays on ml8 and unrotated:
+        the same ml8 type with rotation "none" (no rotation sidecars), else
+        ml8_fp8 (block 32) with rotation "none", else keep. Never a Q type."""
+        d.fallback = why
+        if storable(d.asked, n_per_row):
+            d.type, d.rotation = d.asked, "none"
+        elif storable("ml8_fp8", n_per_row):
+            d.type, d.rotation = "ml8_fp8", "none"
+        else:
+            d.type = "keep"
+        return d
+
     def _fallback(self, d: Decision, n_per_row: int, why: str) -> Decision:
-        d.type = "q8_0" if storable("q8_0", n_per_row) and d.asked != "q8_0" else "keep"
+        # non-ml8 types: never a Q type either; keep the converter's own bytes
+        d.type = "keep"
         d.fallback = why
         return d
 

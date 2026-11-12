@@ -90,10 +90,70 @@ def rotation_h_a_array(rotation) -> np.ndarray:
     return rotation.h_a.detach().cpu().float().contiguous().numpy()
 
 
+# --- device selection (opt-in GPU for the fit/assign step) ----------------
+
+ML8_DEVICE_ENV = "WP_FORGE_ML8_DEVICE"
+
+
+def ml8_device():
+    """torch.device the ML8 fit/assign step runs on: $WP_FORGE_ML8_DEVICE,
+    default "cpu" (e.g. "cuda:0"). Packing and every return value stay on
+    CPU numpy regardless."""
+    import os
+    import torch
+    return torch.device(os.environ.get(ML8_DEVICE_ENV, "").strip() or "cpu")
+
+
+def _rotation_to(rotation, device):
+    """Move a rotation's tensors (KroneckerRotation.h_a / h_b) to `device`.
+    The rotation is built fresh per call (build_rotation), so in-place
+    attribute replacement is safe. BlockHadamardRotation holds no tensors."""
+    import torch
+    if rotation is None:
+        return None
+    for name in ("h_a", "h_b"):
+        t = getattr(rotation, name, None)
+        if isinstance(t, torch.Tensor) and t.device != device:
+            setattr(rotation, name, t.to(device))
+    return rotation
+
+
+def _rotate_on(rotation, w, device):
+    """w: [N, K] float32 CPU tensor -> rotated tensor on `device`."""
+    w = w.to(device)
+    if rotation is None:
+        return w
+    _rotation_to(rotation, device)
+    return rotation.forward(w)
+
+
+def _expert_rotator(stack: np.ndarray, rotation, device):
+    """Returns rot(s, e) -> rotated [e-s, rows, K] float32 tensor on `device`
+    for experts s..e-1 of `stack` [n_e, rows, K].
+
+    CPU: the whole stack is rotated once up front (the original code path,
+    unchanged). Non-CPU: each expert chunk is uploaded and rotated on
+    demand, so device memory is O(chunk), not O(n_e) -- a [512,1280,2560]
+    fp32 stack is 6.7 GB and would double once rotated."""
+    import torch
+    n_e, rows, k = stack.shape
+    if device.type == "cpu":
+        w = torch.from_numpy(np.ascontiguousarray(stack.reshape(n_e * rows, k), dtype=np.float32))
+        w_rot = (rotation.forward(w) if rotation is not None else w).view(n_e, rows, k)
+        return lambda s, e: w_rot[s:e].contiguous()
+
+    def rot(s: int, e: int):
+        chunk = np.ascontiguousarray(stack[s:e].reshape((e - s) * rows, k), dtype=np.float32)
+        return _rotate_on(rotation, torch.from_numpy(chunk), device).view(e - s, rows, k)
+
+    return rot
+
+
 # --- ML8_FP8 --------------------------------------------------------------
 
 def quantize_role_ml8_fp8(f32: np.ndarray, rotation) -> np.ndarray:
-    """f32: [rows, K]. Returns packed ML8_FP8 bytes [rows, (K/32)*34] uint8."""
+    """f32: [rows, K]. Returns packed ML8_FP8 bytes [rows, (K/32)*34] uint8.
+    Rotation + e4m3/scale cast run on ml8_device(); packing is CPU."""
     _ensure_paths()
     import torch
     from scaled_fp8 import quantize_scaled_fp8  # noqa: E402
@@ -102,20 +162,24 @@ def quantize_role_ml8_fp8(f32: np.ndarray, rotation) -> np.ndarray:
     if f32.ndim != 2:
         raise Ml8Error(f"ml8_fp8: expected 2D (rows, cols), got {f32.shape}")
     w = torch.from_numpy(np.ascontiguousarray(f32, dtype=np.float32))
-    w_rot = rotation.forward(w) if rotation is not None else w
+    w_rot = _rotate_on(rotation, w, ml8_device())
     q = quantize_scaled_fp8(w_rot, group_size=32)
-    return pack_scaled_fp8_blocks(q["e4m3"], q["scale"])
+    return pack_scaled_fp8_blocks(q["e4m3"].cpu(), q["scale"].cpu())
 
 
-def quantize_experts_ml8_fp8(stack: np.ndarray, rotation) -> np.ndarray:
+def quantize_experts_ml8_fp8(stack: np.ndarray, rotation, expert_chunk: int = 16) -> np.ndarray:
     """stack: [n_expert, rows, K] f32, one role of a fused gather. The SAME
     rotation applies to every expert (rotation is a function of (layer,
     role-group) only, not of the expert id). Returns [n_expert, rows,
-    (K/32)*34] uint8."""
+    (K/32)*34] uint8. Processed `expert_chunk` experts at a time (row-wise
+    ops, so the result does not depend on the chunking)."""
     if stack.ndim != 3:
         raise Ml8Error(f"ml8_fp8: expected 3D (n_expert, rows, cols), got {stack.shape}")
     n_e, rows, k = stack.shape
-    flat = quantize_role_ml8_fp8(stack.reshape(n_e * rows, k), rotation)
+    step = max(1, expert_chunk)
+    parts = [quantize_role_ml8_fp8(stack[s:min(s + step, n_e)].reshape(-1, k), rotation)
+             for s in range(0, n_e, step)]
+    flat = np.concatenate(parts, axis=0)
     return np.ascontiguousarray(flat.reshape(n_e, rows, flat.shape[-1]))
 
 
@@ -423,8 +487,10 @@ def quantize_experts_ml8_4(stack: np.ndarray, rotation, fit_rows: int,
     _n_e, rows, k = stack.shape
     if k % QK_ML8 != 0:
         raise Ml8Error(f"ml8_4: cols {k} not a multiple of QK_ML8={QK_ML8}")
-    w = torch.from_numpy(np.ascontiguousarray(stack.reshape(n_e * rows, k), dtype=np.float32))
-    w_rot = (rotation.forward(w) if rotation is not None else w).view(n_e, rows, k)
+    device = ml8_device()
+    if device.type != "cpu":
+        expert_chunk = max(expert_chunk, int(__import__("os").environ.get("WP_FORGE_ML8_GPU_CHUNK", "64")))
+    rot = _expert_rotator(stack, rotation, device)
 
     n_fit = N_CENTROIDS if n_centroids is None else n_centroids
     if not 1 <= n_fit <= N_CENTROIDS:
@@ -433,13 +499,29 @@ def quantize_experts_ml8_4(stack: np.ndarray, rotation, fit_rows: int,
     cents = []
     for start in range(0, n_e, max(1, expert_chunk)):
         end = min(start + max(1, expert_chunk), n_e)
-        chunk = w_rot[start:end].contiguous()
+        chunk = rot(start, end).contiguous()
         n_chunk = end - start
         centroids = _fit_centroids_multi(chunk, QK_ML8, n_fit, fit_rows)
         indices, scale = _assign_ml8_indices_multi(chunk, centroids, group_size=QK_ML8)
+        del chunk
         if n_fit < N_CENTROIDS:
             pad = centroids[..., -1:].expand(*centroids.shape[:-1], N_CENTROIDS - n_fit)
             centroids = torch.cat([centroids, pad], dim=-1)
+        if device.type != "cpu":
+            # pack on the device: same bytes as ml8_to_gguf.pack_ml8_blocks
+            # (per 64-block: fp32 scale LE, then 32 bytes lo-nibble first)
+            g = k // QK_ML8
+            nib = indices.reshape(n_chunk * rows, g, QK_ML8 // 2, 2).to(torch.uint8)
+            nib = (nib[..., 0] & 0x0F) | ((nib[..., 1] & 0x0F) << 4)
+            sb = scale.reshape(n_chunk * rows, g).to(torch.float32).contiguous().view(torch.uint8).reshape(n_chunk * rows, g, 4)
+            flat_packed = torch.cat([sb, nib], dim=-1).reshape(n_chunk * rows, g * 36).cpu().numpy()
+            del nib, sb, indices, scale
+            packed.append(flat_packed.reshape(n_chunk, rows, flat_packed.shape[-1]))
+            centroids = centroids.cpu()
+            flat_cent = cast_centroids_to_fp8(centroids.reshape(n_chunk * (k // QK_ML8), N_CENTROIDS))
+            cents.append(flat_cent.reshape(n_chunk, k // QK_ML8, N_CENTROIDS))
+            continue
+        indices, scale, centroids = indices.cpu(), scale.cpu(), centroids.cpu()
         flat_packed = pack_ml8_blocks(indices.reshape(n_chunk * rows, k),
                                        scale.reshape(n_chunk * rows, k // QK_ML8))
         packed.append(flat_packed.reshape(n_chunk, rows, flat_packed.shape[-1]))
