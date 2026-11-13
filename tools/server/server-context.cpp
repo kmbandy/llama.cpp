@@ -6976,6 +6976,14 @@ private:
 
                         slot.state = SLOT_STATE_PROCESSING_PROMPT;
 
+                        // MAD-LAB: hand the whole text prompt to the model up front (positions = token
+                        // index), so DeepSeek-4.1 can prefetch the next ubatch's engram pages while the
+                        // current one computes. Media prompts are skipped (their positions do not map 1:1).
+                        if (!input_tokens.has_mtmd) {
+                            const llama_tokens hint_toks = input_tokens.get_text_tokens();
+                            llama_set_prompt_hint(slot.ctx_tgt, slot.stream_slot_idx, hint_toks.data(), hint_toks.size());
+                        }
+
                         SLT_TRC(slot, "new prompt, n_ctx_slot = %d, n_keep = %d, task.n_tokens = %d\n",
                                 slot.n_ctx, slot.task->params.n_keep, slot.task->n_tokens());
 

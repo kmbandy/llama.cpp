@@ -103,6 +103,13 @@ LLAMA_API void llama_model_set_attn_rot(struct llama_model * model, bool value);
 // If masked == false, output the embeddings for all tokens in the batch regardless of batch.logits
 LLAMA_API void llama_set_embeddings_nextn(struct llama_context * ctx, bool value, bool masked);
 
+// MAD-LAB: register the full text prompt of seq_id (tokens[i] at position i) ahead of its prefill.
+// DeepSeek-4.1 uses it to prefetch the next ubatch's engram table pages while the current one
+// computes (WP_DSV41_ENGRAM_PREFETCH=1; WP_DSV41_ENGRAM_LOOKAHEAD=0 disables). No-op for other
+// architectures. n_tokens == 0 clears the hint.
+LLAMA_API void llama_set_prompt_hint(struct llama_context * ctx, llama_seq_id seq_id,
+                                     const llama_token * tokens, size_t n_tokens);
+
 // DSpark speculative SAMPLING. Enables Gumbel-max sampling of the draft's in-graph Markov
 // chain (draft context of an in-model DSpark head only). With it on, the graph takes an
 // extra noise input and exports the chosen token of every block position as float in

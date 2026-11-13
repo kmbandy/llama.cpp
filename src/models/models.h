@@ -1,7 +1,10 @@
 #pragma once
 
+#include <memory>
+#include <mutex>
 #include <string>
 #include <unordered_map>
+#include <vector>
 
 #include "llama-model.h"
 #include "llama-graph.h"
@@ -1624,6 +1627,17 @@ struct llama_model_deepseek41 : public llama_model_deepseek4 {
         // lookback by the caller); writes n_cols() ids to row.
         void hash_position(const int32_t * ctx_ids, uint32_t ordinal, int32_t * row) const;
     } engram;
+
+    // Full text prompt of one sequence, indexed by position (llama_set_prompt_hint in llama-ext.h).
+    // Engram set_input for ubatch k hashes the rows of the next ubatch's positions from it and
+    // prefetches their engram_embd pages in the background, so the mmap'd table is read from disk
+    // while ubatch k computes instead of faulting synchronously in ubatch k+1's gather.
+    struct engram_prompt_hint {
+        std::mutex               mu;
+        llama_seq_id             seq_id = -1;
+        std::vector<llama_token> tokens;
+    };
+    std::shared_ptr<engram_prompt_hint> engram_hint = std::make_shared<engram_prompt_hint>();
 
     // position of layer il in the engram constants, or -1 if that layer has no engram
     int engram_index(int il) const;

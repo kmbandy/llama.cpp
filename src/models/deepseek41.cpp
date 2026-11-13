@@ -9,6 +9,19 @@
 #include "dsv41-row-group-schedule.h"
 #include "dsv41-engram-mix.h"
 #include "llama-mmap.h"
+
+#include <chrono>
+#include <cinttypes>
+#include <condition_variable>
+#include <deque>
+#include <list>
+#include <unordered_map>
+#include <thread>
+#if defined(__linux__) || defined(__APPLE__)
+#include <sys/mman.h>
+#include <unistd.h>
+#include <cerrno>
+#endif
 #include "pipeline/pipe-expert-dispatch-graph.h"
 
 #include <atomic>
@@ -992,6 +1005,9 @@ public:
 
     // this layer's engram_embd table; only read by the WP_DSV41_ENGRAM_PREFETCH page-cache warm-up
     const ggml_tensor * engram_embd = nullptr;
+
+    // the model's prompt-token hint (next-ubatch lookahead prefetch); may hold no tokens
+    std::shared_ptr<llama_model_deepseek41::engram_prompt_hint> hint;
 };
 
 // WP_DSV41_ENGRAM_PREFETCH=1: after the row indices for this step are known, advise the kernel
@@ -1049,6 +1065,259 @@ static void engram_prefetch_rows(const ggml_tensor * table, const int32_t * idx,
     }
 }
 
+void llama_set_prompt_hint(struct llama_context * ctx, llama_seq_id seq_id,
+                           const llama_token * tokens, size_t n_tokens) {
+    const llama_model * model = ctx ? llama_get_model(ctx) : nullptr;
+    if (model == nullptr || model->arch != LLM_ARCH_DEEPSEEK41) {
+        return;
+    }
+    const auto & pmodel = static_cast<const llama_model_deepseek41 &>(*model);
+    auto * hint = pmodel.engram_hint.get();
+    std::lock_guard<std::mutex> lock(hint->mu);
+    hint->seq_id = n_tokens > 0 ? seq_id : -1;
+    hint->tokens.assign(tokens, tokens + (tokens ? n_tokens : 0));
+}
+
+// Pinned engram page cache (WP_DSV41_ENGRAM_PREFETCH=1; kill switch WP_DSV41_ENGRAM_LOOKAHEAD=0).
+//
+// engram_embd is a ~100 GB mmap'd table; a gather whose pages are not in RAM faults them in
+// synchronously from NVMe, stalling the spine (and with it the expert workers). Under memory
+// pressure plain page cache (and MADV_WILLNEED) gets evicted before use, so the pages engram reads
+// are kept mlock()ed in one LRU cache instead:
+//   - prefill: when the server registered the whole prompt (llama_set_prompt_hint), set_input for
+//     ubatch k also hashes the rows of the NEXT n_tokens positions (a pure function of the token
+//     n-grams) and pins them, so their reads overlap ubatch k's compute;
+//     budget WP_DSV41_ENGRAM_PIN_PREFILL_MB (default 800)
+//   - decode (any ubatch that is not a prompt ubatch of the hinted sequence): the rows each step
+//     reads are pinned, so repeated n-grams hit RAM; budget WP_DSV41_ENGRAM_PIN_DECODE_MB (default
+//     200). Entering decode trims the cache to that budget, least recently used pages first.
+// mlock/munlock run on one background thread in submission order. Only residency changes; the
+// indices and the gather are unchanged. The prompt hint is checked against the ubatch's own
+// tokens and ignored on any mismatch.
+namespace {
+struct engram_pin_cache {
+    std::mutex mu;
+    std::list<uintptr_t> lru;   // page addresses, front = most recently used
+    std::unordered_map<uintptr_t, std::list<uintptr_t>::iterator> where;
+
+    // background mlock/munlock worker
+    std::mutex              q_mu;
+    std::condition_variable q_cv;
+    std::deque<std::pair<bool, std::vector<uintptr_t>>> jobs;   // (pin?, sorted pages)
+    bool                    started = false;
+
+    uintptr_t page = 4096;
+    std::atomic<int> n_logged{0};
+
+    engram_pin_cache() {
+#if defined(__linux__) || defined(__APPLE__)
+        const long ps = sysconf(_SC_PAGESIZE);
+        page = (uintptr_t) (ps > 0 ? ps : 4096);
+#endif
+    }
+
+    static size_t env_mb(const char * name, size_t def) {
+        const char * e = std::getenv(name);
+        return e && e[0] ? (size_t) std::strtoull(e, nullptr, 10) : def;
+    }
+    size_t budget_pages(bool prefill) const {
+        static const size_t pre = env_mb("WP_DSV41_ENGRAM_PIN_PREFILL_MB", 800);
+        static const size_t dec = env_mb("WP_DSV41_ENGRAM_PIN_DECODE_MB", 200);
+        return (prefill ? pre : dec) * 1048576 / page;
+    }
+
+    void run_job(bool pin, const std::vector<uintptr_t> & pages) {
+#if defined(__linux__) || defined(__APPLE__)
+        // merge adjacent pages into runs
+        size_t i = 0, n_fail = 0;
+        int err = 0;
+        while (i < pages.size()) {
+            size_t j = i + 1;
+            while (j < pages.size() && pages[j] == pages[j - 1] + page) {
+                ++j;
+            }
+            void * addr = (void *) pages[i];
+            const size_t len = (j - i) * page;
+            if ((pin ? mlock(addr, len) : munlock(addr, len)) != 0) {
+                ++n_fail;
+                err = errno;
+            }
+            i = j;
+        }
+        if (n_fail > 0 && n_logged.fetch_add(1) < 8) {
+            LLAMA_LOG_WARN("engram pin cache: %zu %s failures (%s)\n", n_fail, pin ? "mlock" : "munlock", strerror(err));
+        }
+#else
+        GGML_UNUSED(pin); GGML_UNUSED(pages);
+#endif
+    }
+
+    void worker() {
+        for (;;) {
+            std::pair<bool, std::vector<uintptr_t>> job;
+            {
+                std::unique_lock<std::mutex> lock(q_mu);
+                q_cv.wait(lock, [&] { return !jobs.empty(); });
+                job = std::move(jobs.front());
+                jobs.pop_front();
+            }
+            run_job(job.first, job.second);
+        }
+    }
+
+    void enqueue(bool pin, std::vector<uintptr_t> && pages) {
+        if (pages.empty()) {
+            return;
+        }
+        std::sort(pages.begin(), pages.end());
+        {
+            std::lock_guard<std::mutex> lock(q_mu);
+            if (!started) {
+                started = true;
+                std::thread([this] { worker(); }).detach();
+            }
+            jobs.emplace_back(pin, std::move(pages));
+        }
+        q_cv.notify_one();
+    }
+
+    // mark pages most recently used, pin the new ones, unpin past the budget (LRU tail first).
+    // Pins are queued before unpins so a page both added and evicted here ends up unpinned.
+    void touch(const std::vector<uintptr_t> & pages, bool prefill, const char * what) {
+        const size_t budget = budget_pages(prefill);
+        std::vector<uintptr_t> to_pin, to_unpin;
+        size_t n_resident = 0;
+        {
+            std::lock_guard<std::mutex> lock(mu);
+            for (uintptr_t pg : pages) {
+                auto it = where.find(pg);
+                if (it != where.end()) {
+                    lru.splice(lru.begin(), lru, it->second);
+                } else {
+                    lru.push_front(pg);
+                    where.emplace(pg, lru.begin());
+                    to_pin.push_back(pg);
+                }
+            }
+            while (lru.size() > budget) {
+                const uintptr_t pg = lru.back();
+                lru.pop_back();
+                where.erase(pg);
+                to_unpin.push_back(pg);
+            }
+            n_resident = lru.size();
+        }
+        const size_t n_pin = to_pin.size(), n_unpin = to_unpin.size();
+        enqueue(true,  std::move(to_pin));
+        enqueue(false, std::move(to_unpin));
+        if (n_logged.fetch_add(1) < 12) {
+            LLAMA_LOG_WARN("engram pin cache: %s (%s): %zu pages touched, +%zu pinned, -%zu unpinned, %.1f / %.1f MiB pinned\n",
+                    what, prefill ? "prefill" : "decode", pages.size(), n_pin, n_unpin,
+                    n_resident * page / 1048576.0, budget * page / 1048576.0);
+        }
+    }
+
+    // pages overlapped by the given rows of a table
+    void rows_to_pages(const ggml_tensor * table, const int32_t * rows, size_t n, std::vector<uintptr_t> & out) const {
+        const size_t    row_bytes = table->nb[1];
+        const size_t    n_rows    = (size_t) table->ne[1];
+        const uintptr_t base      = (uintptr_t) table->data;
+        for (size_t i = 0; i < n; ++i) {
+            const int32_t r = rows[i];
+            if (r < 0 || (size_t) r >= n_rows) {
+                continue;
+            }
+            const uintptr_t start = base + (uintptr_t) r * row_bytes;
+            for (uintptr_t pg = start / page; pg <= (start + row_bytes - 1) / page; ++pg) {
+                out.push_back(pg * page);
+            }
+        }
+    }
+};
+
+// intentionally leaked: its worker thread lives for the whole process
+engram_pin_cache & engram_pins() {
+    static engram_pin_cache * c = new engram_pin_cache;
+    return *c;
+}
+} // namespace
+
+// idx: this ubatch's rows (already computed by set_input)
+static void engram_prefetch_lookahead(
+        const llama_model_deepseek41::engram_hasher & hasher,
+        llama_model_deepseek41::engram_prompt_hint * hint,
+        const ggml_tensor * table, const llama_ubatch * ubatch, int ordinal,
+        const int32_t * idx, size_t n_idx) {
+    static const bool enabled = [] {
+        const char * p = std::getenv("WP_DSV41_ENGRAM_PREFETCH");
+        const char * l = std::getenv("WP_DSV41_ENGRAM_LOOKAHEAD");
+        return p && p[0] == '1' && !(l && l[0] == '0');
+    }();
+    if (!enabled || ubatch == nullptr || ubatch->n_tokens == 0 || table == nullptr || table->buffer == nullptr ||
+        table->data == nullptr || !ggml_backend_buffer_is_host(table->buffer) || table->ne[1] <= 0 || table->nb[1] == 0) {
+        return;
+    }
+    auto & cache = engram_pins();
+
+    const int64_t  n_tok     = ubatch->n_tokens;
+    const uint32_t max_ngram = hasher.max_ngram;
+    const int64_t  n_prev    = max_ngram > 1 ? (int64_t) max_ngram - 1 : 0;
+
+    // prompt ubatch of the hinted sequence? then also take the next window from the hint
+    bool prefill = false;
+    std::vector<llama_token> win;
+    int64_t win_base = 0, w_start = 0, w_end = 0;
+    if (hint != nullptr && ubatch->token != nullptr && ubatch->pos != nullptr) {
+        const llama_seq_id seq    = ubatch->seq_id[0][0];
+        const llama_pos    p_first = ubatch->pos[0];
+        const llama_pos    p_last  = ubatch->pos[n_tok - 1];
+        std::lock_guard<std::mutex> lock(hint->mu);
+        const auto & toks = hint->tokens;
+        const int64_t n = (int64_t) toks.size();
+        if (hint->seq_id == seq && n > 0 && p_first >= 0 && p_last >= p_first && p_last < n &&
+            toks[(size_t) p_first] == ubatch->token[0] && toks[(size_t) p_last] == ubatch->token[n_tok - 1]) {
+            prefill  = true;
+            w_start  = (int64_t) p_last + 1;
+            w_end    = std::min<int64_t>(n, w_start + n_tok);
+            win_base = std::max<int64_t>(0, w_start - n_prev);
+            if (w_start < w_end) {
+                win.assign(toks.begin() + win_base, toks.begin() + w_end);
+            }
+        }
+    }
+
+    // 1) the rows this ubatch reads
+    std::vector<uintptr_t> pages;
+    pages.reserve(n_idx);
+    cache.rows_to_pages(table, idx, n_idx, pages);
+    std::sort(pages.begin(), pages.end());
+    pages.erase(std::unique(pages.begin(), pages.end()), pages.end());
+    cache.touch(pages, prefill, ordinal == 0 ? "current rows, layer 0" : "current rows, layer 1+");
+
+    // 2) prefill only: the rows of the next window of the prompt
+    if (!prefill || w_start >= w_end) {
+        return;
+    }
+    const int64_t n_cols = (int64_t) hasher.n_cols();
+    std::vector<int32_t> rows((size_t) ((w_end - w_start) * n_cols));
+    std::vector<int32_t> ctx_ids(max_ngram);
+    for (int64_t p = w_start; p < w_end; ++p) {
+        // same n-gram context as set_input: index 0 = this token, s = s positions back,
+        // padding once the look-back passes the start of the sequence
+        ctx_ids[0] = hasher.compress((int32_t) win[(size_t) (p - win_base)]);
+        for (int64_t s = 1; s < (int64_t) max_ngram; ++s) {
+            const int64_t q = p - s;
+            ctx_ids[(size_t) s] = q < 0 ? hasher.pad_id : hasher.compress((int32_t) win[(size_t) (q - win_base)]);
+        }
+        hasher.hash_position(ctx_ids.data(), (uint32_t) ordinal, rows.data() + (p - w_start) * n_cols);
+    }
+    pages.clear();
+    cache.rows_to_pages(table, rows.data(), rows.size(), pages);
+    std::sort(pages.begin(), pages.end());
+    pages.erase(std::unique(pages.begin(), pages.end()), pages.end());
+    cache.touch(pages, true, ordinal == 0 ? "next window, layer 0" : "next window, layer 1+");
+}
+
 void llm_graph_input_engram::set_input(const llama_ubatch * ubatch) {
     if (rows == nullptr || rows->data == nullptr || ubatch == nullptr) {
         return;
@@ -1095,6 +1364,7 @@ void llm_graph_input_engram::set_input(const llama_ubatch * ubatch) {
     }
 
     engram_prefetch_rows(engram_embd, idx.data(), idx.size(), ordinal);
+    engram_prefetch_lookahead(hasher, hint.get(), engram_embd, ubatch, ordinal, idx.data(), idx.size());
 
     ggml_backend_tensor_set(rows, idx.data(), 0, idx.size() * ggml_element_size(rows));
 }
@@ -1138,6 +1408,7 @@ ggml_tensor * llama_model_deepseek41::graph::build_inp_engram(
 
     auto inp = std::make_unique<llm_graph_input_engram>(pmodel.engram, mctx_cur->get_raw(), pmodel.engram_index(il),
             model.layers[il].engram_embd);
+    inp->hint = pmodel.engram_hint;
 
     inp->rows = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_cols * n_tokens);
     ggml_set_input(inp->rows);
