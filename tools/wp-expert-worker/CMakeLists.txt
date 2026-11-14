@@ -3,6 +3,7 @@ set(TARGET llama-wp-expert-worker-lib)
 add_library(${TARGET}
     wp-expert-worker.cpp
     ${CMAKE_SOURCE_DIR}/src/weight-pager/wp-router.cpp
+    ${CMAKE_SOURCE_DIR}/src/weight-pager/wp-placement.cpp
     ${CMAKE_SOURCE_DIR}/vendor/hash/sha256/sha256.c
 )
 target_include_directories(${TARGET} PUBLIC
@@ -34,4 +35,17 @@ set(TARGET llama-wp-expert-worker-bench-cpu)
 add_executable(${TARGET} bench-cpu.cpp)
 target_include_directories(${TARGET} PRIVATE ${CMAKE_SOURCE_DIR}/ggml/src/ggml-cpu)
 target_link_libraries(${TARGET} PRIVATE ggml ggml-cpu ${CMAKE_THREAD_LIBS_INIT})
+target_compile_features(${TARGET} PRIVATE cxx_std_17)
+
+# moe_v1 end-to-end check: worker partials vs GGML_OP_ML8_MOE_FFN on CPU. Not registered with ctest.
+set(TARGET llama-wp-moe-v1-e2e)
+
+add_executable(${TARGET} wp-moe-v1-e2e.cpp)
+target_include_directories(${TARGET} PRIVATE
+    ${CMAKE_SOURCE_DIR}/ggml/src
+    ${CMAKE_SOURCE_DIR}/src
+    ${CMAKE_SOURCE_DIR}/src/pipeline
+)
+# Same link order as llama-wp-worker-verify: llama-expert-dispatch needs llama for validate_stages.
+target_link_libraries(${TARGET} PRIVATE llama-expert-dispatch llama ggml ggml-cpu ${CMAKE_THREAD_LIBS_INIT})
 target_compile_features(${TARGET} PRIVATE cxx_std_17)

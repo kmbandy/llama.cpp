@@ -6,6 +6,8 @@ extern "C" {
 #include "sha256/sha256.h"
 }
 
+#include "ml8-moe-layout.h"
+
 #include <algorithm>
 #include <array>
 #include <cstring>
@@ -32,6 +34,7 @@ constexpr const char * MANIFEST_FORMAT  = "llama.cpp.weight-pager.expert-shard-m
 constexpr int          FORMAT_VERSION   = 1;
 constexpr int          SLICED_VERSION   = 2;
 constexpr size_t       COPY_BUFFER_SIZE = 8u * 1024u * 1024u;
+constexpr const char * ML8_LAYOUT_MOE_V1 = "moe_v1";
 
 struct ShardPaths {
     fs::path blob;
@@ -60,6 +63,7 @@ struct Plan {
     int                       expert_first = -1;
     int                       expert_last  = -1;
     std::vector<PlannedShard> shards;
+    std::string               ml8_layout;
 };
 
 json read_json(const fs::path & path) {
@@ -152,10 +156,20 @@ std::string finish_sha(sha256_t & hash) {
     return out.str();
 }
 
-std::string hash_groups(const std::vector<json> & groups) {
+// Empty layout (legacy) leaves the identity bytes untouched; a non-empty layout
+// is salted in so legacy and repacked shards of the same source never collide.
+void sha_update_layout(sha256_t & hash, const std::string & ml8_layout) {
+    if (!ml8_layout.empty()) {
+        sha_update_string(hash, "ml8_layout");
+        sha_update_string(hash, ml8_layout);
+    }
+}
+
+std::string hash_groups(const std::vector<json> & groups, const std::string & ml8_layout) {
     sha256_t hash;
     sha256_init(&hash);
     sha_update_string(hash, "llama.cpp.wp-repack.identity.v1");
+    sha_update_layout(hash, ml8_layout);
     sha_update_u64(hash, groups.size());
     for (const json & group : groups) {
         sha_update_group(hash, group);
@@ -163,7 +177,7 @@ std::string hash_groups(const std::vector<json> & groups) {
     return finish_sha(hash);
 }
 
-std::string hash_plan(const std::vector<PlannedShard> & shards) {
+std::string hash_plan(const std::vector<PlannedShard> & shards, const std::string & ml8_layout) {
     uint64_t group_count = 0;
     for (const PlannedShard & shard : shards) {
         group_count = checked_add(group_count, shard.groups.size(), "manifest group");
@@ -172,6 +186,7 @@ std::string hash_plan(const std::vector<PlannedShard> & shards) {
     sha256_t hash;
     sha256_init(&hash);
     sha_update_string(hash, "llama.cpp.wp-repack.identity.v1");
+    sha_update_layout(hash, ml8_layout);
     sha_update_u64(hash, group_count);
     for (const PlannedShard & shard : shards) {
         for (const json & group : shard.groups) {
@@ -254,6 +269,12 @@ Plan build_plan(const Options & options) {
     const fs::path source_dir           = source_manifest_path.parent_path();
     json           manifest             = read_json(source_manifest_path);
     const bool sliced = options.slice_index >= 0;
+    if (!options.ml8_layout.empty() && options.ml8_layout != ML8_LAYOUT_MOE_V1) {
+        throw std::invalid_argument("unknown ml8 layout: " + options.ml8_layout);
+    }
+    if (sliced && !options.ml8_layout.empty()) {
+        throw std::invalid_argument("--ml8-layout is not supported with --slice");
+    }
     check_format(manifest, MANIFEST_FORMAT, source_manifest_path,
                  sliced ? SLICED_VERSION : FORMAT_VERSION);
     if (sliced && !manifest.contains("expert_slicing")) {
@@ -390,6 +411,15 @@ Plan build_plan(const Options & options) {
                 source_next_offset = checked_add(source_next_offset, padding, "source blob");
                 group_bytes        = checked_add(group_bytes, padding, "source group");
                 if (expert_idx >= options.expert_first && expert_idx <= options.expert_last) {
+                    if (!options.ml8_layout.empty()) {
+                        // moe_v1 is a per-role ML8_4 layout; a non-ML8 member has no LUT to derive K from.
+                        for (const json & member : members) {
+                            if (member.value("lut_bytes", (uint64_t) 0) == 0) {
+                                throw std::runtime_error("--ml8-layout moe_v1 requires every expert member to be ML8_4: " +
+                                                         index_path.string());
+                            }
+                        }
+                    }
                     planned.groups.push_back(group);
                     planned.blob_bytes = checked_add(planned.blob_bytes, group_bytes, "output shard");
                 }
@@ -456,10 +486,11 @@ Plan build_plan(const Options & options) {
         plan.expert_slicing["selected_slice"] = options.slice_index;
     }
     plan.source_manifest = std::move(manifest);
+    plan.ml8_layout      = options.ml8_layout;
     for (std::optional<PlannedShard> & selected : selected_by_source) {
         if (selected.has_value()) {
             selected->output_index = plan.shards.size();
-            selected->content_hash = hash_groups(selected->groups);
+            selected->content_hash = hash_groups(selected->groups, options.ml8_layout);
             plan.shards.push_back(std::move(*selected));
         }
     }
@@ -502,6 +533,9 @@ json build_output_index(const Plan & plan, const PlannedShard & shard) {
     }
     if (!shard.ml8_rotation.is_null()) {
         index["ml8_rotation"] = { { std::to_string(shard.layer), shard.ml8_rotation } };
+    }
+    if (!plan.ml8_layout.empty()) {
+        index["ml8_layout"] = plan.ml8_layout;
     }
 
     uint64_t output_offset = 0;
@@ -584,10 +618,125 @@ void compare_member_bytes(std::ifstream &     source,
     }
 }
 
+// moe_v1 shape of one ML8_4 expert member. The index carries no tensor shape, so
+// K and N are derived from the member's own metadata:
+//   - the ML8_4 LUT is [K/64][16] bytes, so lut_bytes == K/4 and K = 4 * lut_bytes
+//     (wp-expert-descriptor.cpp enforces the same lut_bytes rule at load);
+//   - the weight section is N rows of K/64 block_ml8_4, so N follows from size.
+// Both are checked by requiring ml8_moe_v1_role_bytes(K, N) == size exactly.
+struct Ml8MemberShape {
+    int K = 0;
+    int N = 0;
+};
+
+Ml8MemberShape ml8_member_shape(uint64_t size, uint64_t lut_bytes, const std::string & name) {
+    const auto fail = [&](const char * why) {
+        return std::runtime_error("moe_v1 shape derivation failed for " + name + ": " + why);
+    };
+    if (lut_bytes == 0 || lut_bytes % 16 != 0) {
+        throw fail("lut_bytes is not a positive multiple of 16");
+    }
+    const uint64_t K         = lut_bytes * 4;
+    const uint64_t row_bytes = (K / QK_ML8) * sizeof(block_ml8_4);
+    if (size <= lut_bytes || (size - lut_bytes) % row_bytes != 0) {
+        throw fail("weight section is not a whole number of rows");
+    }
+    const uint64_t N = (size - lut_bytes) / row_bytes;
+    if (N == 0 || N % 16 != 0 || K > static_cast<uint64_t>(std::numeric_limits<int>::max()) ||
+        N > static_cast<uint64_t>(std::numeric_limits<int>::max())) {
+        throw fail("N is not a positive multiple of 16 or does not fit int");
+    }
+    const int K_int = static_cast<int>(K);
+    const int N_int = static_cast<int>(N);
+    if (ml8_moe_v1_role_bytes(K_int, N_int) != size) {
+        throw fail("moe_v1 role size does not equal the source member size");
+    }
+    return { K_int, N_int };
+}
+
+void read_source_range(std::ifstream & source, uint64_t offset, uint8_t * dst, uint64_t size, const std::string & name) {
+    source.clear();
+    source.seekg(static_cast<std::streamoff>(offset));
+    source.read(reinterpret_cast<char *>(dst), static_cast<std::streamsize>(size));
+    if (!source || source.gcount() != static_cast<std::streamsize>(size)) {
+        throw std::runtime_error("short read while packing " + name);
+    }
+}
+
+// Reads one ML8_4 member (N rows of block_ml8_4 followed by its LUT) and packs it
+// into the moe_v1 role blob. Output size is identical to the source size.
+std::vector<uint8_t> pack_member_moe_v1(std::ifstream & source,
+                                        uint64_t        source_offset,
+                                        uint64_t        size,
+                                        uint64_t        lut_bytes,
+                                        const std::string & name) {
+    const Ml8MemberShape shape = ml8_member_shape(size, lut_bytes, name);
+    std::vector<uint8_t> raw(static_cast<size_t>(size));
+    read_source_range(source, source_offset, raw.data(), size, name);
+
+    const size_t         weight_bytes = static_cast<size_t>(size - lut_bytes);
+    std::vector<uint8_t> packed(static_cast<size_t>(size));
+    ml8_moe_v1_pack(reinterpret_cast<const block_ml8_4 *>(raw.data()), raw.data() + weight_bytes, shape.K,
+                    shape.N, packed.data());
+    return packed;
+}
+
+// Emits one member of a group. Legacy copies bytes; moe_v1 packs ML8_4 members.
+void write_member(std::ifstream &     source,
+                  const json &        member,
+                  const std::string & ml8_layout,
+                  std::ofstream &     output,
+                  std::vector<char> & buffer) {
+    const uint64_t offset = member.at("offset").get<uint64_t>();
+    const uint64_t size   = member.at("size").get<uint64_t>();
+    if (ml8_layout.empty()) {
+        copy_member(source, offset, size, output, buffer);
+        return;
+    }
+    const uint64_t lut_bytes = member.value("lut_bytes", (uint64_t) 0);
+    const std::string name   = member.at("catalog_name").get<std::string>();
+    const std::vector<uint8_t> packed = pack_member_moe_v1(source, offset, size, lut_bytes, name);
+    output.write(reinterpret_cast<const char *>(packed.data()), static_cast<std::streamsize>(packed.size()));
+    if (!output) {
+        throw std::runtime_error("failed to write output blob");
+    }
+}
+
+// verify counterpart of write_member: compares the output bytes against the
+// packed bytes for moe_v1 ML8_4 members, and against the source bytes otherwise.
+void verify_member(std::ifstream &     source,
+                   uint64_t            source_offset,
+                   std::ifstream &     output,
+                   uint64_t            output_offset,
+                   const json &        source_member,
+                   const std::string & ml8_layout,
+                   std::vector<char> & source_buffer,
+                   std::vector<char> & output_buffer) {
+    const uint64_t     size = source_member.at("size").get<uint64_t>();
+    const std::string  name = source_member.at("catalog_name").get<std::string>();
+    const uint64_t     lut_bytes = source_member.value("lut_bytes", (uint64_t) 0);
+    if (ml8_layout.empty()) {
+        compare_member_bytes(source, source_offset, output, output_offset, size, name, source_buffer, output_buffer);
+        return;
+    }
+    const std::vector<uint8_t> expected = pack_member_moe_v1(source, source_offset, size, lut_bytes, name);
+    output.clear();
+    output.seekg(static_cast<std::streamoff>(output_offset));
+    std::vector<uint8_t> actual(static_cast<size_t>(size));
+    output.read(reinterpret_cast<char *>(actual.data()), static_cast<std::streamsize>(size));
+    if (!output || output.gcount() != static_cast<std::streamsize>(size)) {
+        throw std::runtime_error("short read while verifying " + name);
+    }
+    if (expected != actual) {
+        throw std::runtime_error("moe_v1 payload mismatch for " + name);
+    }
+}
+
 RunStats verify_output(const PlannedShard & shard,
                        const json &         expected_index,
                        const fs::path &     index_path,
-                       const fs::path &     blob_path) {
+                       const fs::path &     blob_path,
+                       const std::string &  ml8_layout) {
     const json actual_index = read_json(index_path);
     if (actual_index != expected_index) {
         throw std::runtime_error("emitted sidecar differs from the planned metadata");
@@ -628,8 +777,8 @@ RunStats verify_output(const PlannedShard & shard,
                 output_member.at("catalog_name") != source_member.at("catalog_name")) {
                 throw std::runtime_error("emitted member metadata or contiguity mismatch");
             }
-            compare_member_bytes(source, source_member.at("offset").get<uint64_t>(), output, output_offset, size,
-                                 source_member.at("catalog_name").get<std::string>(), source_buffer, output_buffer);
+            verify_member(source, source_member.at("offset").get<uint64_t>(), output, output_offset, source_member,
+                          ml8_layout, source_buffer, output_buffer);
             output_offset = checked_add(output_offset, size, "verified output");
             ++stats.members;
             stats.bytes += size;
@@ -674,8 +823,7 @@ RunStats write_shard(const Plan & plan, const PlannedShard & shard, bool verify)
         std::vector<char> buffer(COPY_BUFFER_SIZE);
         for (const json & group : shard.groups) {
             for (const json & member : group.at("members")) {
-                copy_member(source, member.at("offset").get<uint64_t>(), member.at("size").get<uint64_t>(), output,
-                            buffer);
+                write_member(source, member, plan.ml8_layout, output, buffer);
             }
             const uint64_t padding = group.value("padding_bytes", (uint64_t) 0);
             if (padding > 0) {
@@ -693,7 +841,7 @@ RunStats write_shard(const Plan & plan, const PlannedShard & shard, bool verify)
 
         RunStats stats;
         if (verify) {
-            stats = verify_output(shard, index, index_exists ? paths.index : temp_index, temp_blob);
+            stats = verify_output(shard, index, index_exists ? paths.index : temp_index, temp_blob, plan.ml8_layout);
         } else {
             stats.shards  = 1;
             stats.groups  = shard.groups.size();
@@ -752,12 +900,15 @@ RunStats write_manifest(const Plan & plan, const Options & options) {
         { "content_hash",
          {
               { "algorithm", "sha256" },
-              { "value", hash_plan(plan.shards) },
+              { "value", hash_plan(plan.shards, plan.ml8_layout) },
           }                                                               },
         { "shards",                json::array()                          },
     };
     if (plan.sliced) {
         manifest["expert_slicing"] = plan.expert_slicing;
+    }
+    if (!plan.ml8_layout.empty()) {
+        manifest["ml8_layout"] = plan.ml8_layout;
     }
 
     for (const PlannedShard & shard : plan.shards) {

@@ -20,6 +20,8 @@
 #include "ggml-backend.h"
 #include "ggml-cpp.h"
 #include "ggml-ml8.h"
+#include "../ggml/src/ml8-moe-layout.h"
+#include "../ggml/src/ml8-moe-rule.h"
 
 #include <algorithm>
 #include <atomic>
@@ -2918,6 +2920,160 @@ struct test_ml8_ffn_gate_up_swiglu : public test_case {
                 init_tensor_uniform(t);
             }
         }
+    }
+};
+
+// GGML_OP_ML8_MOE_FFN (ml8-4 fused MoE FFN, moe_v1 expert blobs). Shapes are the instantiated
+// HIP ones: n_embd 2560, n_ff 640, rot (5,512) gate/up and (5,128) down, KRON.
+// The expert blobs live in ONE I8 arena tensor (gate blobs, then up, then down). The off_* tables
+// are I64 byte offsets from the arena base, so the tensor contents are identical on every backend
+// (no host or device addresses are stored in the graph). Expert e uses blob e % n_blobs (shared
+// blobs keep the test small); each blob is padded to a 256 B stride so every blob keeps the
+// alignment the kernels expect. Random data comes from a fixed seed, so every backend gets
+// identical bytes.
+// Padded per-blob stride in bytes (role blob size rounded up to align).
+static size_t ml8_moe_stride(int K, int N, size_t align) {
+    return (ml8_moe_v1_role_bytes(K, N) + align - 1) & ~(align - 1);
+}
+
+struct test_ml8_moe_ffn : public test_case {
+    const int64_t T;
+    const ggml_type x_type;
+    const float clamp;
+    const int act_mode;   // op_params[12]: 0 auto, 1 force fp8, 2 force bf16
+
+    static constexpr int64_t n_embd = 2560;
+    static constexpr int64_t n_ff   = 640;
+    static constexpr int64_t n_as   = 512;
+    static constexpr int64_t top_k  = 10;
+    static constexpr int     n_blobs = 8;
+    static constexpr size_t  blob_align = 256;
+
+    ggml_tensor * arena = nullptr;
+    ggml_tensor * off_g = nullptr, * off_u = nullptr, * off_d = nullptr;
+    ggml_tensor * ids = nullptr, * route_w = nullptr, * x = nullptr, * h_a_gu = nullptr, * h_a_dn = nullptr;
+
+    // Effective activation path (same rule as the CPU op and ggml_cuda_ml8_moe_ffn):
+    // bf16 activations or fp8 E4M3 with per-128 scales.
+    bool bf16_act() const { return ml8_moe_pick_bf16_act(act_mode, T * top_k, n_as); }
+
+    std::string vars() override {
+        return VARS_TO_STR4(T, x_type, clamp, act_mode);
+    }
+
+    double max_nmse_err() override {
+        return bf16_act() ? 1e-5 : 1e-4;
+    }
+
+    test_ml8_moe_ffn(int64_t T = 1, ggml_type x_type = GGML_TYPE_F32, float clamp = 7.0f, int act_mode = 0)
+        : T(T), x_type(x_type), clamp(clamp), act_mode(act_mode) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        const size_t stride_gu = ml8_moe_stride((int) n_embd, (int) n_ff, blob_align);
+        const size_t stride_dn = ml8_moe_stride((int) n_ff, (int) n_embd, blob_align);
+
+        arena  = ggml_new_tensor_1d(ctx, GGML_TYPE_I8, (int64_t) (2 * stride_gu * n_blobs + stride_dn * n_blobs));
+        off_g  = ggml_new_tensor_1d(ctx, GGML_TYPE_I64, n_as);
+        off_u  = ggml_new_tensor_1d(ctx, GGML_TYPE_I64, n_as);
+        off_d  = ggml_new_tensor_1d(ctx, GGML_TYPE_I64, n_as);
+        ggml_set_name(arena, "moe_arena");
+        ggml_set_name(off_g, "off_gate");
+        ggml_set_name(off_u, "off_up");
+        ggml_set_name(off_d, "off_down");
+
+        x       = ggml_new_tensor_2d(ctx, x_type, n_embd, T);
+        ids     = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, top_k, T);
+        route_w = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, top_k, T);
+        h_a_gu  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 5, 5);
+        h_a_dn  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 5, 5);
+
+        ggml_tensor * out = ggml_ml8_moe_ffn(ctx, x, ids, route_w, arena, off_g, off_u, off_d, h_a_gu, h_a_dn,
+                                             (int) n_embd, (int) n_ff, (int) n_as, (int) top_k, clamp,
+                                             5, 512, 5, 128);
+        ggml_ml8_moe_ffn_set_act_mode(out, act_mode);
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        GGML_UNUSED(ctx);
+        std::mt19937 rng(20260501u);
+        std::uniform_real_distribution<float> uni(-1.0f, 1.0f);
+
+        // Activations, routing and rotation matrices.
+        {
+            std::vector<float> xf(n_embd * T);
+            for (auto & v : xf) v = uni(rng);
+            if (x_type == GGML_TYPE_F32) {
+                ggml_backend_tensor_set(x, xf.data(), 0, xf.size() * sizeof(float));
+            } else {
+                std::vector<ggml_bf16_t> xb(xf.size());
+                for (size_t i = 0; i < xf.size(); i++) xb[i] = ggml_fp32_to_bf16(xf[i]);
+                ggml_backend_tensor_set(x, xb.data(), 0, xb.size() * sizeof(ggml_bf16_t));
+            }
+        }
+        {
+            std::vector<int32_t> ids_h(top_k * T);
+            std::vector<float>   rw_h(top_k * T);
+            std::vector<int32_t> perm(n_as);
+            for (int64_t t = 0; t < T; t++) {
+                for (int64_t e = 0; e < n_as; e++) perm[e] = (int32_t) e;
+                std::shuffle(perm.begin(), perm.end(), rng);
+                float sum = 0.0f;
+                for (int64_t k = 0; k < top_k; k++) {
+                    ids_h[t * top_k + k] = perm[k];
+                    rw_h[t * top_k + k]  = 0.1f + (float) (rng() % 1000) / 1000.0f;
+                    sum += rw_h[t * top_k + k];
+                }
+                for (int64_t k = 0; k < top_k; k++) rw_h[t * top_k + k] /= sum;
+            }
+            ggml_backend_tensor_set(ids, ids_h.data(), 0, ids_h.size() * sizeof(int32_t));
+            ggml_backend_tensor_set(route_w, rw_h.data(), 0, rw_h.size() * sizeof(float));
+        }
+        {
+            std::vector<float> ha(25);
+            for (auto & v : ha) v = uni(rng) / std::sqrt(5.0f);
+            ggml_backend_tensor_set(h_a_gu, ha.data(), 0, ha.size() * sizeof(float));
+            for (auto & v : ha) v = uni(rng) / std::sqrt(5.0f);
+            ggml_backend_tensor_set(h_a_dn, ha.data(), 0, ha.size() * sizeof(float));
+        }
+
+        // Expert blobs in one host arena: random block_ml8_4 rows and a random E4M3 LUT, packed
+        // with moe_v1. Region layout: [gate: n_blobs x stride_gu][up: n_blobs x stride_gu]
+        // [down: n_blobs x stride_dn]. Each region starts at a 256-B multiple.
+        const size_t stride_gu = ml8_moe_stride((int) n_embd, (int) n_ff, blob_align);
+        const size_t stride_dn = ml8_moe_stride((int) n_ff, (int) n_embd, blob_align);
+        const size_t region_gu = stride_gu * n_blobs;
+        std::vector<uint8_t> host(2 * region_gu + stride_dn * n_blobs, 0);
+        auto fill_role = [&](size_t region, int64_t K, int64_t N, size_t stride) {
+            const int64_t KB = K / QK_ML8;
+            std::vector<block_ml8_4> rows(N * KB);
+            std::vector<uint8_t> lut(KB * 16);
+            for (int b = 0; b < n_blobs; b++) {
+                for (auto & blk : rows) {
+                    blk.scale = 0.5f + (float) (rng() % 1000) / 1000.0f;
+                    for (auto & q : blk.qs) q = (uint8_t) (rng() & 0xFF);
+                }
+                for (auto & c : lut) c = (uint8_t) ((rng() & 0x80) | (rng() % 0x40));
+                ml8_moe_v1_pack(rows.data(), lut.data(), (int) K, (int) N, host.data() + region + b * stride);
+            }
+        };
+        fill_role(0,              n_embd, n_ff,   stride_gu);
+        fill_role(region_gu,      n_embd, n_ff,   stride_gu);
+        fill_role(2 * region_gu,  n_ff,   n_embd, stride_dn);
+        ggml_backend_tensor_set(arena, host.data(), 0, host.size());
+
+        // Offset tables: plain byte offsets from the arena base (identical on every backend).
+        auto fill_off = [&](ggml_tensor * off, size_t region, size_t stride) {
+            std::vector<int64_t> tab(n_as);
+            for (int64_t e = 0; e < n_as; e++) {
+                tab[e] = (int64_t) (region + (e % n_blobs) * stride);
+            }
+            ggml_backend_tensor_set(off, tab.data(), 0, tab.size() * sizeof(int64_t));
+        };
+        fill_off(off_g, 0,             stride_gu);
+        fill_off(off_u, region_gu,     stride_gu);
+        fill_off(off_d, 2 * region_gu, stride_dn);
     }
 };
 
@@ -12728,6 +12884,37 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     // A larger K/N shape to exercise multiple K-groups and N-tiles.
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_ML8_FP8, GGML_TYPE_F32,
         /*m=N*/ 256, /*n=M*/ 16, /*k=K*/ 512, {1, 1}, {1, 1}));
+
+    // ml8-4 fused MoE FFN (GGML_OP_ML8_MOE_FFN). Auto mode (act_mode 0): bf16 activations when
+    // S <= 10*n_as (T <= 512 at top_k 10, n_as 512), fp8 above.
+    for (int64_t T : { 1, 2, 3, 8, 32, 64, 100, 512 }) {
+        for (ggml_type xt : { GGML_TYPE_F32, GGML_TYPE_BF16 }) {
+            for (float clamp : { 0.0f, 7.0f }) {
+                test_cases.emplace_back(new test_ml8_moe_ffn(T, xt, clamp, 0));
+            }
+        }
+    }
+    // Auto mode resolving to fp8 (S = 10240 > 5120). Only clamp 7 and both x types at T=1024 to keep
+    // the CPU reference affordable; T=2048 is covered on GPU by test-ml8-moe-capture.
+    for (ggml_type xt : { GGML_TYPE_F32, GGML_TYPE_BF16 }) {
+        test_cases.emplace_back(new test_ml8_moe_ffn(1024, xt, 7.0f, 0));
+    }
+    // Forced paths, so both activation paths run at decode and prefill sizes:
+    // act_mode 1 = fp8 (also at decode T), act_mode 2 = bf16 (also at prefill T).
+    for (int64_t T : { 1, 8 }) {
+        for (ggml_type xt : { GGML_TYPE_F32, GGML_TYPE_BF16 }) {
+            for (float clamp : { 0.0f, 7.0f }) {
+                test_cases.emplace_back(new test_ml8_moe_ffn(T, xt, clamp, 1));
+            }
+        }
+    }
+    for (int64_t T : { 100, 512 }) {
+        for (ggml_type xt : { GGML_TYPE_F32, GGML_TYPE_BF16 }) {
+            for (float clamp : { 0.0f, 7.0f }) {
+                test_cases.emplace_back(new test_ml8_moe_ffn(T, xt, clamp, 2));
+            }
+        }
+    }
 
     // ml8-4 LUT GEMM (GGML_OP_ML8_MUL_MAT): decode + prefill tiers, multi-group K.
     for (int M : { 1, 8, 16, 32 }) {

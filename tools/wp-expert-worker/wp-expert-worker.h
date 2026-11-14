@@ -178,6 +178,16 @@ struct Options {
     // --layer-device RANGE=DEVICE: forces every page of the named layers onto
     // the named device, overriding the proportional-by-expert-index owner map.
     std::vector<std::pair<std::vector<int>, std::string>> layer_device;
+    // --placement FILE --placement-owner LABEL [--placement-default]: serve only
+    // the (layer, expert) pairs the placement file assigns to LABEL (plus every
+    // unassigned pair when placement_default). The full manifest is still opened.
+    std::filesystem::path placement_file;
+    std::string           placement_owner;
+    bool                  placement_default = false;
+    // --static / WP_EXPERT_STATIC=1: pin every served pair into the VRAM slot
+    // arena at init (fails if they do not fit), then refuse any non-resident
+    // page at serve time. No eviction, no speculative page-in.
+    bool                  static_serve = false;
     TestHooks *           test_hooks = nullptr;
     bool                  once        = false;
 };

@@ -2395,6 +2395,11 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
                 ggml_compute_forward_ml8_mul_mat_id(params, tensor);
             }
             break;
+        case GGML_OP_ML8_MOE_FFN:
+            {
+                ggml_compute_forward_ml8_moe_ffn(params, tensor);
+            }
+            break;
         case GGML_OP_ML8_GET_ROWS:
             {
                 ggml_compute_forward_ml8_get_rows(params, tensor);
@@ -2761,6 +2766,7 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
         case GGML_OP_ML8_MUL_MAT:
         case GGML_OP_ML8_APPLY_ROTATION:
         case GGML_OP_ML8_MUL_MAT_ID:
+        case GGML_OP_ML8_MOE_FFN:
         case GGML_OP_ML8_GET_ROWS:
         case GGML_OP_FP8_QUANT_ROT:
         case GGML_OP_FP8_MUL_MAT:
@@ -3305,6 +3311,10 @@ struct ggml_cplan ggml_graph_plan(
                 case GGML_OP_TURBO_WHT:
                     {
                         cur = 0;  // no extra workspace needed
+                    } break;
+                case GGML_OP_ML8_MOE_FFN:
+                    {
+                        cur = ggml_ml8_moe_ffn_work_size(node);
                     } break;
                 case GGML_OP_COUNT:
                     {

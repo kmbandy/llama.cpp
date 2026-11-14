@@ -12,6 +12,8 @@
 #define GGML_COMMON_DECL_CPP
 #include "ggml-common.h"
 #include "ggml-quants.h"
+#include "../ml8-moe-layout.h"
+#include "../ml8-moe-ref.h"
 
 #include <algorithm>
 #include <cfloat>
@@ -13144,6 +13146,289 @@ void ggml_compute_forward_fp8_quant_rot(const ggml_compute_params * params, ggml
     free(xp);
     free(h_b);
     free(x_f32_bf16_conv);
+}
+
+// --- ggml_compute_forward_ml8_moe_ffn (ml8-4 fused MoE FFN, CPU reference) ---
+//
+// Every numeric step is a call into ggml/src/ml8-moe-ref.h, which replays the GPU kernels'
+// f32 operation order (ggml-cuda/ml8-moe/). Per token t:
+//   1. x row (bf16 -> f32 exact) -> rotate_row (gu kind) -> quant_row: decoded q and scale per 128
+//      (fp8 path), or bf16_act_row: bf16 RNE, no scale (bf16 path).
+//   2. gate/up rows: P_g = gemm_group_sum over each 64-K group; pairs folded with gemm_fold_pair
+//      (fp8) or gemm_fold_pair_bf16 (bf16) in ascending order. swiglu with clamp -> bf16 h.
+//   3. h row (per slot) -> rotate_row (dn kind) -> quant_row / bf16_act_row.
+//   4. down rows: same fold, bf16 y.
+//   5. combine_term over slots k ascending, combine_bf16.
+// Path: op_params[12] (act_mode) through ml8_moe_pick_bf16_act (ggml/src/ml8-moe-rule.h), the same
+// rule the HIP op uses.
+// Rotation kinds come from op_params[10] (gate/up) and [11] (down): 0 none, 1 kron, 2 block-hadamard.
+//
+// Phases are separated by barriers. Each output element is written by one thread with a fixed
+// operation order, so the result does not depend on the thread count.
+
+// Scratch floats needed in params->wdata for one ML8_MOE_FFN node.
+static size_t ml8_moe_ffn_n_floats(int64_t T, int64_t n_embd, int64_t n_ff, int64_t top_k) {
+    const int64_t pairs = T * top_k;
+    return (size_t) (T * n_embd + T * (n_embd / 128) +          // xq, xs
+                     2 * pairs * n_ff + pairs * (n_ff / 128) +  // hbuf, hq, hs
+                     pairs * n_embd);                           // ybuf
+}
+
+size_t ggml_ml8_moe_ffn_work_size(const ggml_tensor * dst) {
+    const int32_t * pp = (const int32_t *) dst->op_params;
+    const int64_t n_embd = pp[1];
+    const int64_t n_ff   = pp[2];
+    const int64_t top_k  = pp[4];
+    return ml8_moe_ffn_n_floats(dst->ne[1], n_embd, n_ff, top_k) * sizeof(float) + 64;
+}
+
+// One output row of a role blob (K inputs, N outputs): fold over 128-K pairs ascending.
+// q: decoded activation row [K]. as_row: activation scales [K/128] (fp8 only). fp8: E4M3 decode
+// table. bf16_act: bf16 fold (no activation scale), else the fp8 fold.
+static float ml8_moe_role_acc(const uint8_t * blob, int K, int N, int n,
+                              const float * q, const float * as_row, const float * fp8, bool bf16_act) {
+    float acc = 0.0f;
+    float w[ml8ref::kWeightGroup];
+    float P[2];
+    for (int p = 0; p < K / ml8ref::kQuantGroup; p++) {
+        for (int i = 0; i < 2; i++) {
+            const int g = 2 * p + i;
+            for (int k = 0; k < ml8ref::kWeightGroup; k++) {
+                const int c = ml8_moe_v1_unpack_code(blob, K, N, n, g * ml8ref::kWeightGroup + k);
+                w[k] = fp8[ml8_moe_v1_lut(blob, K, N, g, c)];
+            }
+            P[i] = ml8ref::gemm_group_sum(w, q + g * ml8ref::kWeightGroup);
+        }
+        if (bf16_act) {
+            acc = ml8ref::gemm_fold_pair_bf16(acc, P[0], ml8_moe_v1_scale(blob, K, N, n, 2 * p),
+                                              P[1], ml8_moe_v1_scale(blob, K, N, n, 2 * p + 1));
+        } else {
+            acc = ml8ref::gemm_fold_pair(acc, P[0], ml8_moe_v1_scale(blob, K, N, n, 2 * p),
+                                         P[1], ml8_moe_v1_scale(blob, K, N, n, 2 * p + 1), as_row[p]);
+        }
+    }
+    return acc;
+}
+
+static inline void ml8_moe_chunk(int64_t n, int ith, int nth, int64_t * i0, int64_t * i1) {
+    const int64_t per = (n + nth - 1) / nth;
+    *i0 = std::min<int64_t>((int64_t) ith * per, n);
+    *i1 = std::min<int64_t>(*i0 + per, n);
+}
+
+void ggml_compute_forward_ml8_moe_ffn(const ggml_compute_params * params, ggml_tensor * dst) {
+    const ggml_tensor * x       = dst->src[0];
+    const ggml_tensor * ids     = dst->src[1];
+    const ggml_tensor * route_w = dst->src[2];
+    const ggml_tensor * arena   = dst->src[3];   // expert role blobs (any backend-resident buffer)
+    const ggml_tensor * off_g   = dst->src[4];   // I64 [n_as]: byte offset of each expert's gate blob
+    const ggml_tensor * off_u   = dst->src[5];   // I64 [n_as]: byte offset of each expert's up blob
+    const ggml_tensor * off_d   = dst->src[6];   // I64 [n_as]: byte offset of each expert's down blob
+    const ggml_tensor * h_a_gu  = dst->src[7];   // NULL => no rotation (kind must be NONE)
+    const ggml_tensor * h_a_dn  = dst->src[8];
+
+    GGML_ASSERT(x && ids && route_w && arena && off_g && off_u && off_d);
+    GGML_ASSERT(ggml_is_contiguous(arena) && arena->data != NULL);
+    GGML_ASSERT(off_g->type == GGML_TYPE_I64 && off_u->type == GGML_TYPE_I64 && off_d->type == GGML_TYPE_I64);
+    GGML_ASSERT(x->type == GGML_TYPE_F32 || x->type == GGML_TYPE_BF16);
+    GGML_ASSERT(ids->type == GGML_TYPE_I32 && route_w->type == GGML_TYPE_F32);
+    GGML_ASSERT(dst->type == GGML_TYPE_BF16);
+    GGML_ASSERT(x->nb[0] == ggml_type_size(x->type) && ids->nb[0] == sizeof(int32_t));
+    GGML_ASSERT(route_w->nb[0] == sizeof(float) && dst->nb[0] == sizeof(ggml_bf16_t));
+
+    const int32_t * pp = (const int32_t *) dst->op_params;
+    GGML_ASSERT(pp[0] == ML8_MOE_V1_LAYOUT_VERSION);
+    const int64_t n_embd = pp[1];
+    const int64_t n_ff   = pp[2];
+    const int64_t n_as   = pp[3];
+    const int64_t top_k  = pp[4];
+    const int     rot_a_gu = pp[5];
+    const int     rot_b_gu = pp[6];
+    const int     rot_a_dn = pp[7];
+    const int     rot_b_dn = pp[8];
+    const ml8ref::rot_kind kind_gu = (ml8ref::rot_kind) pp[10];
+    const ml8ref::rot_kind kind_dn = (ml8ref::rot_kind) pp[11];
+    const float   clamp    = ggml_get_op_params_f32(dst, 9);
+    const int64_t T        = dst->ne[1];
+    const int     act_mode = pp[12];
+    GGML_ASSERT(act_mode >= 0 && act_mode <= 2);
+    const bool    bf16_act = ml8_moe_pick_bf16_act(act_mode, T * top_k, n_as);
+
+    GGML_ASSERT(n_embd % 128 == 0 && n_ff % 128 == 0);
+    GGML_ASSERT(x->ne[0] == n_embd && x->ne[1] == T);
+    GGML_ASSERT(ids->ne[0] == top_k && ids->ne[1] == T);
+    GGML_ASSERT(route_w->ne[0] == top_k && route_w->ne[1] == T);
+    GGML_ASSERT(dst->ne[0] == n_embd);
+    GGML_ASSERT(off_g->ne[0] == n_as && off_u->ne[0] == n_as && off_d->ne[0] == n_as);
+    GGML_ASSERT(kind_gu >= ml8ref::ROT_NONE && kind_gu <= ml8ref::ROT_BLOCK_HADAMARD);
+    GGML_ASSERT(kind_dn >= ml8ref::ROT_NONE && kind_dn <= ml8ref::ROT_BLOCK_HADAMARD);
+    if (kind_gu != ml8ref::ROT_NONE) {
+        GGML_ASSERT((int64_t) rot_a_gu * rot_b_gu == n_embd);
+    }
+    if (kind_dn != ml8ref::ROT_NONE) {
+        GGML_ASSERT((int64_t) rot_a_dn * rot_b_dn == n_ff);
+    }
+    if (kind_gu == ml8ref::ROT_KRON) {
+        GGML_ASSERT(h_a_gu && h_a_gu->type == GGML_TYPE_F32);
+    }
+    if (kind_dn == ml8ref::ROT_KRON) {
+        GGML_ASSERT(h_a_dn && h_a_dn->type == GGML_TYPE_F32);
+    }
+
+    const int ith = params->ith;
+    const int nth = params->nth;
+
+    // Shared scratch in wdata (sized by ggml_ml8_moe_ffn_work_size).
+    uintptr_t wbase = (uintptr_t) params->wdata;
+    wbase = (wbase + 63) & ~(uintptr_t) 63;
+    float * wf = (float *) wbase;
+    float * xq   = wf;  wf += T * n_embd;
+    float * xs   = wf;  wf += T * (n_embd / 128);
+    const int64_t pairs = T * top_k;
+    float * hbuf = wf;  wf += pairs * n_ff;
+    float * hq   = wf;  wf += pairs * n_ff;
+    float * hs   = wf;  wf += pairs * (n_ff / 128);
+    float * ybuf = wf;
+
+    // Per-thread scratch: rotation output, input row, rotation temp.
+    const int64_t d_max = std::max(n_embd, n_ff);
+    float * xp      = (float *) malloc((size_t) d_max * sizeof(float));
+    float * buf_in  = (float *) malloc((size_t) d_max * sizeof(float));
+    float * buf_rot = (float *) malloc((size_t) d_max * sizeof(float));
+    if (!xp || !buf_in || !buf_rot) {
+        GGML_ABORT("ml8_moe_ffn: malloc scratch failed");
+    }
+
+    float fp8[256];
+    for (int i = 0; i < 256; i++) {
+        fp8[i] = ml8ref::e4m3_decode((uint8_t) i);
+    }
+
+    const float * hag = h_a_gu ? (const float *) h_a_gu->data : NULL;
+    const float * had = h_a_dn ? (const float *) h_a_dn->data : NULL;
+    const uint8_t * arena_base  = (const uint8_t *) arena->data;
+    const uint64_t  arena_bytes = (uint64_t) ggml_nbytes(arena);
+    const int64_t * tab_g = (const int64_t *) off_g->data;
+    const int64_t * tab_u = (const int64_t *) off_u->data;
+    const int64_t * tab_d = (const int64_t *) off_d->data;
+    const uint64_t bytes_gu = (uint64_t) ml8_moe_v1_role_bytes((int) n_embd, (int) n_ff);
+    const uint64_t bytes_dn = (uint64_t) ml8_moe_v1_role_bytes((int) n_ff, (int) n_embd);
+
+    // Routing lookups use byte strides of ids / route_w.
+    auto ids_at = [&](int64_t t, int64_t k) -> int32_t {
+        return *(const int32_t *) ((const char *) ids->data + t * ids->nb[1] + k * ids->nb[0]);
+    };
+    // Blob = arena->data + off[e]. The whole role blob must lie inside the arena.
+    auto blob_at = [&](const int64_t * tab, int32_t e, uint64_t role_bytes) -> const uint8_t * {
+        GGML_ASSERT(e >= 0 && e < n_as);
+        const int64_t o = tab[e];
+        if (o < 0 || (uint64_t) o > arena_bytes || role_bytes > arena_bytes - (uint64_t) o) {
+            GGML_ABORT("ml8_moe_ffn: expert %d blob offset %lld + %llu bytes exceeds arena (%llu bytes)",
+                       (int) e, (long long) o, (unsigned long long) role_bytes,
+                       (unsigned long long) arena_bytes);
+        }
+        return arena_base + o;
+    };
+
+    // Phase 1: rotate + quantize x per token.
+    {
+        int64_t t0, t1;
+        ml8_moe_chunk(T, ith, nth, &t0, &t1);
+        for (int64_t t = t0; t < t1; t++) {
+            const char * xb = (const char *) x->data + t * x->nb[1];
+            const float * src = buf_in;
+            if (x->type == GGML_TYPE_F32) {
+                src = (const float *) xb;
+            } else {
+                for (int64_t i = 0; i < n_embd; i++) {
+                    buf_in[i] = ggml_compute_bf16_to_fp32(((const ggml_bf16_t *) xb)[i]);
+                }
+            }
+            if (kind_gu != ml8ref::ROT_NONE) {
+                ml8ref::rotate_row(src, hag, rot_a_gu, rot_b_gu, kind_gu, buf_rot, xp);
+                src = buf_rot;
+            }
+            if (bf16_act) {
+                ml8ref::bf16_act_row(src, (int) n_embd, xq + t * n_embd);
+            } else {
+                ml8ref::quant_row(src, (int) n_embd, NULL, xq + t * n_embd, xs + t * (n_embd / 128));
+            }
+        }
+    }
+    ggml_barrier(params->threadpool);
+
+    // Phase 2: gate/up rows, then swiglu. Items are flat (pair, n).
+    {
+        int64_t i0, i1;
+        ml8_moe_chunk(pairs * n_ff, ith, nth, &i0, &i1);
+        for (int64_t it = i0; it < i1; it++) {
+            const int64_t p = it / n_ff;
+            const int64_t n = it % n_ff;
+            const int64_t t = p / top_k;
+            const int64_t k = p % top_k;
+            const int32_t e = ids_at(t, k);
+            const float * q  = xq + t * n_embd;
+            const float * qs = xs + t * (n_embd / 128);
+            const float gv = ml8_moe_role_acc(blob_at(tab_g, e, bytes_gu), (int) n_embd, (int) n_ff, (int) n, q, qs, fp8, bf16_act);
+            const float uv = ml8_moe_role_acc(blob_at(tab_u, e, bytes_gu), (int) n_embd, (int) n_ff, (int) n, q, qs, fp8, bf16_act);
+            hbuf[it] = ml8ref::bf16_to_f32(ml8ref::swiglu_bf16(gv, uv, clamp));
+        }
+    }
+    ggml_barrier(params->threadpool);
+
+    // Phase 3: rotate + quantize h per slot pair.
+    {
+        int64_t p0, p1;
+        ml8_moe_chunk(pairs, ith, nth, &p0, &p1);
+        for (int64_t p = p0; p < p1; p++) {
+            const float * src = hbuf + p * n_ff;
+            if (kind_dn != ml8ref::ROT_NONE) {
+                ml8ref::rotate_row(src, had, rot_a_dn, rot_b_dn, kind_dn, buf_rot, xp);
+                src = buf_rot;
+            }
+            if (bf16_act) {
+                ml8ref::bf16_act_row(src, (int) n_ff, hq + p * n_ff);
+            } else {
+                ml8ref::quant_row(src, (int) n_ff, NULL, hq + p * n_ff, hs + p * (n_ff / 128));
+            }
+        }
+    }
+    ggml_barrier(params->threadpool);
+
+    // Phase 4: down rows. Items are flat (pair, n_embd row).
+    {
+        int64_t i0, i1;
+        ml8_moe_chunk(pairs * n_embd, ith, nth, &i0, &i1);
+        for (int64_t it = i0; it < i1; it++) {
+            const int64_t p = it / n_embd;
+            const int64_t n = it % n_embd;
+            const int32_t e = ids_at(p / top_k, p % top_k);
+            const float acc = ml8_moe_role_acc(blob_at(tab_d, e, bytes_dn), (int) n_ff, (int) n_embd, (int) n,
+                                               hq + p * n_ff, hs + p * (n_ff / 128), fp8, bf16_act);
+            ybuf[it] = ml8ref::bf16_to_f32(ml8ref::down_bf16(acc));
+        }
+    }
+    ggml_barrier(params->threadpool);
+
+    // Phase 5: route-weighted sum over slots. Items are flat (t, n_embd index).
+    {
+        int64_t i0, i1;
+        ml8_moe_chunk(T * n_embd, ith, nth, &i0, &i1);
+        for (int64_t it = i0; it < i1; it++) {
+            const int64_t t = it / n_embd;
+            const int64_t n = it % n_embd;
+            float acc = 0.0f;
+            for (int64_t k = 0; k < top_k; k++) {
+                const float rw = *(const float *) ((const char *) route_w->data + t * route_w->nb[1] + k * route_w->nb[0]);
+                acc = ml8ref::combine_term(acc, rw, ybuf[(t * top_k + k) * n_embd + n]);
+            }
+            ((uint16_t *) ((char *) dst->data + t * dst->nb[1]))[n] = ml8ref::combine_bf16(acc, false, 0.0f);
+        }
+    }
+
+    free(buf_rot);
+    free(buf_in);
+    free(xp);
 }
 
 // ─── ggml_compute_forward_fp8_mul_mat (FP8_B128 phase 2) ──────────────────

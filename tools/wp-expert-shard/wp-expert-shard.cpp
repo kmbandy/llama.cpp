@@ -39,6 +39,7 @@ void print_usage(const char * argv0) {
               << "  --slice INDEX         extract this format-v2 FFN slice for every expert\n"
               << "  --verify              re-read output and compare every member byte with the source\n"
               << "  --manifest-only       write the complete manifest and sidecars without emitting blob files\n"
+              << "  --ml8-layout moe_v1   repack ML8_4 expert members into the moe_v1 layout (not with --slice)\n"
               << "  -h, --help            show this help\n\n"
               << "--slice consumes a format-v2 --expert-slices source set and emits an\n"
               << "expert-slice manifest. It copies each contiguous (expert, slice) range from\n"
@@ -99,6 +100,14 @@ wp_expert_shard::Options parse_cli(int argc, char ** argv) {
             options.verify = true;
         } else if (arg == "--manifest-only") {
             options.manifest_only = true;
+        } else if (arg == "--ml8-layout") {
+            if (++i >= argc) {
+                throw std::invalid_argument("--ml8-layout requires a layout name");
+            }
+            if (std::string(argv[i]) != "moe_v1") {
+                throw std::invalid_argument("--ml8-layout accepts only moe_v1");
+            }
+            options.ml8_layout = argv[i];
         } else {
             throw std::invalid_argument("unknown option: " + arg);
         }

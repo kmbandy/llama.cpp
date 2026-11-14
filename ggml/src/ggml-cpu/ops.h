@@ -127,6 +127,8 @@ void ggml_compute_forward_ml8_mul_mat_id(const struct ggml_compute_params * para
 void ggml_compute_forward_ml8_get_rows(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 void ggml_compute_forward_fp8_quant_rot(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 void ggml_compute_forward_fp8_mul_mat(const struct ggml_compute_params * params, struct ggml_tensor * dst);
+void ggml_compute_forward_ml8_moe_ffn(const struct ggml_compute_params * params, struct ggml_tensor * dst);
+size_t ggml_ml8_moe_ffn_work_size(const struct ggml_tensor * dst);
 #ifdef __cplusplus
 }
 #endif

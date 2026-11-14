@@ -1674,6 +1674,7 @@ struct dispatcher::impl {
             client.expert_last       = -1;
             client.n_slots           = 0;
             client.layers.clear();
+            client.coverage.clear();
             client.shm_name.clear();
             client.shm_tokens         = 0;
             std::vector<uint8_t> payload = pipe_encode_expert_hello(client);
@@ -2555,6 +2556,12 @@ struct dispatcher::impl {
     }
 
     void build_routes() {
+        // Per-worker explicit (layer, expert) sets, for workers that advertised
+        // placement coverage. Rectangular workers leave theirs empty.
+        std::vector<std::set<std::pair<int32_t, int32_t>>> explicit_pairs(workers.size());
+        for (size_t i = 0; i < workers.size(); ++i) {
+            explicit_pairs[i].insert(workers[i].hello.coverage.begin(), workers[i].hello.coverage.end());
+        }
         std::set<int32_t> claimed_layers;
         for (const worker & value : workers) {
             claimed_layers.insert(value.hello.layers.begin(), value.hello.layers.end());
@@ -2599,9 +2606,14 @@ struct dispatcher::impl {
                 std::set<std::string> machines;
                 for (size_t i = 0; i < workers.size(); ++i) {
                     const worker & value = workers[i];
-                    if (expert < value.hello.expert_first || expert > value.hello.expert_last ||
-                        std::find(value.hello.layers.begin(), value.hello.layers.end(), layer) ==
-                            value.hello.layers.end()) {
+                    // Explicit placement coverage (EXP3) is the exact pair set;
+                    // rectangular coverage (EXP2) is layers x [first, last].
+                    const bool advertises = value.hello.coverage.empty()
+                        ? (expert >= value.hello.expert_first && expert <= value.hello.expert_last &&
+                           std::find(value.hello.layers.begin(), value.hello.layers.end(), layer) !=
+                               value.hello.layers.end())
+                        : explicit_pairs[i].count({ layer, expert }) != 0;
+                    if (!advertises) {
                         continue;
                     }
                     layer_routes[(size_t) expert].push_back(i);
@@ -2610,6 +2622,20 @@ struct dispatcher::impl {
                 if (layer_routes[(size_t) expert].empty()) {
                     throw std::runtime_error("expert dispatcher coverage gap for layer " + std::to_string(layer) +
                                              " expert " + std::to_string(expert));
+                }
+                // Placement workers own each pair exclusively. Two candidates for
+                // one explicit pair is a placement overlap, not replication.
+                if (layer_routes[(size_t) expert].size() > 1) {
+                    bool any_explicit = false;
+                    for (size_t c : layer_routes[(size_t) expert]) {
+                        any_explicit = any_explicit || !workers[c].hello.coverage.empty();
+                    }
+                    if (any_explicit) {
+                        throw std::runtime_error("expert dispatcher placement overlap for layer " +
+                                                 std::to_string(layer) + " expert " + std::to_string(expert) +
+                                                 ": " + std::to_string(layer_routes[(size_t) expert].size()) +
+                                                 " workers advertise it");
+                    }
                 }
                 if (layer_is_slice && layer_routes[(size_t) expert].size() != covering.size()) {
                     throw std::runtime_error("expert slice worker does not cover layer " + std::to_string(layer) +

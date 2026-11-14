@@ -502,10 +502,28 @@ target_include_directories(test-wp-expert-shard PRIVATE
     ${CMAKE_SOURCE_DIR}/tools/wp-expert-shard
     ${CMAKE_SOURCE_DIR}/vendor
     ${CMAKE_SOURCE_DIR}/vendor/hash
+    ${CMAKE_SOURCE_DIR}/ggml/src
 )
 target_link_libraries(test-wp-expert-shard PRIVATE llama-common)
 target_compile_features(test-wp-expert-shard PRIVATE cxx_std_17)
 llama_test(test-wp-expert-shard)
+
+add_executable(
+    test-wp-shard-moe-v1
+    test-wp-shard-moe-v1.cpp
+    ${CMAKE_SOURCE_DIR}/tools/wp-expert-shard/wp-expert-shard-lib.cpp
+    ${CMAKE_SOURCE_DIR}/vendor/hash/sha256/sha256.c
+)
+target_include_directories(test-wp-shard-moe-v1 PRIVATE
+    ${CMAKE_SOURCE_DIR}/common
+    ${CMAKE_SOURCE_DIR}/tools/wp-expert-shard
+    ${CMAKE_SOURCE_DIR}/vendor
+    ${CMAKE_SOURCE_DIR}/vendor/hash
+    ${CMAKE_SOURCE_DIR}/ggml/src
+)
+target_link_libraries(test-wp-shard-moe-v1 PRIVATE llama-common)
+target_compile_features(test-wp-shard-moe-v1 PRIVATE cxx_std_17)
+llama_test(test-wp-shard-moe-v1)
 
 # expert descriptor: width-sliced + layer-partial (spine-only) manifest
 add_executable(
@@ -536,6 +554,15 @@ target_link_libraries(test-wp-expert-worker PRIVATE
 )
 target_compile_features(test-wp-expert-worker PRIVATE cxx_std_17)
 llama_test(test-wp-expert-worker)
+
+# Expert placement file parser and per-worker coverage (CPU only, no shards).
+add_executable(test-wp-placement
+    test-wp-placement.cpp
+    ${CMAKE_SOURCE_DIR}/src/weight-pager/wp-placement.cpp
+)
+target_include_directories(test-wp-placement PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_compile_features(test-wp-placement PRIVATE cxx_std_17)
+llama_test(test-wp-placement)
 
 add_executable(test-wp-host-arena test-wp-host-arena.cpp)
 target_include_directories(test-wp-host-arena PRIVATE ${CMAKE_SOURCE_DIR}/src)
@@ -628,6 +655,13 @@ target_include_directories(test-dsv4-rowgroup-engram PRIVATE ${CMAKE_SOURCE_DIR}
 target_link_libraries(test-dsv4-rowgroup-engram PRIVATE llama)
 target_compile_features(test-dsv4-rowgroup-engram PRIVATE cxx_std_17)
 llama_test(test-dsv4-rowgroup-engram)
+
+# model-agnostic pinned LRU page cache for row-gathered tables (WP_ENGRAM_* / WP_DSV41_ENGRAM_*), CPU only
+add_executable(test-engram-pin test-engram-pin.cpp)
+target_include_directories(test-engram-pin PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_link_libraries(test-engram-pin PRIVATE llama)
+target_compile_features(test-engram-pin PRIVATE cxx_std_17)
+llama_test(test-engram-pin)
 
 # WP_SPINE_ROW_GROUPS=2 end-to-end on CPU: tiny DS4.1 model with the real layer table,
 # row groups off vs on (logits + layer-input taps), plus the host-side visibility check.
@@ -958,6 +992,16 @@ target_include_directories(test-turbo4-kv PRIVATE ${CMAKE_SOURCE_DIR}/ggml/src)
 llama_build_and_test(test-ml8-mul-mat.cpp)
 target_include_directories(test-ml8-mul-mat PRIVATE ${CMAKE_SOURCE_DIR}/ggml/src)
 
+# ml8-4 fused MoE FFN (GGML_OP_ML8_MOE_FFN, moe_v1 packer): CPU reference vs op.
+llama_build_and_test(test-ml8-moe-ffn.cpp)
+target_include_directories(test-ml8-moe-ffn PRIVATE ${CMAKE_SOURCE_DIR}/ggml/src)
+
+# ml8-4 fused MoE FFN on REAL Qwen3.8-Flash-Next layer expert weights (CPU + HIP vs NMSE, ideal double ref).
+# MANUAL ONLY: built but NOT added to ctest, because it needs the 71 GB GGUF (default
+# /mnt/hdd/models/Qwen3.8-Flash-Next-ml8.gguf). Run: build/bin/test-ml8-moe-real [model] [--layer L] [--experts N].
+llama_build(test-ml8-moe-real.cpp)
+target_include_directories(test-ml8-moe-real PRIVATE ${CMAKE_SOURCE_DIR}/ggml/src)
+
 # MAD-223 Phase G.12: ml8 sidecar registry + build_ml8_or_mul_mat dispatch contract.
 llama_build_and_test(test-ml8-registry.cpp)
 target_include_directories(test-ml8-registry PRIVATE ${CMAKE_SOURCE_DIR}/src)
@@ -987,6 +1031,51 @@ if (GGML_HIP)
         set(AMDGPU_TARGETS gfx1201)
     endif()
     set_target_properties(test-e4m3-decoders-gpu PROPERTIES HIP_ARCHITECTURES "${AMDGPU_TARGETS}")
+endif()
+
+# ml8-4 fused MoE op GPU kernels (ggml-cuda/ml8-moe/, HIP only). Each test compiles its kernel .cu
+# into the test binary. RX 9070 XT only.
+if (GGML_HIP)
+    enable_language(HIP)
+    if (NOT AMDGPU_TARGETS)
+        set(AMDGPU_TARGETS gfx1201)
+    endif()
+    set(ML8_MOE_DIR ${CMAKE_SOURCE_DIR}/ggml/src/ggml-cuda/ml8-moe)
+
+    # Routing: stable sort and combine vs CPU reference. -ffp-contract=off keeps the combine order.
+    llama_build_and_test(test-ml8-moe-route.cpp ${ML8_MOE_DIR}/ml8-moe-route.cu)
+    set_source_files_properties(test-ml8-moe-route.cpp ${ML8_MOE_DIR}/ml8-moe-route.cu PROPERTIES LANGUAGE HIP)
+    target_include_directories(test-ml8-moe-route PRIVATE ${ML8_MOE_DIR} ${CMAKE_SOURCE_DIR}/ggml/src)
+    target_compile_options(test-ml8-moe-route PRIVATE -ffp-contract=off)
+    set_target_properties(test-ml8-moe-route PROPERTIES HIP_ARCHITECTURES "${AMDGPU_TARGETS}")
+
+    # Rotate + per-128 E4M3 quantize vs ml8-moe-ref.h, bitwise. -ffp-contract=off keeps the f32 order.
+    llama_build_and_test(test-ml8-moe-quant.cpp ${ML8_MOE_DIR}/ml8-moe-quant.cu)
+    set_source_files_properties(test-ml8-moe-quant.cpp ${ML8_MOE_DIR}/ml8-moe-quant.cu PROPERTIES LANGUAGE HIP)
+    target_include_directories(test-ml8-moe-quant PRIVATE ${ML8_MOE_DIR} ${CMAKE_SOURCE_DIR}/ggml/src)
+    target_compile_options(test-ml8-moe-quant PRIVATE -ffp-contract=off)
+    set_target_properties(test-ml8-moe-quant PROPERTIES HIP_ARCHITECTURES "${AMDGPU_TARGETS}")
+
+    # Grouped WMMA GEMMs (gate_up, down) vs the ml8-moe-ref.h fold.
+    llama_build_and_test(test-ml8-moe-gemm.cpp ${ML8_MOE_DIR}/ml8-moe-gemm.cu)
+    set_source_files_properties(test-ml8-moe-gemm.cpp ${ML8_MOE_DIR}/ml8-moe-gemm.cu PROPERTIES LANGUAGE HIP)
+    target_include_directories(test-ml8-moe-gemm PRIVATE ${ML8_MOE_DIR} ${CMAKE_SOURCE_DIR}/ggml/src)
+    set_target_properties(test-ml8-moe-gemm PROPERTIES HIP_ARCHITECTURES "${AMDGPU_TARGETS}")
+
+    # Full fused pipeline (route -> rot -> gate_up -> rot -> down -> combine): HIP graph capture and
+    # replay vs eager, bitwise. Compiles the three kernel .cu files directly.
+    llama_build_and_test(test-ml8-moe-capture.cpp ${ML8_MOE_DIR}/ml8-moe-route.cu ${ML8_MOE_DIR}/ml8-moe-quant.cu ${ML8_MOE_DIR}/ml8-moe-gemm.cu)
+    set_source_files_properties(test-ml8-moe-capture.cpp ${ML8_MOE_DIR}/ml8-moe-route.cu ${ML8_MOE_DIR}/ml8-moe-quant.cu ${ML8_MOE_DIR}/ml8-moe-gemm.cu PROPERTIES LANGUAGE HIP)
+    target_include_directories(test-ml8-moe-capture PRIVATE ${ML8_MOE_DIR} ${CMAKE_SOURCE_DIR}/ggml/src)
+    set_target_properties(test-ml8-moe-capture PROPERTIES HIP_ARCHITECTURES "${AMDGPU_TARGETS}")
+
+    # Standalone HIP benchmark of the fused MoE pipeline: stages and total captured as HIP graphs, timed with
+    # hipEvents. NOT a ctest test: run by hand on the GPU with PM4_ALLOW_GPU_TEST=1 and --device-bus
+    # (see the header of tests/bench-ml8-moe.cpp).
+    llama_build(bench-ml8-moe.cpp ${ML8_MOE_DIR}/ml8-moe-route.cu ${ML8_MOE_DIR}/ml8-moe-quant.cu ${ML8_MOE_DIR}/ml8-moe-gemm.cu LINK ggml ggml-hip)
+    set_source_files_properties(bench-ml8-moe.cpp ${ML8_MOE_DIR}/ml8-moe-route.cu ${ML8_MOE_DIR}/ml8-moe-quant.cu ${ML8_MOE_DIR}/ml8-moe-gemm.cu PROPERTIES LANGUAGE HIP)
+    target_include_directories(bench-ml8-moe PRIVATE ${ML8_MOE_DIR} ${CMAKE_SOURCE_DIR}/ggml/src)
+    set_target_properties(bench-ml8-moe PROPERTIES HIP_ARCHITECTURES "${AMDGPU_TARGETS}")
 endif()
 
 # MAD-137: mt:: tier primitive unit tests

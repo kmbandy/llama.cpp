@@ -495,6 +495,32 @@ extern "C" {
         // HIP backend dispatches to mt_ml8_moe_gemm; CPU fallback dequantizes
         // each routed expert block-by-block.
         GGML_OP_ML8_MUL_MAT_ID,
+        // ml8-4 fused MoE FFN (CPU reference first; GPU kernels later). Per token:
+        // rotate + e4m3-quantize x, gate/up expert GEMV, swiglu (clamped), rotate +
+        // quantize h, down GEMV, then route-weighted sum over slots. Expert weights
+        // live in one arena tensor, layout "moe_v1" (see ggml/src/ml8-moe-layout.h).
+        // Each expert's blob starts at arena->data + off_*[e]; blobs are 256-B aligned and
+        // every blob must lie inside the arena. Offsets, not addresses, so the tensor
+        // contents are backend-agnostic. Constructor: ggml_ml8_moe_ffn (ggml-ml8.h).
+        //   src[0] = x        (F32 or BF16, [n_embd, T])
+        //   src[1] = ids      (I32, [top_k, T])
+        //   src[2] = route_w  (F32, [top_k, T])
+        //   src[3] = arena    (any contiguous tensor; only ->data and ggml_nbytes are used)
+        //   src[4] = off_gate (I64, [n_as]) - byte offset of each expert's gate blob in arena
+        //   src[5] = off_up   (I64, [n_as]) - byte offset of each expert's up blob in arena
+        //   src[6] = off_down (I64, [n_as]) - byte offset of each expert's down blob in arena
+        //   src[7] = h_a_gu   (F32, [a,a]) or NULL (no rotation)
+        //   src[8] = h_a_dn   (F32, [a,a]) or NULL (no rotation)
+        //   op_params i32: [0]=layout version (1), [1]=n_embd, [2]=n_ff, [3]=n_as,
+        //                  [4]=top_k, [5]=rot_a_gu, [6]=rot_b_gu, [7]=rot_a_dn, [8]=rot_b_dn,
+        //                  [10]=rot_kind_gu, [11]=rot_kind_dn
+        //                  (rot kind: 0 none, 1 kron Q=H_a(x)H_b, 2 block-hadamard Q=I_a(x)H_b)
+        //                  [12]=act_mode (0 auto: bf16 activations when S <= 10*n_as, else fp8
+        //                  E4M3 with per-128 scales; 1 force fp8; 2 force bf16; S = T*top_k).
+        //                  Rule and shared helpers: ggml/src/ml8-moe-rule.h.
+        //   op_params f32: [9]=swiglu_clamp (> 0 enables clamp)
+        //   dst = y (BF16, [n_embd, T])
+        GGML_OP_ML8_MOE_FFN,
         // ml8-4 native row gather (token-embedding lookup for an ml8-4
         // token_embd). Unlike GGML_OP_GET_ROWS, the row data is ML8_4 and is
         // dequantized via the per-K-group centroid LUT sidecar — kept native

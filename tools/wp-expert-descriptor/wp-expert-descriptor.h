@@ -13,6 +13,11 @@ struct Options {
     fs::path model;
     fs::path manifest;
     fs::path output;
+    // Optional expert-bearing GGUF for expert-index-range manifests whose
+    // model_files list only a spine. Expert tensor geometry/types are read
+    // from this file; model (the identity check) still must equal the
+    // manifest's first model file. Empty = read experts from model_files.
+    fs::path expert_model;
 };
 
 // Builds the expert descriptor described by the shard manifest in

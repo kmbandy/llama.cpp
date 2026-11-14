@@ -244,6 +244,56 @@ static void test_hello_roundtrip() {
     CHECK_THROWS_PROTO(pipe_decode_hello(bad.data(), bad.size()), PIPE_ERR_HELLO);
 }
 
+// Explicit placement coverage (EXP3): the pair list survives the wire, and the
+// decoder refuses a pair whose layer is not advertised, whose expert is out of
+// range, or that repeats. A rectangular hello keeps an empty coverage list.
+static void test_expert_hello_explicit_coverage() {
+    pipe_expert_hello h;
+    h.role           = PIPE_EXPERT_ROLE_WORKER;
+    h.hidden_type    = PIPE_HIDDEN_F16;
+    h.n_embd         = 64;
+    h.n_ff_exp       = 32;
+    h.n_expert       = 256;
+    h.n_expert_used  = 8;
+    h.expert_first   = 0;
+    h.expert_last    = 255;
+    h.n_slots        = 4;
+    h.layers         = { 3, 4 };
+    h.model_identity = "sha256:logical-model";
+    h.shard_identity = "sha256:shard-0-255";
+    h.coverage       = { { 3, 85 }, { 4, 85 }, { 3, 200 } };
+
+    const std::vector<uint8_t> enc = pipe_encode_expert_hello(h);
+    const pipe_expert_hello d = pipe_decode_expert_hello(enc.data(), enc.size());
+    CHECK(d.coverage == h.coverage);
+    CHECK(d.layers == h.layers);
+    CHECK(d.shard_identity == h.shard_identity);
+
+    pipe_expert_hello rectangular = h;
+    rectangular.coverage.clear();
+    const pipe_expert_hello rd = pipe_decode_expert_hello(
+        pipe_encode_expert_hello(rectangular).data(), pipe_encode_expert_hello(rectangular).size());
+    CHECK(rd.coverage.empty());
+
+    pipe_expert_hello bad_layer = h;
+    bad_layer.coverage = { { 9, 85 } };
+    CHECK_THROWS_PROTO(pipe_decode_expert_hello(
+        pipe_encode_expert_hello(bad_layer).data(), pipe_encode_expert_hello(bad_layer).size()),
+        PIPE_ERR_HELLO);
+
+    pipe_expert_hello bad_expert = h;
+    bad_expert.coverage = { { 3, 256 } };
+    CHECK_THROWS_PROTO(pipe_decode_expert_hello(
+        pipe_encode_expert_hello(bad_expert).data(), pipe_encode_expert_hello(bad_expert).size()),
+        PIPE_ERR_HELLO);
+
+    pipe_expert_hello repeated = h;
+    repeated.coverage = { { 3, 85 }, { 3, 85 } };
+    CHECK_THROWS_PROTO(pipe_decode_expert_hello(
+        pipe_encode_expert_hello(repeated).data(), pipe_encode_expert_hello(repeated).size()),
+        PIPE_ERR_HELLO);
+}
+
 static void test_expert_hello_roundtrip() {
     pipe_expert_hello h;
     h.role           = PIPE_EXPERT_ROLE_WORKER;
@@ -285,6 +335,8 @@ static void test_expert_hello_roundtrip() {
         pipe_decode_expert_hello_ack(rejected_enc.data(), rejected_enc.size());
     CHECK(!rejected_dec.accepted);
     CHECK(rejected_dec.reason == rejected.reason);
+
+    test_expert_hello_explicit_coverage();
 }
 
 #ifndef _WIN32

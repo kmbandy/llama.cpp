@@ -184,6 +184,38 @@ GGML_API struct ggml_tensor * ggml_ml8_get_rows(
         struct ggml_tensor  * centroids,
         struct ggml_tensor  * ids);
 
+// ml8-4 fused MoE FFN (GGML_OP_ML8_MOE_FFN, see ggml.h). Output dst is BF16 [n_embd, T].
+// arena holds the "moe_v1" expert role blobs (any contiguous tensor, only ->data and
+// ggml_nbytes are used); off_gate/off_up/off_down are I64 [n_as] byte offsets from arena->data.
+// n_embd and n_ff must be multiples of 128. h_a_* may be NULL (rotation skipped).
+// Rotation kind is stored in op_params[10] (gate/up) and [11] (down): default kron when h_a is set,
+// none otherwise. Kind 2 (block-hadamard, no H_a mix) is selected by overwriting these slots.
+// swiglu_clamp > 0 clamps gate (max) and up (both sides), as ggml_swiglu_clamp does.
+// rot_* are used only when the matching h_a is non-NULL: a*b must equal the role's K.
+// Activation path for ggml_ml8_moe_ffn: op_params[12]. 0 auto (default), 1 force fp8, 2 force bf16.
+GGML_API void ggml_ml8_moe_ffn_set_act_mode(struct ggml_tensor * t, int mode);
+
+GGML_API struct ggml_tensor * ggml_ml8_moe_ffn(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * x,
+        struct ggml_tensor  * ids,
+        struct ggml_tensor  * route_w,
+        struct ggml_tensor  * arena,
+        struct ggml_tensor  * off_gate,
+        struct ggml_tensor  * off_up,
+        struct ggml_tensor  * off_down,
+        struct ggml_tensor  * h_a_gu,
+        struct ggml_tensor  * h_a_dn,
+        int                   n_embd,
+        int                   n_ff,
+        int                   n_as,
+        int                   top_k,
+        float                 swiglu_clamp,
+        int                   rot_a_gu,
+        int                   rot_b_gu,
+        int                   rot_a_dn,
+        int                   rot_b_dn);
+
 // FP8_B128 phase 2 (see ggml.h GGML_OP_FP8_QUANT_ROT / GGML_OP_FP8_MUL_MAT
 // doc comments and scripts/calibration/convert_fp8_rotated.py --format
 // fp8_b128 for the full design).

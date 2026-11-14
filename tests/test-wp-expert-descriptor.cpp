@@ -22,10 +22,13 @@
 
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <memory>
 #include <string>
+#include <vector>
 
 using json = nlohmann::ordered_json;
 
@@ -563,10 +566,165 @@ static void test_ml8_rotation_k_mismatch() {
     check(threw, "rotation k != role ne0 throws");
 }
 
+// expert-index-range manifest whose model_files is spine-only (no expert
+// tensors). The routed experts live in a separate GGUF passed as
+// Options::expert_model. Without it, the descriptor must throw.
+static const uint64_t FULL_SIZE = ROW * 64; // 32x64 and 64x32 Q8_0 experts, same bytes
+
+static void write_experts_gguf(const std::filesystem::path & path) {
+    const struct ggml_init_params params = {
+        /* .mem_size   = */ ggml_tensor_overhead() * 8 + (1u << 20),
+        /* .mem_buffer = */ nullptr,
+        /* .no_alloc   = */ false,
+    };
+    struct ggml_context * ggml_ctx = ggml_init(params);
+    struct gguf_context * gguf_ctx = gguf_init_empty();
+    gguf_set_val_str(gguf_ctx, "general.architecture", "deepseek41");
+    gguf_set_val_str(gguf_ctx, "general.name", "wp-expert-descriptor-test");
+    gguf_set_val_u32(gguf_ctx, "deepseek41.block_count", 2);
+    gguf_set_val_u32(gguf_ctx, "deepseek41.embedding_length", 32);
+    gguf_set_val_u32(gguf_ctx, "deepseek41.expert_feed_forward_length", 64);
+    gguf_set_val_u32(gguf_ctx, "deepseek41.expert_count", 4);
+    gguf_set_val_u32(gguf_ctx, "deepseek41.expert_used_count", 2);
+    for (int layer = 0; layer < 2; ++layer) {
+        const std::string base = "blk." + std::to_string(layer) + ".ffn_";
+        struct ggml_tensor * gate = ggml_new_tensor_3d(ggml_ctx, GGML_TYPE_Q8_0, 32, 64, 4);
+        struct ggml_tensor * up   = ggml_new_tensor_3d(ggml_ctx, GGML_TYPE_Q8_0, 32, 64, 4);
+        struct ggml_tensor * down = ggml_new_tensor_3d(ggml_ctx, GGML_TYPE_Q8_0, 64, 32, 4);
+        ggml_set_name(gate, (base + "gate_exps.weight").c_str());
+        ggml_set_name(up,   (base + "up_exps.weight").c_str());
+        ggml_set_name(down, (base + "down_exps.weight").c_str());
+        for (struct ggml_tensor * t : { gate, up, down }) {
+            std::memset(t->data, 0, ggml_nbytes(t));
+            gguf_add_tensor(gguf_ctx, t);
+        }
+    }
+    if (!gguf_write_to_file(gguf_ctx, path.string().c_str(), false)) {
+        std::fprintf(stderr, "FAIL writing experts gguf\n");
+        std::exit(1);
+    }
+    gguf_free(gguf_ctx);
+    ggml_free(ggml_ctx);
+}
+
+static json make_full_index(const std::filesystem::path & dir, const int layer) {
+    json groups = json::array();
+    uint64_t offset = 0;
+    for (int expert = 0; expert < 4; ++expert) {
+        json members = json::array();
+        for (const auto & role : std::vector<std::pair<std::string, uint64_t>>{ { "up", 1 }, { "gate", 2 }, { "down", 4 } }) {
+            members.push_back({
+                { "role_mask",          role.second },
+                { "offset",             offset },
+                { "size",               FULL_SIZE },
+                { "source_tensor_name", "blk." + std::to_string(layer) + ".ffn_" + role.first + "_exps.weight" },
+            });
+            offset += FULL_SIZE;
+        }
+        groups.push_back({
+            { "block_idx",    layer },
+            { "expert_idx",   expert },
+            { "member_count", 3 },
+            { "members",      members },
+        });
+    }
+    return {
+        { "format",      "llama.cpp.weight-pager.expert-shard-index" },
+        { "version",     1 },
+        { "shard_index", layer },
+        { "shard_count", 2 },
+        { "layer_first", layer },
+        { "layer_last",  layer },
+        { "group_count", (uint64_t) 4 },
+        { "blob_bytes",  offset },
+        { "blob_file",   "blob-" + std::to_string(layer) },
+        { "model_files", { (dir / "spine.gguf").string() } },
+        { "groups",      groups },
+    };
+}
+
+static json make_full_manifest(const std::filesystem::path & dir) {
+    const uint64_t shard_bytes = 4 * 3 * FULL_SIZE;
+    return {
+        { "format",       "llama.cpp.weight-pager.expert-shard-manifest" },
+        { "version",      1 },
+        { "input_model",  "wp-expert-descriptor-test" },
+        { "sharding_mode", "expert-index-range" },
+        { "model_files",  { (dir / "spine.gguf").string() } },
+        { "retained_expert_range", { { "first", 0 }, { "last", 3 } } },
+        { "shard_count",  2 },
+        { "shards", json::array({
+            { { "shard_index", 0 }, { "layer_first", 0 }, { "layer_last", 0 },
+              { "group_count", (uint64_t) 4 }, { "blob_bytes", shard_bytes },
+              { "blob_file", "blob-0" }, { "index_file", "index-0.json" } },
+            { { "shard_index", 1 }, { "layer_first", 1 }, { "layer_last", 1 },
+              { "group_count", (uint64_t) 4 }, { "blob_bytes", shard_bytes },
+              { "blob_file", "blob-1" }, { "index_file", "index-1.json" } },
+        }) },
+        { "total_group_count", (uint64_t) 8 },
+        { "total_blob_bytes",  2 * shard_bytes },
+        { "content_hash",  { { "algorithm", "sha256" }, { "value", "test-value" } } },
+    };
+}
+
+static void test_expert_index_range_with_expert_model(const Fixture & fixture) {
+    std::error_code ignored;
+    std::filesystem::remove(fixture.output, ignored);
+    write_experts_gguf(fixture.dir / "experts.gguf");
+    write_json(fixture.dir / "index-0.json", make_full_index(fixture.dir, 0));
+    write_json(fixture.dir / "index-1.json", make_full_index(fixture.dir, 1));
+    write_json(fixture.manifest, make_full_manifest(fixture.dir));
+
+    Options options;
+    options.model        = std::filesystem::canonical(fixture.spine);
+    options.manifest     = std::filesystem::canonical(fixture.manifest);
+    options.output       = fixture.output;
+    options.expert_model = std::filesystem::canonical(fixture.dir / "experts.gguf");
+    int rc = -1;
+    std::string error;
+    try {
+        rc = run(options);
+    } catch (const std::exception & e) {
+        error = e.what();
+    }
+    check(rc == 0 && error.empty(), "expert-index-range descriptor succeeds with --expert-model");
+    if (!error.empty()) {
+        std::printf("    exception: %s\n", error.c_str());
+        return;
+    }
+
+    std::ifstream input(fixture.output);
+    json descriptor;
+    input >> descriptor;
+    check(descriptor["sharding_mode"] == "expert-index-range", "descriptor sharding_mode is expert-index-range");
+    check(descriptor["source_model"]["model_files"] == json({ fixture.spine.string() }),
+          "descriptor records the manifest's spine as model_files");
+    check(descriptor["layers"].size() == 2, "descriptor has both layers");
+    const json & gate = descriptor["layers"][0]["roles"]["gate"];
+    check(gate["shape"] == json({ 32, 64 }) && gate["bytes_per_expert"] == (uint64_t) FULL_SIZE,
+          "gate role geometry comes from the experts GGUF");
+    const json & down = descriptor["layers"][0]["roles"]["down"];
+    check(down["shape"] == json({ 64, 32 }), "down role geometry comes from the experts GGUF");
+
+    // Without --expert-model the spine has no expert tensors and must throw.
+    std::error_code ignored_rm;
+    std::filesystem::remove(fixture.output, ignored_rm);
+    Options spine_only = options;
+    spine_only.expert_model.clear();
+    bool threw = false;
+    try {
+        run(spine_only);
+    } catch (const std::exception &) {
+        threw = true;
+    }
+    check(threw, "expert-index-range descriptor without --expert-model throws on spine-only model_files");
+}
+
 int main() {
     Fixture fixture;
     test_slice_and_layered(fixture);
     test_negative_without_expert_type(fixture);
+    test_expert_index_range_with_expert_model(fixture);
     test_ml8_lut_and_rotation();
     test_ml8_lut_mismatch_across_experts();
     test_ml8_missing_lut_throws();

@@ -8,6 +8,7 @@
 #include "llama-vocab.h"
 #include "llama-weight-pager.h"
 #include "llama-ml8-registry.h"
+#include "llama-ml8-moe-arena.h"
 
 namespace wp { class WeightPagerSet; }
 
@@ -728,6 +729,9 @@ struct llama_layer {
     struct ggml_tensor * ffn_down_exps_rotation_h_a  = nullptr;
     struct ggml_tensor * ffn_down_exps_rotation_meta = nullptr;
     struct ggml_tensor * ffn_down_exps_awq_scale     = nullptr;
+    // moe_v1 expert arena for GGML_OP_ML8_MOE_FFN (llama-ml8-moe-arena.cpp); inactive unless the
+    // device supports the fused op (see llama_model_build_ml8_moe_arenas).
+    llama_ml8_moe_v1 ml8_moe_v1;
     // metis16 per-pass hyper-connection mixes, attention pass LoRA, expert route embeddings
     struct ggml_tensor * hc_attn_mix         = nullptr;
     struct ggml_tensor * hc_attn_read        = nullptr;
@@ -1075,6 +1079,11 @@ struct llama_model {
     // through the ml8 helper. Empty for non-ml8 models → every find() misses →
     // build_ml8_or_mul_mat falls back to a plain ggml_mul_mat (zero impact).
     ml8_registry ml8_reg;
+
+    // moe_v1 expert arenas (llama_model_build_ml8_moe_arenas). One ctx + buffer per fused layer,
+    // owned here and freed in ~llama_model.
+    std::vector<struct ggml_context *>   ml8_moe_ctxs;
+    std::vector<ggml_backend_buffer_t>   ml8_moe_bufs;
 
     // MAD-406 (R4D GDN conv_prep): owns the backing store for every layer's
     // ssm_a_log sidecar above (llama_model_build_ssm_a_log_sidecars,

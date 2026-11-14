@@ -26,6 +26,7 @@
 #include <cstdint>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "llama-pipeline.h"
@@ -399,6 +400,10 @@ struct pipe_expert_hello {
     int32_t              expert_last   = -1;
     uint32_t             n_slots       = 0;
     std::vector<int32_t> layers;
+    // Explicit (layer, expert) coverage (placement). Empty = the rectangular
+    // advertisement layers x [expert_first, expert_last] (EXP2 wire, unchanged).
+    // Non-empty = the worker serves exactly these pairs (EXP3 wire, workers only).
+    std::vector<std::pair<int32_t, int32_t>> coverage;
     std::string          model_identity;
     std::string          shard_identity;
     uint32_t             shm_tokens   = 0;

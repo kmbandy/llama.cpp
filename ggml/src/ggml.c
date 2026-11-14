@@ -1280,6 +1280,7 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "ML8_MUL_MAT",
     "ML8_APPLY_ROTATION",
     "ML8_MUL_MAT_ID",
+    "ML8_MOE_FFN",
     "ML8_GET_ROWS",
 
     "FP8_QUANT_ROT",
@@ -1293,7 +1294,7 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "TP_ALLREDUCE",
 };
 
-static_assert(GGML_OP_COUNT == 113, "GGML_OP_COUNT != 113");
+static_assert(GGML_OP_COUNT == 114, "GGML_OP_COUNT != 114");
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -1412,6 +1413,7 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "ml8_mul_mat(w,centroids,x)",
     "ml8_apply_rotation(x,h_a)",
     "ml8_mul_mat_id(w,centroids,x,ids)",
+    "ml8_moe_ffn(x,ids,route_w)",
     "ml8_get_rows(w,centroids,ids)",
 
     "fp8_quant_rot(x,h_a)",
@@ -1425,7 +1427,7 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "tp_allreduce(x)",
 };
 
-static_assert(GGML_OP_COUNT == 113, "GGML_OP_COUNT != 113");
+static_assert(GGML_OP_COUNT == 114, "GGML_OP_COUNT != 114");
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 

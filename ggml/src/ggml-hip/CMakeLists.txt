@@ -83,6 +83,12 @@ file(GLOB   GGML_HEADERS_ROCM "../ggml-cuda/*.cuh")
 list(APPEND GGML_HEADERS_ROCM "../../include/ggml-cuda.h")
 
 file(GLOB   GGML_SOURCES_ROCM "../ggml-cuda/*.cu")
+# ml8-4 fused MoE op kernels (GGML_OP_ML8_MOE_FFN, ggml-cuda/ml8-moe/). HIP-only (hip_runtime.h), so
+# they are added here and not to ggml-cuda/CMakeLists.txt, whose CUDA build would not compile them.
+file(GLOB   GGML_SOURCES_ROCM_ML8_MOE "../ggml-cuda/ml8-moe/*.cu")
+file(GLOB   GGML_HEADERS_ROCM_ML8_MOE "../ggml-cuda/ml8-moe/*.cuh")
+list(APPEND GGML_SOURCES_ROCM ${GGML_SOURCES_ROCM_ML8_MOE})
+list(APPEND GGML_HEADERS_ROCM ${GGML_HEADERS_ROCM_ML8_MOE})
 # MAD-305 Phase 5: hand-written gfx1201 WMMA "trfeed" block-scale GEMM for
 # GGML_TYPE_ML8_FP8 (rdna4_fp8_gemm/RESULT.md). Not picked up by the *.cu glob
 # above (lives under aiter-integration/rdna4_fp8_gemm/ with a .hip extension,

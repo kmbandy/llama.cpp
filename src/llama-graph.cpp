@@ -3709,6 +3709,34 @@ ggml_tensor * llm_graph_context::build_moe_ffn_ml8(
         return x;
     };
 
+    // ── Fused path: one GGML_OP_ML8_MOE_FFN node over the moe_v1 arena (llama-ml8-moe-arena.cpp).
+    // Taken only when the layer has an arena (built at load only if the device supports the op),
+    // no AWQ scale is present (the fused op has no AWQ input), and the expert count matches.
+    // The fused op applies the same kronecker rotation as apply_xform, with clamp = 0 (qwen4exp has
+    // no swiglu clamp) and the route weights already normalised/scaled above. Output is BF16; cast it.
+    if (il >= 0 && il < (int) model.layers.size()) {
+        const llama_layer & Lf = model.layers[il];
+        const llama_ml8_moe_v1 & v1 = Lf.ml8_moe_v1;
+        const bool no_awq = !up_exps_awq_scale && !gate_exps_awq_scale && !down_exps_awq_scale;
+        if (v1.active() && no_awq && v1.n_expert == n_expert && v1.n_embd == n_embd) {
+            GGML_ASSERT(hparams.n_expert_used(il) == n_expert_used);
+            // gate and up share one h_a (verified bytewise at load); down uses its own.
+            ggml_tensor * x2  = ggml_reshape_2d(ctx0, cur, n_embd, n_tokens);
+            ggml_tensor * rw2 = ggml_reshape_2d(ctx0, weights, n_expert_used, n_tokens);
+            ggml_tensor * fy  = ggml_ml8_moe_ffn(ctx0, x2, selected_experts, rw2,
+                    v1.arena, v1.off_gate, v1.off_up, v1.off_down,
+                    Lf.ffn_gate_exps_rotation_h_a, Lf.ffn_down_exps_rotation_h_a,
+                    v1.n_embd, v1.n_ff, v1.n_expert, n_expert_used,
+                    /* swiglu_clamp */ 0.0f,
+                    v1.rot_a_gu, v1.rot_b_gu, v1.rot_a_dn, v1.rot_b_dn);
+            cb(fy, "ffn_moe_ml8_fused", il);
+            ggml_tensor * fout = ggml_cast(ctx0, fy, GGML_TYPE_F32);
+            cb(fout, "ffn_moe_out", il);
+            ggml_build_forward_expand(gf, fout);
+            return fout;
+        }
+    }
+
     // ── Up + Gate matmuls (split path — no merged gate_up_exps in ml8 yet).
     // ggml_ml8_mul_mat_id requires x of shape [K, n_expert_used, n_tokens] — no
     // auto-broadcast like standard mul_mat_id. cur is [n_embd, 1, n_tokens]

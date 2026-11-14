@@ -1728,6 +1728,100 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
 //   mixed_n = (t[p]*m[0]) ^ ... ^ (t[p-n+1]*m[n-1]);  row = mixed_n % vocab[h] + offset[h]
 // The hash runs host-side because ggml has no int64 and no xor. EOS resets the window.
 
+// one PLE row: ctx[0] = this token, ctx[s] = s positions back (already cut to EOS); writes ple_n_heads ids
+static void qwen4exp_ple_row(const llama_hparams & hp, const int64_t * ctx, int32_t * row) {
+    const int64_t n_gram  = hp.ple_ngram_size;
+    const int64_t per_gram = hp.ple_heads_per_ngram;
+    for (int64_t n = 2; n <= n_gram; ++n) {
+        uint64_t mixed = (uint64_t) ctx[0] * hp.ple_layer_multipliers[0];
+        for (int64_t j = 1; j < n; ++j) {
+            mixed ^= (uint64_t) ctx[j] * hp.ple_layer_multipliers[j];
+        }
+        const int64_t base = (n - 2) * per_gram;
+        for (int64_t g = 0; g < per_gram; ++g) {
+            const int64_t h_i = base + g;
+            row[h_i] = (int32_t) (mixed % hp.ple_head_vocab_sizes[h_i] + hp.ple_head_offsets[h_i]);
+        }
+    }
+}
+
+// WP_ENGRAM_PREFETCH=1 turns on the pinned PLE page cache; WP_ENGRAM_LOOKAHEAD=0 keeps the pins but
+// drops the next-window hint (see qwen4exp_ple_pin_step)
+static bool qwen4exp_ple_pin_on() {
+    static const bool on = [] {
+        const char * e = std::getenv("WP_ENGRAM_PREFETCH");
+        return e && e[0] == '1';
+    }();
+    return on;
+}
+
+static bool qwen4exp_ple_lookahead_on() {
+    static const bool on = [] {
+        const char * l = std::getenv("WP_ENGRAM_LOOKAHEAD");
+        return !(l && l[0] == '0');
+    }();
+    return on;
+}
+
+static llama_engram_pin_cache & qwen4exp_ple_pins() {
+    // intentionally leaked: its worker thread lives for the whole process
+    static llama_engram_pin_cache * c = [] {
+        llama_engram_pin_config cfg;
+        cfg.log_tag              = "ple pin cache";
+        cfg.prefill_budget_bytes = llama_engram_pin_env_budget_bytes("WP_ENGRAM_PIN_PREFILL_MB", 800);
+        cfg.decode_budget_bytes  = llama_engram_pin_env_budget_bytes("WP_ENGRAM_PIN_DECODE_MB", 200);
+        return new llama_engram_pin_cache(cfg);
+    }();
+    return *c;
+}
+
+// Pin the PLE pages of this ubatch. The next window of a registered prompt is hashed from the hint
+// alone: the PLE hash of token p reads only tokens p, p-1, ..., p-(ngram-1), never future ones, so the
+// prompt tokens fix every future row. Predecessors before the sequence start read as EOS, as in set_input.
+static void qwen4exp_ple_pin_step(const ggml_tensor * table, const llama_hparams & hp, const llama_ubatch * ubatch,
+                                  llama_prompt_hint * hint, const int32_t * idx, size_t n_idx) {
+    if (table->buffer == nullptr || table->data == nullptr || !ggml_backend_buffer_is_host(table->buffer) ||
+        table->ne[1] <= 0 || table->nb[1] == 0 || ubatch->n_tokens == 0) {
+        return;
+    }
+    auto & cache = qwen4exp_ple_pins();
+    const llama_row_span span{ table->data, table->nb[1], table->ne[1] };
+
+    const int64_t n_tok   = ubatch->n_tokens;
+    const int64_t n_gram  = hp.ple_ngram_size;
+    const int64_t n_heads = hp.ple_n_heads;
+    const int64_t eos     = hp.ple_eos_token_id;
+    const int64_t n_prev  = n_gram - 1;
+
+    llama_prompt_window w;
+    if (qwen4exp_ple_lookahead_on() && hint != nullptr && ubatch->token != nullptr && ubatch->pos != nullptr) {
+        llama_prompt_hint_next_window(*hint, ubatch->seq_id[0][0],
+                ubatch->pos[0], ubatch->pos[n_tok - 1], ubatch->token[0], ubatch->token[n_tok - 1], n_tok, n_prev, w);
+    }
+
+    // 1) the rows this ubatch reads
+    cache.touch_rows(span, idx, n_idx, w.prefill, "current rows");
+
+    // 2) prompt ubatch only: the rows of the next window of the prompt
+    if (!w.prefill || w.w_start >= w.w_end) {
+        return;
+    }
+    std::vector<int32_t> rows((size_t) ((w.w_end - w.w_start) * n_heads));
+    std::vector<int64_t> ctx((size_t) n_gram);
+    for (int64_t p = w.w_start; p < w.w_end; ++p) {
+        ctx[0] = w.at(p);
+        bool cut = false;
+        for (int64_t s = 1; s < n_gram; ++s) {
+            const int64_t q = p - s;
+            const llama_token t = (cut || q < 0) ? LLAMA_TOKEN_NULL : w.at(q);
+            cut = cut || t < 0 || t == eos;
+            ctx[(size_t) s] = cut ? eos : t;
+        }
+        qwen4exp_ple_row(hp, ctx.data(), rows.data() + (p - w.w_start) * n_heads);
+    }
+    cache.touch_rows(span, rows.data(), rows.size(), true, "next window");
+}
+
 class llm_graph_input_qwen4exp_ple : public llm_graph_input_i {
 public:
     llm_graph_input_qwen4exp_ple(const llama_model & model,
@@ -1750,6 +1844,9 @@ public:
 
     // scratch, reused across set_input() calls
     std::vector<llama_token> prev;
+
+    // the registered prompt (llama_set_prompt_hint); only read by the WP_ENGRAM_PREFETCH pin step
+    std::shared_ptr<llama_prompt_hint> hint;
 };
 
 void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
@@ -1773,7 +1870,6 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
     const int64_t n_tokens = ubatch->n_tokens;
     const int64_t n_gram   = hparams.ple_ngram_size;
     const int64_t n_heads  = hparams.ple_n_heads;
-    const int64_t per_gram = hparams.ple_heads_per_ngram;
     const int64_t eos      = hparams.ple_eos_token_id;
     const int64_t n_prev   = n_gram - 1;
 
@@ -1811,18 +1907,7 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
                 (long long) (n_gram > 2 ? ctx[2] : -1), (int) cut);
         }
 
-        for (int64_t n = 2; n <= n_gram; ++n) {
-            uint64_t mixed = (uint64_t) ctx[0] * hparams.ple_layer_multipliers[0];
-            for (int64_t j = 1; j < n; ++j) {
-                mixed ^= (uint64_t) ctx[j] * hparams.ple_layer_multipliers[j];
-            }
-            const int64_t base = (n - 2) * per_gram;
-            for (int64_t g = 0; g < per_gram; ++g) {
-                const int64_t h_i = base + g;
-                idx[i * n_heads + h_i] =
-                    (int32_t) (mixed % hparams.ple_head_vocab_sizes[h_i] + hparams.ple_head_offsets[h_i]);
-            }
-        }
+        qwen4exp_ple_row(hparams, ctx.data(), idx.data() + i * n_heads);
     }
 
     {
@@ -1830,7 +1915,11 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
 
         const bool prefetch = model.can_prefetch.count(ple);
         if (prefetch) {
-            llama_prefetch_rows(ple, idx.data(), idx.size());
+            if (qwen4exp_ple_pin_on()) {
+                qwen4exp_ple_pin_step(ple, hparams, ubatch, hint.get(), idx.data(), idx.size());
+            } else {
+                llama_prefetch_rows(ple, idx.data(), idx.size());
+            }
         }
     }
 
@@ -1886,6 +1975,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_ple(
     // the attention cells see every ubatch regardless of the layer types
     auto ple_inp = std::make_unique<llm_graph_input_qwen4exp_ple>(model, mctx_hyb->get_attn());
 
+    ple_inp->hint = static_cast<const llama_model_qwen4exp &>(model).ple_hint;
     ple_inp->rows = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_heads * n_tokens);
     ggml_set_input(ple_inp->rows);
     ggml_tensor * rows = ple_inp->rows;

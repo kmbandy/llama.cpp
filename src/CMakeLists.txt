@@ -49,6 +49,7 @@ set(LLAMA_CORE_SOURCES
     llama-graph.cpp
     llama-hparams.cpp
     llama-impl.cpp
+    llama-engram-pin.cpp
     llama-io.cpp
     llama-kv-cache.cpp
     llama-kv-cache-iswa.cpp
@@ -64,6 +65,7 @@ set(LLAMA_CORE_SOURCES
     llama-memory-hybrid-idx.cpp
     llama-memory-recurrent.cpp
     llama-ml8-registry.cpp
+    llama-ml8-moe-arena.cpp
     llama-mmap.cpp
     llama-model-loader.cpp
     llama-model-saver.cpp
@@ -102,7 +104,7 @@ set_source_files_properties(${LLAMA_CORE_SOURCES} ${LLAMA_WEIGHT_PAGER_SOURCES} 
 
 configure_file(llama-version.h.in ${CMAKE_CURRENT_BINARY_DIR}/llama-version.h @ONLY)
 
-target_include_directories(llama PRIVATE . ${CMAKE_CURRENT_BINARY_DIR})
+target_include_directories(llama PRIVATE . ${CMAKE_CURRENT_BINARY_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/../ggml/src)
 target_include_directories(llama PUBLIC ../include)
 if(GGML_HIP)
     target_include_directories(llama PRIVATE /opt/rocm/include)

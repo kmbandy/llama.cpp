@@ -6,6 +6,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "llama-engram-pin.h"
 #include "llama-model.h"
 #include "llama-graph.h"
 #include "llama-model-loader.h"
@@ -1588,11 +1589,7 @@ struct llama_model_deepseek41 : public llama_model_deepseek4 {
     // Engram set_input for ubatch k hashes the rows of the next ubatch's positions from it and
     // prefetches their engram_embd pages in the background, so the mmap'd table is read from disk
     // while ubatch k computes instead of faulting synchronously in ubatch k+1's gather.
-    struct engram_prompt_hint {
-        std::mutex               mu;
-        llama_seq_id             seq_id = -1;
-        std::vector<llama_token> tokens;
-    };
+    using engram_prompt_hint = llama_prompt_hint;
     std::shared_ptr<engram_prompt_hint> engram_hint = std::make_shared<engram_prompt_hint>();
 
     // position of layer il in the engram constants, or -1 if that layer has no engram
@@ -2908,6 +2905,9 @@ struct llama_model_qwen4exp : public llama_model_base {
 
     void load_arch_hparams(llama_model_loader & ml) override;
     void load_arch_tensors(llama_model_loader & ml) override;
+
+    // the registered prompt (llama_set_prompt_hint); PLE set_input hashes the next window from it
+    std::shared_ptr<llama_prompt_hint> ple_hint = std::make_shared<llama_prompt_hint>();
 
     struct graph : public llm_build_delta_net_base {
         graph(const llm_graph_params & params);

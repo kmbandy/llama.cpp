@@ -268,8 +268,10 @@ void validate_role_shape(
 void print_usage(const char * argv0) {
     std::cout
         << "usage: " << argv0
-        << " --model FIRST.gguf --shard-manifest MANIFEST [--output DESCRIPTOR]\n\n"
-        << "The output defaults to MANIFEST.expert-descriptor.json in the manifest directory.\n";
+        << " --model FIRST.gguf --shard-manifest MANIFEST [--expert-model EXPERTS.gguf] [--output DESCRIPTOR]\n\n"
+        << "The output defaults to MANIFEST.expert-descriptor.json in the manifest directory.\n"
+        << "--expert-model supplies the routed-expert tensors (expert-index-range manifests only)\n"
+        << "when the manifest's model_files is a spine with no expert tensors.\n";
 }
 
 Options parse_cli(int argc, char ** argv) {
@@ -291,6 +293,8 @@ Options parse_cli(int argc, char ** argv) {
             take(options.manifest);
         } else if (arg == "--output") {
             take(options.output);
+        } else if (arg == "--expert-model") {
+            take(options.expert_model);
         } else {
             throw std::invalid_argument("unknown option: " + arg);
         }
@@ -300,6 +304,9 @@ Options parse_cli(int argc, char ** argv) {
     }
     options.model    = fs::canonical(options.model);
     options.manifest = fs::canonical(options.manifest);
+    if (!options.expert_model.empty()) {
+        options.expert_model = fs::canonical(options.expert_model);
+    }
     if (options.output.empty()) {
         options.output = options.manifest.parent_path() /
             (options.manifest.stem().string() + ".expert-descriptor.json");
@@ -331,6 +338,9 @@ int run(const Options & options) {
         (sharding_mode == "expert-slice" && manifest.contains("expert_ggml_type"));
     if (!sliced && !layered && sharding_mode != "expert-index-range") {
         throw std::runtime_error("descriptor requires an expert-index-range, expert-slice or layer-ranges shard manifest");
+    }
+    if (layered && !options.expert_model.empty()) {
+        throw std::runtime_error("--expert-model is only valid for expert-index-range or expert-slice manifests");
     }
     const json & retained = manifest.at("retained_expert_range");
     const int expert_first = get_value<int>(retained, "first", options.manifest);
@@ -441,9 +451,27 @@ int run(const Options & options) {
             throw std::runtime_error("manifest expert_ggml_type is not a ggml type: " + type_name);
         }
     }
-    for (size_t file_index = 0; !layered && file_index < model_files.size(); ++file_index) {
+    // Expert tensors come from --expert-model when given, else from every
+    // model file. The identity check above is unaffected: model_files stays
+    // the manifest's list, and that list is what the descriptor records.
+    std::vector<fs::path> expert_files = model_files;
+    if (!options.expert_model.empty()) {
+        expert_files = { options.expert_model };
+    }
+    for (size_t file_index = 0; !layered && file_index < expert_files.size(); ++file_index) {
+        const bool reuse_first = file_index == 0 && expert_files.front() == model_files.front();
         std::pair<gguf_ptr, ggml_ptr> loaded =
-            file_index == 0 ? std::move(first_loaded) : load_gguf(model_files[file_index]);
+            reuse_first ? std::move(first_loaded) : load_gguf(expert_files[file_index]);
+        if (!options.expert_model.empty()) {
+            // The experts GGUF must describe the same model as the spine.
+            const gguf_context * experts_gguf = loaded.first.get();
+            if (required_string(experts_gguf, "general.architecture") != architecture ||
+                required_uint(experts_gguf, architecture + ".embedding_length") != n_embd ||
+                required_uint(experts_gguf, architecture + ".expert_feed_forward_length") != n_ff_exp ||
+                required_uint(experts_gguf, architecture + ".expert_count") != n_expert) {
+                throw std::runtime_error("--expert-model hparams disagree with the manifest's first model file");
+            }
+        }
         const int64_t n_tensors = gguf_get_n_tensors(loaded.first.get());
         for (int64_t tensor_index = 0; tensor_index < n_tensors; ++tensor_index) {
             const char * raw_name = gguf_get_tensor_name(loaded.first.get(), tensor_index);

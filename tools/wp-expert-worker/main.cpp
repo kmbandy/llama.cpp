@@ -7,6 +7,7 @@
 #include <cctype>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <iostream>
 #include <stdexcept>
 #include <string>
@@ -24,6 +25,7 @@ void print_usage(const char * argv0) {
         << " [--weight-paging-resident-experts BLOCKS]"
         << " [--expert-reserve-blocks BLOCKS --expert-reserve-bytes SIZE]"
         << " [--layer-device RANGE=DEVICE[,RANGE=DEVICE]]\n"
+        << "       [--placement FILE --placement-owner LABEL [--placement-default]] [--static]\n"
         << "       --slots is the device budget in largest-page equivalents\n"
         << "       --device NAME1,NAME2 with --slots N1,N2 selects multiple devices\n"
         << "       --host-budget-bytes bounds in-flight reads (default 16 largest-page entries)\n"
@@ -33,7 +35,12 @@ void print_usage(const char * argv0) {
         << "       WP_EXPERT_RESIDENT_EXPERTS supplies resident block ranges\n"
         << "       WP_EXPERT_RESERVE_BLOCKS and WP_EXPERT_RESERVE_BYTES supply the reserved partition\n"
         << "       --layer-device 43-45=CPU forces those layers onto a named --device entry\n"
-        << "       WP_EXPERT_LAYER_DEVICE supplies the same layer/device map\n";
+        << "       WP_EXPERT_LAYER_DEVICE supplies the same layer/device map\n"
+        << "       --placement FILE: lines 'layer expert owner'; this worker serves only pairs\n"
+        << "       whose owner is --placement-owner LABEL. --placement-default gives this worker\n"
+        << "       every pair the file leaves unassigned (exactly one worker in the fleet)\n"
+        << "       --static / WP_EXPERT_STATIC=1: pin every served pair into VRAM at init (fails\n"
+        << "       if they do not fit), then refuse any non-resident page; no paging at serve time\n";
 }
 
 int parse_positive_int(const std::string & text, const char * option) {
@@ -216,6 +223,14 @@ wp_expert_worker::Options parse_cli(int argc, char ** argv) {
             options.expert_reserve_bytes = parse_size(take(), "--expert-reserve-bytes");
         } else if (arg == "--layer-device") {
             options.layer_device = parse_layer_device(take(), "--layer-device");
+        } else if (arg == "--placement") {
+            options.placement_file = take();
+        } else if (arg == "--placement-owner") {
+            options.placement_owner = take();
+        } else if (arg == "--placement-default") {
+            options.placement_default = true;
+        } else if (arg == "--static") {
+            options.static_serve = true;
         } else {
             throw std::invalid_argument("unknown option: " + arg);
         }
@@ -230,6 +245,16 @@ wp_expert_worker::Options parse_cli(int argc, char ** argv) {
             "--device and --slots must contain the same number of comma-separated values");
     }
     parse_endpoint(endpoint, options.listen_host, options.listen_port);
+    if (options.placement_file.empty() != options.placement_owner.empty()) {
+        throw std::invalid_argument("--placement and --placement-owner must be given together");
+    }
+    if (options.placement_default && options.placement_file.empty()) {
+        throw std::invalid_argument("--placement-default requires --placement FILE");
+    }
+    if (!options.static_serve) {
+        const char * value = std::getenv("WP_EXPERT_STATIC");
+        options.static_serve = value != nullptr && std::strcmp(value, "1") == 0;
+    }
     if (options.host_budget_bytes == 0) {
         const char * value = std::getenv("WP_EXPERT_HOST_BUDGET_BYTES");
         if (value != nullptr && value[0] != '\0') {

@@ -788,7 +788,12 @@ pipe_hello pipe_decode_hello(const uint8_t * buf, size_t len) {
 //   u32 shm_name_len
 //   u8  shm_name[shm_name_len]
 
-static constexpr uint32_t PIPE_EXPERT_HELLO_TAG = 0x32505845u; // "EXP2"
+static constexpr uint32_t PIPE_EXPERT_HELLO_TAG = 0x32505845u;    // "EXP2"
+// "EXP3" = EXP2 plus an explicit coverage block after shard_identity:
+//   u32 n_pairs; { i32 layer; i32 expert; } [n_pairs]
+// Written ONLY when p.coverage is non-empty (placement workers), so every
+// rectangular worker still emits byte-identical EXP2 frames.
+static constexpr uint32_t PIPE_EXPERT_HELLO_TAG3 = 0x33505845u;    // "EXP3"
 
 std::vector<uint8_t> pipe_encode_expert_hello(const pipe_expert_hello & p) {
     if (p.model_identity.size() > std::numeric_limits<uint32_t>::max() ||
@@ -796,7 +801,9 @@ std::vector<uint8_t> pipe_encode_expert_hello(const pipe_expert_hello & p) {
         p.shm_name.size() > std::numeric_limits<uint32_t>::max()) {
         fail(PIPE_ERR_BAD_FRAME, "pipe: expert HELLO identity is too long");
     }
+    const bool explicit_coverage = !p.coverage.empty();
     const uint64_t total = 15 * 4ull + (uint64_t) p.layers.size() * 4ull +
+                           (explicit_coverage ? 4ull + (uint64_t) p.coverage.size() * 8ull : 0ull) +
                            p.model_identity.size() + p.shard_identity.size() + p.shm_name.size();
     if (total > PIPE_MAX_PAYLOAD) {
         fail(PIPE_ERR_BAD_FRAME, "pipe: expert HELLO encode size %llu exceeds max payload",
@@ -805,7 +812,7 @@ std::vector<uint8_t> pipe_encode_expert_hello(const pipe_expert_hello & p) {
 
     std::vector<uint8_t> out((size_t) total);
     uint8_t * w = out.data();
-    wr_u32(w, PIPE_EXPERT_HELLO_TAG);
+    wr_u32(w, explicit_coverage ? PIPE_EXPERT_HELLO_TAG3 : PIPE_EXPERT_HELLO_TAG);
     wr_u32(w, p.role);
     wr_i32(w, p.hidden_type);
     wr_i32(w, p.n_embd);
@@ -829,6 +836,13 @@ std::vector<uint8_t> pipe_encode_expert_hello(const pipe_expert_hello & p) {
         std::memcpy(w, p.shard_identity.data(), p.shard_identity.size());
         w += p.shard_identity.size();
     }
+    if (explicit_coverage) {
+        wr_u32(w, (uint32_t) p.coverage.size());
+        for (const auto & pair : p.coverage) {
+            wr_i32(w, pair.first);
+            wr_i32(w, pair.second);
+        }
+    }
     wr_u32(w, p.shm_tokens);
     wr_u32(w, (uint32_t) p.shm_name.size());
     if (!p.shm_name.empty()) {
@@ -843,7 +857,8 @@ pipe_expert_hello pipe_decode_expert_hello(const uint8_t * buf, size_t len) {
     }
     const uint8_t * p   = buf;
     const uint8_t * end = buf + len;
-    if (rd_u32(p) != PIPE_EXPERT_HELLO_TAG) {
+    const uint32_t tag = rd_u32(p);
+    if (tag != PIPE_EXPERT_HELLO_TAG && tag != PIPE_EXPERT_HELLO_TAG3) {
         fail(PIPE_ERR_BAD_FRAME, "pipe: expert HELLO has the wrong payload tag");
     }
 
@@ -895,6 +910,26 @@ pipe_expert_hello pipe_decode_expert_hello(const uint8_t * buf, size_t len) {
     }
     h.shard_identity.assign((const char *) p, shard_identity_len);
     p += shard_identity_len;
+    if (tag == PIPE_EXPERT_HELLO_TAG3) {
+        if ((uint64_t) (end - p) < 4ull) {
+            fail(PIPE_ERR_BAD_FRAME, "pipe: expert HELLO coverage count is truncated");
+        }
+        const uint32_t n_pairs = rd_u32(p);
+        if (n_pairs == 0 || (uint64_t) (end - p) < (uint64_t) n_pairs * 8ull + 8ull) {
+            fail(PIPE_ERR_HELLO, "pipe: expert HELLO coverage block is empty or truncated");
+        }
+        std::set<std::pair<int32_t, int32_t>> seen_pairs;
+        h.coverage.reserve(n_pairs);
+        for (uint32_t i = 0; i < n_pairs; ++i) {
+            const int32_t layer  = rd_i32(p);
+            const int32_t expert = rd_i32(p);
+            if (!seen_layers.count(layer) || expert < 0 || expert >= h.n_expert ||
+                !seen_pairs.insert({ layer, expert }).second) {
+                fail(PIPE_ERR_HELLO, "pipe: expert HELLO coverage pair is out of range or repeated");
+            }
+            h.coverage.emplace_back(layer, expert);
+        }
+    }
     h.shm_tokens = rd_u32(p);
     const uint32_t shm_name_len = rd_u32(p);
     if ((uint64_t) (end - p) != shm_name_len) {

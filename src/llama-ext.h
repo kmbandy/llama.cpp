@@ -125,8 +125,9 @@ LLAMA_API void llama_model_set_attn_rot(struct llama_model * model, bool value);
 
 // MAD-LAB: register the full text prompt of seq_id (tokens[i] at position i) ahead of its prefill.
 // DeepSeek-4.1 uses it to prefetch the next ubatch's engram table pages while the current one
-// computes (WP_DSV41_ENGRAM_PREFETCH=1; WP_DSV41_ENGRAM_LOOKAHEAD=0 disables). No-op for other
-// architectures. n_tokens == 0 clears the hint.
+// computes (WP_DSV41_ENGRAM_PREFETCH=1; WP_DSV41_ENGRAM_LOOKAHEAD=0 disables). Qwen3.8 (qwen4exp)
+// uses it the same way for its PLE table (WP_ENGRAM_PREFETCH=1; WP_ENGRAM_LOOKAHEAD=0 disables).
+// No-op for other architectures. n_tokens == 0 clears the hint.
 LLAMA_API void llama_set_prompt_hint(struct llama_context * ctx, llama_seq_id seq_id,
                                      const llama_token * tokens, size_t n_tokens);
 

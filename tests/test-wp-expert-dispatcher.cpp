@@ -1685,6 +1685,8 @@ struct mode_server {
     int32_t                                  expert_last;
     std::string                              shard_identity;
     std::vector<int32_t>                     layers;
+    // Explicit (layer, expert) placement coverage; empty = rectangular.
+    std::vector<std::pair<int32_t, int32_t>> coverage;
     std::thread                              thread;
     std::exception_ptr                       error;
     std::promise<void>                       ready;
@@ -1693,12 +1695,14 @@ struct mode_server {
     std::map<int32_t, std::vector<int32_t>>  assigned_experts_by_layer;
 
     mode_server(int32_t expert_first, int32_t expert_last, std::string shard_identity,
-               std::vector<int32_t> layers) :
+               std::vector<int32_t> layers,
+               std::vector<std::pair<int32_t, int32_t>> coverage_pairs = {}) :
         port(reserve_port()),
         expert_first(expert_first),
         expert_last(expert_last),
         shard_identity(std::move(shard_identity)),
-        layers(std::move(layers)) {
+        layers(std::move(layers)),
+        coverage(std::move(coverage_pairs)) {
         std::future<void> listening = ready.get_future();
         thread = std::thread([this]() {
             try {
@@ -1723,6 +1727,7 @@ struct mode_server {
                 hello.expert_last    = this->expert_last;
                 hello.n_slots        = 2;
                 hello.layers         = this->layers;
+                hello.coverage       = this->coverage;
                 hello.model_identity = MODEL_IDENTITY;
                 hello.shard_identity = this->shard_identity;
                 std::vector<uint8_t> payload = pipe_encode_expert_hello(hello);
@@ -1784,6 +1789,73 @@ struct mode_server {
         }
     }
 };
+
+// PLACEMENT: two workers advertise DISJOINT explicit pairs on the same layer
+// (EXP3). Each pair has one candidate, so every expert lands on its owner.
+void test_placement_disjoint_routing() {
+    mode_server a(0, N_EXPERT - 1, "placement-a", { LAYER }, { { LAYER, 0 }, { LAYER, 1 } });
+    mode_server b(0, N_EXPERT - 1, "placement-b", { LAYER }, { { LAYER, 2 }, { LAYER, 3 } });
+    {
+        pipe_expert_dispatcher::dispatcher dispatcher({
+            { "127.0.0.1", a.port, "gpu-a" },
+            { "127.0.0.1", b.port, "gpu-b" },
+        });
+        const std::vector<float> activation((size_t) N_EMBD, 0.0f);
+        (void) dispatcher.dispatch(LAYER, 1, 1, activation,
+                                   { { 0, { 1.0f } }, { 1, { 1.0f } }, { 2, { 0.5f } }, { 3, { 0.5f } } },
+                                   TEST_SWIGLU_CLAMP);
+    }
+    a.finish();
+    b.finish();
+    std::vector<int32_t> got_a = a.assigned_experts_by_layer[LAYER];
+    std::vector<int32_t> got_b = b.assigned_experts_by_layer[LAYER];
+    std::sort(got_a.begin(), got_a.end());
+    std::sort(got_b.begin(), got_b.end());
+    require(got_a == std::vector<int32_t>({ 0, 1 }), "placement: worker A was sent a pair it does not own");
+    require(got_b == std::vector<int32_t>({ 2, 3 }), "placement: worker B was sent a pair it does not own");
+}
+
+// Overlapping explicit coverage (expert 1 claimed twice) must be rejected.
+void test_placement_overlap_throws() {
+    mode_server a(0, N_EXPERT - 1, "placement-a", { LAYER }, { { LAYER, 0 }, { LAYER, 1 } });
+    mode_server b(0, N_EXPERT - 1, "placement-b", { LAYER }, { { LAYER, 1 }, { LAYER, 2 }, { LAYER, 3 } });
+    bool        rejected = false;
+    std::string message;
+    try {
+        pipe_expert_dispatcher::dispatcher dispatcher({
+            { "127.0.0.1", a.port, "gpu-a" },
+            { "127.0.0.1", b.port, "gpu-b" },
+        });
+    } catch (const std::runtime_error & error) {
+        message  = error.what();
+        rejected = message.find("placement overlap for layer " + std::to_string(LAYER) +
+                                " expert 1") != std::string::npos;
+    }
+    require(rejected, "overlapping placement coverage was not rejected: " + message);
+    a.finish();
+    b.finish();
+}
+
+// Disjoint placement that leaves expert 3 unowned must report the fleet gap.
+void test_placement_gap_throws() {
+    mode_server a(0, N_EXPERT - 1, "placement-a", { LAYER }, { { LAYER, 0 }, { LAYER, 1 } });
+    mode_server b(0, N_EXPERT - 1, "placement-b", { LAYER }, { { LAYER, 2 } });
+    bool        rejected = false;
+    std::string message;
+    try {
+        pipe_expert_dispatcher::dispatcher dispatcher({
+            { "127.0.0.1", a.port, "gpu-a" },
+            { "127.0.0.1", b.port, "gpu-b" },
+        });
+    } catch (const std::runtime_error & error) {
+        message  = error.what();
+        rejected = message.find("coverage gap for layer " + std::to_string(LAYER) + " expert 3") !=
+                   std::string::npos;
+    }
+    require(rejected, "placement coverage gap was not rejected: " + message);
+    a.finish();
+    b.finish();
+}
 
 // REGRESSION GUARD: an all-slice fleet must still broadcast every assignment
 // to every worker that covers the layer, exactly as the old global
@@ -3161,6 +3233,10 @@ void run_test() {
     test_classic_layer_coverage_gap_throws();
     std::cout << "per-layer slice/classic routing: all-slice, all-classic, mixed, conflicting-kind and "
                  "coverage-gap checks passed\n";
+    test_placement_disjoint_routing();
+    test_placement_overlap_throws();
+    test_placement_gap_throws();
+    std::cout << "placement: disjoint explicit coverage routes by ownership; overlap and gap rejected\n";
     require(setenv("WP_DISPATCH_STATS", "1", 1) == 0, "failed to enable dispatch stats");
     require(unsetenv("WP_DISPATCH_SPEED_SPLIT") == 0, "failed to disable speed-aware dispatch");
     // FIRST, deliberately. run_test() aborts on the first failure, and the

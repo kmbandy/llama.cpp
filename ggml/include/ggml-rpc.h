@@ -14,10 +14,11 @@ extern "C" {
 // fork patch version 7: 113 + GGML_OP_DFLASH_CONV = 114
 // fork patch version 8: 114 + GGML_OP_TP_ALLREDUCE = 115
 // fork patch version 9: 115 - ADD1/DIAG_MASK_INF/DIAG_MASK_ZERO (removed upstream) + TOP_K_MASK = 113
-#define RPC_PROTO_PATCH_VERSION    9
+// fork patch version 10: 113 + GGML_OP_ML8_MOE_FFN = 114
+#define RPC_PROTO_PATCH_VERSION    10
 
 #ifdef  __cplusplus
-static_assert(GGML_OP_COUNT == 113, "GGML_OP_COUNT has changed - update RPC_PROTO_PATCH_VERSION");
+static_assert(GGML_OP_COUNT == 114, "GGML_OP_COUNT has changed - update RPC_PROTO_PATCH_VERSION");
 #endif
 
 #define GGML_RPC_MAX_SERVERS       16

@@ -1796,6 +1796,13 @@ llama_model::~llama_model() {
     if (ssm_a_log_ctx) {
         ggml_free(ssm_a_log_ctx);
     }
+    // moe_v1 expert arenas (llama_model_build_ml8_moe_arenas): one ctx + buffer per fused layer.
+    for (ggml_backend_buffer_t b : ml8_moe_bufs) {
+        ggml_backend_buffer_free(b);
+    }
+    for (ggml_context * c : ml8_moe_ctxs) {
+        ggml_free(c);
+    }
     // same reasoning, for the merged ssm_beta/alpha weights -- see llama_model_build_ssm_ba_merged
     if (ssm_ba_buf) {
         ggml_backend_buffer_free(ssm_ba_buf);
@@ -3833,6 +3840,9 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         llama_model_validate_fp8_rotation_groups(*this);
         llama_model_build_ssm_a_log_sidecars(*this);
         llama_model_build_ssm_ba_merged(*this);
+        // moe_v1 arenas for the fused ML8_MOE_FFN op (env LLAMA_ML8_MOE_FUSED; no-op unless the
+        // device supports the op, see llama-ml8-moe-arena.cpp)
+        llama_model_build_ml8_moe_arenas(*this);
     }
 
     load_tensors_hadamard();

@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <optional>
+#include <string>
 #include <utility>
 
 namespace wp_expert_shard {
@@ -16,6 +17,9 @@ struct Options {
     std::optional<std::pair<int, int>> layers;
     bool                               verify        = false;
     bool                               manifest_only = false;
+    // "" keeps the source ML8_4 bytes (legacy). "moe_v1" repacks every ML8_4
+    // expert member with ml8_moe_v1_pack (ggml/src/ml8-moe-layout.h).
+    std::string                        ml8_layout;
 };
 
 struct RunStats {

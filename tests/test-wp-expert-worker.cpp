@@ -1669,6 +1669,182 @@ void test_pin_file_preloads_and_pins() {
     require(server_result == 0, "worker returned failure");
 }
 
+// Shared client handshake for the placement tests below: reads the worker's
+// HELLO, answers with a client HELLO, and returns the advertised worker HELLO.
+static pipe_expert_hello placement_handshake(pipe_socket_ptr & socket) {
+    pipe_frame_type type;
+    uint64_t seq_id = 0;
+    std::vector<uint8_t> payload;
+    require(pipe_recv_frame(*socket, type, seq_id, payload), "failed to receive HELLO");
+    pipe_expert_hello advertised = pipe_decode_expert_hello(payload.data(), payload.size());
+    pipe_expert_hello client = advertised;
+    client.role = PIPE_EXPERT_ROLE_CLIENT;
+    client.expert_first = -1;
+    client.expert_last  = -1;
+    client.n_slots      = 0;
+    client.layers.clear();
+    client.coverage.clear();
+    payload = pipe_encode_expert_hello(client);
+    require(pipe_send_frame(*socket, PIPE_HELLO, 0, payload.data(), payload.size()),
+            "failed to send client HELLO");
+    require(pipe_recv_frame(*socket, type, seq_id, payload) && type == PIPE_EXPERT_HELLO_ACK,
+            "worker did not acknowledge HELLO");
+    return advertised;
+}
+
+// --placement: the worker advertises exactly the pairs its owner label holds,
+// and serves one of them. The full manifest is still opened.
+void test_placement_advertises_owned_pairs() {
+    TempDir temp;
+    const Fixture fixture = make_fixture(temp.path);
+    const int port = reserve_port();
+
+    const fs::path placement_path = temp.path / "placement.txt";
+    {
+        std::ofstream file(placement_path);
+        file << "# two owners, no default\n"
+             << LAYER << " 0 A\n"
+             << LAYER << " 1 A\n"
+             << OTHER_LAYER << " 0 B\n";
+    }
+
+    ReadLog reads;
+    wp_expert_worker::Options options;
+    options.shard_manifest  = fixture.manifest;
+    options.descriptor      = fixture.descriptor;
+    options.device          = "CPU";
+    options.listen_host     = "127.0.0.1";
+    options.listen_port     = port;
+    options.slots           = 6;
+    options.placement_file  = placement_path;
+    options.placement_owner = "A";
+    options.once            = true;
+    options.test_hooks      = &reads.hooks;
+
+    int server_result = -1;
+    std::exception_ptr server_error;
+    std::thread server([&]() {
+        try {
+            server_result = wp_expert_worker::run(options);
+        } catch (...) {
+            server_error = std::current_exception();
+        }
+    });
+
+    try {
+        pipe_socket_ptr socket = connect_with_retry(port);
+        const pipe_expert_hello advertised = placement_handshake(socket);
+        const std::vector<std::pair<int32_t, int32_t>> want = {
+            { LAYER, 0 }, { LAYER, 1 },
+        };
+        require(advertised.coverage == want,
+                "placement worker did not advertise exactly its owned pairs");
+        require(advertised.layers == std::vector<int32_t>({ LAYER }),
+                "placement worker advertised layers it owns no pair on");
+
+        pipe_expert_dispatch_req request;
+        request.layer       = LAYER;
+        request.n_tokens    = N_TOKENS;
+        request.activations.resize((size_t) N_TOKENS * N_EMBD);
+        request.assignments = { { 1, std::vector<float>(N_TOKENS, 0.5f) } };
+        std::vector<uint8_t> buf = pipe_encode_expert_dispatch_req(request);
+        pipe_frame_type type;
+        uint64_t seq_id = 0;
+        std::vector<uint8_t> payload;
+        require(pipe_send_frame(*socket, PIPE_EXPERT_DISPATCH_REQ, 1, buf.data(), buf.size()) &&
+                    pipe_recv_frame(*socket, type, seq_id, payload) && type == PIPE_EXPERT_PARTIAL,
+                "owned pair was not served");
+        socket.reset();
+    } catch (...) {
+        server.join();
+        if (server_error) {
+            std::rethrow_exception(server_error);
+        }
+        throw;
+    }
+    server.join();
+    if (server_error) {
+        std::rethrow_exception(server_error);
+    }
+    require(server_result == 0, "placement worker returned failure");
+}
+
+// --static: every owned pair is pinned into VRAM at init (exactly the owned
+// reads, nothing else), and serving owned pairs afterwards performs no reads.
+void test_static_pins_owned_and_never_pages_in() {
+    TempDir temp;
+    const Fixture fixture = make_fixture(temp.path);
+    const int port = reserve_port();
+
+    const fs::path placement_path = temp.path / "placement.txt";
+    {
+        std::ofstream file(placement_path);
+        file << LAYER << " 0 A\n" << LAYER << " 1 A\n" << OTHER_LAYER << " 0 B\n";
+    }
+
+    ReadLog reads;
+    wp_expert_worker::Options options;
+    options.shard_manifest  = fixture.manifest;
+    options.descriptor      = fixture.descriptor;
+    options.device          = "CPU";
+    options.listen_host     = "127.0.0.1";
+    options.listen_port     = port;
+    options.slots           = 6;
+    options.placement_file  = placement_path;
+    options.placement_owner = "A";
+    options.static_serve    = true;
+    options.once            = true;
+    options.test_hooks      = &reads.hooks;
+
+    int server_result = -1;
+    std::exception_ptr server_error;
+    std::thread server([&]() {
+        try {
+            server_result = wp_expert_worker::run(options);
+        } catch (...) {
+            server_error = std::current_exception();
+        }
+    });
+
+    try {
+        pipe_socket_ptr socket = connect_with_retry(port);
+        (void) placement_handshake(socket);
+        // Init pinned exactly the two owned pages and nothing else.
+        require(reads.total() == 2 && reads.count_of(LAYER, 0) == 1 && reads.count_of(LAYER, 1) == 1,
+                "static worker did not pin exactly its owned pages at init");
+
+        const auto dispatch_one = [&](int32_t layer, int32_t expert, uint64_t seq) {
+            pipe_expert_dispatch_req request;
+            request.layer       = layer;
+            request.n_tokens    = N_TOKENS;
+            request.activations.resize((size_t) N_TOKENS * N_EMBD);
+            request.assignments = { { expert, std::vector<float>(N_TOKENS, 0.5f) } };
+            std::vector<uint8_t> buf = pipe_encode_expert_dispatch_req(request);
+            require(pipe_send_frame(*socket, PIPE_EXPERT_DISPATCH_REQ, seq, buf.data(), buf.size()),
+                    "failed to send dispatch");
+            pipe_frame_type type;
+            uint64_t seq_id = 0;
+            std::vector<uint8_t> payload;
+            return pipe_recv_frame(*socket, type, seq_id, payload) && type == PIPE_EXPERT_PARTIAL;
+        };
+        require(dispatch_one(LAYER, 0, 1) && dispatch_one(LAYER, 1, 2),
+                "static worker did not serve its pinned pairs");
+        require(reads.total() == 2, "static worker paged in at serve time");
+        socket.reset();
+    } catch (...) {
+        server.join();
+        if (server_error) {
+            std::rethrow_exception(server_error);
+        }
+        throw;
+    }
+    server.join();
+    if (server_error) {
+        std::rethrow_exception(server_error);
+    }
+    require(server_result == 0, "static worker returned failure");
+}
+
 // A PREDICTED hint must land in HOST RAM and take no VRAM slot at all.
 //
 // The lease can only make a guess give a slot up AFTER taking it; landing in the
@@ -6756,6 +6932,8 @@ int main() {
         run_test();
         test_ram_hit_skips_blob_read();
         test_pin_file_preloads_and_pins();
+        test_placement_advertises_owned_pairs();
+        test_static_pins_owned_and_never_pages_in();
         test_default_off_multi_expert_request();
         test_prefetch_hint_without_spec_reads_nothing();
         test_spec_pagein_logs_s_not_d();

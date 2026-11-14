@@ -12,6 +12,7 @@
 #include "pipe-protocol.h"
 #include "pipe-transport.h"
 #include "weight-pager/wp-host-arena.h"
+#include "weight-pager/wp-placement.h"
 
 extern "C" {
 #include "sha256/sha256.h"
@@ -3971,7 +3972,55 @@ struct Catalog {
     std::map<std::pair<int, int>, ExpertPage>       pages;
     std::vector<int>                                layers;
     uint64_t                                        max_page_size = 0;
+    // Per-layer "ml8_layout" from the shard index. Absent (legacy) layers have no entry.
+    // "moe_v1" layers are read only by compute_batch_moe_v1 (GGML_OP_ML8_MOE_FFN).
+    std::map<int, std::string>                      ml8_layout_by_layer;
 };
+
+constexpr const char * ML8_LAYOUT_MOE_V1 = "moe_v1";
+
+// Load-time gate for a moe_v1 layer. The op needs one rotation per projection
+// family (gate and up share the gu rotation), n_embd and n_ff multiples of 128,
+// and every role to be ML8_4 with its LUT. Anything else is a hard error.
+static void validate_moe_v1_layer(int layer, const std::map<std::string, RoleSpec> & roles) {
+    const auto fail = [&](const std::string & why) {
+        throw std::runtime_error("ml8_layout moe_v1 layer " + std::to_string(layer) + ": " + why);
+    };
+    for (const char * name : { "gate", "up", "down" }) {
+        const auto it = roles.find(name);
+        if (it == roles.end()) {
+            fail(std::string("missing role ") + name);
+        }
+        if (it->second.type != GGML_TYPE_ML8_4 || it->second.lut_bytes == 0) {
+            fail(std::string("role ") + name + " is not ML8_4 with a LUT");
+        }
+    }
+    const RoleSpec & gate = roles.at("gate");
+    const RoleSpec & up   = roles.at("up");
+    const RoleSpec & down = roles.at("down");
+    if (gate.ne0 != up.ne0 || gate.ne1 != up.ne1 || down.ne0 != gate.ne1 || down.ne1 != gate.ne0) {
+        fail("role shapes are not gate/up [n_embd, n_ff], down [n_ff, n_embd]");
+    }
+    if (gate.ne0 % 128 != 0 || gate.ne1 % 128 != 0) {
+        fail("n_embd and n_ff must be multiples of 128");
+    }
+    if (gate.has_rotation != up.has_rotation) {
+        fail("gate and up must carry the same rotation");
+    }
+    if (gate.has_rotation) {
+        const RotationSpec & g = gate.rotation;
+        const RotationSpec & u = up.rotation;
+        if (g.kind != u.kind || g.a != u.a || g.b != u.b || g.h_a != u.h_a) {
+            fail("gate and up rotations differ");
+        }
+    }
+    for (const RoleSpec * role : { &gate, &down }) {
+        if (role->has_rotation && (role->rotation.kind != GGML_ML8_ROTATION_KIND_KRONECKER_ORTH_SYLVESTER &&
+                                   role->rotation.kind != GGML_ML8_ROTATION_KIND_BLOCK_HADAMARD)) {
+            fail("unsupported rotation kind");
+        }
+    }
+}
 
 // WP_EXPERT_MXFP4_RADIANCE=1 (opt-in): MXFP4 expert roles are stored on the device in radiance's packed layout
 // (ggml.h GGML_TENSOR_FLAG_MXFP4_RADIANCE). The blob, the host arena and the CPU tier stay stock block_mxfp4;
@@ -4498,6 +4547,23 @@ Catalog load_catalog(const fs::path & manifest_path, const fs::path & descriptor
         const uint64_t blob_bytes  = get_value<uint64_t>(index, "blob_bytes", index_path);
         if (size_error || actual_size != blob_bytes) {
             throw std::runtime_error(blob_path.string() + ": blob size does not match sidecar");
+        }
+
+        // ml8_layout: absent means legacy. The index and manifest must agree; the
+        // only accepted value is moe_v1, and only for an all-ML8_4 layer.
+        {
+            const std::string layer_layout    = index.value("ml8_layout", std::string());
+            const std::string manifest_layout = manifest.value("ml8_layout", std::string());
+            if (layer_layout != manifest_layout) {
+                throw std::runtime_error(index_path.string() + ": ml8_layout disagrees with the manifest");
+            }
+            if (!layer_layout.empty()) {
+                if (layer_layout != ML8_LAYOUT_MOE_V1) {
+                    throw std::runtime_error(index_path.string() + ": unsupported ml8_layout " + layer_layout);
+                }
+                validate_moe_v1_layer(layer_first, result.descriptor.layers.at(layer_first));
+                result.ml8_layout_by_layer[layer_first] = layer_layout;
+            }
         }
 
         const json & groups = get_array(index, "groups", index_path);
@@ -6452,7 +6518,8 @@ public:
             const std::vector<int> & reserve_blocks, size_t page_count = 0,
             WorkerLogFiles * logs = nullptr,
             const std::string & device_name = {},
-            const std::string & arena_kind = {}) :
+            const std::string & arena_kind = {},
+            bool require_single_arena = false) :
         backend_(backend),
         resources_(std::move(resources)),
         test_hooks_(test_hooks),
@@ -6590,6 +6657,7 @@ public:
         // n_expert_used pad slots per arena; see ResourcePlan::pad_slots_per_arena.
         pad_slots_per_arena_ = std::max(0, resources_.pad_slots_per_arena);
         resources_.planned_slot_count = resources_.slot_count;
+        require_single_arena_ = require_single_arena;
         allocate_slot_arenas();
         // *** PIN THE CPU EXPERT TIER INTO RAM -- NEVER SWAP IT. ***
         // The CPU device's slot arenas ARE host RAM (a CPU backend buffer is a
@@ -6816,6 +6884,9 @@ public:
     }
 
     size_t pin_pages(const std::vector<const ExpertPage *> & pages);
+    // WP_EXPERT_STATIC: pin `pages` (init only), verify each stayed pinned, then
+    // arm the serve-time refusal in ensure_batch.
+    size_t static_pin(const std::vector<const ExpertPage *> & pages);
     // WP_EXPERT_PIN_MODE=seed counterpart to pin_pages: lands the same pages
     // but seeds LFU heat instead of setting slot.pinned. See pin_seed_enabled_.
     size_t seed_pages(const std::vector<std::pair<const ExpertPage *, uint64_t>> & pages_with_counts);
@@ -7249,6 +7320,11 @@ public:
         return arena_layout_;
     }
 
+    // moe_v1: the pool's one arena buffer, or nullptr when the pool is split across arenas.
+    ggml_backend_buffer_t single_arena_buffer() const {
+        return arenas_.size() == 1 ? arenas_[0].get() : nullptr;
+    }
+
     std::optional<ArenaLayout> compute_arena_layout() const {
         if (slots_.empty() || arenas_.empty()) {
             return std::nullopt;
@@ -7353,6 +7429,16 @@ public:
             bool spec_call = false,
             bool spec_call_is_layer_ahead = false,
             bool lookahead = false) {
+        if (static_serve_) {
+            for (const ExpertPage * page : pages) {
+                if (page != nullptr && !page->is_resident && find_slot(*page) == slots_.size()) {
+                    throw std::runtime_error(
+                        "WP_EXPERT_STATIC: expert (" + std::to_string(page->layer) + "," +
+                        std::to_string(page->expert) + ") is not resident; a static worker "
+                        "never pages in at serve time");
+                }
+            }
+        }
         const bool protect_this_call = spec_call && spec_protect_layerahead_evict_;
         // WP_DEMAND_LOG: arrival stamp, and which demanded pages a speculative
         // (VRAM) read was already in flight for -> src W if the demand waits.
@@ -11680,13 +11766,28 @@ private:
         // Arena ids need one base+stride address space because a ggml tensor cannot cross backend buffers.
         const char * const arena_env = std::getenv("WP_EXPERT_ARENA_ID");
         const char * const backend_name = ggml_backend_name(backend_);
-        const bool single_id_arena =
-            arena_env != nullptr && std::strtol(arena_env, nullptr, 10) == 1 &&
-            backend_name != nullptr &&
-            (std::strstr(backend_name, "ROCm") != nullptr ||
-             std::strstr(backend_name, "CUDA") != nullptr ||
-             std::strstr(backend_name, "Vulkan") != nullptr) &&
-            resources_.slot_classes.size() == 1;
+        if (require_single_arena_) {
+            // moe_v1 (GGML_OP_ML8_MOE_FFN) addresses experts as arena + off[e], so the whole pool must
+            // be ONE buffer. Forced regardless of WP_EXPERT_ARENA_ID; never falls back to split arenas.
+            const bool gpu_ok = backend_name != nullptr &&
+                (std::strstr(backend_name, "ROCm") != nullptr ||
+                 std::strstr(backend_name, "CUDA") != nullptr);
+            if (!gpu_ok) {
+                throw std::runtime_error(std::string("moe_v1 requires a ROCm or CUDA pool arena (backend \"") +
+                                         (backend_name ? backend_name : "?") + "\")");
+            }
+            if (resources_.slot_classes.size() != 1) {
+                throw std::runtime_error("moe_v1 requires one expert slot size class; this pool has " +
+                                         std::to_string(resources_.slot_classes.size()));
+            }
+        }
+        const bool single_id_arena = require_single_arena_ ||
+            (arena_env != nullptr && std::strtol(arena_env, nullptr, 10) == 1 &&
+             backend_name != nullptr &&
+             (std::strstr(backend_name, "ROCm") != nullptr ||
+              std::strstr(backend_name, "CUDA") != nullptr ||
+              std::strstr(backend_name, "Vulkan") != nullptr) &&
+             resources_.slot_classes.size() == 1);
         if (single_id_arena && total > (uint64_t) SIZE_MAX) {
             throw std::overflow_error("expert slot arena is too large");
         }
@@ -11715,6 +11816,12 @@ private:
                     pad_extra_bytes_ += (uint64_t) pad_plan.pads_extra * only_stride;
                     return;
                 }
+            }
+            if (require_single_arena_) {
+                throw std::runtime_error(
+                    "moe_v1 needs one pool arena of " + std::to_string(alloc_total) +
+                    " bytes; the backend cannot provide it (max single allocation " +
+                    std::to_string(max_buf) + " bytes, or the allocation failed)");
             }
             std::fprintf(stderr, "WARN wp expert worker: WP_EXPERT_ARENA_ID single allocation failed; using split arenas\n");
         }
@@ -12412,6 +12519,9 @@ private:
     // filter (resident/in-flight) already drops silently. Default OFF: today's
     // behaviour (evict whatever rank_less picks, including a still-ahead
     // layer-ahead page) is unchanged unless this is set.
+    // WP_EXPERT_STATIC: set by static_pin() once every owned page is pinned.
+    // From then on ensure_batch refuses a non-resident page instead of paging it in.
+    bool                       static_serve_ = false;
     const bool                 spec_protect_layerahead_evict_ = [] {
         const char * e = std::getenv("WP_EXPERT_SPEC_PROTECT_LAYERAHEAD");
         return e != nullptr && e[0] == '1';
@@ -13217,6 +13327,8 @@ private:
     std::vector<size_t>        arena_usable_slots_;
     std::vector<size_t>        arena_pad_slots_;
     int                        pad_slots_per_arena_ = 0;
+    // moe_v1 catalog: the pool must be one arena buffer (no split fallback). See allocate_slot_arenas().
+    bool                       require_single_arena_ = false;
     std::vector<size_t>        arena_class_starts_;
     // Bytes allocated ONLY to fund pads that a class could not spare out of
     // its planned slot count -- see class_pad_plan(). 0 whenever every class
@@ -13265,6 +13377,23 @@ size_t ExpertSlotPool::pin_pages(const std::vector<const ExpertPage *> & pages) 
             shadow_pinned_.insert(slot_key(page->layer, page->expert));
         }
     }
+    return n_pinned;
+}
+
+size_t ExpertSlotPool::static_pin(const std::vector<const ExpertPage *> & pages) {
+    const size_t n_pinned = pin_pages(pages);
+    for (const ExpertPage * page : pages) {
+        if (page == nullptr || page->is_resident) {
+            continue;
+        }
+        const size_t slot_index = find_slot(*page);
+        if (slot_index == slots_.size() || !slots_[slot_index].pinned) {
+            throw std::runtime_error(
+                "WP_EXPERT_STATIC: owned expert (" + std::to_string(page->layer) + "," +
+                std::to_string(page->expert) + ") did not stay pinned in VRAM");
+        }
+    }
+    static_serve_ = true;
     return n_pinned;
 }
 
@@ -14039,7 +14168,9 @@ public:
             wp::HostArena & arena,
             bool load_pin_file = true,
             std::function<bool(int, int)> page_owner = {},
-            WorkerLogFiles * logs = nullptr) :
+            WorkerLogFiles * logs = nullptr,
+            std::shared_ptr<const wp::PlacementCoverage> placement = nullptr,
+            bool static_serve = false) :
         catalog_(std::move(catalog)),
         page_owner_(std::move(page_owner)),
         logs_(logs),
@@ -14059,14 +14190,17 @@ public:
                 catalog_.descriptor.hparams.n_expert_used, device),
             arena,
             test_hooks, expert_reserve_blocks, catalog_.pages.size(),
-            logs, device),
+            logs, device, {}, any_moe_v1_layer()),
         compute_galloc_(ggml_gallocr_new(
             ggml_backend_get_default_buffer_type(backend_.get()))),
         slots_(pool_.resources().slot_count) {
         if (!compute_galloc_) {
             throw std::runtime_error("failed to create expert graph allocator");
         }
+        placement_    = std::move(placement);
+        static_serve_ = static_serve;
         init_rotation_tensors();
+        refresh_moe_arena();
         // The pool logs demand and speculative page-ins into the Worker's handle
         // so every event lands in one ordered stream. The coordinator owns the
         // handle because all device workers write to the same log.
@@ -14103,7 +14237,7 @@ public:
                       });
         }
         const char * const pin_path = std::getenv("WP_EXPERT_PIN_FILE");
-        if (load_pin_file && pin_path != nullptr && pin_path[0] != '\0') {
+        if (load_pin_file && !static_serve_ && pin_path != nullptr && pin_path[0] != '\0') {
             size_t pin_budget = pool_.resources().slot_count;
             const char * const max_env = std::getenv("WP_EXPERT_PIN_MAX_SLOTS");
             if (max_env != nullptr && max_env[0] != '\0') {
@@ -14153,7 +14287,7 @@ public:
                     continue;
                 }
                 const auto it = catalog_.pages.find(key);
-                if (it == catalog_.pages.end()) {
+                if (it == catalog_.pages.end() || !serves_pair(layer, expert)) {
                     std::cerr << "WARN wp expert worker: ignoring unknown pin "
                               << layer << " " << expert << std::endl;
                     continue;
@@ -15048,7 +15182,8 @@ public:
         for (int32_t expert_id : hint.expert_ids) {
             if (expert_id < catalog_.descriptor.expert_first ||
                 expert_id > catalog_.descriptor.expert_last ||
-                catalog_.pages.count({ hint.layer, expert_id }) == 0) {
+                catalog_.pages.count({ hint.layer, expert_id }) == 0 ||
+                !serves_pair(hint.layer, expert_id)) {
                 ++hint_foreign_expert_;
                 continue;
             }
@@ -15929,7 +16064,8 @@ public:
                     PIPE_ERR_BAD_FRAME,
                     "expert dispatch repeats expert " + std::to_string(assignment.expert_id));
             }
-            if (assignment.expert_id < catalog_.descriptor.expert_first ||
+            if (!serves_pair(request.layer, assignment.expert_id) ||
+                assignment.expert_id < catalog_.descriptor.expert_first ||
                 assignment.expert_id > catalog_.descriptor.expert_last ||
                 catalog_.pages.count({ request.layer, assignment.expert_id }) == 0) {
                 throw pipe_protocol_error(
@@ -15960,6 +16096,11 @@ public:
     }
 
     bool batch_mmid_eligible(const pipe_expert_dispatch_req & request) const {
+        // moe_v1 layers have exactly one correct arm (compute_batch_moe_v1); compute_batch
+        // forces it for them, so this only reports that the arm applies.
+        if (layer_is_moe_v1(request.layer)) {
+            return request.n_tokens >= 1 && !request.assignments.empty();
+        }
         if (!batch_mmid_enabled_ || request.n_tokens < 1 ||
                 request.assignments.empty()) {
             return false;
@@ -17478,6 +17619,56 @@ public:
     // every class whose two sizes differed. In production that was class[0] --
     // 22,016 of 24,576 pages -- so the ranked hot walk skipped 90% of the model
     // and the map degraded to the proportional one it was meant to replace.
+    bool serves_pair(int layer, int expert) const {
+        return !placement_ || placement_->owns(layer, expert);
+    }
+
+    // WP_EXPERT_STATIC: pin every page this device serves into its VRAM slot
+    // arena. Called once at init after the arena is bootstrapped. Throws with
+    // the byte counts when the served pages do not fit this device's usable slots.
+    void static_pin_owned() {
+        if (!static_serve_) {
+            return;
+        }
+        const std::vector<SlotClass> & classes = pool_.resources().slot_classes;
+        std::vector<const ExpertPage *> owned;
+        std::vector<size_t> class_pages(classes.size(), 0);
+        uint64_t owned_bytes = 0;
+        for (const auto & kv : layer_pages_sorted_) {
+            for (const ExpertPage * page : kv.second) {
+                if (page->is_resident) {
+                    continue;
+                }
+                const size_t c = slot_class_index_for_page(page->layer, page->expert);
+                if (c >= classes.size()) {
+                    throw std::runtime_error(
+                        "WP_EXPERT_STATIC: owned expert (" + std::to_string(page->layer) + "," +
+                        std::to_string(page->expert) + ") has no slot class on " + device_name_);
+                }
+                owned.push_back(page);
+                owned_bytes += page->size;
+                ++class_pages[c];
+            }
+        }
+        for (size_t c = 0; c < classes.size(); ++c) {
+            if (class_pages[c] > (size_t) classes[c].usable_slots) {
+                throw std::runtime_error(
+                    "WP_EXPERT_STATIC: device " + device_name_ + " must hold " +
+                    std::to_string(class_pages[c]) + " owned pages of class bytes=" +
+                    std::to_string(classes[c].size) + " (" +
+                    std::to_string((uint64_t) class_pages[c] * classes[c].size) +
+                    " bytes) but has " + std::to_string(classes[c].usable_slots) +
+                    " usable slots (" +
+                    std::to_string((uint64_t) classes[c].usable_slots * classes[c].stride) +
+                    " bytes); shrink the placement or raise --slots");
+            }
+        }
+        pool_.static_pin(owned);
+        std::cerr << "wp expert worker: WP_EXPERT_STATIC device=" << device_name_
+                  << " pinned=" << owned.size() << " owned_bytes=" << owned_bytes
+                  << " (serve-time page-in disabled)" << std::endl;
+    }
+
     size_t slot_class_index_for_page(int layer, int expert) const {
         const auto it = catalog_.pages.find({layer, expert});
         if (it == catalog_.pages.end()) {
@@ -19342,12 +19533,18 @@ private:
             sel_end < request.assignments.size() ||
             n_selected + batch.n_cpu_tier() != request.assignments.size() ||
             result_offset != std::numeric_limits<size_t>::max();
-        const BatchMmidAssociation mmid_assoc = plan_batch_mmid_association(
+        BatchMmidAssociation mmid_assoc = plan_batch_mmid_association(
             batch_mmid_eligible(request) && !force_fallback,
             request.assignments.size(),
             /* cpu_on_arrival = */ false,
             force_dense,
             mmid_subrange);
+        // moe_v1 layers have only one correct arm (compute_batch_moe_v1), so the
+        // residency and page-in heuristics must not pick per-expert for them.
+        const bool moe_v1_layer = layer_is_moe_v1(request.layer);
+        if (moe_v1_layer && n_selected > 0) {
+            mmid_assoc.use_mmid = true;
+        }
         if (mmid_assoc.reason != batch_mmid_ineligible_reason::none &&
                 request_stats.n_batch_mmid_ineligible == 0) {
             ++request_stats.n_batch_mmid_ineligible;
@@ -19543,6 +19740,11 @@ private:
                 return;
             }
             ++request_stats.n_batch_mmid_fallback;
+        }
+        // Fail closed: if the moe_v1 arm declined or was not taken, no legacy arm may
+        // read the moe_v1 bytes as block_ml8_4.
+        if (moe_v1_layer && n_selected > 0) {
+            throw std::runtime_error("moe_v1 layer reached a non-moe_v1 compute arm");
         }
 
         // *** GROUPED GEMV: GROUPED mul_mat_id ACROSS ALL SELECTED EXPERTS. ***
@@ -21322,6 +21524,9 @@ private:
             CpuTierBatchState::Slot & sl = st.slots[i];
             sl.input = sl.route = sl.weighted = nullptr;
             const ExpertPage & page = *job.pages[k];
+            if (layer_is_moe_v1(page.layer)) {
+                throw std::runtime_error("moe_v1 expert layout is not readable by the CPU tier");
+            }
             const pipe_expert_assignment & assignment = request.assignments[job.index[k]];
             const auto & specs = catalog_.descriptor.layers.at(page.layer);
             if (assignment.weights.size() != (size_t) request.n_tokens) {
@@ -21610,6 +21815,9 @@ private:
                               int stage, const void * data) {
         const pipe_expert_dispatch_req & request = *job.request;
         const ExpertPage & page = *job.pages[k];
+        if (layer_is_moe_v1(page.layer)) {
+            throw std::runtime_error("moe_v1 expert layout is not readable by the CPU tier");
+        }
         const pipe_expert_assignment & assignment = request.assignments[job.index[k]];
         const auto & specs = catalog_.descriptor.layers.at(page.layer);
         const int64_t n_embd = catalog_.descriptor.hparams.n_embd;
@@ -21737,6 +21945,219 @@ private:
         }
     }
 
+    // moe_v1 (GGML_OP_ML8_MOE_FFN): one graph node per batch. The op reads the
+    // moe_v1 role blobs as arena + off[e] (arena = the one pool buffer the routed
+    // experts live in) and does routing,
+    // rotation, swiglu, and the route-weighted sum over slots itself. So there is
+    // no mul_mat_id, no ggml_mul_mat_id_set_expert_ptrs and no routed-ptr queue.
+    // Returns false only for a benign "nothing to do"; every other failure throws,
+    // because the legacy arms cannot read moe_v1 bytes.
+    bool compute_batch_moe_v1(
+            const pipe_expert_dispatch_req & request,
+            const std::vector<const ExpertPage *> & pages,
+            const ExpertSlotPool::Batch & batch,
+            const std::vector<size_t> & sel,
+            bool add_previous,
+            RequestStats & request_stats) {
+        const size_t n = sel.size();
+        if (n == 0) {
+            return false;
+        }
+        const int layer = pages[sel[0]]->layer;
+        const auto & specs = catalog_.descriptor.layers.at(layer);
+        const RoleSpec & gate_spec = specs.at("gate");
+        const RoleSpec & down_spec = specs.at("down");
+        const int64_t n_embd = gate_spec.ne0;
+        const int64_t n_ff   = gate_spec.ne1;
+
+        std::vector<std::vector<float>> weight_rows(n);
+        for (size_t k = 0; k < n; ++k) {
+            weight_rows[k] = request.assignments[sel[k]].weights;
+        }
+        // Per-token gather form: k_width is the routed width (top_k). Pad slots use the
+        // dummy expert with route_w 0, never the CPU sparse -1 form the op does not take.
+        const BatchMmidIds plan = build_batch_mmid_ids(weight_rows, /* use_gather = */ true,
+                                                       /* sparse_pad = */ false);
+        if (plan.k_width == 0 || plan.n_tokens != request.n_tokens ||
+                plan.ids.size() != (size_t) plan.k_width * plan.n_tokens ||
+                !batch_mmid_ids_valid(plan)) {
+            throw std::runtime_error("moe_v1: invalid routing plan");
+        }
+        const size_t n_as = batch_mmid_n_as(plan);
+        if (n_as < n || n_as > (size_t) std::numeric_limits<int32_t>::max()) {
+            throw std::runtime_error("moe_v1: expert count out of range");
+        }
+        const int32_t top_k = (int32_t) plan.k_width;
+        const uint32_t n_tokens = request.n_tokens;
+
+        // Rotation. gate and up share the gu rotation; load-time validation already
+        // proved they match. Kind 1 (kronecker) passes the resident h_a; kind 2
+        // (block-hadamard) passes h_a = NULL and overwrites op_params[10/11] to 2,
+        // because the op's constructor only ever selects kind 1 or none.
+        const auto rot_h_a = [&](const char * role, const RoleSpec & spec) -> ggml_tensor * {
+            if (!spec.has_rotation || spec.rotation.kind != GGML_ML8_ROTATION_KIND_KRONECKER_ORTH_SYLVESTER) {
+                return nullptr;
+            }
+            return rotation_h_a_.at({ layer, role });
+        };
+        ggml_tensor * h_a_gu = rot_h_a("gate", gate_spec);
+        ggml_tensor * h_a_dn = rot_h_a("down", down_spec);
+        const int rot_kind_gu = gate_spec.has_rotation ? gate_spec.rotation.kind : 0;
+        const int rot_kind_dn = down_spec.has_rotation ? down_spec.rotation.kind : 0;
+        const int rot_a_gu = gate_spec.has_rotation ? (int) gate_spec.rotation.a : 1;
+        const int rot_b_gu = gate_spec.has_rotation ? (int) gate_spec.rotation.b : 1;
+        const int rot_a_dn = down_spec.has_rotation ? (int) down_spec.rotation.a : 1;
+        const int rot_b_dn = down_spec.has_rotation ? (int) down_spec.rotation.b : 1;
+
+        // The arena tensor is built at init and re-validated here (buffer may have been reallocated).
+        refresh_moe_arena();
+        // Defensive: every routed expert must sit in the single pool buffer the arena tensor covers.
+        for (size_t k = 0; k < n; ++k) {
+            const ExpertSlotPool::Loaded loaded = batch.loaded(sel[k]);
+            if (loaded.buffer == nullptr || loaded.base == nullptr) {
+                throw std::runtime_error("moe_v1: routed expert has no resident slot");
+            }
+            if (loaded.buffer != moe_arena_buf_) {
+                throw std::runtime_error("moe_v1: routed experts span multiple pool arenas (defensive check)");
+            }
+        }
+        const uint8_t * arena_base = (const uint8_t *) moe_arena_base_;
+        const uint64_t  arena_bytes = moe_arena_bytes_;
+
+        const size_t tensor_count = 48;
+        const size_t graph_nodes  = 24;
+        const ggml_init_params params = {
+            /* .mem_size = */ ggml_tensor_overhead() * tensor_count +
+                              ggml_graph_overhead_custom(graph_nodes, false),
+            /* .mem_base = */ nullptr,
+            /* .no_alloc = */ true,
+        };
+        context_ptr ctx(ggml_init(params));
+        if (!ctx) {
+            throw std::runtime_error("failed to allocate moe_v1 graph metadata");
+        }
+        ggml_cgraph * graph = ggml_new_graph_custom(ctx.get(), graph_nodes, false);
+
+        ggml_tensor * ids     = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_I32, top_k, (int64_t) n_tokens);
+        ggml_set_input(ids);
+        ggml_tensor * route_w = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, top_k, (int64_t) n_tokens);
+        ggml_set_input(route_w);
+        ggml_tensor * input2d = make_io_tensor(ctx.get(), n_tokens, 0);
+        ggml_set_input(input2d);
+        // Expert blobs: moe_arena_ (built once at init) covers the single pool buffer.
+        ggml_tensor * off_gate = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_I64, (int64_t) n_as);
+        ggml_tensor * off_up   = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_I64, (int64_t) n_as);
+        ggml_tensor * off_down = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_I64, (int64_t) n_as);
+
+        ggml_tensor * y = ggml_ml8_moe_ffn(
+            ctx.get(), input2d, ids, route_w, moe_arena_, off_gate, off_up, off_down, h_a_gu, h_a_dn,
+            (int) n_embd, (int) n_ff, (int) n_as, top_k, request.swiglu_clamp,
+            rot_a_gu, rot_b_gu, rot_a_dn, rot_b_dn);
+        if (rot_kind_gu == GGML_ML8_ROTATION_KIND_BLOCK_HADAMARD) {
+            y->op_params[10] = GGML_ML8_ROTATION_KIND_BLOCK_HADAMARD;
+        }
+        if (rot_kind_dn == GGML_ML8_ROTATION_KIND_BLOCK_HADAMARD) {
+            y->op_params[11] = GGML_ML8_ROTATION_KIND_BLOCK_HADAMARD;
+        }
+        ggml_set_name(y, "wp_moe_v1_ffn");
+        if (!ggml_backend_supports_op(backend_.get(), y)) {
+            throw std::runtime_error("moe_v1: backend does not support GGML_OP_ML8_MOE_FFN");
+        }
+
+        // The op output is BF16 [n_embd, T]; fold it into the F32 result like the legacy arms.
+        ggml_tensor * y32    = ggml_cast(ctx.get(), y, GGML_TYPE_F32);
+        ggml_tensor * result = make_io_tensor(ctx.get(), n_tokens, io_result_offset_);
+        ggml_tensor * sum    = add_previous ? result : nullptr;
+        sum = sum ? ggml_add(ctx.get(), sum, y32) : y32;
+        ggml_tensor * copy = ggml_cpy(ctx.get(), sum, result);
+        ggml_build_forward_expand(graph, copy);
+
+        const size_t params_align = std::max<size_t>(
+            1, ggml_backend_buft_get_alignment(ggml_backend_get_default_buffer_type(backend_.get())));
+        const auto pad_off = [&](size_t off) { return GGML_PAD(off, params_align); };
+        const size_t ids_off   = 0;
+        const size_t route_off = pad_off(ids_off + plan.ids.size() * sizeof(int32_t));
+        const size_t gate_off  = pad_off(route_off + plan.route_w.size() * sizeof(float));
+        const size_t up_off    = pad_off(gate_off + n_as * sizeof(int64_t));
+        const size_t down_off  = pad_off(up_off + n_as * sizeof(int64_t));
+        const size_t params_span = down_off + n_as * sizeof(int64_t);
+        grow_params_buffer(params_span + params_align * 8 + 4096, request_stats);
+        void * params_base = ggml_backend_buffer_get_base(params_buffer_.get());
+        if (params_base == nullptr) {
+            throw std::runtime_error("moe_v1: params buffer is not allocated");
+        }
+
+        attach_weight(ids, params_buffer_.get(), params_base, ids_off);
+        attach_weight(route_w, params_buffer_.get(), params_base, route_off);
+        attach_weight(off_gate, params_buffer_.get(), params_base, gate_off);
+        attach_weight(off_up, params_buffer_.get(), params_base, up_off);
+        attach_weight(off_down, params_buffer_.get(), params_base, down_off);
+
+        ggml_gallocr_t galloc = compute_galloc_.get();
+        if (!ggml_gallocr_alloc_graph(galloc, graph)) {
+            throw std::runtime_error("failed to allocate moe_v1 compute graph");
+        }
+
+        std::vector<uint8_t> params_host(params_span, 0);
+        std::memcpy(params_host.data() + ids_off, plan.ids.data(), plan.ids.size() * sizeof(int32_t));
+        std::memcpy(params_host.data() + route_off, plan.route_w.data(), plan.route_w.size() * sizeof(float));
+        // Offset tables: byte offset of each expert's role blob from the arena base,
+        // (loaded.base - arena_base) + the role's device_offset. The dummy pad expert copies
+        // entry 0, exactly as the legacy mmid path does.
+        const auto fill_offs = [&](const char * role, size_t off) {
+            std::vector<int64_t> offs(n);
+            for (size_t k = 0; k < n; ++k) {
+                const ExpertSlotPool::Loaded loaded = batch.loaded(sel[k]);
+                const MemberSpan & span = pages[sel[k]]->roles.at(role);
+                const uintptr_t slot_addr = (uintptr_t) loaded.base;
+                const uintptr_t arena_addr = (uintptr_t) arena_base;
+                if (slot_addr < arena_addr) {
+                    throw std::runtime_error("moe_v1: expert slot lies below its arena");
+                }
+                const uint64_t o = (uint64_t) (slot_addr - arena_addr) + span.device_offset;
+                if (o > arena_bytes || span.device_bytes > arena_bytes - o) {
+                    throw std::runtime_error("moe_v1: expert blob lies outside its arena");
+                }
+                offs[k] = (int64_t) o;
+            }
+            fill_batch_mmid_expert_ptrs((int64_t *) (params_host.data() + off), n_as, offs.data(), n,
+                                        plan.used_pad_expert);
+        };
+        fill_offs("gate", gate_off);
+        fill_offs("up", up_off);
+        fill_offs("down", down_off);
+
+        ggml_tensor * blob = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_I8, (int64_t) params_span);
+        attach_weight(blob, params_buffer_.get(), params_base, 0);
+
+        const uint8_t * params_src = params_host.data();
+        if (submit_async_) {
+            AsyncSubmitState & state = async_submit_state();
+            state.params.emplace_back(std::move(params_host));
+            state.pending = true;
+            params_src = state.params.back().data();
+        }
+        ggml_backend_tensor_set_async(backend_.get(), blob, params_src, 0, params_span);
+
+        last_compute_path_ = "batch-mmid-moe-v1";
+        const enum ggml_status status = submit_graph(graph, request_stats);
+        if (status != GGML_STATUS_SUCCESS) {
+            throw std::runtime_error("moe_v1 backend graph compute failed");
+        }
+        for (size_t k = 0; k < n; ++k) {
+            const auto & wv = request.assignments[sel[k]].weights;
+            uint64_t nz = 0;
+            for (float f : wv) {
+                nz += (f != 0.0f);
+            }
+            request_stats.n_weight_nonzero += nz;
+        }
+        for (int32_t id : plan.ids) {
+            request_stats.n_weight_total += id >= 0;
+        }
+        return true;
+    }
+
     bool compute_batch_mmid(
             const pipe_expert_dispatch_req & request,
             const std::vector<const ExpertPage *> & pages,
@@ -21746,7 +22167,10 @@ private:
             bool add_previous,
             bool use_gather,
             RequestStats & request_stats) {
-        reject_if_ml8_special(pages, "compute_batch_mmid");
+        const bool moe_v1 = batch_is_moe_v1(pages);
+        if (!moe_v1) {
+            reject_if_ml8_special(pages, "compute_batch_mmid");
+        }
         std::vector<size_t> sel;
         sel.reserve(n_selected);
         for (size_t i = 0; i < request.assignments.size(); ++i) {
@@ -21763,6 +22187,10 @@ private:
             if (loaded.buffer == nullptr || loaded.base == nullptr) {
                 return false;
             }
+        }
+
+        if (moe_v1) {
+            return compute_batch_moe_v1(request, pages, batch, sel, add_previous, request_stats);
         }
 
         std::vector<std::vector<float>> weight_rows(n);
@@ -24539,6 +24967,10 @@ private:
 
     Catalog        catalog_;
     std::function<bool(int, int)> page_owner_;
+    // Placement coverage (null = serve every page of the manifest) and the
+    // WP_EXPERT_STATIC flag. Set at the top of the DeviceWorker constructor.
+    std::shared_ptr<const wp::PlacementCoverage> placement_;
+    bool                                         static_serve_ = false;
     WorkerLogFiles * logs_ = nullptr;
     // Per-layer catalog views, (blob, offset) sorted at load. Used by
     // WP_PREFILL_LAYER_AHEAD so the L+1 union is a sequential NVMe stream
@@ -24548,6 +24980,13 @@ private:
     double         h2d_gbps_ = 0.0;
     ResidentExpertPool resident_;
     ExpertSlotPool pool_;
+    // moe_v1 arena tensor over the pool's single arena buffer. Built at init (refresh_moe_arena),
+    // re-validated per batch because park/unpark can reallocate the buffer.
+    context_ptr          moe_arena_ctx_;
+    ggml_tensor *        moe_arena_      = nullptr;
+    ggml_backend_buffer_t moe_arena_buf_ = nullptr;
+    void *               moe_arena_base_ = nullptr;
+    uint64_t             moe_arena_bytes_ = 0;
     galloc_ptr     compute_galloc_;
     // WP_EXPERT_CPU_TIER executor: I/O threads land pages (borrow or NVMe read
     // into the arena), ONE compute thread runs each page's FFN as it lands.
@@ -24655,7 +25094,80 @@ private:
     // Reachable only if an eligibility predicate above compute_batch() ever
     // fails to gate an ml8-special layer out; fail loudly rather than
     // silently computing wrong numbers.
+    // moe_v1 layers (ml8_layout "moe_v1", see Catalog) are readable only by
+    // compute_batch_moe_v1. Every other arm and the CPU tier must reject them
+    // before any block_ml8_4 reader sees the bytes.
+    bool layer_is_moe_v1(int layer) const {
+        const auto it = catalog_.ml8_layout_by_layer.find(layer);
+        return it != catalog_.ml8_layout_by_layer.end() && it->second == ML8_LAYOUT_MOE_V1;
+    }
+
+    bool any_moe_v1_layer() const {
+        for (const auto & kv : catalog_.ml8_layout_by_layer) {
+            if (kv.second == ML8_LAYOUT_MOE_V1) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // Builds the moe_v1 arena tensor over the pool's single arena buffer, or rebuilds it when the
+    // buffer, its base or its size changed (park/unpark). No-op when the catalog has no moe_v1 layer.
+    void refresh_moe_arena() {
+        if (!any_moe_v1_layer()) {
+            return;
+        }
+        ggml_backend_buffer_t buf = pool_.single_arena_buffer();
+        if (buf == nullptr) {
+            throw std::runtime_error("moe_v1: expert pool is not a single arena buffer");
+        }
+        void * base = ggml_backend_buffer_get_base(buf);
+        const uint64_t bytes = (uint64_t) ggml_backend_buffer_get_size(buf);
+        if (moe_arena_ != nullptr && buf == moe_arena_buf_ && base == moe_arena_base_ &&
+                bytes == moe_arena_bytes_) {
+            return;
+        }
+        const ggml_init_params params = {
+            /* .mem_size = */ ggml_tensor_overhead() * 2,
+            /* .mem_base = */ nullptr,
+            /* .no_alloc = */ true,
+        };
+        moe_arena_ctx_.reset(ggml_init(params));
+        if (!moe_arena_ctx_) {
+            throw std::runtime_error("moe_v1: failed to allocate arena tensor metadata");
+        }
+        moe_arena_ = ggml_new_tensor_1d(moe_arena_ctx_.get(), GGML_TYPE_I8, (int64_t) bytes);
+        attach_weight(moe_arena_, buf, base, 0);
+        moe_arena_buf_   = buf;
+        moe_arena_base_  = base;
+        moe_arena_bytes_ = bytes;
+    }
+
+    // true when every page is moe_v1; throws on a mixed batch (no arm can read both).
+    bool batch_is_moe_v1(const std::vector<const ExpertPage *> & pages) const {
+        bool any = false;
+        bool all = true;
+        for (const ExpertPage * page : pages) {
+            if (page == nullptr) {
+                continue;
+            }
+            const bool moe = layer_is_moe_v1(page->layer);
+            any = any || moe;
+            all = all && moe;
+        }
+        if (any && !all) {
+            throw std::runtime_error("batch mixes moe_v1 and legacy expert layers");
+        }
+        return any;
+    }
+
     void reject_if_ml8_special(const std::vector<const ExpertPage *> & pages, const char * path_name) const {
+        for (const ExpertPage * page : pages) {
+            if (page != nullptr && layer_is_moe_v1(page->layer)) {
+                throw std::runtime_error(
+                    std::string("moe_v1 expert layout is readable only by the moe_v1 arm, not ") + path_name);
+            }
+        }
         for (const ExpertPage * page : pages) {
             if (page != nullptr && layer_is_ml8_special(page->layer)) {
                 throw std::runtime_error(
@@ -24911,7 +25423,9 @@ public:
             const std::vector<int> & resident_expert_blocks,
             const std::vector<int> & expert_reserve_blocks,
             uint64_t expert_reserve_bytes,
-            const std::vector<std::pair<std::vector<int>, std::string>> & layer_device = {}) :
+            const std::vector<std::pair<std::vector<int>, std::string>> & layer_device = {},
+            std::shared_ptr<const wp::PlacementCoverage> placement = nullptr,
+            bool static_serve = false) :
         catalog_(std::move(catalog)),
         device_names_(devices),
         device_slots_(device_slots),
@@ -24927,6 +25441,13 @@ public:
             }
         }
         resolve_layer_device_override(layer_device);
+        placement_    = std::move(placement);
+        static_serve_ = static_serve;
+        if (static_serve_ && (placement_enabled_ || owner_policy_ == owner_policy::hot)) {
+            // Both move pages between devices after startup; a static set cannot survive that.
+            throw std::invalid_argument(
+                "--static cannot be combined with WP_EXPERT_LFU_PLACEMENT or WP_EXPERT_OWNER_POLICY=hot");
+        }
         const size_t n_pages = catalog_.pages.size();
         page_access_counts_ = std::make_unique<std::atomic<uint64_t>[]>(n_pages);
         page_current_owner_ = std::make_unique<std::atomic<uint32_t>[]>(n_pages);
@@ -24947,10 +25468,15 @@ public:
         devices_.reserve(device_names_.size());
         const bool single_device = device_names_.size() == 1;
         for (size_t i = 0; i < device_names_.size(); ++i) {
-            const std::function<bool(int, int)> page_owner = single_device
+            // Placement coverage filters every device; the owner map only splits
+            // the pages a multi-device worker serves across its devices.
+            const std::function<bool(int, int)> page_owner = (single_device && !placement_)
                 ? std::function<bool(int, int)>()
-                : [this, i](int layer, int expert) {
-                    return owning_device_for_page(layer, expert) == i;
+                : [this, i, single_device](int layer, int expert) {
+                    if (placement_ && !placement_->owns(layer, expert)) {
+                        return false;
+                    }
+                    return single_device || owning_device_for_page(layer, expert) == i;
                 };
             // arena_ is still uninitialized here -- see the arena bootstrap
             // block right after this loop -- but nothing in construction
@@ -24960,7 +25486,7 @@ public:
                 test_hooks, resident_expert_blocks,
                 expert_reserve_blocks, expert_reserve_bytes,
                 arena_, single_device,
-                page_owner, &logs_));
+                page_owner, &logs_, placement_, static_serve_));
         }
         // *** BOOTSTRAP THE SHARED HOST ARENA, NOW THAT REAL BACKENDS EXIST. ***
         //
@@ -25301,7 +25827,13 @@ public:
                 apply_hot_owner_policy();
             }
         }
-        if (!single_device) {
+        if (static_serve_) {
+            // Each device pins its own served pages; the pin file is not used
+            // (the static set IS the pin set). Throws if the pages do not fit.
+            for (auto & dw : devices_) {
+                dw->static_pin_owned();
+            }
+        } else if (!single_device) {
             load_pin_file();
         }
         preload_pinned(test_hooks);
@@ -25463,6 +25995,17 @@ public:
             throw std::overflow_error("expert worker slot count overflows HELLO");
         }
         result.n_slots = (uint32_t) slots;
+        if (placement_) {
+            // Explicit coverage: advertise exactly the owned pairs (EXP3 wire).
+            result.layers.clear();
+            for (int layer : placement_->layers()) {
+                result.layers.push_back((int32_t) layer);
+            }
+            result.coverage.clear();
+            for (const auto & key : placement_->owned) {
+                result.coverage.emplace_back((int32_t) key.first, (int32_t) key.second);
+            }
+        }
         if (local_shm_ != nullptr) {
             result.shm_name = local_shm_->name();
             result.shm_tokens = local_shm_tokens_;
@@ -27430,7 +27973,8 @@ private:
                 continue;
             }
             const auto it = catalog_.pages.find(key);
-            if (it == catalog_.pages.end() || it->second.cache_id < 0) {
+            if (it == catalog_.pages.end() || it->second.cache_id < 0 ||
+                    (placement_ && !placement_->owns(key.first, key.second))) {
                 continue;
             }
             uint64_t count = 0;
@@ -28014,6 +28558,10 @@ private:
         return result;
     }
 
+    bool serves_pair(int layer, int expert) const {
+        return !placement_ || placement_->owns(layer, expert);
+    }
+
     void validate_dispatch(const pipe_expert_dispatch_req & request) const {
         if (!std::binary_search(catalog_.layers.begin(), catalog_.layers.end(), request.layer)) {
             throw pipe_protocol_error(
@@ -28033,7 +28581,8 @@ private:
                     PIPE_ERR_BAD_FRAME,
                     "expert dispatch repeats expert " + std::to_string(assignment.expert_id));
             }
-            if (assignment.expert_id < catalog_.descriptor.expert_first ||
+            if (!serves_pair(request.layer, assignment.expert_id) ||
+                assignment.expert_id < catalog_.descriptor.expert_first ||
                     assignment.expert_id > catalog_.descriptor.expert_last ||
                     catalog_.pages.count({ request.layer, assignment.expert_id }) == 0) {
                 throw pipe_protocol_error(
@@ -28301,6 +28850,9 @@ private:
     std::unique_ptr<std::atomic<uint64_t>[]> page_access_counts_;
     std::unique_ptr<std::atomic<uint32_t>[]> page_current_owner_;
     std::vector<size_t> page_static_owners_;
+    // --placement coverage (null = every manifest page) and --static.
+    std::shared_ptr<const wp::PlacementCoverage> placement_;
+    bool static_serve_ = false;
     // Indexed by layer; (size_t) -1 means "no --layer-device entry". Empty
     // unless the flag/env is set, so the default path is unchanged.
     std::vector<size_t> layer_device_override_;
@@ -31777,6 +32329,24 @@ int run(const Options & options) {
     // Declared before the Worker, so it is joined after the Worker is destroyed.
     WpThermalSensor thermal_sensor(catalog.pages.empty() ? std::string()
                                                          : catalog.pages.begin()->second.blob.string());
+    std::shared_ptr<const wp::PlacementCoverage> placement;
+    if (!options.placement_file.empty()) {
+        if (catalog.descriptor.sliced) {
+            throw std::invalid_argument("--placement is not supported with width-sliced expert shards");
+        }
+        const wp::PlacementFile file = wp::load_placement_file(options.placement_file.string());
+        std::vector<wp::placement_key> universe;
+        universe.reserve(catalog.pages.size());
+        for (const auto & kv : catalog.pages) {
+            universe.push_back(kv.first);
+        }
+        placement = std::make_shared<const wp::PlacementCoverage>(
+            wp::placement_coverage_for(file, options.placement_owner, options.placement_default, universe));
+        std::fprintf(stderr,
+                     "wp expert worker: placement owner=%s default=%d owned=%zu of %zu pages file=%s\n",
+                     options.placement_owner.c_str(), options.placement_default ? 1 : 0,
+                     placement->owned.size(), universe.size(), options.placement_file.string().c_str());
+    }
     Worker worker(
         std::move(catalog),
         devices,
@@ -31785,7 +32355,8 @@ int run(const Options & options) {
         options.host_tier_bytes,
         options.test_hooks,
         options.resident_expert_blocks, options.expert_reserve_blocks,
-        options.expert_reserve_bytes, options.layer_device);
+        options.expert_reserve_bytes, options.layer_device,
+        placement, options.static_serve);
     log_openmp_runtime_once();
     if (const char * shm = std::getenv("WP_LOCAL_SHM"); shm != nullptr && std::strcmp(shm, "1") == 0) {
         uint32_t shm_tokens = 2048;
