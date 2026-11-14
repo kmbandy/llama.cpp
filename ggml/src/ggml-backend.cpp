@@ -2326,6 +2326,12 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
                     // stay in the split so that the allocation does not change, but they do not need to be copied
                     if (node->flags & GGML_TENSOR_FLAG_COMPUTE) {
                         sched->hv_tensor_requires_copy[src_id] = true;
+                        // a coalesced view (see above) is read from its staged parent, which is the split input:
+                        // the parent has to be copied too, or the view reads stale / uninitialized memory
+                        const struct ggml_tensor * view_cpy = tensor_id_copy(src_id, cur_backend_id, 0);
+                        if (view_cpy != NULL && view_cpy->view_src != NULL && src->view_src != NULL) {
+                            sched->hv_tensor_requires_copy[hash_id(const_cast<struct ggml_tensor *>(ggml_sched_view_root(src, NULL)))] = true;
+                        }
                     }
                     node->src[j] = tensor_id_copy(src_id, cur_backend_id, sched->cur_copy);
                 }
