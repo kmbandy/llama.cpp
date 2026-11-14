@@ -563,6 +563,8 @@ static fattn_vec_case_t ggml_cuda_get_fattn_vec_case(const int64_t head_size, co
     FATTN_VEC_CASES_ALL_D(TURBO4_0, TURBO2_0)
     FATTN_VEC_CASES_ALL_D(TURBO2_0, TURBO4_0)
 
+    FATTN_VEC_CASE(256, TURBO4_FP8_BS256, TURBO4_FP8_BS256)
+
     return nullptr;
 }
 
@@ -612,6 +614,9 @@ static bool ggml_cuda_fattn_kv_type_supported(const ggml_type type) {
         case GGML_TYPE_TURBO2_0:
         case GGML_TYPE_TURBO3_0:
         case GGML_TYPE_TURBO4_0:
+            return true;
+        // ml8_4_kv: vec kernel only, D=256 (checked in ggml_cuda_get_best_fattn_kernel)
+        case GGML_TYPE_TURBO4_FP8_BS256:
             return true;
         default:
             return false;
@@ -724,6 +729,18 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
 
     if (mask && mask->ne[2] != 1) {
         return BEST_FATTN_KERNEL_NONE;
+    }
+
+    // ml8_4_kv (TURBO4_FP8_BS256): the vec kernel reads K and V directly, and only at D=256 with both types FP8.
+    // Checked before the kv_rows branch: the VEC kernel ignores kv_rows and the MMA kernel has no FP8 path,
+    // so an FP8 kv_rows node reports NONE rather than selecting a kernel that reads the wrong rows.
+    if (K->type == GGML_TYPE_TURBO4_FP8_BS256 || V->type == GGML_TYPE_TURBO4_FP8_BS256) {
+        const bool fp8_pair = K->type == GGML_TYPE_TURBO4_FP8_BS256 && V->type == GGML_TYPE_TURBO4_FP8_BS256 &&
+                              K->ne[0] == 256 && V->ne[0] == 256 && Q->ne[0] == 256;
+        if (!fp8_pair || kv_rows || K->ne[1] % FATTN_KQ_STRIDE != 0) {
+            return BEST_FATTN_KERNEL_NONE;
+        }
+        return BEST_FATTN_KERNEL_VEC;
     }
 
     // only the MMA kernel reads K/V through kv_rows

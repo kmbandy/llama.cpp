@@ -104,7 +104,8 @@ function(ggml_cuda_fattn_vec_instances DIR OUT_SRCS)
         turbo3_0-turbo2_0 turbo2_0-turbo3_0
         turbo4_0-turbo4_0 turbo4_0-q8_0 q8_0-turbo4_0
         turbo4_0-turbo3_0 turbo3_0-turbo4_0
-        turbo4_0-turbo2_0 turbo2_0-turbo4_0)
+        turbo4_0-turbo2_0 turbo2_0-turbo4_0
+        turbo4_fp8_bs256-turbo4_fp8_bs256)
     foreach (COMBINATION IN LISTS FA_TURBO_COMBINATIONS)
         string(REPLACE "-" "_" COMBINATION_DEF "GGML_CUDA_FA_${COMBINATION}")
         string(TOUPPER "${COMBINATION_DEF}" COMBINATION_DEF)

@@ -41,7 +41,8 @@ typedef void (* fattn_kernel_t)(
                             const int32_t nb11, const int32_t nb12, const int64_t nb13,
                             const int32_t nb21, const int32_t nb22, const int64_t nb23,
                             const int32_t ne31, const int32_t ne32, const int32_t ne33,
-                            const int32_t nb31, const int32_t nb32, const int64_t nb33);
+                            const int32_t nb31, const int32_t nb32, const int64_t nb33,
+        const uint8_t * __restrict__ lut_K_ptr, const uint8_t * __restrict__ lut_V_ptr);
 
 typedef float (*vec_dot_KQ_t)(
     const char * __restrict__ K_c, const void * __restrict__ Q_v, const int * __restrict__ Q_q8 , const void * __restrict__ Q_ds);
@@ -62,7 +63,9 @@ static inline ggml_cuda_flash_attn_ext_f16_extra_data ggml_cuda_flash_attn_ext_g
     GGML_ASSERT(K != nullptr);
     GGML_ASSERT(V != nullptr);
 
-    const bool V_is_K_view = V->view_src && (V->view_src == K || (V->view_src == K->view_src && V->view_offs == K->view_offs));
+    // ml8_4_kv V never shares K's F16 scratch: K and V use different centroid LUTs.
+    const bool V_is_K_view = V->type != GGML_TYPE_TURBO4_FP8_BS256 &&
+        V->view_src && (V->view_src == K || (V->view_src == K->view_src && V->view_offs == K->view_offs));
 
     ggml_cuda_flash_attn_ext_f16_extra_data data = {};
     data.end = (uintptr_t) dst->data + ggml_nbytes(dst);
@@ -465,6 +468,121 @@ static __device__ __forceinline__ float vec_dot_fattn_vec_KQ_turbo2_0(
     }
 
     return sum;
+}
+
+// ml8_4_kv (GGML_TYPE_TURBO4_FP8_BS256): 162-byte block per 256 elements.
+// Layout: fp16 scale | 128 B of 4-bit centroid indices | 32 B of sign bits.
+// The 16-entry E4M3 centroid LUT is per (layer, K|V). The caller passes its device pointer.
+static __device__ __forceinline__ float fattn_fp8_e4m3_to_f32(const uint8_t b) {
+    const int   e = (b >> 3) & 0xF;
+    const int   m = b & 0x7;
+    const float v = e == 0 ? (1.0f/64.0f)*(m/8.0f) : ldexpf(1.0f + m/8.0f, e - 7);
+    return (b & 0x80) ? -v : v;
+}
+
+// LUT slot 0 = K, slot 1 = V. Decoded to f32 in LDS.
+static __device__ __forceinline__ float * fattn_fp8_lut_lds(const int which) {
+    __shared__ float s_fp8_lut[2][16];
+    return s_fp8_lut[which];
+}
+
+// Convergent: every thread of the block calls this, then __syncthreads() before any read.
+static __device__ __forceinline__ void fattn_fp8_lut_stage_lds(const uint8_t * lut_K, const uint8_t * lut_V) {
+    const int tid = (int) (threadIdx.z*blockDim.y*blockDim.x + threadIdx.y*blockDim.x + threadIdx.x);
+    if (tid < 16 && lut_K != nullptr) {
+        fattn_fp8_lut_lds(0)[tid] = fattn_fp8_e4m3_to_f32(lut_K[tid]);
+    }
+    if (tid < 16 && lut_V != nullptr) {
+        fattn_fp8_lut_lds(1)[tid] = fattn_fp8_e4m3_to_f32(lut_V[tid]);
+    }
+}
+
+// FP8 KQ dot product. Pair p covers elements 2p and 2p+1 of the row.
+// Its qs byte holds both nibbles, and its sign bits sit in the block's signs bytes.
+template <int D, int nthreads>
+static __device__ __forceinline__ float vec_dot_fattn_vec_KQ_fp8_bs256(
+    const char * __restrict__ K_c, const void * __restrict__ Q_v, const int * __restrict__ Q_q8, const void * __restrict__ Q_ds_v) {
+
+    const uint8_t * K_b = (const uint8_t *) K_c;
+    GGML_UNUSED(Q_q8);
+    GGML_UNUSED(Q_ds_v);
+
+    constexpr int cpy_nb = ggml_cuda_get_max_cpy_bytes();
+    constexpr int cpy_ne = cpy_nb / 4;
+
+    const float * lut = fattn_fp8_lut_lds(0);
+
+    float sum = 0.0f;
+
+#pragma unroll
+    for (int k_KQ_0 = 0; k_KQ_0 < D/2; k_KQ_0 += nthreads*cpy_ne) {
+#pragma unroll
+        for (int k_KQ_1 = 0; k_KQ_1 < cpy_ne; ++k_KQ_1) {
+            const int pair = k_KQ_0 + (threadIdx.x % nthreads)*cpy_ne + k_KQ_1;
+            const uint8_t * blk = K_b + (pair / 128)*162;
+            const int pib = pair % 128;
+
+            __half h;
+            __builtin_memcpy(&h, blk, sizeof(__half));
+            const float d = __half2float(h);
+
+            const uint8_t qs = blk[2 + pib];
+            const uint8_t sg = blk[130 + (2*pib)/8];
+            const int     sh = (2*pib) % 8;
+
+            float v0 = lut[qs & 0xF]*d;
+            float v1 = lut[qs >> 4]*d;
+            if ((sg >> sh) & 1)       { v0 = -v0; }
+            if ((sg >> (sh + 1)) & 1) { v1 = -v1; }
+
+#ifdef V_DOT2_F32_F16_AVAILABLE
+            const half2 qv = ((const half2 *) Q_v)[k_KQ_0/nthreads + k_KQ_1];
+            ggml_cuda_mad(sum, make_float2(v0, v1), __half22float2(qv));
+#else
+            const float2 qv = ((const float2 *) Q_v)[k_KQ_0/nthreads + k_KQ_1];
+            sum += v0*qv.x + v1*qv.y;
+#endif // V_DOT2_F32_F16_AVAILABLE
+        }
+    }
+
+    return sum;
+}
+
+// FP8 V dequantize: `ne` consecutive elements starting at i0 (i0 is a multiple of ne).
+template <typename T, int ne>
+static __device__ __forceinline__ void dequantize_V_fp8_bs256(const void * __restrict__ vx, void * __restrict__ dst, const int64_t i0) {
+    const uint8_t * x = (const uint8_t *) vx;
+    const float   * lut = fattn_fp8_lut_lds(1);
+
+    static_assert(ne == 2 || ne == 4, "bad ne");
+
+#pragma unroll
+    for (int t = 0; t < ne; ++t) {
+        const int64_t e   = i0 + t;
+        const uint8_t * blk = x + (e / 256)*162;
+        const int     eb  = (int) (e % 256);
+
+        __half h;
+        __builtin_memcpy(&h, blk, sizeof(__half));
+        const float d = __half2float(h);
+
+        const uint8_t qs  = blk[2 + eb/2];
+        const uint8_t idx = (eb & 1) ? (qs >> 4) : (qs & 0xF);
+        const uint8_t sg  = blk[130 + eb/8];
+
+        float v = lut[idx]*d;
+        if ((sg >> (eb % 8)) & 1) {
+            v = -v;
+        }
+
+        if constexpr (std::is_same_v<T, half>) {
+            ((half *) dst)[t] = __float2half(v);
+        } else if constexpr (std::is_same_v<T, float>) {
+            ((float *) dst)[t] = v;
+        } else {
+            static_assert(std::is_same_v<T, void>, "unsupported type");
+        }
+    }
 }
 
 // Turbo4 KQ dot product: dequantize K from turbo4 blocks, dot with Q (float2/half2)
@@ -1068,6 +1186,8 @@ constexpr __device__ vec_dot_KQ_t get_vec_dot_KQ() {
         return vec_dot_fattn_vec_KQ_turbo2_0<D, nthreads>;
     } else if constexpr (type_K == GGML_TYPE_TURBO4_0) {
         return vec_dot_fattn_vec_KQ_turbo4_0<D, nthreads>;
+    } else if constexpr (type_K == GGML_TYPE_TURBO4_FP8_BS256) {
+        return vec_dot_fattn_vec_KQ_fp8_bs256<D, nthreads>;
     } else if constexpr (type_K == GGML_TYPE_F8_E4M3) {
         return vec_dot_fattn_vec_KQ_f8_e4m3<D, nthreads>;
     } else {
@@ -1098,6 +1218,8 @@ constexpr __device__ dequantize_V_t get_dequantize_V() {
         return dequantize_V_turbo2_0<T, ne>;
     } else if constexpr (type_V == GGML_TYPE_TURBO4_0) {
         return dequantize_V_turbo4_0<T, ne>;
+    } else if constexpr (type_V == GGML_TYPE_TURBO4_FP8_BS256) {
+        return dequantize_V_fp8_bs256<T, ne>;
     } else if constexpr (type_V == GGML_TYPE_F8_E4M3) {
         return dequantize_V_f8_e4m3<T, ne>;
     } else {
@@ -1429,7 +1551,9 @@ void launch_fattn(
     const ggml_tensor * K = dst->src[1];
     const ggml_tensor * V = dst->src[2];
 
-    const bool V_is_K_view = V->view_src && (V->view_src == K || (V->view_src == K->view_src && V->view_offs == K->view_offs));
+    // ml8_4_kv V never shares K's F16 scratch: K and V use different centroid LUTs.
+    const bool V_is_K_view = V->type != GGML_TYPE_TURBO4_FP8_BS256 &&
+        V->view_src && (V->view_src == K || (V->view_src == K->view_src && V->view_offs == K->view_offs));
 
     const ggml_tensor * mask    = dst->src[3];
     const ggml_tensor * sinks   = dst->src[4];
@@ -1462,6 +1586,19 @@ void launch_fattn(
     ggml_cuda_pool_alloc<int>    KV_max(pool);
     ggml_cuda_pool_alloc<float>  dst_tmp(pool);
     ggml_cuda_pool_alloc<float2> dst_tmp_meta(pool);
+
+    // ml8_4_kv: the per-(layer, K|V) LUT device pointers live in the flash-attn node op_params bytes 32/40
+    // (K/V reach here as permute views whose op_params hold axes, not the pointer).
+    const uint8_t * lut_K_ptr = nullptr;
+    const uint8_t * lut_V_ptr = nullptr;
+    if (K->type == GGML_TYPE_TURBO4_FP8_BS256) {
+        memcpy(&lut_K_ptr, (const char *) KQV->op_params + 32, sizeof(lut_K_ptr));
+        GGML_ASSERT(lut_K_ptr != nullptr && "ml8_4_kv K: centroid LUT pointer missing in flash-attn op_params");
+    }
+    if (V->type == GGML_TYPE_TURBO4_FP8_BS256) {
+        memcpy(&lut_V_ptr, (const char *) KQV->op_params + 40, sizeof(lut_V_ptr));
+        GGML_ASSERT(lut_V_ptr != nullptr && "ml8_4_kv V: centroid LUT pointer missing in flash-attn op_params");
+    }
 
     const char * K_data = (const char *) K->data;
     size_t nb11 = K->nb[1];
@@ -1713,7 +1850,8 @@ void launch_fattn(
         K->ne[0], n_kv, K->ne[2], K->ne[3], nb11, nb12, nb13,
         nb21, nb22, nb23,
         mask ? mask->ne[1] : 0, mask ? mask->ne[2] : 0, mask ? mask->ne[3] : 0,
-        mask ? mask->nb[1] : 0, mask ? mask->nb[2] : 0, mask ? mask->nb[3] : 0
+        mask ? mask->nb[1] : 0, mask ? mask->nb[2] : 0, mask ? mask->nb[3] : 0,
+        lut_K_ptr, lut_V_ptr
     );
     CUDA_CHECK(cudaGetLastError());
 

@@ -4230,6 +4230,13 @@ ggml_tensor * llm_graph_context::build_attn_mha(
     // q_absorbed where nb[3] != ne[2]*nb[2], so using nb[3] read another head's queries for streams s >= 1.
     q = ggml_view_4d(ctx0, q, q->ne[0], q->ne[1], q->ne[2]/n_stream, n_stream, q->nb[1], q->nb[2], q->nb[2]*(q->ne[2]/n_stream), 0);
 
+    // ml8_4_kv: get_k/get_v stash the per-layer LUT device pointer in the view op_params; the permutes
+    // below replace those views, so carry the pointers onto the flash-attn node (op_params bytes 32/40).
+    const void * ml8kv_lut_k = nullptr;
+    const void * ml8kv_lut_v = nullptr;
+    if (k->type == GGML_TYPE_TURBO4_FP8_BS256) { memcpy(&ml8kv_lut_k, k->op_params, sizeof(ml8kv_lut_k)); }
+    if (v->type == GGML_TYPE_TURBO4_FP8_BS256) { memcpy(&ml8kv_lut_v, v->op_params, sizeof(ml8kv_lut_v)); }
+
     q = ggml_permute(ctx0, q, 0, 2, 1, 3);
     k = ggml_permute(ctx0, k, 0, 2, 1, 3);
     v = ggml_permute(ctx0, v, 0, 2, 1, 3);
@@ -4271,6 +4278,8 @@ ggml_tensor * llm_graph_context::build_attn_mha(
         GGML_ASSERT(n_kv_max >= 0 && n_kv_max <= INT32_MAX);
         ggml_flash_attn_ext_set_n_kv_max(cur, static_cast<int32_t>(n_kv_max));
         ggml_prec_set_acc(cur, GGML_PREC_F32);
+        memcpy((char *) cur->op_params + 32, &ml8kv_lut_k, sizeof(ml8kv_lut_k));
+        memcpy((char *) cur->op_params + 40, &ml8kv_lut_v, sizeof(ml8kv_lut_v));
 
         // TurboQuant: inverse WHT on FA output when V values are WHT-rotated.
         // For MLA, V is a view of K with different ne[0] (e.g. V=512, K=576).

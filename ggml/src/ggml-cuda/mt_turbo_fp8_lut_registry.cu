@@ -284,6 +284,25 @@ const uint8_t * get_lut_device_ptr(int layer, kv_dir dir) {
     return dptr;
 }
 
+const uint8_t * get_lut_device_ptr_on(int layer, kv_dir dir, int device) {
+    if (device < 0) {
+        return get_lut_device_ptr(layer, dir);
+    }
+    int prev = -1;
+    if (hipGetDevice(&prev) != hipSuccess) {
+        prev = -1;
+    }
+    if (prev != device && hipSetDevice(device) != hipSuccess) {
+        std::fprintf(stderr, "mt_turbo_fp8: hipSetDevice(%d) failed\n", device);
+        return nullptr;
+    }
+    const uint8_t * p = get_lut_device_ptr(layer, dir);
+    if (prev >= 0 && prev != device) {
+        (void) hipSetDevice(prev);
+    }
+    return p;
+}
+
 bool all_luts_cached() {
     auto & s = state();
     std::lock_guard<std::mutex> g(s.mu);

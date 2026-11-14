@@ -192,6 +192,7 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     llama_build_and_test(test-llama-grammar.cpp  LABEL behavior  LINK llama)
     llama_build_and_test(test-batch-alloc.cpp  LABEL behavior  LINK llama)
     llama_build_and_test(test-kv-cache.cpp LABEL behavior)
+    llama_build_and_test(test-cpu-fattn-supports-op.cpp LABEL behavior LINK ggml)
     target_include_directories(test-kv-cache PRIVATE ${PROJECT_SOURCE_DIR}/src)
     llama_build_and_test(test-chat.cpp  LABEL behavior  WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
     target_include_directories(test-chat PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
@@ -1076,6 +1077,13 @@ if (GGML_HIP AND GGML_HIP_ML8_MOE)
     set_source_files_properties(bench-ml8-moe.cpp ${ML8_MOE_DIR}/ml8-moe-route.cu ${ML8_MOE_DIR}/ml8-moe-quant.cu ${ML8_MOE_DIR}/ml8-moe-gemm.cu PROPERTIES LANGUAGE HIP)
     target_include_directories(bench-ml8-moe PRIVATE ${ML8_MOE_DIR} ${CMAKE_SOURCE_DIR}/ggml/src)
     set_target_properties(bench-ml8-moe PROPERTIES HIP_ARCHITECTURES "${AMDGPU_TARGETS}")
+
+    # ml8_4_kv (TURBO4_FP8_BS256) flash attention on the vec kernel vs a decoded-cache host reference, mixed /
+    # sparse / dense masks. NOT a ctest test: it refuses to run without PM4_ALLOW_GPU_TEST=1 and
+    # PM4_TEST_PCI_BUS=<hex bus of device 0>. Run by hand (see the header of tests/test-ml8kv-fattn.hip).
+    llama_build(test-ml8kv-fattn.hip LINK ggml ggml-hip)
+    set_source_files_properties(test-ml8kv-fattn.hip PROPERTIES LANGUAGE HIP)
+    set_target_properties(test-ml8kv-fattn PROPERTIES HIP_ARCHITECTURES "${AMDGPU_TARGETS}")
 endif()
 
 # MAD-137: mt:: tier primitive unit tests

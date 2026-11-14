@@ -61,6 +61,12 @@ bool init(const model_fingerprint & fp, bool auto_calibrate_if_missing);
 // resolved (file missing AND auto-calibration disabled).
 const uint8_t * get_lut_device_ptr(int layer, kv_dir dir);
 
+// Same, but resolved on an explicit HIP device: the device that owns the layer's KV
+// buffer. With a multi-GPU split the graph-build thread's current device is not
+// necessarily that device, and a LUT on the wrong card is not peer-mappable (page fault).
+// device < 0 falls back to the current device.
+const uint8_t * get_lut_device_ptr_on(int layer, kv_dir dir, int device);
+
 // Returns true iff every (layer, k|v) LUT file exists on disk for the
 // active fingerprint. Used by Phase 1G-E to decide whether to trigger
 // calibration warmup.

@@ -197,6 +197,9 @@ ggml_tensor * llama_model_minimax_m3::graph::build_attn_msa_fa(
     ggml_tensor * o = ggml_flash_attn_ext(ctx0, q, k, v, mask, kq_scale,
                                           hparams.f_max_alibi_bias, 0.0f);
     ggml_prec_set_acc(o, GGML_PREC_F32);
+    // ml8_4_kv: k/v are the get_k/get_v views; carry their per-layer LUT pointers (op_params bytes 32/40)
+    if (k->type == GGML_TYPE_TURBO4_FP8_BS256) { memcpy((char *) o->op_params + 32, k->op_params, sizeof(void *)); }
+    if (v->type == GGML_TYPE_TURBO4_FP8_BS256) { memcpy((char *) o->op_params + 40, v->op_params, sizeof(void *)); }
     cb(o, "msa_fattn", il);
 
     // [D, Gp, R, C] -> [D, Gp, C, R] -> [n_embd, T]

@@ -19,6 +19,25 @@
 #if defined(GGML_USE_HIP) || defined(GGML_USE_CUDA)
 // MAD-214 Phase 1G-B: turbo-FP8 LUT registry init at KV cache construction.
 #include "../ggml/src/ggml-cuda/mt_turbo_fp8_lut_registry.h"
+#include "ggml-cuda.h"
+
+// The HIP device index that owns a KV tensor's buffer (for the turbo-FP8 LUT lookup),
+// or -1 if it is not on a CUDA/HIP device buffer.
+static int llama_turbo_fp8_dev_of(const ggml_tensor * t) {
+    while (t != nullptr && t->buffer == nullptr && t->view_src != nullptr) {
+        t = t->view_src;   // a reshaped/viewed KV tensor: use the cache tensor it views
+    }
+    if (t == nullptr || t->buffer == nullptr) {
+        return -1;
+    }
+    ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(t->buffer);
+    for (int i = 0; i < ggml_backend_cuda_get_device_count(); ++i) {
+        if (buft == ggml_backend_cuda_buffer_type(i)) {
+            return i;
+        }
+    }
+    return -1;
+}
 #endif
 
 static bool ggml_is_power_of_2(int n) {
@@ -1844,12 +1863,22 @@ ggml_tensor * llama_kv_cache::get_k(ggml_context * ctx, int32_t il, uint32_t n_k
 
     const uint32_t ns = sinfo.s1 - sinfo.s0 + 1;
 
-    return ggml_view_4d(ctx, k,
+    ggml_tensor * res = ggml_view_4d(ctx, k,
             head_k_eff, hparams.n_head_kv(il), n_kv, ns,
             ggml_row_size(k->type, head_k_eff),
             ggml_row_size(k->type, n_embd_k_gqa),
             ggml_row_size(k->type, n_embd_k_gqa*kv_size),
             ggml_row_size(k->type, n_embd_k_gqa*kv_size)*sinfo.s0);
+
+#if defined(GGML_USE_HIP) || defined(GGML_USE_CUDA)
+    // ml8_4_kv: the FA kernel reads the per-(layer, K) centroid LUT from the view op_params
+    if (k->type == GGML_TYPE_TURBO4_FP8_BS256) {
+        const uint8_t * lut = mt_turbo_fp8::get_lut_device_ptr_on(il, mt_turbo_fp8::KV_K, llama_turbo_fp8_dev_of(k));
+        memcpy(res->op_params, &lut, sizeof(lut));
+    }
+#endif
+
+    return res;
 }
 
 ggml_tensor * llama_kv_cache::get_v(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo) const {
@@ -1871,23 +1900,34 @@ ggml_tensor * llama_kv_cache::get_v(ggml_context * ctx, int32_t il, uint32_t n_k
 
     const uint32_t ns = sinfo.s1 - sinfo.s0 + 1;
 
+    ggml_tensor * res = nullptr;
     if (!v_trans) {
         // note: v->nb[1] <= v->nb[2]
-        return ggml_view_4d(ctx, v,
+        res = ggml_view_4d(ctx, v,
                 head_v_eff, hparams.n_head_kv(il), n_kv, ns,
                 ggml_row_size(v->type, head_v_eff),                      // v->nb[1]
                 ggml_row_size(v->type, n_embd_v_gqa),                    // v->nb[2]
                 ggml_row_size(v->type, n_embd_v_gqa*kv_size),            // v->nb[3]
                 ggml_row_size(v->type, n_embd_v_gqa*kv_size)*sinfo.s0);
+    } else {
+        // note: v->nb[1] > v->nb[2]
+        res = ggml_view_4d(ctx, v,
+                n_kv, hparams.n_head_kv(il), head_v_eff, ns,
+                ggml_row_size(v->type, kv_size*head_v_eff),              // v->nb[1]
+                ggml_row_size(v->type, kv_size),                         // v->nb[2]
+                ggml_row_size(v->type, kv_size*n_embd_v_gqa),            // v->nb[3]
+                ggml_row_size(v->type, kv_size*n_embd_v_gqa)*sinfo.s0);
     }
 
-    // note: v->nb[1] > v->nb[2]
-    return ggml_view_4d(ctx, v,
-            n_kv, hparams.n_head_kv(il), head_v_eff, ns,
-            ggml_row_size(v->type, kv_size*head_v_eff),              // v->nb[1]
-            ggml_row_size(v->type, kv_size),                         // v->nb[2]
-            ggml_row_size(v->type, kv_size*n_embd_v_gqa),            // v->nb[3]
-            ggml_row_size(v->type, kv_size*n_embd_v_gqa)*sinfo.s0);
+#if defined(GGML_USE_HIP) || defined(GGML_USE_CUDA)
+    // ml8_4_kv: the FA kernel reads the per-(layer, V) centroid LUT from the view op_params
+    if (v->type == GGML_TYPE_TURBO4_FP8_BS256) {
+        const uint8_t * lut = mt_turbo_fp8::get_lut_device_ptr_on(il, mt_turbo_fp8::KV_V, llama_turbo_fp8_dev_of(v));
+        memcpy(res->op_params, &lut, sizeof(lut));
+    }
+#endif
+
+    return res;
 }
 
 static bool is_type_scaled(ggml_type type) {
@@ -1971,7 +2011,7 @@ ggml_tensor * llama_kv_cache::cpy_k(ggml_context * ctx, ggml_tensor * k_cur, ggm
     // KV_K) centroid LUT device pointer to the scatter kernel via op_params.
     // The scatter kernel reads it back via memcpy(&ptr, dst->op_params, ...).
     if (k->type == GGML_TYPE_TURBO4_FP8_BS256) {
-        const uint8_t * lut = mt_turbo_fp8::get_lut_device_ptr(il, mt_turbo_fp8::KV_K);
+        const uint8_t * lut = mt_turbo_fp8::get_lut_device_ptr_on(il, mt_turbo_fp8::KV_K, llama_turbo_fp8_dev_of(k));
         memcpy(result->op_params, &lut, sizeof(lut));
     }
 #endif
@@ -2029,7 +2069,7 @@ ggml_tensor * llama_kv_cache::cpy_v(ggml_context * ctx, ggml_tensor * v_cur, ggm
 #if defined(GGML_USE_HIP) || defined(GGML_USE_CUDA)
         // MAD-214 Phase 1G-F: turbo-FP8 V LUT pointer for the scatter kernel.
         if (v->type == GGML_TYPE_TURBO4_FP8_BS256) {
-            const uint8_t * lut = mt_turbo_fp8::get_lut_device_ptr(il, mt_turbo_fp8::KV_V);
+            const uint8_t * lut = mt_turbo_fp8::get_lut_device_ptr_on(il, mt_turbo_fp8::KV_V, llama_turbo_fp8_dev_of(v));
             memcpy(result->op_params, &lut, sizeof(lut));
         }
 #endif
