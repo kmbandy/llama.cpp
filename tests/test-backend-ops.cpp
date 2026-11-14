@@ -11717,6 +11717,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_set_rows(GGML_TYPE_F32, GGML_TYPE_TURBO4_0, GGML_TYPE_I32, { 128, 5, 1, 3 }, { 1, 1 }, 1, false));
     test_cases.emplace_back(new test_set_rows(GGML_TYPE_F32, GGML_TYPE_TURBO4_0, GGML_TYPE_I64, { 128, 5, 1, 3 }, { 1, 1 }, 1, false));
     test_cases.emplace_back(new test_set_rows(GGML_TYPE_F32, GGML_TYPE_TURBO4_0, GGML_TYPE_I64, { 256, 3, 1, 2 }, { 1, 1 }, 1, false));
+    // turbo SET_ROWS with broadcast in dims 2/3 (ne02 != ne11, ne03 != ne12). The index decode must
+    // use src0 ne02 for the head index and i03 % ne12 for the index batch (ggml_set_rows contract).
+    // KV-cache shape: src [D, n_tokens, H, 1], idx [n_tokens, 1, 1] (cpy_k/cpy_v write this way).
+    for (ggml_type t : {GGML_TYPE_TURBO2_0, GGML_TYPE_TURBO3_0, GGML_TYPE_TURBO4_0}) {
+        test_cases.emplace_back(new test_set_rows(GGML_TYPE_F32, t, GGML_TYPE_I64, { 128, 5, 1, 1 }, { 4, 1 }, 5, false));
+        test_cases.emplace_back(new test_set_rows(GGML_TYPE_F32, t, GGML_TYPE_I32, { 128, 5, 1, 2 }, { 2, 3 }, 5, false));
+        test_cases.emplace_back(new test_set_rows(GGML_TYPE_F32, t, GGML_TYPE_I64, { 128, 5, 2, 2 }, { 3, 2 }, 5, false));
+    }
     for (ggml_type src_type : {GGML_TYPE_F16, GGML_TYPE_F32}) {
         for (ggml_type type : all_types) {
             for (int b : {1, 7}) {

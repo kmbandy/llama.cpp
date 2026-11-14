@@ -243,6 +243,7 @@ static __global__ void k_set_rows_turbo3(
         block_turbo3_0 * __restrict__ dst,
         const int64_t ne00,
         const int64_t ne01,
+        const int64_t ne02,
         const int64_t ne10,
         const int64_t ne11,
         const int64_t ne12,
@@ -270,11 +271,11 @@ static __global__ void k_set_rows_turbo3(
     int64_t       tmp   = g / n_groups_per_row;
     const int64_t i01   = tmp % ne01;
     tmp                 = tmp / ne01;
-    const int64_t i02   = tmp % ne12;
-    const int64_t i03   = tmp / ne12;
+    const int64_t i02   = tmp % ne02;
+    const int64_t i03   = tmp / ne02;
 
-    const int64_t i12 = i02;
-    const int64_t i11 = i01 % ne11;
+    const int64_t i12 = i03 % ne12;   // ggml_set_rows: src1[i01, i02 % ne11, i03 % ne12]
+    const int64_t i11 = i02 % ne11;
     const int64_t i10 = i01;
 
     const int64_t dst_row = *(src1 + i10*s10 + i11*s11 + i12*s12);
@@ -428,6 +429,7 @@ static __global__ void k_set_rows_turbo3_tail(
         block_turbo3_0 * __restrict__ dst,
         const int64_t ne00,
         const int64_t ne01,
+        const int64_t ne02,
         const int64_t ne10,
         const int64_t ne11,
         const int64_t ne12,
@@ -448,12 +450,12 @@ static __global__ void k_set_rows_turbo3_tail(
     // Decode blockIdx.x → (i01, i02, i03)
     int64_t tmp = blockIdx.x;
     const int64_t i01 = tmp % ne01; tmp /= ne01;
-    const int64_t i02 = tmp % ne12;
-    const int64_t i03 = tmp / ne12;
+    const int64_t i02 = tmp % ne02;
+    const int64_t i03 = tmp / ne02;
 
-    const int64_t i11 = i01 % ne11;
+    const int64_t i11 = i02 % ne11;
     const int64_t i10 = i01;
-    const int64_t i12 = i02;
+    const int64_t i12 = i03 % ne12;   // ggml_set_rows: src1[i01, i02 % ne11, i03 % ne12]
 
     const int64_t dst_row = *(src1 + i10*s10 + i11*s11 + i12*s12);
     const float * src_row = src0 + i01*s01 + i02*s02 + i03*s03;
@@ -577,13 +579,13 @@ static void set_rows_cuda_turbo3(
         if (group_size == 128) {
             k_set_rows_turbo3<idx_t, 128><<<(int)ne_total, 128, 0, stream>>>(
                 src0_d, src1_d, (block_turbo3_0 *)dst->data,
-                ne00, ne01, ne10, ne11, ne12, ne13,
+                ne00, ne01, ne02, ne10, ne11, ne12, ne13,
                 s01, s02, s03, s10, s11, s12,
                 nb1, nb2, nb3);
         } else {
             k_set_rows_turbo3<idx_t, 64><<<(int)ne_total, 64, 0, stream>>>(
                 src0_d, src1_d, (block_turbo3_0 *)dst->data,
-                ne00, ne01, ne10, ne11, ne12, ne13,
+                ne00, ne01, ne02, ne10, ne11, ne12, ne13,
                 s01, s02, s03, s10, s11, s12,
                 nb1, nb2, nb3);
         }
@@ -596,7 +598,7 @@ static void set_rows_cuda_turbo3(
         const int64_t n_rows = ne01 * ne02 * ne03;
         k_set_rows_turbo3_tail<idx_t><<<(int)n_rows, tail_size, 0, stream>>>(
             src0_d, src1_d, (block_turbo3_0 *)dst->data,
-            ne00, ne01, ne10, ne11, ne12, ne13,
+            ne00, ne01, ne02, ne10, ne11, ne12, ne13,
             s01, s02, s03, s10, s11, s12,
             nb1, nb2, nb3, tail_size);
     }
@@ -614,6 +616,7 @@ static __global__ void k_set_rows_turbo2(
         block_turbo2_0 * __restrict__ dst,
         const int64_t ne00,
         const int64_t ne01,
+        const int64_t ne02,
         const int64_t ne10,
         const int64_t ne11,
         const int64_t ne12,
@@ -639,11 +642,11 @@ static __global__ void k_set_rows_turbo2(
     int64_t       tmp   = g / n_groups_per_row;
     const int64_t i01   = tmp % ne01;
     tmp                 = tmp / ne01;
-    const int64_t i02   = tmp % ne12;
-    const int64_t i03   = tmp / ne12;
+    const int64_t i02   = tmp % ne02;
+    const int64_t i03   = tmp / ne02;
 
-    const int64_t i12 = i02;
-    const int64_t i11 = i01 % ne11;
+    const int64_t i12 = i03 % ne12;   // ggml_set_rows: src1[i01, i02 % ne11, i03 % ne12]
+    const int64_t i11 = i02 % ne11;
     const int64_t i10 = i01;
 
     const int64_t dst_row = *(src1 + i10*s10 + i11*s11 + i12*s12);
@@ -781,6 +784,7 @@ static __global__ void k_set_rows_turbo2_tail(
         block_turbo2_0 * __restrict__ dst,
         const int64_t ne00,
         const int64_t ne01,
+        const int64_t ne02,
         const int64_t ne10,
         const int64_t ne11,
         const int64_t ne12,
@@ -800,12 +804,12 @@ static __global__ void k_set_rows_turbo2_tail(
 
     int64_t tmp = blockIdx.x;
     const int64_t i01 = tmp % ne01; tmp /= ne01;
-    const int64_t i02 = tmp % ne12;
-    const int64_t i03 = tmp / ne12;
+    const int64_t i02 = tmp % ne02;
+    const int64_t i03 = tmp / ne02;
 
-    const int64_t i11 = i01 % ne11;
+    const int64_t i11 = i02 % ne11;
     const int64_t i10 = i01;
-    const int64_t i12 = i02;
+    const int64_t i12 = i03 % ne12;   // ggml_set_rows: src1[i01, i02 % ne11, i03 % ne12]
 
     const int64_t dst_row = *(src1 + i10*s10 + i11*s11 + i12*s12);
     const float * src_row = src0 + i01*s01 + i02*s02 + i03*s03;
@@ -921,13 +925,13 @@ static void set_rows_cuda_turbo2(
         if (group_size == 128) {
             k_set_rows_turbo2<idx_t, 128><<<(int)ne_total, 128, 0, stream>>>(
                 src0_d, src1_d, (block_turbo2_0 *)dst->data,
-                ne00, ne01, ne10, ne11, ne12, ne13,
+                ne00, ne01, ne02, ne10, ne11, ne12, ne13,
                 s01, s02, s03, s10, s11, s12,
                 nb1, nb2, nb3);
         } else {
             k_set_rows_turbo2<idx_t, 64><<<(int)ne_total, 64, 0, stream>>>(
                 src0_d, src1_d, (block_turbo2_0 *)dst->data,
-                ne00, ne01, ne10, ne11, ne12, ne13,
+                ne00, ne01, ne02, ne10, ne11, ne12, ne13,
                 s01, s02, s03, s10, s11, s12,
                 nb1, nb2, nb3);
         }
@@ -938,7 +942,7 @@ static void set_rows_cuda_turbo2(
         const int64_t n_rows = ne01 * ne02 * ne03;
         k_set_rows_turbo2_tail<idx_t><<<(int)n_rows, tail_size, 0, stream>>>(
             src0_d, src1_d, (block_turbo2_0 *)dst->data,
-            ne00, ne01, ne10, ne11, ne12, ne13,
+            ne00, ne01, ne02, ne10, ne11, ne12, ne13,
             s01, s02, s03, s10, s11, s12,
             nb1, nb2, nb3, tail_size);
     }
@@ -958,6 +962,7 @@ static __global__ void k_set_rows_turbo4(
         block_turbo4_0 * __restrict__ dst,
         const int64_t ne00,
         const int64_t ne01,
+        const int64_t ne02,
         const int64_t ne10,
         const int64_t ne11,
         const int64_t ne12,
@@ -982,11 +987,11 @@ static __global__ void k_set_rows_turbo4(
     int64_t       tmp   = g / n_blocks_per_row;
     const int64_t i01   = tmp % ne01;
     tmp                 = tmp / ne01;
-    const int64_t i02   = tmp % ne12;
-    const int64_t i03   = tmp / ne12;
+    const int64_t i02   = tmp % ne02;
+    const int64_t i03   = tmp / ne02;
 
-    const int64_t i12 = i02;
-    const int64_t i11 = i01 % ne11;
+    const int64_t i12 = i03 % ne12;   // ggml_set_rows: src1[i01, i02 % ne11, i03 % ne12]
+    const int64_t i11 = i02 % ne11;
     const int64_t i10 = i01;
 
     const int64_t dst_row = *(src1 + i10*s10 + i11*s11 + i12*s12);
@@ -1135,7 +1140,7 @@ static void set_rows_cuda_turbo4(
         const int64_t ne_total = n_blocks * ne01 * ne02 * ne03;
         k_set_rows_turbo4<idx_t><<<(int)ne_total, 128, 0, stream>>>(
             src0_d, src1_d, (block_turbo4_0 *)dst->data,
-            ne00, ne01, ne10, ne11, ne12, ne13,
+            ne00, ne01, ne02, ne10, ne11, ne12, ne13,
             s01, s02, s03, s10, s11, s12,
             nb1, nb2, nb3);
     }
@@ -1184,6 +1189,7 @@ static __global__ void k_set_rows_turbo4_fp8_bs256(
         const uint8_t * __restrict__ centroids_lut, // 16 E4M3 bytes
         const int64_t ne00,
         const int64_t ne01,
+        const int64_t ne02,
         const int64_t ne11,
         const int64_t ne12,
         const int64_t s01,
@@ -1210,11 +1216,11 @@ static __global__ void k_set_rows_turbo4_fp8_bs256(
     int64_t       tmp   = g / n_blocks_per_row;
     const int64_t i01   = tmp % ne01;
     tmp                 = tmp / ne01;
-    const int64_t i02   = tmp % ne12;
-    const int64_t i03   = tmp / ne12;
+    const int64_t i02   = tmp % ne02;
+    const int64_t i03   = tmp / ne02;
 
-    const int64_t i12 = i02;
-    const int64_t i11 = i01 % ne11;
+    const int64_t i12 = i03 % ne12;   // ggml_set_rows: src1[i01, i02 % ne11, i03 % ne12]
+    const int64_t i11 = i02 % ne11;
     const int64_t i10 = i01;
 
     const int64_t dst_row = *(src1 + i10*s10 + i11*s11 + i12*s12);
@@ -1344,7 +1350,7 @@ static void set_rows_cuda_turbo4_fp8_bs256(
         k_set_rows_turbo4_fp8_bs256<idx_t><<<(int) ne_total, 256, 0, stream>>>(
             src0_d, src1_d, (uint8_t *) dst->data,
             d_centroids,
-            ne00, ne01, ne11, ne12,
+            ne00, ne01, ne02, ne11, ne12,
             s01, s02, s03, s10, s11, s12,
             nb1, nb2, nb3);
     }
