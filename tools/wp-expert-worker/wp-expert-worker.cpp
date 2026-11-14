@@ -25479,13 +25479,15 @@ public:
                     return single_device || owning_device_for_page(layer, expert) == i;
                 };
             // arena_ is still uninitialized here -- see the arena bootstrap
-            // block right after this loop -- but nothing in construction
-            // touches it, only real dispatch does, long afterward.
+            // block right after this loop. Pin-file seeding page-ins need an
+            // arena entry, so the DeviceWorker must NOT seed in its constructor
+            // (load_pin_file=false); Worker::load_pin_file() below seeds every
+            // device, single-device included, once the arena is bootstrapped.
             devices_.emplace_back(std::make_unique<DeviceWorker>(
                 catalog_, device_names_[i], device_slots_[i], host_budget_bytes,
                 test_hooks, resident_expert_blocks,
                 expert_reserve_blocks, expert_reserve_bytes,
-                arena_, single_device,
+                arena_, /* load_pin_file */ false,
                 page_owner, &logs_, placement_, static_serve_));
         }
         // *** BOOTSTRAP THE SHARED HOST ARENA, NOW THAT REAL BACKENDS EXIST. ***
@@ -25833,7 +25835,7 @@ public:
             for (auto & dw : devices_) {
                 dw->static_pin_owned();
             }
-        } else if (!single_device) {
+        } else {
             load_pin_file();
         }
         preload_pinned(test_hooks);
@@ -28663,6 +28665,12 @@ private:
             if (catalog_.pages.count(key) == 0) {
                 std::cerr << "WARN wp expert worker: ignoring unknown pin "
                           << layer << " " << expert << std::endl;
+                continue;
+            }
+            // --placement: a pin for a pair another worker owns is skipped
+            // silently (it is expected: the pins file ranks the whole model)
+            // and costs no pin budget.
+            if (!serves_pair(layer, expert)) {
                 continue;
             }
             // dump_access_counts() writes pin lines as "layer expert  #
