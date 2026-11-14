@@ -2073,9 +2073,26 @@ void * ggml_cuda_ml8_inplace_ml8fp8_unpack_to_device(
 
 // get_rows over the packed layout: row n of the logical [N, K] weight is
 // column n of b_fp8 [K, N]. One block per output row, threads stride K.
-template <typename dst_t>
+//
+// RDNA4 layout: b_fp8 is the tile-major global_load_tr_b64 fragment layout
+// written by rdna4_preshuffle_b_ml8fp8 (aiter-integration/rdna4_fp8_gemm/
+// gemm_blockscale.hip): 16x16 tiles of 256 bytes, tile (kt,nt) at
+// (kt*NT + nt)*256, element (kl,nl) at lane L = nl | ((kl>>3)&1)<<4,
+// slot s = kl&7, byte trperm(L,s). Reading it in place keeps token_embd
+// lookups free of the full-table unpack (and its malloc + stream syncs, which
+// are illegal while a HIP graph is capturing -- the DFlash draft's shared
+// ML8_FP8 token_embd hit exactly that).
+static __device__ __forceinline__ size_t ml8_fp8_rdna4_offset(int k, int n, int NT) {
+    const int kt = k >> 4, nt = n >> 4, kl = k & 15, nl = n & 15;
+    const int L  = nl | (((kl >> 3) & 1) << 4);
+    const int sl = kl & 7;
+    const int tr = (L & 7) + ((L >> 3) & 1) * 32 + ((L >> 4) & 1) * 128 + (sl & 3) * 8 + ((sl >> 2) & 1) * 64;
+    return (size_t) (kt * NT + nt) * 256 + (size_t) tr;
+}
+
+template <typename dst_t, bool rdna4>
 static __global__ void ml8_fp8_packed_get_rows_kernel(
-    const uint8_t * __restrict__ b_fp8,     // (K, N)
+    const uint8_t * __restrict__ b_fp8,     // (K, N), or RDNA4 tile layout
     const __half  * __restrict__ b_scale,   // (K/32, N), fp16
     const int32_t * __restrict__ ids,
     dst_t         * __restrict__ dst,
@@ -2097,7 +2114,8 @@ static __global__ void ml8_fp8_packed_get_rows_kernel(
     dst_t * out = (dst_t *) ((char *) dst + i10*nb1 + i11*nb2 + i12*nb3);
     for (int k = threadIdx.x; k < K; k += blockDim.x) {
         const float scale = __half2float(b_scale[(size_t) (k / QK_ML8_FP8) * N + n]);
-        const float v = ggml_cuda_e4m3fn_to_fp32(b_fp8[(size_t) k * N + n]) * scale;
+        const size_t off = rdna4 ? ml8_fp8_rdna4_offset(k, n, N >> 4) : (size_t) k * N + n;
+        const float v = ggml_cuda_e4m3fn_to_fp32(b_fp8[off]) * scale;
         out[k] = ggml_cuda_cast<dst_t>(v);
     }
 }
@@ -2117,12 +2135,11 @@ bool ggml_cuda_ml8_inplace_get_rows(ggml_backend_cuda_context & ctx, ggml_tensor
         }
         info = it->second.info;
     }
-    // ml8_fp8_packed_get_rows_kernel below reads b_fp8 as a straight [K,N]
-    // transpose (TRITON layout). An RDNA4-layout weight's bytes are
-    // fragment-tile-shuffled, not [K,N]-contiguous -- fall through to the
-    // caller's ggml_cuda_ml8_inplace_ml8fp8_unpack_to_device fallback instead
-    // of reading garbage through this fast path.
-    if (info.layout != ML8_FP8_GEMM_LAYOUT_TRITON) {
+    // TRITON = straight [K,N] transpose; RDNA4 = fragment-tile shuffle, read in
+    // place via ml8_fp8_rdna4_offset (needs K,N multiples of 16, as the
+    // preshuffle itself does). Anything else falls back to the caller's unpack.
+    const bool rdna4 = info.layout == ML8_FP8_GEMM_LAYOUT_RDNA4;
+    if (!(info.layout == ML8_FP8_GEMM_LAYOUT_TRITON || (rdna4 && info.K % 16 == 0 && info.N % 16 == 0))) {
         return false;
     }
     GGML_ASSERT(src1->type == GGML_TYPE_I32);
@@ -2134,13 +2151,13 @@ bool ggml_cuda_ml8_inplace_get_rows(ggml_backend_cuda_context & ctx, ggml_tensor
     cudaStream_t stream = ctx.stream();
     switch (dst->type) {
         case GGML_TYPE_F32:
-            ml8_fp8_packed_get_rows_kernel<float><<<grid, block, 0, stream>>>(
+            (rdna4 ? ml8_fp8_packed_get_rows_kernel<float, true> : ml8_fp8_packed_get_rows_kernel<float, false>)<<<grid, block, 0, stream>>>(
                 (const uint8_t *) info.b_packed, (const __half *) info.b_scale, (const int32_t *) src1->data, (float *) dst->data,
                 info.K, info.N, src1->ne[0], src1->ne[1], src1->nb[0], src1->nb[1], src1->nb[2],
                 dst->nb[1], dst->nb[2], dst->nb[3]);
             break;
         case GGML_TYPE_F16:
-            ml8_fp8_packed_get_rows_kernel<half><<<grid, block, 0, stream>>>(
+            (rdna4 ? ml8_fp8_packed_get_rows_kernel<half, true> : ml8_fp8_packed_get_rows_kernel<half, false>)<<<grid, block, 0, stream>>>(
                 (const uint8_t *) info.b_packed, (const __half *) info.b_scale, (const int32_t *) src1->data, (half *) dst->data,
                 info.K, info.N, src1->ne[0], src1->ne[1], src1->nb[0], src1->nb[1], src1->nb[2],
                 dst->nb[1], dst->nb[2], dst->nb[3]);
