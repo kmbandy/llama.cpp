@@ -1034,8 +1034,8 @@ if (GGML_HIP)
 endif()
 
 # ml8-4 fused MoE op GPU kernels (ggml-cuda/ml8-moe/, HIP only). Each test compiles its kernel .cu
-# into the test binary. RX 9070 XT only.
-if (GGML_HIP)
+# into the test binary. RX 9070 XT only. Skipped when the kernels are compiled out (non-gfx12 targets).
+if (GGML_HIP AND GGML_HIP_ML8_MOE)
     enable_language(HIP)
     if (NOT AMDGPU_TARGETS)
         set(AMDGPU_TARGETS gfx1201)

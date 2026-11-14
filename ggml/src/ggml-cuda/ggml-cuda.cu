@@ -37,9 +37,9 @@
 #include "ggml-cuda/im2col.cuh"
 #include "ggml-cuda/ml8.cuh"
 #include "ggml-cuda/ml8_3.cuh"
-#ifdef GGML_USE_HIP
-#include "ggml-cuda/ml8-moe/ml8-moe-op.cuh"  // GGML_OP_ML8_MOE_FFN (HIP only)
-#endif // GGML_USE_HIP
+#if defined(GGML_USE_HIP) && defined(GGML_HIP_ML8_MOE)
+#include "ggml-cuda/ml8-moe/ml8-moe-op.cuh"  // GGML_OP_ML8_MOE_FFN (HIP, gfx12 builds only)
+#endif
 #include "ggml-ml8.h"  // FP8_B128 phase 2: GGML_FP8_QUANT_ROT_KIND_* constants
 #if defined(GGML_HIP_R4D_MOE)
 #include "ggml-cuda/r4d-moe/ggml-r4d-moe.h"
@@ -5157,7 +5157,7 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
             ggml_cuda_op_ml8_get_rows(ctx, dst);
             break;
         case GGML_OP_ML8_MOE_FFN:
-#ifdef GGML_USE_HIP
+#if defined(GGML_USE_HIP) && defined(GGML_HIP_ML8_MOE)
             ggml_cuda_ml8_moe_ffn(ctx, dst);
             break;
 #else
@@ -14870,7 +14870,7 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                 return true;
             } break;
         case GGML_OP_ML8_MOE_FFN:
-#ifdef GGML_USE_HIP
+#if defined(GGML_USE_HIP) && defined(GGML_HIP_ML8_MOE)
             return ggml_cuda_ml8_moe_ffn_supported(op);
 #else
             return false;

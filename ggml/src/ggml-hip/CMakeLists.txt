@@ -85,10 +85,28 @@ list(APPEND GGML_HEADERS_ROCM "../../include/ggml-cuda.h")
 file(GLOB   GGML_SOURCES_ROCM "../ggml-cuda/*.cu")
 # ml8-4 fused MoE op kernels (GGML_OP_ML8_MOE_FFN, ggml-cuda/ml8-moe/). HIP-only (hip_runtime.h), so
 # they are added here and not to ggml-cuda/CMakeLists.txt, whose CUDA build would not compile them.
-file(GLOB   GGML_SOURCES_ROCM_ML8_MOE "../ggml-cuda/ml8-moe/*.cu")
-file(GLOB   GGML_HEADERS_ROCM_ML8_MOE "../ggml-cuda/ml8-moe/*.cuh")
-list(APPEND GGML_SOURCES_ROCM ${GGML_SOURCES_ROCM_ML8_MOE})
-list(APPEND GGML_HEADERS_ROCM ${GGML_HEADERS_ROCM_ML8_MOE})
+# The kernels use gfx12 WMMA and fp8-conversion builtins, so they are built only when EVERY
+# requested offload arch is gfx12xx (a mixed list would fail on the non-gfx12 pass). Otherwise the
+# op is compiled out and ggml_cuda supports_op reports it unsupported (the expert worker's moe_v1
+# arm then fails closed instead of running anything).
+set(_ml8_moe_targets ${AMDGPU_TARGETS} ${GPU_TARGETS})
+set(GGML_HIP_ML8_MOE_DEFAULT OFF)
+if (_ml8_moe_targets)
+    set(GGML_HIP_ML8_MOE_DEFAULT ON)
+    foreach(_t IN LISTS _ml8_moe_targets)
+        if (NOT _t MATCHES "^gfx12")
+            set(GGML_HIP_ML8_MOE_DEFAULT OFF)
+        endif()
+    endforeach()
+endif()
+option(GGML_HIP_ML8_MOE "Build the fused ml8-4 MoE FFN kernels (gfx12 only)" ${GGML_HIP_ML8_MOE_DEFAULT})
+if (GGML_HIP_ML8_MOE)
+    file(GLOB   GGML_SOURCES_ROCM_ML8_MOE "../ggml-cuda/ml8-moe/*.cu")
+    file(GLOB   GGML_HEADERS_ROCM_ML8_MOE "../ggml-cuda/ml8-moe/*.cuh")
+    list(APPEND GGML_SOURCES_ROCM ${GGML_SOURCES_ROCM_ML8_MOE})
+    list(APPEND GGML_HEADERS_ROCM ${GGML_HEADERS_ROCM_ML8_MOE})
+    add_compile_definitions(GGML_HIP_ML8_MOE)
+endif()
 # MAD-305 Phase 5: hand-written gfx1201 WMMA "trfeed" block-scale GEMM for
 # GGML_TYPE_ML8_FP8 (rdna4_fp8_gemm/RESULT.md). Not picked up by the *.cu glob
 # above (lives under aiter-integration/rdna4_fp8_gemm/ with a .hip extension,
