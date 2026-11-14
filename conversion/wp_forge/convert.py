@@ -707,7 +707,7 @@ class ConvertResult:
                 "by_type": by, "fallbacks": sum(1 for d in self.decisions if d.fallback)}
 
 
-CONVERTER_OPTS = ("mtp", "fuse_qkv", "fuse_gate_up_exps", "fp8_as_q8")
+CONVERTER_OPTS = ("mtp", "fuse_qkv", "fuse_gate_up_exps", "fp8_as_q8", "merge_shared_input")
 
 
 def _hf_model(source: str, cache_dir: Path | None, opts: dict[str, Any] | None = None):
@@ -743,6 +743,11 @@ def _hf_model(source: str, cache_dir: Path | None, opts: dict[str, Any] | None =
         cls.mtp_only = False
     elif mtp == "true":
         raise ConvertError(f"converter.mtp: {arch} has no MTP export")
+    # merge_shared_input (default true, today's converter): fuse qkv+gate, ssm beta+alpha and
+    # hc down+inject into one tensor each. false writes the separate tensors the older
+    # converter wrote (the layout the qwen4exp runtime's create_merged fallback loads).
+    if not bool(opts.pop("merge_shared_input", True)):
+        cls._SHARED_INPUT_MERGES = ()
     model = cls(dir_model, gguf.LlamaFileType.GUESSED, Path("unused.gguf"),
                 remote_hf_model_id=remote, hparams=hparams,
                 **{k: bool(v) for k, v in opts.items()})

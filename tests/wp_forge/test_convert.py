@@ -170,3 +170,19 @@ def test_dry_run_writes_nothing(tmp_path: Path) -> None:
     res = convert(f"gguf:{src}", out, QuantRules.parse({"default": "q8_0"}), dry_run=True)
     assert not out.exists()
     assert res.bytes > 0 and all(d.type in ("q8_0", "keep") for d in res.decisions)
+
+
+def test_merge_shared_input_plan_option(tmp_path: Path) -> None:
+    """converter.merge_shared_input is a known key (default on); unknown keys still fail."""
+    from conversion.wp_forge import plan as plan_mod
+    from conversion.wp_forge.convert import CONVERTER_OPTS
+
+    assert "merge_shared_input" in CONVERTER_OPTS
+    p = tmp_path / "plan.yaml"
+    p.write_text("name: t\nsource: hf:x/y\noutput: {machine: box-a, path: " + str(tmp_path) + "}\n"
+                 "converter: {merge_shared_input: false}\n")
+    assert plan_mod.load_convert_plan(p).converter == {"merge_shared_input": False}
+    p.write_text("name: t\nsource: hf:x/y\noutput: {machine: box-a, path: " + str(tmp_path) + "}\n"
+                 "converter: {merge_all: false}\n")
+    with pytest.raises(plan_mod.PlanError):
+        plan_mod.load_convert_plan(p)
