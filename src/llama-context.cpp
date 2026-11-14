@@ -2364,6 +2364,10 @@ void llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
                     "hosts attention+KV+FA (home-device inversion / --weight-paging-resident-device).");
             }
 
+            if (probe.op == LLM_FUSED_OP_FLASH_ATTN && !cparams.auto_fa) {
+                LLAMA_LOG_WARN("%s: flash attention was requested explicitly (-fa on) but is not supported on this device layout\n", func);
+            }
+
             enabled = false;
             LLAMA_LOG_WARN("%s: %s not supported, set to disabled\n", func, probe.name);
         } else {
@@ -2372,10 +2376,11 @@ void llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
         }
     };
 
-    if (cparams.auto_fa) {
+    // explicit -fa on is probed too, so a FA node on the wrong device is caught before the kernel runs
+    if (cparams.auto_fa || cparams.flash_attn) {
         resolve(llm_fused_op_flash_attn_probe, cparams.flash_attn);
-        cparams.auto_fa = false;
     }
+    cparams.auto_fa = false;
 
     // the fallback attends to the whole unified cache with a dense mask
     if (cparams.auto_fkvr) {

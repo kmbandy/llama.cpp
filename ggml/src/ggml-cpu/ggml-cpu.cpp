@@ -449,7 +449,8 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
                 op->type != GGML_TYPE_IQ2_XS  &&
                 op->type != GGML_TYPE_IQ2_S   &&
                 op->type != GGML_TYPE_IQ1_S   &&
-                op->type != GGML_TYPE_IQ1_M; // missing type_traits.from_float
+                op->type != GGML_TYPE_IQ1_M &&
+                op->type != GGML_TYPE_TURBO4_FP8_BS256; // missing type_traits.from_float (ml8_4_kv needs the runtime LUT)
         case GGML_OP_MUL_MAT:
             if (ggml_get_op_params_i32(op, 1) == GGML_HINT_SRC0_IS_HADAMARD &&
                 src0->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32) {
@@ -490,6 +491,19 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
             // test), but the scheduler must never place it on the CPU backend:
             // it is only ever built when a GPU backend consumes the slot.
             return false;
+        case GGML_OP_FLASH_ATTN_EXT: {
+            // the kernel needs K's dot product, the quantizer for K's vec_dot type and a V dequantizer
+            const ggml_type k_type = src1->type;
+            const ggml_type v_type = op->src[2]->type;
+            const struct ggml_type_traits_cpu * k_traits = ggml_get_type_traits_cpu(k_type);
+            if (k_traits->vec_dot == NULL) {
+                return false;
+            }
+            if (ggml_get_type_traits_cpu(k_traits->vec_dot_type)->from_float == NULL) {
+                return false;
+            }
+            return v_type == GGML_TYPE_F32 || ggml_get_type_traits(v_type)->to_float != NULL;
+        }
         default:
             return true;
     }
