@@ -1482,15 +1482,6 @@ void dequantize_row_ml8_3_with_lut(const block_ml8_3 * GGML_RESTRICT x,
     }
 }
 
-// ── f8_e4m3 ───────────────────────────────────────────────────────────────
-
-void dequantize_row_f8_e4m3(const uint8_t * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
-    ml8_init_fp8_e4m3_lut();
-    for (int64_t i = 0; i < k; i++) {
-        y[i] = g_fp8_e4m3_lut[x[i]];
-    }
-}
-
 // ── ml8_fp8 ───────────────────────────────────────────────────────────────
 //
 // MAD Task 9: dequantize a row of ml8-fp8 blocks.
@@ -1553,7 +1544,7 @@ void quantize_row_ml8_fp8_ref(const float * GGML_RESTRICT x, block_ml8_fp8 * GGM
         for (int i = 0; i < QK_ML8_FP8; i++) {
             scaled[i] = blk[i] * inv_scale;
         }
-        quantize_row_f8_e4m3_ref(scaled, y[b].qs, QK_ML8_FP8);
+        quantize_row_f8_e4m3_ref(scaled, (ggml_fp8_e4m3_t *) y[b].qs, QK_ML8_FP8);
     }
 }
 
@@ -1631,7 +1622,7 @@ void quantize_row_fp8_b128_ref(const float * GGML_RESTRICT x, block_fp8_b128 * G
         for (int i = 0; i < QK_FP8_B128; i++) {
             scaled[i] = blk[i] * inv_scale;
         }
-        quantize_row_f8_e4m3_ref(scaled, y[b].qs, QK_FP8_B128);
+        quantize_row_f8_e4m3_ref(scaled, (ggml_fp8_e4m3_t *) y[b].qs, QK_FP8_B128);
     }
 }
 
@@ -1649,86 +1640,4 @@ size_t quantize_fp8_b128(const float * GGML_RESTRICT src, void * GGML_RESTRICT d
         );
     }
     return nrows * row_size;
-}
-
-void quantize_row_f8_e4m3_ref(const float * GGML_RESTRICT x, uint8_t * GGML_RESTRICT y, int64_t k) {
-    // Round-to-nearest-even fp32 → fp8 e4m3fn. Saturates at ±448 (no inf in
-    // this variant). NaN inputs map to S.1111.111. Used at calibration-time
-    // export; not on the hot path.
-    for (int64_t i = 0; i < k; i++) {
-        const float    xv = x[i];
-        uint32_t       bits;
-        memcpy(&bits, &xv, 4);
-        const uint32_t sign  = (bits >> 31) & 1u;
-        const uint32_t exp_b = (bits >> 23) & 0xFFu;
-        const uint32_t mant  = bits & 0x7FFFFFu;
-
-        // NaN or Inf input → e4m3 NaN (S.1111.111)
-        if (exp_b == 0xFFu) {
-            y[i] = (uint8_t)((sign << 7) | 0x7Fu);
-            continue;
-        }
-        // Zero (handles both fp32 zero and fp32 subnormal which maps to e4m3 zero)
-        if (exp_b == 0) {
-            y[i] = (uint8_t)(sign << 7);
-            continue;
-        }
-
-        const int32_t e_un = (int32_t) exp_b - 127;
-
-        // Saturate: e4m3 max = S.1111.110 = ±448 = 2^8 * 1.75
-        if (e_un >= 9 || (e_un == 8 && mant >= 0x600000u)) {
-            y[i] = (uint8_t)((sign << 7) | (0xFu << 3) | 0x6u);
-            continue;
-        }
-
-        if (e_un >= -6) {
-            // Normal e4m3: e ∈ {1..14}, m ∈ {0..7}
-            const uint32_t e_e4m3 = (uint32_t)(e_un + 7);
-            // RNE on bottom 20 bits of fp32 mantissa (keep top 3 of 23)
-            const uint32_t guard  = (mant >> 19) & 1u;
-            const uint32_t sticky = (mant & ((1u << 19) - 1)) != 0 ? 1u : 0u;
-            const uint32_t lsb    = (mant >> 20) & 1u;
-            uint32_t       m_e4m3 = (mant >> 20) & 0x7u;
-            if (guard && (sticky || lsb)) m_e4m3 += 1;
-            uint32_t e_out = e_e4m3;
-            if (m_e4m3 == 8) {
-                m_e4m3 = 0;
-                e_out += 1;
-                // Only e>15 overflows the finite range; e=15,m=0..6 (256..448)
-                // are valid (same rollover rule as ml8_fp32_to_e4m3 on HIP).
-                if (e_out > 15) {
-                    y[i] = (uint8_t)((sign << 7) | (0xFu << 3) | 0x6u);
-                    continue;
-                }
-            }
-            // Defensive: don't accidentally synthesize NaN (e=15, m=7)
-            if (e_out == 15 && m_e4m3 == 7) m_e4m3 = 6;
-            y[i] = (uint8_t)((sign << 7) | (e_out << 3) | m_e4m3);
-            continue;
-        }
-
-        // Subnormal e4m3: |x| < 2^-6
-        // Express target |x| ≈ 2^-6 * (m/8) where m ∈ {0..7}; m = round(|x| * 2^9).
-        // |x| * 2^9 = (2^23 + mant) >> (23 - (e_un + 9))   (with RNE on the dropped bits)
-        const int32_t shift = 23 - (e_un + 9);  // shift ≥ 21
-        if (shift > 31) {
-            y[i] = (uint8_t)(sign << 7);
-            continue;
-        }
-        const uint32_t implicit = (1u << 23) | mant;
-        const uint32_t guard    = (implicit >> (shift - 1)) & 1u;
-        const uint32_t sticky   = (implicit & ((1u << (shift - 1)) - 1)) != 0 ? 1u : 0u;
-        uint32_t       m_e4m3   = implicit >> shift;
-        const uint32_t lsb      = m_e4m3 & 1u;
-        if (guard && (sticky || lsb)) m_e4m3 += 1;
-
-        if (m_e4m3 >= 8) {
-            // Rounded into smallest normal e4m3 (e=1, m=0)
-            y[i] = (uint8_t)((sign << 7) | (1u << 3));
-        } else {
-            // e=0 subnormal (m=0 means ±0)
-            y[i] = (uint8_t)((sign << 7) | m_e4m3);
-        }
-    }
 }

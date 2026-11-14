@@ -21,12 +21,12 @@ class llama_memory_hybrid : public llama_memory_i {
 public:
     llama_memory_hybrid(
         const llama_model & model,
+                     bool   no_alloc,
                             /* attn */
                 ggml_type   type_k,
                 ggml_type   type_v,
                      bool   v_trans,
                  uint32_t   kv_size,
-                 uint32_t   n_pad,
                  uint32_t   n_swa,
            llama_swa_type   swa_type,
                             /* recurrent */
@@ -44,7 +44,7 @@ public:
                             /* Phase 3.6: paged attn (mt::). When n_blocks > 0
                                the attention sub-cache is constructed as
                                llama_kv_cache_paged instead of llama_kv_cache.
-                               kv_size / n_pad / n_swa / swa_type are ignored
+                               kv_size / n_swa / swa_type are ignored
                                in the paged path. block_size and n_blocks come
                                from cparams.kv_tier_paged_blocks; see
                                llama-model.cpp create_memory for sizing. */

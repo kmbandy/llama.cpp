@@ -16,6 +16,7 @@ public:
 
     llama_dsv4_comp_state(
             const llama_model & model,
+            bool            no_alloc,
             bool            offload,
             bool            unified,
             uint32_t        n_seq_max,
@@ -70,7 +71,7 @@ private:
     const uint32_t n_stream;
     const uint32_t n_rs_seq;
 
-    std::vector<std::pair<ggml_context_ptr, ggml_backend_buffer_ptr>> ctxs_bufs;
+    llama_memory_bufs ctxs_bufs;
 
     std::vector<layer> layers;
 
@@ -96,6 +97,7 @@ class llama_kv_cache_dsv4 : public llama_memory_i {
 public:
     llama_kv_cache_dsv4(
             const llama_model & model,
+                         bool   no_alloc,
                     ggml_type   type_k,
                     ggml_type   type_v,
                          bool   v_trans,
@@ -105,7 +107,6 @@ public:
                      uint32_t   kv_size,
                      uint32_t   n_seq_max,
                      uint32_t   n_ubatch,
-                     uint32_t   n_pad,
                      uint32_t   n_rs_seq,
         const layer_filter_cb & filter,
         const  layer_reuse_cb & reuse,
@@ -158,7 +159,7 @@ public:
 
     uint32_t get_n_rs_seq() const;
     const std::vector<uint32_t> & get_rs_idx() const;
-    void reset_rs_idx_for_ubatches(const std::vector<llama_ubatch> & ubatches);
+    void update_rs_for_ubatches(const std::vector<llama_ubatch> & ubatches);
 
 private:
     llama_hparams hparams_raw;
@@ -170,6 +171,10 @@ private:
     const uint32_t n_rs_seq;
 
     std::vector<uint32_t> rs_idx;
+
+    // [n_seq_max] largest rollback whose snapshot the last ubatch of the seq wrote: snapshot d is
+    // exact for d <= n tokens of the seq in that ubatch (d == n is the state before the ubatch)
+    std::vector<uint32_t> rs_max;
 
     // compression ratios the compressed caches are sized with: rows = (pos + 1)/ratio
     uint32_t comp_ratio_csa = 0; // kv_csa and kv_lid
@@ -229,7 +234,7 @@ public:
     ggml_tensor * cpy_k(ggml_context * ctx, ggml_tensor * k_cur, ggml_tensor * k_idxs, int32_t il) const;
 
     ggml_tensor * build_input_k_idxs(ggml_context * ctx, const llama_ubatch & ubatch) const;
-    ggml_tensor * build_input_k_rot(ggml_context * ctx) const;
+    std::vector<ggml_tensor *> get_k_rot() const;
 
     // CED prefill trim (WP_DSV41_CED_PREFILL, src/models/deepseek41.cpp): a
     // dedicated, directly-filled I64 tensor of exactly `width` write indices,
@@ -244,10 +249,9 @@ public:
     void set_input_k_idxs_trailing(ggml_tensor * dst, uint32_t offset) const;
 
     void set_input_k_idxs(ggml_tensor * dst) const;
-    // ced_replay_floor: forwarded verbatim to llama_kv_cache::set_input_kq_mask
+    // ced_replay_floor: forwarded verbatim to llama_kv_cache::set_input_attn_mask
     // (see its doc comment) -- -1 (default) is a no-op.
-    void set_input_kq_mask(ggml_tensor * dst, const llama_ubatch * ubatch, bool causal_attn, llama_pos ced_replay_floor = -1) const;
-    void set_input_k_rot(ggml_tensor * dst) const;
+    void set_input_attn_mask(const llm_attn_mask & attn_mask, const llama_ubatch * ubatch, bool causal_attn, llama_pos ced_replay_floor = -1) const;
 
     // see llama_kv_cache::get_prev_tokens(); the engram n-gram hash needs the preceding tokens
     void get_prev_tokens(const llama_ubatch & ubatch, uint32_t n, std::vector<llama_token> & res) const;
@@ -301,8 +305,7 @@ public:
     ggml_tensor * get_k(ggml_context * ctx, int32_t il) const;
     ggml_tensor * cpy_k(ggml_context * ctx, ggml_tensor * k_cur, ggml_tensor * k_idxs, int32_t il) const;
 
-    ggml_tensor * build_input_k_rot(ggml_context * ctx) const;
-    void set_input_k_rot(ggml_tensor * dst) const;
+    std::vector<ggml_tensor *> get_k_rot() const;
 
 private:
     llama_kv_cache * kv;

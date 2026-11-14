@@ -9,7 +9,6 @@
 #include <cstdlib>
 #include <cstring>
 #include <memory>
-#include <mutex>
 
 #if defined(GGML_USE_HIP)
 #define GGML_COMMON_DECL_HIP
@@ -97,6 +96,7 @@
 #define GGML_CUDA_CC_RDNA2      (GGML_CUDA_CC_OFFSET_AMD + 0x1030) // RX 6000, minimum for dp4a
 #define GGML_CUDA_CC_RDNA3      (GGML_CUDA_CC_OFFSET_AMD + 0x1100) // RX 7000, minimum for WMMA
 #define GGML_CUDA_CC_RDNA3_5    (GGML_CUDA_CC_OFFSET_AMD + 0x1150) // AI 370, AI Max 395 laptops.
+#define GGML_CUDA_CC_RDNA4_M    (GGML_CUDA_CC_OFFSET_AMD + 0x1170) // gfx117X
 #define GGML_CUDA_CC_RDNA4      (GGML_CUDA_CC_OFFSET_AMD + 0x1200) // RX 9000
 
 #define GGML_CUDA_CC_IS_AMD(cc)     (cc >= GGML_CUDA_CC_OFFSET_AMD)
@@ -104,8 +104,9 @@
 #define GGML_CUDA_CC_IS_RDNA1(cc)   (cc >= GGML_CUDA_CC_RDNA1 && cc < GGML_CUDA_CC_RDNA2)
 #define GGML_CUDA_CC_IS_RDNA2(cc)   (cc >= GGML_CUDA_CC_RDNA2 && cc < GGML_CUDA_CC_RDNA3)
 #define GGML_CUDA_CC_IS_RDNA3_0(cc) (cc >= GGML_CUDA_CC_RDNA3 && cc < GGML_CUDA_CC_RDNA3_5)
-#define GGML_CUDA_CC_IS_RDNA3_5(cc) (cc >= GGML_CUDA_CC_RDNA3_5 && cc < GGML_CUDA_CC_RDNA4)
+#define GGML_CUDA_CC_IS_RDNA3_5(cc) (cc >= GGML_CUDA_CC_RDNA3_5 && cc < GGML_CUDA_CC_RDNA4_M)
 #define GGML_CUDA_CC_IS_RDNA3(cc)   (GGML_CUDA_CC_IS_RDNA3_0(cc) || GGML_CUDA_CC_IS_RDNA3_5(cc))
+#define GGML_CUDA_CC_IS_RDNA4_M(cc) (cc >= GGML_CUDA_CC_RDNA4_M && cc < GGML_CUDA_CC_RDNA4)
 #define GGML_CUDA_CC_IS_RDNA4(cc)   (cc >= GGML_CUDA_CC_RDNA4)
 #define GGML_CUDA_CC_IS_GCN_APU(cc) ((cc) == GGML_CUDA_CC_GFX909 || (cc) == GGML_CUDA_CC_GFX90C)
 #define GGML_CUDA_CC_IS_GCN(cc)     ((cc > GGML_CUDA_CC_OFFSET_AMD && cc < GGML_CUDA_CC_CDNA1) || GGML_CUDA_CC_IS_GCN_APU(cc))
@@ -144,6 +145,14 @@ static __device__ __forceinline__ void ggml_cuda_syncwarp() {
 #ifndef GGML_USE_HIP
     __syncwarp();
 #endif // GGML_USE_HIP
+}
+
+static __device__ __forceinline__ void ggml_cuda_prefetch_l2(const void * p) {
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    asm volatile("prefetch.global.L2 [%0];" :: "l"(p));
+#else
+    GGML_UNUSED(p);
+#endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 }
 
 static __device__ __forceinline__ void ggml_cuda_pdl_sync() {
@@ -292,9 +301,17 @@ static const char * cu_get_error_str(CUresult err) {
 #define AMD_MFMA_AVAILABLE
 #endif // defined(GGML_USE_HIP) && defined(CDNA) && !defined(GGML_HIP_NO_MMQ_MFMA)
 
-#if defined(GGML_USE_HIP) && (defined(RDNA4) || defined(RDNA3))
+#if defined(GGML_USE_HIP) && (defined(RDNA4) || defined(RDNA4_M))
+#define AMD_WMMA_128B_AVAILABLE
+#endif // defined(GGML_USE_HIP) && (defined(RDNA4) || defined(RDNA4_M))
+
+#if defined(GGML_USE_HIP) && defined(RDNA3)
+#define AMD_WMMA_256B_AVAILABLE
+#endif // defined(GGML_USE_HIP) && defined(RDNA3)
+
+#if defined(AMD_WMMA_128B_AVAILABLE) || defined(AMD_WMMA_256B_AVAILABLE)
 #define AMD_WMMA_AVAILABLE
-#endif // defined(GGML_USE_HIP) && defined(RDNA4)
+#endif // defined(AMD_WMMA_128B_AVAILABLE) || defined(AMD_WMMA_256B_AVAILABLE)
 
 // The Volta instructions are in principle available on Turing or newer but they are effectively unusable:
 #if !defined(GGML_USE_HIP) && __CUDA_ARCH__ == GGML_CUDA_CC_VOLTA
@@ -341,7 +358,7 @@ static bool fast_fp16_hardware_available(const int cc) {
 // To be used for feature selection of external libraries, e.g. cuBLAS.
 static bool fp16_mma_hardware_available(const int cc) {
     return (GGML_CUDA_CC_IS_NVIDIA(cc) && cc >= GGML_CUDA_CC_VOLTA) ||
-        GGML_CUDA_CC_IS_CDNA(cc) || GGML_CUDA_CC_IS_RDNA3(cc) || GGML_CUDA_CC_IS_RDNA4(cc) ||
+        GGML_CUDA_CC_IS_CDNA(cc) || GGML_CUDA_CC_IS_RDNA3(cc) || GGML_CUDA_CC_IS_RDNA4_M(cc) || GGML_CUDA_CC_IS_RDNA4(cc) ||
         (GGML_CUDA_CC_IS_MTHREADS(cc) && cc >= GGML_CUDA_CC_QY2);
 }
 
@@ -370,7 +387,7 @@ static bool amd_mfma_available(const int cc) {
 }
 
 static bool amd_wmma_available(const int cc) {
-    return (GGML_CUDA_CC_IS_RDNA4(cc) || GGML_CUDA_CC_IS_RDNA3(cc));
+    return GGML_CUDA_CC_IS_RDNA3(cc) || GGML_CUDA_CC_IS_RDNA4_M(cc) || GGML_CUDA_CC_IS_RDNA4(cc);
 }
 
 static bool volta_mma_available(const int cc) {
@@ -392,6 +409,10 @@ static bool cp_async_available(const int cc) {
 static bool blackwell_mma_available(const int cc) {
     return GGML_CUDA_CC_IS_NVIDIA(cc) && ggml_cuda_highest_compiled_arch(cc) >= GGML_CUDA_CC_BLACKWELL &&
            ggml_cuda_highest_compiled_arch(cc) < GGML_CUDA_CC_RUBIN;
+}
+
+static bool fp8_mma_hardware_available(const int cc) {
+    return GGML_CUDA_CC_IS_NVIDIA(cc) && cc >= GGML_CUDA_CC_ADA_LOVELACE && cc < GGML_CUDA_CC_RUBIN;
 }
 
 // Checks whether the tensor's base data pointer and higher-dimensional strides are byte-aligned to `alignment` bytes.
@@ -750,7 +771,7 @@ static __device__ __forceinline__ int ggml_cuda_dp4a(const int a, const int b, i
 #if defined(GGML_USE_HIP)
 #if defined(CDNA) || defined(RDNA2) || defined(__gfx906__)
     c = __builtin_amdgcn_sdot4(a, b, c, false);
-#elif defined(RDNA3) || defined(RDNA4)
+#elif defined(RDNA3) || defined(RDNA4_M) || defined(RDNA4)
     c = __builtin_amdgcn_sudot4( true, a, true, b, c, false);
 #elif defined(RDNA1) || defined(__gfx900__)
     int tmp1;
@@ -795,9 +816,9 @@ static __device__ __forceinline__ void ggml_cuda_mad(float & acc, const float2 v
     acc += v.y*u.y;
 }
 
-#if defined(GGML_USE_HIP) && (defined(RDNA2) || defined(RDNA3) || defined(RDNA4) || defined(__gfx906__) || defined(CDNA))
+#if defined(GGML_USE_HIP) && (defined(RDNA2) || defined(RDNA3) || defined(RDNA4_M) || defined(RDNA4) || defined(__gfx906__) || defined(CDNA))
 #define V_DOT2_F32_F16_AVAILABLE
-#endif // defined(GGML_USE_HIP) && (defined(RDNA2) || defined(RDNA3) || defined(RDNA4) || defined(__gfx906__) || defined(CDNA))
+#endif // defined(GGML_USE_HIP) && (defined(RDNA2) || defined(RDNA3) || defined(RDNA4_M) || defined(RDNA4) || defined(__gfx906__) || defined(CDNA))
 
 static __device__ __forceinline__ void ggml_cuda_mad(float & acc, const half2 v, const half2 u) {
 #ifdef V_DOT2_F32_F16_AVAILABLE
@@ -909,6 +930,67 @@ static __device__ __forceinline__ float ggml_cuda_ue4m3_to_fp32(uint8_t x) {
     return static_cast<float>(raw / 2);
 #endif // defined(FP8_AVAILABLE) && !defined(GGML_USE_HIP)
 #endif // defined(GGML_USE_HIP) && defined(CDNA3) && defined(FP8_AVAILABLE) && HIP_VERSION >= 60200000
+}
+
+static __host__ __device__ __forceinline__ float ggml_cuda_f8_e4m3_to_fp32(uint8_t x) {
+#if defined(FP8_AVAILABLE) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    __nv_fp8_e4m3 xf;
+    xf.__x = x;
+    return static_cast<float>(xf);
+#else
+    const uint8_t magnitude = x & 0x7F;
+    if (magnitude == 0x7F) {
+        return NAN;
+    }
+
+    const int exp = (magnitude >> 3) & 0x0F;
+    const int man = magnitude & 0x07;
+    float value;
+    if (exp == 0) {
+        value = ldexpf((float) man, -9);
+    } else {
+        value = ldexpf(1.0f + (float) man / 8.0f, exp - 7);
+    }
+    return x & 0x80 ? -value : value;
+#endif // defined(FP8_AVAILABLE) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+}
+
+static __host__ __device__ __forceinline__ uint8_t ggml_cuda_fp32_to_f8_e4m3(float x) {
+#if defined(FP8_AVAILABLE) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    return __nv_cvt_float_to_fp8(x, __NV_SATFINITE, __NV_E4M3);
+#elif !defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__) && !defined(__MUSA_ARCH__)
+    // ggml_cuda_cast also runs on the host, where __float2int_rn is not available.
+    return ggml_fp32_to_f8_e4m3(x);
+#else
+    const uint8_t sign = signbit(x) ? 0x80 : 0;
+    x = fabsf(x);
+
+    if (isnan(x)) {
+        return sign | 0x7F;
+    }
+    if (x == 0.0f) {
+        return sign;
+    }
+    if (isinf(x) || x >= 448.0f) {
+        return sign | 0x7E;
+    }
+    if (x < 0.015625f) {
+        return sign | (uint8_t) __float2int_rn(x * 512.0f);
+    }
+
+    int exp;
+    const float mantissa = frexpf(x, &exp) * 2.0f;
+    int encoded_exp = exp + 6;
+    int encoded_man = __float2int_rn((mantissa - 1.0f) * 8.0f);
+    if (encoded_man == 8) {
+        encoded_man = 0;
+        encoded_exp++;
+    }
+    if (encoded_exp > 15 || (encoded_exp == 15 && encoded_man > 6)) {
+        return sign | 0x7E;
+    }
+    return sign | (uint8_t) (encoded_exp << 3) | (uint8_t) encoded_man;
+#endif // defined(FP8_AVAILABLE) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 }
 
 static __device__ __forceinline__ uint8_t ggml_cuda_fp32_to_ue4m3(float x) {
@@ -1254,6 +1336,8 @@ const ggml_cuda_device_info & ggml_cuda_info();
 void ggml_cuda_set_device(int device);
 int ggml_cuda_get_device();
 
+bool ggml_cuda_pool_debug_enabled();
+
 struct ggml_cuda_pool {
     virtual ~ggml_cuda_pool() = default;
 
@@ -1318,273 +1402,9 @@ struct ggml_tensor_extra_gpu {
 #define USE_CUDA_GRAPH
 #endif
 
-#ifdef USE_CUDA_GRAPH
-// vram-budget: per-device HIP-graph-exec accounting lives in
-// ggml_cuda_wp_graph_counters (ggml-cuda.cu), which is not visible from this
-// header (common.cuh is included before that struct is declared). These
-// accessors keep the counters in one place while letting ggml_cuda_graph's
-// destructor and ggml_backend_cuda_context::cuda_graph()/ggml_cuda_graph_retire()
-// (both below) update them. Defined in ggml-cuda.cu.
-void ggml_cuda_graph_wp_live_inc(int device);
-void ggml_cuda_graph_wp_live_dec(int device);
-void ggml_cuda_graph_wp_exec_bytes_sub(int device, size_t bytes);
-#endif
-
-struct ggml_cuda_graph {
-#ifdef USE_CUDA_GRAPH
-    ~ggml_cuda_graph() {
-        // MAD-XXX (2026-09-11): by the time this destructor runs, any
-        // outstanding replay of `instance` must already be complete -- see
-        // last_launch_event below and ggml_backend_cuda_context::
-        // ggml_cuda_graph_retire()/drain_retired() in this header, which are
-        // the only paths that erase()/destroy a cache entry. This destructor
-        // itself performs NO synchronization; it is only safe to run here
-        // because the caller already guaranteed the event fired (or synced).
-        // vram-budget: return this exec's tracked share of the per-device
-        // budget before touching the runtime. exec_bytes is zeroed by the
-        // HIP recapture destroy site (ggml-cuda.cu) after it already
-        // subtracted, so this is a no-op there (no double subtraction).
-        if (exec_bytes != 0) {
-            ggml_cuda_graph_wp_exec_bytes_sub(device, exec_bytes);
-            exec_bytes = 0;
-        }
-        if (instance != nullptr) {
-            // vram-budget: does the runtime return the exec's device memory on destroy?
-            size_t fb = 0, fa = 0, tot = 0; int dev = -1;
-            (void) cudaGetDevice(&dev);
-            (void) cudaMemGetInfo(&fb, &tot);
-            CUDA_CHECK(cudaGraphExecDestroy(instance));
-            (void) cudaMemGetInfo(&fa, &tot);
-            if (ggml_cuda_wp_vram_log_enabled()) {
-                fprintf(stderr, "wp vram-budget: graph_exec_destroy freed %.1f MiB on device %d (free after %.1f MiB)\n",
-                        (fa > fb ? fa - fb : 0) / 1048576.0, dev, fa / 1048576.0);
-            }
-        } else {
-            // vram-budget: entry retired with no exec -- nothing to return here
-            if (ggml_cuda_wp_vram_log_enabled()) {
-                int dev = -1;
-                (void) cudaGetDevice(&dev);
-                fprintf(stderr, "wp vram-budget: graph_dtor no-instance on device %d (graph=%s)\n", dev, graph != nullptr ? "yes" : "null");
-            }
-        }
-        if (graph != nullptr) {
-            CUDA_CHECK(cudaGraphDestroy(graph));
-        }
-        if (last_launch_event != nullptr) {
-            CUDA_CHECK(cudaEventDestroy(last_launch_event));
-        }
-    }
-    cudaGraph_t graph = nullptr;
-    cudaGraphExec_t instance = nullptr;
-    // Recorded on `cuda_ctx->stream()` immediately after every cudaGraphLaunch
-    // of `instance` (ggml-cuda.cu). Lets an evictor tell "safe to destroy now"
-    // from "a replay may still be running on the device" without a host sync
-    // on the common (query-only) path. nullptr until the first launch.
-    cudaEvent_t last_launch_event = nullptr;
-    // vram-budget: device this graph belongs to (set once, at cache insert,
-    // by ggml_backend_cuda_context::cuda_graph()) and the measured
-    // hipGraphInstantiate delta for its exec (set at the instantiate site in
-    // ggml-cuda.cu). Together these let the destructor return this graph's
-    // share of ggml_cuda_wp_graph_counters::exec_bytes_live without needing
-    // cudaGetDevice() (unreliable once the graph outlives its capture site,
-    // e.g. in the retired list) or a device parameter threaded through.
-    int device = -1;
-    size_t exec_bytes = 0;
-    size_t num_nodes = 0;
-    std::vector<cudaGraphNode_t> nodes;
-    std::vector<int> node_types;
-    bool addr_patchable = false;
-    bool disable_due_to_gpu_arch = false;
-    bool warmup_complete = false;
-    enum capture_reason : uint8_t {
-        CAPTURE_NEWKEY,
-        CAPTURE_TTL,
-        CAPTURE_LRU,
-        CAPTURE_TOPO,
-        CAPTURE_ADDR_STRICT,
-        CAPTURE_ADDR_PATCH,
-        CAPTURE_OTHER,
-    } capture_reason = CAPTURE_NEWKEY;
-    uint64_t uid = 0;
-    int64_t last_used_time = 0;
-    struct node_properties {
-        ggml_tensor node;
-        void *   node_src_data_ptrs[GGML_MAX_SRC];
-        int64_t  node_src_ne[GGML_MAX_SRC][GGML_MAX_DIMS];
-        size_t   node_src_nb[GGML_MAX_SRC][GGML_MAX_DIMS];
-    };
-    std::vector<node_properties> node_props;
-
-    // wp hip-graphs churn: A/B/A flip detection (always-on, no budget cost).
-    // last_recap_data0 is the data pointer of the first differing node at the
-    // most recent recapture; recap_prev2_data0 is that same value from two
-    // recaptures back. If the NEW pointer at this recapture equals
-    // recap_prev2_data0, the address flipped back to a value seen two
-    // recaptures ago (A->B->A), which is what a caller-side ping-pong buffer
-    // swap looks like. recap_flips is the per-entry count of that; see
-    // ggml_cuda_wp_graph_counters::recap_flip (ggml-cuda.cu) for the
-    // per-device aggregate.
-    const void * last_recap_data0 = nullptr;
-    const void * recap_prev2_data0 = nullptr;
-    uint32_t     recap_flips = 0;
-
-    bool is_enabled() const {
-        const bool disable_cuda_graphs_due_to_env = (getenv("GGML_CUDA_DISABLE_GRAPHS") != nullptr);
-        return !(disable_due_to_gpu_arch || disable_cuda_graphs_due_to_env);
-    }
-#endif
-};
-
-struct ggml_cuda_concurrent_event {
-    std::vector<cudaEvent_t> join_events;
-    cudaEvent_t              fork_event = nullptr;
-
-    int                                          n_streams = 0;
-    std::unordered_map<const ggml_tensor *, int> stream_mapping;
-
-    // Original order of nodes in this concurrent region (before interleaving)
-    // Used to restore grouping for fusion within streams
-    std::vector<const ggml_tensor *> original_order;
-
-    const ggml_tensor * join_node;
-
-    ggml_cuda_concurrent_event() = default;
-
-    ggml_cuda_concurrent_event(const ggml_cuda_concurrent_event &) = delete;
-    ggml_cuda_concurrent_event & operator=(const ggml_cuda_concurrent_event &) = delete;
-
-    explicit ggml_cuda_concurrent_event(int n_streams) : n_streams(n_streams) {
-        join_events.resize(n_streams);
-
-        for (size_t i = 0; i < join_events.size(); ++i) {
-            CUDA_CHECK(cudaEventCreateWithFlags(&join_events[i], cudaEventDisableTiming));
-        }
-
-        CUDA_CHECK(cudaEventCreateWithFlags(&fork_event, cudaEventDisableTiming));
-    }
-
-    ggml_cuda_concurrent_event(ggml_cuda_concurrent_event && other) noexcept
-    : join_events(std::move(other.join_events))
-    , fork_event(other.fork_event)
-    , n_streams(other.n_streams)
-    , stream_mapping(std::move(other.stream_mapping))
-    , original_order(std::move(other.original_order))
-    , join_node(other.join_node) {
-        other.fork_event = nullptr;
-    }
-
-    // 1. check if any branches write to overlapping memory ranges (except the join node)
-    // 2. check whether all srcs are either within the branch or outside the nodes covered by ggml_cuda_concurrent_event
-    // we assume all nodes have the same buffer
-    bool is_valid() const {
-        std::vector<std::vector<std::pair<int64_t, int64_t>>> write_ranges;
-        write_ranges.resize(n_streams);
-
-        // get join_node's memory range to exclude from overlap checking.
-        // multiple nodes can use join_node's buffer; we synchronize on the join node.
-        const ggml_tensor * join_t     = join_node->view_src ? join_node->view_src : join_node;
-        const int64_t       join_start = (int64_t) join_t->data;
-        const int64_t       join_end   = join_start + ggml_nbytes(join_t);
-
-        for (const auto & [tensor, stream] : stream_mapping) {
-            const ggml_tensor * t = tensor->view_src ? tensor->view_src : tensor;
-            const int64_t       t_start = (int64_t) t->data;
-            const int64_t       t_end   = t_start + ggml_nbytes(t);
-
-            // skip tensors that overlap with join_node's buffer.
-            if ((t_start <= join_start && join_start < t_end) || (join_start <= t_start && t_start < join_end)) {
-                continue;
-            }
-
-            // concurrent streams begin from 1
-            write_ranges[stream - 1].emplace_back(t_start, t_end);
-        }
-
-        for (int i = 0; i < n_streams; ++i) {
-            // sorts first by start then by end of write range
-            std::sort(write_ranges[i].begin(), write_ranges[i].end());
-        }
-
-        bool writes_overlap = false;
-        bool dependent_srcs = false;
-        for (const auto & [tensor, stream] : stream_mapping) {
-            const ggml_tensor * t = tensor->view_src ? tensor->view_src : tensor;
-            const int64_t       t_start = (int64_t) t->data;
-            const int64_t       t_end   = t_start + ggml_nbytes(t);
-
-            // skip tensors that overlap with join_node's buffer
-            if ((t_start <= join_start && join_start < t_end) || (join_start <= t_start && t_start < join_end)) {
-                continue;
-            }
-
-            // check if this buffer's write data overlaps with another stream's
-            std::pair<int64_t, int64_t> data_range = std::make_pair(t_start, t_end);
-            for (int i = 0; i < n_streams; ++i) {
-                if (i == stream - 1) {
-                    continue;
-                }
-                auto it = std::lower_bound(write_ranges[i].begin(), write_ranges[i].end(), data_range);
-
-                if (it != write_ranges[i].end()) {
-                    const std::pair<int64_t, int64_t> & other = *it;
-
-                    // std::lower_bound returns the first element where other >= data_range (lexicographically).
-                    // This guarantees other.first >= data_range.first.
-                    // Therefore, overlap occurs iff other.first < data_range.second
-                    // (i.e., the other range starts before this range ends).
-                    if (other.first < data_range.second) {
-                        GGML_LOG_DEBUG("Writes overlap for %s", tensor->name);
-                        writes_overlap = true;
-                        break;
-                    }
-                }
-            }
-
-            //check if all srcs are either in branch or don't have a branch
-            for (int i = 0; i < GGML_MAX_SRC; ++i) {
-                if (!tensor->src[i]) {
-                    continue;
-                }
-
-                auto it = stream_mapping.find(tensor->src[i]);
-
-                if (it == stream_mapping.end()) {
-                    continue;
-                }
-
-                if (it->second != stream) {
-                    dependent_srcs = true;
-                    break;
-                }
-            }
-
-            if (dependent_srcs || writes_overlap) {
-                break;
-            }
-        }
-
-        return !writes_overlap && !dependent_srcs;
-    }
-
-    ~ggml_cuda_concurrent_event() {
-        if (fork_event != nullptr) {
-            CUDA_CHECK(cudaEventDestroy(fork_event));
-        }
-        for (cudaEvent_t e : join_events) {
-            if (e != nullptr) {
-                CUDA_CHECK(cudaEventDestroy(e));
-            }
-        }
-    }
-};
-
-struct ggml_cuda_stream_context {
-    std::unordered_map<const ggml_tensor *, ggml_cuda_concurrent_event> concurrent_events;
-
-    void reset() {
-        concurrent_events.clear();
-    }
-};
+// defined in graph.cuh
+struct ggml_cuda_graph;
+struct ggml_cuda_stream_context;
 
 struct ggml_backend_cuda_context {
     int device;
@@ -1603,6 +1423,9 @@ struct ggml_backend_cuda_context {
     cublasHandle_t cublas_handles[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_STREAMS] = {};
     void * cublas_workspaces[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_STREAMS] = {};
     size_t cublas_workspace_sizes[GGML_CUDA_MAX_DEVICES] = {};
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && CUDART_VERSION >= 11080
+    cublasLtHandle_t cublaslt_handles[GGML_CUDA_MAX_DEVICES] = {};
+#endif
 
     int curr_stream_no = 0;
 
@@ -1612,7 +1435,6 @@ struct ggml_backend_cuda_context {
     std::unordered_map<const void *, std::unique_ptr<ggml_cuda_graph>> cuda_graphs;
     std::unordered_set<const void *> ttl_evicted_graph_keys;
 
-    int64_t last_graph_eviction_sweep = 0;
 
     // MAD-XXX (2026-09-11): TTL/LRU eviction used to erase() straight out of
     // cuda_graphs, which destroys the ggml_cuda_graph (cudaGraphExecDestroy/
@@ -1625,199 +1447,40 @@ struct ggml_backend_cuda_context {
     // their last_launch_event has fired. Host-side access to one
     // ggml_backend_cuda_context is already single-threaded (only the GPU-side
     // work overlaps), so this needs no locking of its own.
+    // retire/drain/cuda_graph() are defined in ggml-cuda.cu, which includes graph.cuh.
     static constexpr size_t GGML_CUDA_GRAPH_RETIRED_BOUND = 64;
+    int64_t last_graph_eviction_sweep = 0;
     std::vector<std::unique_ptr<ggml_cuda_graph>> retired_graphs;
     uint64_t retired_freed  = 0; // cumulative graphs actually destroyed via the retired list
     uint64_t retired_synced = 0; // of those, how many needed the bounded-list fallback sync
 
-    static bool ggml_cuda_graph_event_done(cudaEvent_t ev) {
-        if (ev == nullptr) {
-            return true;
-        }
-        const cudaError_t st = cudaEventQuery(ev);
-        if (st == cudaSuccess) {
-            return true;
-        }
-        if (st == cudaErrorNotReady) {
-            return false;
-        }
-        (void) cudaGetLastError(); // clear sticky error; be conservative, retry later
-        return false;
-    }
-
     // Move an evicted graph to the retired list rather than destroying it in
     // place. If its last launch has already completed (the common case for a
-    // genuinely idle TTL victim), free it immediately -- same cost as before.
-    void ggml_cuda_graph_retire(std::unique_ptr<ggml_cuda_graph> g) {
-        if (g == nullptr) {
-            return;
-        }
-        // live_graphs is cache-membership accounting (in cuda_graphs or not),
-        // not VRAM accounting -- decrement it here, once per erase, regardless
-        // of whether the exec's memory comes back now or later via the
-        // retired list. retire_fn (this function) is invoked exactly once per
-        // erase()'d entry from every eviction path (TTL, LRU, and the
-        // vram-budget eviction below), so one call site is enough.
-        ggml_cuda_graph_wp_live_dec(device);
-        // vram-budget: charge the eviction now, not at destruction. A deferred
-        // entry (replay still in flight) would otherwise keep its bytes in
-        // exec_bytes_live and the budget loop would evict the whole cache
-        // chasing a total that cannot drop until the event fires.
-        if (g->exec_bytes != 0) {
-            ggml_cuda_graph_wp_exec_bytes_sub(device, g->exec_bytes);
-            g->exec_bytes = 0;
-        }
-        if (ggml_cuda_graph_event_done(g->last_launch_event)) {
-            ++retired_freed; // g destructs here, replay already finished
-            return;
-        }
-        retired_graphs.push_back(std::move(g));
-        // Bound: rather than let this grow unbounded if replays keep lagging,
-        // force-sync and free the oldest entries. Rare path, logged only via
-        // the retired_synced counter in the existing hip-graphs stats line.
-        while (retired_graphs.size() > GGML_CUDA_GRAPH_RETIRED_BOUND) {
-            std::unique_ptr<ggml_cuda_graph> & oldest = retired_graphs.front();
-            if (oldest->last_launch_event != nullptr) {
-                CUDA_CHECK(cudaEventSynchronize(oldest->last_launch_event));
-            }
-            retired_graphs.erase(retired_graphs.begin());
-            ++retired_freed;
-            ++retired_synced;
-        }
-    }
+    // genuinely idle TTL victim), free it immediately.
+    void ggml_cuda_graph_retire(std::unique_ptr<ggml_cuda_graph> g);
 
     // Free whatever retired graphs have finished replaying. `force_sync` is
-    // only for context teardown, where a sync is acceptable (and necessary --
-    // nothing will drive the event to completion after this point otherwise).
-    void ggml_cuda_graph_drain_retired(bool force_sync) {
-        for (size_t i = 0; i < retired_graphs.size(); ) {
-            ggml_cuda_graph * g = retired_graphs[i].get();
-            bool done = ggml_cuda_graph_event_done(g->last_launch_event);
-            if (!done && force_sync) {
-                if (g->last_launch_event != nullptr) {
-                    CUDA_CHECK(cudaEventSynchronize(g->last_launch_event));
-                }
-                done = true;
-            }
-            if (done) {
-                retired_graphs.erase(retired_graphs.begin() + i);
-                ++retired_freed;
-            } else {
-                ++i;
-            }
-        }
-    }
+    // only for context teardown, where a sync is acceptable (and necessary).
+    void ggml_cuda_graph_drain_retired(bool force_sync);
 
     // Live entries in the graph cache. Used to tell "cache too small" apart
     // from "genuinely new shapes" when captures climb.
     size_t cuda_graph_count() const { return cuda_graphs.size(); }
 
-    ggml_cuda_graph * cuda_graph(const void * first_node_ptr) {
-        const int64_t time_now = ggml_time_us();
-
-        static const ggml_cuda_graph_cache_policy cache_pol = [] {
-            ggml_cuda_graph_cache_policy p;
-            p.cap = 256;
-            const char * wp_graphs = getenv("WP_HIP_GRAPHS");
-            const char * persistent_graphs = getenv("WP_PERSISTENT_CUDA_GRAPHS");
-            const bool wp_hip_graphs = wp_graphs != nullptr && strcmp(wp_graphs, "1") == 0;
-            p.track_ttl = wp_hip_graphs ||
-                          (persistent_graphs != nullptr && strcmp(persistent_graphs, "1") == 0);
-            if (wp_hip_graphs) {
-                // Four decode token counts x about 196 GPU fragments need 784 entries; keep the opt-in HIP working set resident.
-                p.cap = 1024;
-            }
-            if (p.track_ttl) {
-                // WP_HIP_GRAPH_TTL_S and WP_HIP_GRAPH_SWEEP_S are seconds.
-                if (const char * e = getenv("WP_HIP_GRAPH_TTL_S")) {
-                    const int64_t seconds = atoll(e);
-                    if (seconds > 0) {
-                        p.ttl_us = seconds * 1'000'000;
-                    }
-                }
-                if (const char * e = getenv("WP_HIP_GRAPH_SWEEP_S")) {
-                    const int64_t seconds = atoll(e);
-                    if (seconds > 0) {
-                        p.sweep_us = seconds * 1'000'000;
-                    }
-                }
-            }
-            if (const char * e = getenv("GGML_CUDA_GRAPH_MAX")) {
-                const int n = atoi(e);
-                p.cap = n > 0 ? (size_t) n : 0;
-            }
-            return p;
-        }();
-
-        // TTL sweep every 5s by default: drop graphs unused for >=60s. Drain
-        // point 1/3 -- pick up anything retired since the last sweep whose
-        // replay has since finished, before this sweep retires more.
-        if (time_now - last_graph_eviction_sweep >= cache_pol.sweep_us) {
-            last_graph_eviction_sweep = time_now;
-            ggml_cuda_graph_drain_retired(false);
-            auto retire_fn = [this](std::unique_ptr<ggml_cuda_graph> g) { ggml_cuda_graph_retire(std::move(g)); };
-            ggml_cuda_graph_cache_evict_ttl(cuda_graphs, time_now, cache_pol.ttl_us, retire_fn,
-                                             cache_pol.track_ttl ? &ttl_evicted_graph_keys : nullptr);
-        }
-
-        auto it = cuda_graphs.find(first_node_ptr);
-        if (it == cuda_graphs.end()) {
-            const bool ttl_evicted = cache_pol.track_ttl &&
-                ttl_evicted_graph_keys.erase(first_node_ptr) != 0;
-            // Drain point 2/3 -- before capture of a new graph, in case the
-            // LRU pass below is about to retire more.
-            ggml_cuda_graph_drain_retired(false);
-            // Optional cap (GGML_CUDA_GRAPH_MAX). Default is unlimited so a
-            // split decode working set (~40-90 segments × a few shapes) can
-            // stay resident long enough for warmup. LRU, not LFU.
-            auto retire_fn = [this](std::unique_ptr<ggml_cuda_graph> g) { ggml_cuda_graph_retire(std::move(g)); };
-            const size_t n_lru = ggml_cuda_graph_cache_evict_lru(cuda_graphs, cache_pol.cap, first_node_ptr, retire_fn);
-            it = cuda_graphs.emplace(first_node_ptr, std::make_unique<ggml_cuda_graph>()).first;
-            it->second->device = device; // vram-budget: needed by ~ggml_cuda_graph() / retire()
-            ggml_cuda_graph_wp_live_inc(device);
-            it->second->capture_reason = ttl_evicted ? ggml_cuda_graph::CAPTURE_TTL :
-                n_lru != 0 ? ggml_cuda_graph::CAPTURE_LRU : ggml_cuda_graph::CAPTURE_NEWKEY;
-        } else if (cache_pol.track_ttl) {
-            // DO NOT reset capture_reason here. cuda_graph() is called at SIX
-            // sites per graph evaluation, so clearing the reason on a plain
-            // lookup wipes it before the capture site can count it -- which
-            // made every capture look like an in-place re-capture and hid a
-            // real eviction problem. The reason is consumed (and only then
-            // cleared) at the capture site instead.
-            ttl_evicted_graph_keys.erase(first_node_ptr);
-        }
-        it->second->last_used_time = time_now;
-        return it->second.get();
-    }
+    // defined in ggml-cuda.cu, which includes graph.cuh
+    ggml_cuda_graph * cuda_graph(const void * first_node_ptr, int64_t time_now = ggml_time_us());
 
     // Check if any CUDA graph is enabled for this context (used by kernels that need to know
     // if graphs are in use without having access to the specific graph key)
-    bool any_cuda_graph_enabled() const {
-        for (const auto & [key, graph] : cuda_graphs) {
-            if (graph && graph->is_enabled()) {
-                return true;
-            }
-        }
-        return false;
-    }
+    bool any_cuda_graph_enabled() const;
 
     // Check if any CUDA graph has an instance for this context
-    bool any_cuda_graph_has_instance() const {
-        for (const auto & [key, graph] : cuda_graphs) {
-            if (graph && graph->instance != nullptr) {
-                return true;
-            }
-        }
-        return false;
-    }
+    bool any_cuda_graph_has_instance() const;
 #endif // USE_CUDA_GRAPH
 
-    explicit ggml_backend_cuda_context(int device) :
-        device(device),
-        name(GGML_CUDA_NAME + std::to_string(device)) {
-    }
+    explicit ggml_backend_cuda_context(int device);
 
-    ggml_cuda_stream_context concurrent_stream_context;
+    std::unique_ptr<ggml_cuda_stream_context> concurrent_stream_context;
 
     ~ggml_backend_cuda_context();
 
@@ -1854,7 +1517,7 @@ struct ggml_backend_cuda_context {
 
     cudaStream_t stream() { return stream(device, curr_stream_no); }
 
-    ggml_cuda_stream_context & stream_context() { return concurrent_stream_context; }
+    ggml_cuda_stream_context & stream_context() { return *concurrent_stream_context; }
 
     cublasHandle_t cublas_handle() {
         if (cublas_handles[device][curr_stream_no] == nullptr) {
@@ -1862,10 +1525,14 @@ struct ggml_backend_cuda_context {
             CUBLAS_CHECK(cublasCreate(&cublas_handles[device][curr_stream_no]));
             CUBLAS_CHECK(cublasSetMathMode(cublas_handles[device][curr_stream_no], CUBLAS_TF32_TENSOR_OP_MATH));
             CUBLAS_CHECK(cublasSetStream(cublas_handles[device][curr_stream_no], stream()));
-#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && (CUBLAS_VER_MAJOR > 11 || (CUBLAS_VER_MAJOR == 11 && CUBLAS_VER_MINOR >= 2))
+#if (defined(GGML_USE_HIP) && HIP_VERSION >= 70000000) || (!defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && (CUBLAS_VER_MAJOR > 11 || (CUBLAS_VER_MAJOR == 11 && CUBLAS_VER_MINOR >= 2)))
             if (cublas_workspace_sizes[device] == 0) {
+#if defined(GGML_USE_HIP)
+                cublas_workspace_sizes[device] = 32 * 1024 * 1024;
+#else
                 const int cc = ggml_cuda_info().devices[device].cc;
                 cublas_workspace_sizes[device] = (cc >= GGML_CUDA_CC_HOPPER) ? 32 * 1024 * 1024 : 4 * 1024 * 1024;
+#endif
             }
             CUDA_CHECK(cudaMalloc(&cublas_workspaces[device][curr_stream_no], cublas_workspace_sizes[device]));
             CUBLAS_CHECK(cublasSetWorkspace(cublas_handles[device][curr_stream_no], cublas_workspaces[device][curr_stream_no], cublas_workspace_sizes[device]));
@@ -1874,14 +1541,24 @@ struct ggml_backend_cuda_context {
         return cublas_handles[device][curr_stream_no];
     }
 
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && CUDART_VERSION >= 11080
+    cublasLtHandle_t cublaslt_handle() {
+        if (cublaslt_handles[device] == nullptr) {
+            ggml_cuda_set_device(device);
+            CUBLAS_CHECK(cublasLtCreate(&cublaslt_handles[device]));
+        }
+        return cublaslt_handles[device];
+    }
+#endif
+
     // pool
     std::unique_ptr<ggml_cuda_pool> pools[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_STREAMS];
 
-    static std::unique_ptr<ggml_cuda_pool> new_pool_for_device(int device, int stream_no);
+    static std::unique_ptr<ggml_cuda_pool> new_pool_for_device(ggml_backend_cuda_context & ctx, int device, int stream_no);
 
     ggml_cuda_pool & pool(int device) {
         if (pools[device][curr_stream_no] == nullptr) {
-            pools[device][curr_stream_no] = new_pool_for_device(device, curr_stream_no);
+            pools[device][curr_stream_no] = new_pool_for_device(*this, device, curr_stream_no);
         }
         return *pools[device][curr_stream_no];
     }
@@ -1904,6 +1581,7 @@ struct ggml_cuda_mm_fusion_args_host {
     bool use_clamp = false;
     ggml_glu_op glu_op;
     float glu_limit = 0.0f;
+    ggml_prec prec_src1 = GGML_PREC_UNDEFINED; // src1 precision requested by the fused MUL_MATs (MMQ)
     const ggml_tensor * shared_up = nullptr;
     const ggml_tensor * shared_gate = nullptr;
     ggml_tensor * shared_dst = nullptr;
@@ -1970,60 +1648,8 @@ struct ggml_cuda_pdl_config {
 
 };
 
-static bool ggml_cuda_kernel_can_use_pdl(const void * kernel) {
-    const int device = ggml_cuda_get_device();
-
-    struct cache_key {
-        int          device;
-        const void * kernel;
-
-        bool operator==(const cache_key & other) const { return device == other.device && kernel == other.kernel; }
-    };
-
-    struct cache_key_hash {
-        // MurmurHash3 mixing function for better hash distribution (vs. just std::hash which in some implementations simply returns the identity)
-        static size_t hash_mix(size_t x) {
-            std::uint64_t       y = x;
-            const std::uint64_t m = 0xe9846af9b1a615d;
-
-            y ^= y >> 32;
-            y *= m;
-            y ^= y >> 32;
-            y *= m;
-            y ^= y >> 28;
-
-            return static_cast<size_t>(y);
-        }
-
-        size_t operator()(const cache_key & key) const {
-            // Use a nonzero seed to avoid mapping all-zero keys to zero
-            size_t h = 42;
-            h        = hash_mix(h + key.device);
-            h        = hash_mix(h + reinterpret_cast<size_t>(key.kernel));
-            return h;
-        }
-    };
-
-    static std::mutex                                          cache_mutex;
-    static std::unordered_map<cache_key, bool, cache_key_hash> cache;
-
-    const cache_key             key = { device, kernel };
-    std::lock_guard<std::mutex> lock(cache_mutex);
-    const auto                  it = cache.find(key);
-    if (it != cache.end()) {
-        return it->second;
-    }
-
-    cudaFuncAttributes attr = {};
-    CUDA_CHECK(cudaFuncGetAttributes(&attr, kernel));
-
-    // PDL device-side primitives are emitted only for PTX versions >= 90.
-    // We have to guard on a loaded kernel's PTX version so a kernel forward-JIT'ed
-    // from pre-Hopper PTX to a Hopper-or-newer GPU does not opt into PDL.
-    const bool can_use_pdl = attr.ptxVersion >= 90;
-    cache.emplace(key, can_use_pdl);
-    return can_use_pdl;
-}
+// whether kernel can be launched with PDL on the current device (also honors GGML_CUDA_PDL=0), defined in ggml-cuda.cu
+bool ggml_cuda_kernel_can_use_pdl(const void * kernel);
 
 #endif //defined(GGML_CUDA_USE_PDL)
 
@@ -2037,13 +1663,7 @@ static bool ggml_cuda_kernel_can_use_pdl(const void * kernel) {
 template<typename Kernel, typename... Args>
 static __inline__ void ggml_cuda_kernel_launch(Kernel kernel, const ggml_cuda_kernel_launch_params & launch_params, Args&&... args) {
 #if defined(GGML_CUDA_USE_PDL)
-
-    static const bool env_pdl_enabled = []() {
-        const char * env = getenv("GGML_CUDA_PDL");
-        return env == nullptr || std::atoi(env) != 0;
-    }();
-
-    if (env_pdl_enabled && ggml_cuda_kernel_can_use_pdl(reinterpret_cast<const void *>(kernel))) {
+    if (ggml_cuda_kernel_can_use_pdl(reinterpret_cast<const void *>(kernel))) {
         auto pdl_cfg = ggml_cuda_pdl_config(launch_params);
 
         CUDA_CHECK(cudaLaunchKernelEx(&pdl_cfg.cfg, kernel, std::forward<Args>(args)... ));

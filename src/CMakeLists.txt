@@ -113,7 +113,8 @@ if(GGML_CUDA)
 endif()
 target_compile_features   (llama PRIVATE cxx_std_17) # don't bump
 
-target_link_libraries(llama PUBLIC ggml PRIVATE llama-expert-dispatch)
+find_package(Threads REQUIRED)
+target_link_libraries(llama PUBLIC ggml PRIVATE llama-expert-dispatch Threads::Threads)
 
 # Optional liburing for the weight pager's async file IO path. When found,
 # the IoUringAsync FileIOLayer is compiled and selected at runtime when

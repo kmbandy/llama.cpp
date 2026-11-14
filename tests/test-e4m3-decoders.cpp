@@ -10,7 +10,7 @@
 //   - dequantize_row_ml8_fp8     (block scale * e4m3 byte, scale 1 and 1/8)
 //   - dequantize_row_fp8_b128    (block scale * e4m3 byte, scale 1 and 1/8)
 // Encoder checked:
-//   - quantize_row_f8_e4m3_ref   (round-to-nearest-even, saturate at +-448, NaN -> S.1111.111)
+//   - quantize_row_f8_e4m3_ref   (round-to-nearest-even, saturate at +-448 incl. +-inf, NaN -> S.1111.111)
 //     exact round trip of every finite code, every rounding midpoint (ties to even code),
 //     the one-ulp neighbours of every midpoint, saturation, and a seeded random sweep.
 //
@@ -27,6 +27,14 @@
 #include <random>
 #include <vector>
 
+// upstream's F8_E4M3 helpers take ggml_fp8_e4m3_t (a one-byte struct); these tests work on raw bytes
+static inline void dequantize_row_f8_e4m3(const uint8_t * x, float * y, int64_t k) {
+    dequantize_row_f8_e4m3(reinterpret_cast<const ggml_fp8_e4m3_t *>(x), y, k);
+}
+static inline void quantize_row_f8_e4m3_ref(const float * x, uint8_t * y, int64_t k) {
+    quantize_row_f8_e4m3_ref(x, reinterpret_cast<ggml_fp8_e4m3_t *>(y), k);
+}
+
 static int n_fail = 0;
 
 // Exact reference decode (double precision, every value is exact).
@@ -42,9 +50,10 @@ static double ref_decode(uint8_t c) {
     return s ? -v : v;
 }
 
-// Exact reference encode: nearest finite e4m3 magnitude, ties to even code, saturate at 448.
+// Exact reference encode: nearest finite e4m3 magnitude, ties to even code, saturate at 448
+// (+-inf saturates to +-448 like any other out-of-range value; only NaN maps to S.1111.111).
 static uint8_t ref_encode(float x) {
-    if (std::isnan(x) || std::isinf(x)) {
+    if (std::isnan(x)) {
         return (uint8_t) ((std::signbit(x) ? 0x80u : 0x00u) | 0x7Fu);
     }
     const uint8_t sign = std::signbit(x) ? 0x80u : 0x00u;
@@ -200,7 +209,7 @@ static void test_encode_special(void) {
     std::printf("\n# quantize_row_f8_e4m3_ref: zero, saturation, non-finite\n");
     const float    xin[] = {0.0f, -0.0f, 448.0f, -448.0f, 460.0f, 1e9f, -1e9f, INFINITY, -INFINITY, NAN,
                             1.0f/1024, -1.0f/1024, 1.0f/512 * 0.9f, 1.0f/64, 1.0f};
-    const uint8_t want[] = {0x00,  0x80,  0x7E,  0xFE,  0x7E,  0x7E,  0xFE,  0x7F,  0xFF,  0x7F,
+    const uint8_t want[] = {0x00,  0x80,  0x7E,  0xFE,  0x7E,  0x7E,  0xFE,  0x7E,  0xFE,  0x7F,
                             0x00,  0x80,  0x01,  0x08,  0x38};
     uint8_t out[sizeof(xin)/sizeof(xin[0])];
     quantize_row_f8_e4m3_ref(xin, out, (int64_t) (sizeof(xin)/sizeof(xin[0])));

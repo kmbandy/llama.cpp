@@ -19,6 +19,14 @@
 #include <cstring>
 #include <vector>
 
+// upstream's F8_E4M3 helpers take ggml_fp8_e4m3_t (a one-byte struct); these tests work on raw bytes
+static inline void dequantize_row_f8_e4m3(const uint8_t * x, float * y, int64_t k) {
+    dequantize_row_f8_e4m3(reinterpret_cast<const ggml_fp8_e4m3_t *>(x), y, k);
+}
+static inline void quantize_row_f8_e4m3_ref(const float * x, uint8_t * y, int64_t k) {
+    quantize_row_f8_e4m3_ref(x, reinterpret_cast<ggml_fp8_e4m3_t *>(y), k);
+}
+
 static int n_failures = 0;
 
 static void check_close(const char *label, float got, float expected, float tol) {

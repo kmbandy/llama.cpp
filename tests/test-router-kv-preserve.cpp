@@ -74,7 +74,7 @@ static server_model_meta model_meta(const common_presets & presets, const std::s
 }
 
 // the child argv for a mode, through the real update_args() path
-static argv_t child_args(server_model_meta & meta, server_child_mode mode) {
+static argv_t child_args(server_model_meta & meta, server_role_type mode) {
     common_preset_context ctx(LLAMA_EXAMPLE_SERVER);
     meta.update_args(ctx, "", mode);
     return meta.args;
@@ -120,13 +120,13 @@ int main() {
     // local, serving child: dir and budget
     {
         auto meta = model_meta(presets, "local");
-        const argv_t a = child_args(meta, SERVER_CHILD_MODE_NORMAL);
+        const argv_t a = child_args(meta, SERVER_ROLE_INSTANCE);
         assert(has_pair(a, "--slot-autosave-dir", "/var/lib/kv/local"));
         assert(has_pair(a, "--slot-autosave-budget-mb", "4096"));
         assert(count_of(a, "--slot-autosave-dir") == 1);
 
         // rendering again must not duplicate the flags
-        const argv_t again = child_args(meta, SERVER_CHILD_MODE_NORMAL);
+        const argv_t again = child_args(meta, SERVER_ROLE_INSTANCE);
         assert(count_of(again, "--slot-autosave-dir") == 1);
     }
 
@@ -134,7 +134,7 @@ int main() {
     {
         auto meta = model_meta(presets, "remote");
         assert(meta.machine == "mad-lab-2026");
-        const argv_t a = child_args(meta, SERVER_CHILD_MODE_NORMAL);
+        const argv_t a = child_args(meta, SERVER_ROLE_INSTANCE);
         assert(has_pair(a, "--slot-autosave-dir", "/var/lib/kv/remote"));
         assert(count_of(a, "--slot-autosave-budget-mb") == 0);
     }
@@ -143,7 +143,7 @@ int main() {
     {
         auto meta = model_meta(presets, "spine");
         assert(meta.kind == ROUTER_KIND_MODEL && !meta.depends.empty());
-        const argv_t a = child_args(meta, SERVER_CHILD_MODE_NORMAL);
+        const argv_t a = child_args(meta, SERVER_ROLE_INSTANCE);
         assert(has_pair(a, "--slot-autosave-dir", "/var/lib/kv/spine"));
         assert(has_pair(a, "--slot-autosave-budget-mb", "2048"));
     }
@@ -152,7 +152,7 @@ int main() {
     {
         auto meta = model_meta(presets, "spine-w1");
         assert(meta.is_external());
-        assert(!has_kv_flags(child_args(meta, SERVER_CHILD_MODE_NORMAL)));
+        assert(!has_kv_flags(child_args(meta, SERVER_ROLE_INSTANCE)));
     }
 
     // replica: the router names it "alias~rK" and it gets its own subdirectory
@@ -160,7 +160,7 @@ int main() {
         auto alias = model_meta(presets, "local");
         server_model_meta replica = alias; // make_replica_meta_locked copies the alias meta
         replica.name = router_replica_name("local", 2);
-        const argv_t a = child_args(replica, SERVER_CHILD_MODE_NORMAL);
+        const argv_t a = child_args(replica, SERVER_ROLE_INSTANCE);
         assert(has_pair(a, "--slot-autosave-dir", "/var/lib/kv/local_r2"));
         assert(has_pair(a, "--slot-autosave-budget-mb", "4096"));
     }
@@ -168,18 +168,18 @@ int main() {
     // download and estimate children never get the flags, whatever the model
     {
         auto local_meta = model_meta(presets, "local");
-        assert(!has_kv_flags(child_args(local_meta, SERVER_CHILD_MODE_DOWNLOAD)));
-        assert(!has_kv_flags(child_args(local_meta, SERVER_CHILD_MODE_ESTIMATE)));
+        assert(!has_kv_flags(child_args(local_meta, SERVER_ROLE_DOWNLOAD)));
+        assert(!has_kv_flags(child_args(local_meta, SERVER_ROLE_ESTIMATE)));
 
         auto spine_meta = model_meta(presets, "spine");
-        assert(!has_kv_flags(child_args(spine_meta, SERVER_CHILD_MODE_DOWNLOAD)));
-        assert(!has_kv_flags(child_args(spine_meta, SERVER_CHILD_MODE_ESTIMATE)));
+        assert(!has_kv_flags(child_args(spine_meta, SERVER_ROLE_DOWNLOAD)));
+        assert(!has_kv_flags(child_args(spine_meta, SERVER_ROLE_ESTIMATE)));
     }
 
     // plain model: no flags
     {
         auto meta = model_meta(presets, "plain");
-        assert(!has_kv_flags(child_args(meta, SERVER_CHILD_MODE_NORMAL)));
+        assert(!has_kv_flags(child_args(meta, SERVER_ROLE_INSTANCE)));
     }
 
     // ---- stop-timeout through the real apply path ----

@@ -6,7 +6,7 @@
 
 #include "../src/llama-arch.h"
 #include "../src/llama-ext.h"
-#include "../src/llama-model-saver.h"
+#include "test-kv-writer.h"
 #include "../src/llama-model.h"
 
 #include <algorithm>
@@ -59,7 +59,7 @@ static void set_tensor_data_f32(struct ggml_tensor * tensor, void * /*userdata*/
 
 static gguf_context_ptr make_dsv41_gguf(uint32_t index_top_k = 8, bool dspark = false) {
     gguf_context_ptr ret(gguf_init_empty());
-    llama_model_saver ms(LLM_ARCH_DEEPSEEK41, ret.get());
+    kv_writer ms(LLM_ARCH_DEEPSEEK41, ret.get());
 
     const uint32_t n_vocab = 128;
     // n_embd=512 (not 256) so n_embd_head is 64 at n_head=8: the DeepSeek lightning-indexer

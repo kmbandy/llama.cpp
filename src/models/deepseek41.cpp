@@ -612,7 +612,7 @@ void llama_model_deepseek41::load_arch_tensors(llama_model_loader & ml) {
 }
 
 std::unique_ptr<llm_graph_context> llama_model_deepseek41::build_arch_graph(const llm_graph_params & params) const {
-    return std::make_unique<graph>(*this, params);
+    return std::make_unique<graph>(params);
 }
 
 static int32_t ds41_n_expert_used(const llama_hparams & hparams, int il) {
@@ -700,8 +700,8 @@ void llama_model_deepseek41::graph::build_dspark_stages(const llama_model & mode
             kv = ggml_rope_set_offset(kv, n_embd_head_nope);
             cb(kv, "kv_injected", il_m);
 
-            if (inp_attn->self_k_rot_swa) {
-                kv = llama_mul_mat_hadamard(ctx0, kv, inp_attn->self_k_rot_swa);
+            if (inp_attn->self_k_rot_swa[il_m]) {
+                kv = llama_mul_mat_hadamard(ctx0, kv, inp_attn->self_k_rot_swa[il_m]);
             }
             ggml_build_forward_expand(gf,
                     inp_attn->mctx->get_swa()->cpy_k(ctx0, kv, inp_attn->get_k_idxs_swa(), il_m));
@@ -755,7 +755,7 @@ void llama_model_deepseek41::graph::build_dspark_stages(const llama_model & mode
         cb(cur, "hc_attn_pre", il_m);
         cur = build_norm(cur, layer.attn_norm, nullptr, LLM_NORM_RMS, il_m);
         cb(cur, "attn_norm", il_m);
-        cur = build_attention(model, inp_attn, cur, inp_pos, il_m);
+        cur = build_attention(inp_attn, cur, inp_pos, il_m);
 
         inpL = build_hc_post(cur, residual, attn_post, attn_comb, il_m);
         cb(inpL, "hc_attn_post", il_m);
@@ -1598,7 +1598,7 @@ ggml_tensor * llama_model_deepseek41::graph::build_indexer_top_k(
     idx_q = ggml_rope_set_offset(idx_q, n_idx_head_nope);
     cb(idx_q, "idx_q", il);
 
-    ggml_tensor * idx_k_rot = inp_dsv4->get_lid().k_rot;
+    ggml_tensor * idx_k_rot = inp_dsv4->get_lid().k_rot[il];
     if (idx_k_rot) {
         idx_q = llama_mul_mat_hadamard(ctx0, idx_q, idx_k_rot);
         cb(idx_q, "idx_q_rot", il);
@@ -2861,7 +2861,7 @@ ggml_tensor * llama_model_deepseek41::graph::build_attention_v41(
             // hand the sparse kernel just the window instead.
             const llama_kv_cache_dsv4_raw_context * mctx_raw = inp_attn->mctx;
             if (dsv41_sparse_attn_env_enabled() && n_embd_head == 512 && n_head == 64 &&
-                    inp_attn->self_k_rot == nullptr && mctx_raw->get_k(ctx0, il)->type == GGML_TYPE_F16) {
+                    inp_attn->self_k_rot[il] == nullptr && mctx_raw->get_k(ctx0, il)->type == GGML_TYPE_F16) {
                 ggml_build_forward_expand(gf, q);
                 ggml_build_forward_expand(gf, kv);
                 ggml_build_forward_expand(gf, mctx_raw->cpy_k(ctx0, kv, inp_attn->get_k_idxs(), il));
@@ -2870,7 +2870,7 @@ ggml_tensor * llama_model_deepseek41::graph::build_attention_v41(
                 if (!ggml_is_contiguous(raw_k)) {
                     raw_k = ggml_cont(ctx0, raw_k);
                 }
-                ggml_tensor * kv_indices = dsv41_sparse_attn_window_indices(ctx0, inp_attn->get_kq_mask(), hparams.n_swa,
+                ggml_tensor * kv_indices = dsv41_sparse_attn_window_indices(ctx0, inp_attn->self_attn_mask.raw, hparams.n_swa,
                         dsv41_mask_hoist_enabled() ? &sparse_idx_memo : nullptr);
                 ggml_tensor * q_f16 = q->type == GGML_TYPE_F16 ? q : ggml_cast(ctx0, q, GGML_TYPE_F16);
 
@@ -2982,8 +2982,8 @@ ggml_tensor * llama_model_deepseek41::graph::build_attention_v41(
             idx_k = ggml_rope_set_offset(idx_k, n_idx_head_dim - n_idx_head_rope);
             cb(idx_k, "idx_k_new", il);
 
-            if (inp_dsv4->get_lid().k_rot) {
-                idx_k = llama_mul_mat_hadamard(ctx0, idx_k, inp_dsv4->get_lid().k_rot);
+            if (inp_dsv4->get_lid().k_rot[il]) {
+                idx_k = llama_mul_mat_hadamard(ctx0, idx_k, inp_dsv4->get_lid().k_rot[il]);
             }
 
             // idxs are the ORIGINAL state_write_idxs tensor, unwrapped and
@@ -3007,8 +3007,8 @@ ggml_tensor * llama_model_deepseek41::graph::build_attention_v41(
                         ctx0, idx_k, inp_comp.state_write_idxs, il));
         }
 
-        if (inp_dsv4->get_csa().k_rot) {
-            latent = llama_mul_mat_hadamard(ctx0, latent, inp_dsv4->get_csa().k_rot);
+        if (inp_dsv4->get_csa().k_rot[il]) {
+            latent = llama_mul_mat_hadamard(ctx0, latent, inp_dsv4->get_csa().k_rot[il]);
             cb(latent, "comp_kv_rot", il);
         }
 
@@ -3070,7 +3070,7 @@ ggml_tensor * llama_model_deepseek41::graph::build_attention_v41(
         top_k = dsv41_shared_top_k;
     }
 
-    ggml_tensor * k_rot = inp_attn->self_k_rot;
+    ggml_tensor * k_rot = inp_attn->self_k_rot[il];
     if (k_rot) {
         q  = llama_mul_mat_hadamard(ctx0, q, k_rot);
         kv = llama_mul_mat_hadamard(ctx0, kv, k_rot);
@@ -3125,7 +3125,7 @@ ggml_tensor * llama_model_deepseek41::graph::build_attention_v41(
         return k_all_lazy;
     };
 
-    ggml_tensor * raw_mask = dsv41_ced_mask_for_nt(ctx0, inp_attn->get_kq_mask(), inp_attn->ced_kq_mask_trailing, nt);
+    ggml_tensor * raw_mask = dsv41_ced_mask_for_nt(ctx0, inp_attn->self_attn_mask.raw, inp_attn->ced_kq_mask_trailing, nt);
 
     // Gather-bounds check on the indexer's top-k output: these values select
     // which of the n_comp compressed positions build_top_k_mask (deepseek4.cpp)
@@ -3351,7 +3351,7 @@ ggml_tensor * llama_model_deepseek41::graph::build_attention_v41(
         // Debug: build the dense path too, log how far the sparse output is from
         // it (last 64 token rows only, so prefill stays cheap), and carry the
         // dense output forward so every layer compares on the same inputs.
-        ggml_tensor * dense = build_attn_mha(q, get_k_all(), get_k_all(), nullptr, kq_mask, layer.attn_sinks,
+        ggml_tensor * dense = build_attn_mha(q, get_k_all(), get_k_all(), nullptr, kq_mask, nullptr, layer.attn_sinks,
                 nullptr, n_kv_max, kq_scale, il);
         GGML_ASSERT(ggml_nelements(dense) == ggml_nelements(out));
         const int64_t row  = n_embd_head * n_head;
@@ -3375,7 +3375,7 @@ ggml_tensor * llama_model_deepseek41::graph::build_attention_v41(
         out = dense;
     }
     if (!out) {
-        out = build_attn_mha(q, get_k_all(), get_k_all(), nullptr, kq_mask, layer.attn_sinks,
+        out = build_attn_mha(q, get_k_all(), get_k_all(), nullptr, kq_mask, nullptr, layer.attn_sinks,
                 nullptr, n_kv_max, kq_scale, il);
     }
     if (k_rot) {
@@ -3386,8 +3386,8 @@ ggml_tensor * llama_model_deepseek41::graph::build_attention_v41(
     return build_attention_tail(model, out, inp_pos, nt, il);
 }
 
-llama_model_deepseek41::graph::graph(const llama_model & model, const llm_graph_params & params) :
-        llama_model_deepseek4::graph(params) {
+llama_model_deepseek41::graph::graph(const llm_graph_params & params) :
+        llama_model_deepseek4::graph(params, no_build{}) {
     if (params.gtype == LLM_GRAPH_TYPE_ENCODER && model.fc) {
         build_dspark_encoder(model);
         return;
@@ -3654,7 +3654,7 @@ llama_model_deepseek41::graph::graph(const llama_model & model, const llm_graph_
     ggml_tensor * inp_pos = build_inp_pos();
     ggml_tensor * inp_out_ids = build_inp_out_ids(ced_trim ? ced_offset : 0);
     llm_graph_input_dsv4 * inp_dsv4 = build_inp_dsv4();
-    ggml_build_forward_expand(gf, inp_dsv4->get_raw()->self_kq_mask);
+    ggml_build_forward_expand(gf, inp_dsv4->get_raw()->self_attn_mask.raw);
 
     // CED prefill trim: the raw-window mask restriction, applied at the
     // source in llama_kv_cache::set_input_kq_mask (llama-kv-cache.cpp) --
@@ -3694,7 +3694,7 @@ llama_model_deepseek41::graph::graph(const llama_model & model, const llm_graph_
         // (stream shape) are unaffected by the CED narrowing, only ne[1]
         // (the query-token axis) changes.
         {
-            ggml_tensor * full = inp_dsv4->get_raw()->self_kq_mask;
+            ggml_tensor * full = inp_dsv4->get_raw()->self_attn_mask.raw;
             GGML_ASSERT(full != nullptr && "CED prefill trim: raw self_kq_mask must exist once the gate is eligible");
             ggml_tensor * trailing = ggml_new_tensor_4d(ctx0, full->type, full->ne[0], ced_w, full->ne[2], full->ne[3]);
             ggml_set_input(trailing);

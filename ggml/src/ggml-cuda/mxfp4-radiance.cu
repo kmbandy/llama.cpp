@@ -18,7 +18,7 @@
 #include "mxfp4-radiance.cuh"
 #include "ggml-cuda.h"
 #include "ggml-backend-impl.h"
-#include "mmid.cuh"
+#include "mmid-bounds.cuh"
 #include "mmq.cuh"
 
 #include <climits>
@@ -276,7 +276,7 @@ void ggml_cuda_mul_mat_id_mxfp4_radiance(ggml_backend_cuda_context & ctx, ggml_t
     ggml_cuda_pool_alloc<int32_t> ids_src1(pool, (size_t) (n_ids * n_tok));
     ggml_cuda_pool_alloc<int32_t> ids_dst(pool, (size_t) (n_ids * n_tok));
     ggml_cuda_pool_alloc<int32_t> bounds(pool, (size_t) n_as + 1);
-    ggml_cuda_launch_mm_ids_helper((const int32_t *) ids->data, ids_src1.get(), ids_dst.get(), bounds.get(),
+    ggml_cuda_launch_mm_ids_bounds_helper((const int32_t *) ids->data, ids_src1.get(), ids_dst.get(), bounds.get(),
                                    (int) n_as, (int) n_tok, (int) n_ids, (int) src1->ne[1],
                                    (int) (ids->nb[1] / sizeof(int32_t)), 1, false, st);
 

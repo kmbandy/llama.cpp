@@ -3,7 +3,7 @@
 #include "ggml-cpp.h"
 #include "gguf.h"
 #include "llama-arch.h"
-#include "llama-model-saver.h"
+#include "test-kv-writer.h"
 #include "llama-model.h"
 #include "llama.h"
 #include "weight-pager/wp-router.h"
@@ -125,7 +125,7 @@ gguf_context_ptr make_glm_dsa_metadata() {
     gguf_context_ptr gguf(gguf_init_empty());
     require(gguf != nullptr, "failed to create GGUF metadata");
 
-    llama_model_saver saver(LLM_ARCH_GLM_DSA, gguf.get());
+    kv_writer saver(LLM_ARCH_GLM_DSA, gguf.get());
     saver.add_kv(LLM_KV_GENERAL_ARCHITECTURE,      "glm-dsa");
     saver.add_kv(LLM_KV_GENERAL_NAME,              "routed-experts-external-test");
     saver.add_kv(LLM_KV_VOCAB_SIZE,                uint32_t(32));

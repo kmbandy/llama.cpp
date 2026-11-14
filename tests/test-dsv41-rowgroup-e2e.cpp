@@ -26,7 +26,7 @@
 
 #include "../src/llama-arch.h"
 #include "../src/llama-ext.h"
-#include "../src/llama-model-saver.h"
+#include "test-kv-writer.h"
 
 #include <algorithm>
 #include <cmath>
@@ -177,7 +177,7 @@ void set_tensor_data_f32(struct ggml_tensor * tensor, void * /*userdata*/) {
 
 gguf_context_ptr make_gguf() {
     gguf_context_ptr ret(gguf_init_empty());
-    llama_model_saver ms(LLM_ARCH_DEEPSEEK41, ret.get());
+    kv_writer ms(LLM_ARCH_DEEPSEEK41, ret.get());
 
     const uint32_t n_layer = rg_layout_n_layer;
     ms.add_kv(LLM_KV_GENERAL_ARCHITECTURE,      llm_arch_name(LLM_ARCH_DEEPSEEK41));

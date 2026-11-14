@@ -5,10 +5,35 @@
 // try as much as possible to not include this header in the rest of the codebase
 
 #include "llama.h"
+#include "llama-arch.h"
 
 #include <cstdint>
 #include <map>
+#include <string>
 #include <vector>
+
+//
+// llama architecture queries
+//
+
+// all the LLM architectures known to the library
+LLAMA_API std::vector<llm_arch> llama_arch_all();
+
+// the canonical name of an architecture (e.g. "llama"), or "unknown"
+LLAMA_API const char * llama_arch_name(llm_arch arch);
+
+// the architecture with the given canonical name, or LLM_ARCH_UNKNOWN
+LLAMA_API llm_arch llama_arch_from_string(const std::string & name);
+
+// the arch-resolved GGUF key of a KV id, e.g. LLM_KV_CONTEXT_LENGTH -> "llama.context_length"
+LLAMA_API std::string llama_arch_kv_name(llm_arch arch, llm_kv key);
+
+LLAMA_API bool llama_arch_supports_sm_tensor(llm_arch arch);
+
+LLAMA_API bool llama_arch_supports_mixed_batch(llm_arch arch);
+
+// FIXME temporary function for better error messages
+LLAMA_API bool llama_arch_supports_save(llm_arch arch);
 
 // Reserve a new compute graph. It is valid until the next call to llama_graph_reserve.
 LLAMA_API struct ggml_cgraph * llama_graph_reserve(
@@ -97,11 +122,6 @@ LLAMA_API std::vector<ggml_backend_buffer_t> llama_memory_get_buffers(const llam
 // Turn the KV cache attention rotation on or off for the contexts created from this model.
 // Useful for testing purposes.
 LLAMA_API void llama_model_set_attn_rot(struct llama_model * model, bool value);
-
-// Set whether the context outputs nextn embeddings or not
-// If masked == true,  output the embeddings only for the tokens with batch.logits != 0
-// If masked == false, output the embeddings for all tokens in the batch regardless of batch.logits
-LLAMA_API void llama_set_embeddings_nextn(struct llama_context * ctx, bool value, bool masked);
 
 // MAD-LAB: register the full text prompt of seq_id (tokens[i] at position i) ahead of its prefill.
 // DeepSeek-4.1 uses it to prefetch the next ubatch's engram table pages while the current one
@@ -203,12 +223,6 @@ LLAMA_API bool llama_dspark_markov_head(struct llama_context * ctx,
                                         int32_t n_tokens,
                                         int32_t n_blocks,
                                         float * out_conf);
-
-// Select which appended NextN block the DECODER_MTP graph runs (offset past
-// the trunk: il = n_layer() + offset). Used by the speculative NextN driver to
-// chain multiple trained NextN heads. Default 0 (first head).
-LLAMA_API void llama_set_nextn_layer_offset(struct llama_context * ctx, int32_t offset);
-
 // Marks the entries that a decision head (clef, vllm-decision2) reads, the default is 0
 // See https://github.com/ggml-org/llama.cpp/pull/29831 for details
 // A run of entries with the same value is one span, spans must be separated by entries with value 0
@@ -222,13 +236,6 @@ enum llama_decision_order {
 };
 // The embeddings output has one value per entry: row i is the score of option i
 LLAMA_API bool llama_batch_ext_set_decision_order(struct llama_batch_ext * batch, int32_t idx, enum llama_decision_order order);
-
-// mirrors:
-// LLAMA_API float * llama_get_embeddings(struct llama_context * ctx);
-LLAMA_API float * llama_get_embeddings_nextn(struct llama_context * ctx);
-
-// LLAMA_API float * llama_get_embeddings_ith(struct llama_context * ctx, int32_t i);
-LLAMA_API float * llama_get_embeddings_nextn_ith(struct llama_context * ctx, int32_t i);
 
 // MAD-LAB: draft-mtp prefill-sync pipelining (see draft-sync-cost-0912.txt).
 // Enable the second nextn staging buffer on `ctx` (idempotent). MUST be
@@ -278,13 +285,6 @@ LLAMA_API void llama_set_embd_state_device(struct llama_context * ctx, struct gg
 // reads the result. See draft-sync-cost-0912.txt.
 LLAMA_API uint64_t llama_get_nextn_stage_copy_ns(struct llama_context * ctx);
 
-// Set whether the context outputs the input embeddings of a specific layer
-LLAMA_API void llama_set_embeddings_layer_inp(struct llama_context * ctx, uint32_t lid, bool value);
-
-// mirrors:
-// LLAMA_API float * llama_get_embeddings(struct llama_context * ctx);
-LLAMA_API float * llama_get_embeddings_layer_inp(struct llama_context * ctx, uint32_t lid);
-
 // MAD-LAB INTERIOR TAPS. Arm a layer whose input hidden state this process cannot
 // compute -- it lies outside this process's pipeline band -- and will instead be handed
 // over the dense-segment wire by the segment that owns it. This reserves the same host
@@ -310,18 +310,13 @@ LLAMA_API bool llama_set_layer_inp_data(struct llama_context * ctx, uint32_t lid
 // leave their rows unwritten. 0 (default) copies every row.
 LLAMA_API void llama_set_layer_inp_tail(struct llama_context * ctx, int32_t n_tail);
 
-LLAMA_API llama_context * llama_get_ctx_other(struct llama_context * ctx);
+// Label of option i of a decision model ("<arch>.decision.labels"), nullptr past the last one
+LLAMA_API const char * llama_model_decision_label(const struct llama_model * model, uint32_t i);
 
 //
 // model/context data extraction
 //
 
-LLAMA_API int32_t llama_model_dflash_selector_top_k(const struct llama_model * model);
-
-// returns pointer to the target-model layer indices
-LLAMA_API const int32_t * llama_model_target_layer_ids  (const struct llama_model * model);
-// returns the number of extracted layers from target model
-LLAMA_API uint32_t        llama_model_target_layer_ids_n(const struct llama_model * model);
 // returns the DFlash hyper-connection stream multiplier
 LLAMA_API uint32_t        llama_model_dflash_hc_mult    (const struct llama_model * model);
 LLAMA_API uint32_t        llama_model_dflash_block_size (const struct llama_model * model);
@@ -427,7 +422,6 @@ LLAMA_API void llama_hint_trace_accept(struct llama_context * ctx, llama_seq_id 
 // already warm for hash-layer experts). Default adaptive ON; WP_DRAFT_ADAPTIVE=0
 // always returns true. No-op / true if paging disabled.
 LLAMA_API bool llama_wp_draft_oracle_should_run(struct llama_context * ctx);
-
 // retrieves the whole token embedding matrix in F32 format (n_embd * n_vocab)
 // returns total number of elements or 0 on error
 // if out is nullptr, returns the number of tokens without writing to out
@@ -537,3 +531,6 @@ LLAMA_API void llama_memory_rs_view_clear(llama_memory_t mem, llama_seq_id seq_i
 // LLAMA_GDN_REPLAY: true while seq_id has a rollback that only its next ubatch applies; its state cannot
 // be serialized until then (state_write asserts)
 LLAMA_API bool llama_memory_rs_pending(llama_memory_t mem, llama_seq_id seq_id);
+
+// each sequence is paired with an unconditional one at n_seq_max / 2 + seq_id, in a unified KV cache
+LLAMA_API bool llama_model_classifier_free_guidance(const struct llama_model * model);

@@ -25,7 +25,7 @@
 #include "llama.h"
 
 #include "../src/llama-arch.h"
-#include "../src/llama-model-saver.h"
+#include "test-kv-writer.h"
 
 #include <algorithm>
 #include <cmath>
@@ -143,7 +143,7 @@ static void add_tensor_meta(struct gguf_context * ctx, const char * name, int64_
 
 static gguf_context_ptr make_gguf() {
     gguf_context_ptr ret(gguf_init_empty());
-    llama_model_saver ms(LLM_ARCH_DEEPSEEK41, ret.get());
+    kv_writer ms(LLM_ARCH_DEEPSEEK41, ret.get());
 
     ms.add_kv(LLM_KV_GENERAL_ARCHITECTURE,      llm_arch_name(LLM_ARCH_DEEPSEEK41));
     ms.add_kv(LLM_KV_VOCAB_SIZE,                n_vocab);

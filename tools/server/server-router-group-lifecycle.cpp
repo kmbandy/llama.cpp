@@ -464,6 +464,7 @@ const std::vector<std::string> & router_reserved_option_keys() {
         "LLAMA_ARG_API_KEY_FILE",
         "LLAMA_ARG_MODELS_DIR",
         "LLAMA_ARG_MODELS_MAX",
+        "LLAMA_ARG_MODELS_MEMORY_MARGIN",
         "LLAMA_ARG_MODELS_PRESET",
         "LLAMA_ARG_MODELS_AUTOLOAD",
         "LLAMA_ARG_MODELS_IDLE_TIMEOUT",
@@ -473,6 +474,8 @@ const std::vector<std::string> & router_reserved_option_keys() {
         "LLAMA_ARG_BOARD_TOKEN_FILE",
         "LLAMA_ARG_NODE_TOKEN_FILE",
         "LLAMA_ARG_NODE_BIND",
+        "LLAMA_ARG_CONNECT",
+        "LLAMA_ARG_CONNECT_CODE",
     };
     return keys;
 }
