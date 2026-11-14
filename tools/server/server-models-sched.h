@@ -91,6 +91,9 @@ struct server_models_sched {
     void leave(std::unique_lock<std::mutex> & lk, const std::string & model_id);
     bool queue_empty(std::unique_lock<std::mutex> & lk);
 
+    // fork: true if a queued request is waiting for this model (caller holds models.mutex)
+    bool is_wanted(const std::string & model_id);
+
     // true if it is this model's turn to load, and nobody is loading it yet
     bool try_claim(std::unique_lock<std::mutex> & lk, const std::string & model_id);
 

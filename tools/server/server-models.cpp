@@ -1785,7 +1785,12 @@ admission_result server_models::decide_admission_locked(const std::string & name
         const std::string rmachine = admission_machine(inst.meta.machine);
         r.ram       = { { rmachine, ram_machines.count(rmachine) ? resident_ram_bytes_locked(other) : 0 } };
         r.last_used = inst.meta.last_used;
-        r.busy      = inst.req_count > 0;
+        // A model still coming up, or one a queued request is waiting on, has no request in flight yet but
+        // is not idle: it was loaded (often by evicting someone) for that request. Evicting it here made two
+        // waiters evict each other forever (a group's worker took the card back from the model that had just
+        // evicted the group), and the waiting request got a 503. Count it as busy, so this load queues behind it.
+        r.busy      = inst.req_count > 0 || inst.meta.status == SERVER_MODEL_STATUS_LOADING ||
+                      (sched && sched->is_wanted(other));
         r.pinned    = p.pinned;
         r.held      = is_held_locked(other); // a worker is held through its spine
         in.residents.push_back(std::move(r));

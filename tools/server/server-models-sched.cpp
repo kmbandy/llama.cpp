@@ -151,6 +151,10 @@ void server_models_sched::leave(std::unique_lock<std::mutex> & lk, const std::st
     }
 }
 
+bool server_models_sched::is_wanted(const std::string & model_id) {
+    return find(model_id) != nullptr;
+}
+
 bool server_models_sched::queue_empty(std::unique_lock<std::mutex> & lk) {
     check_lock(lk);
     return queue.empty();
