@@ -1,15 +1,30 @@
 #include "pipe-expert-dispatcher.h"
+#include "pipe-span-trace.h"
 
 #include "ggml.h"
+#include "ggml-alloc.h"
+#include "ggml-backend.h"
 #include "llama-impl.h"
 #include "pipe-transport.h"
 #include "pipe-reduce-simd.h"
 #include "pipe-expert-shm.h"
 #include "pipe-thread-pool.h"
 #include "pipe-issue-trace.h"
+#include "weight-pager/wp-placement.h"
+
+// WP_DISPATCH_DEVICE_PLANE: ggml-cuda/HIP helpers, weak so a CPU-only build links and simply never engages
+// (the same convention as ggml_backend_cuda_host_alloc_coherent in pipe-expert-dispatch-graph.cpp).
+extern "C" {
+bool ggml_backend_cuda_devplane_ipc_get_handle(void * ptr, void * handle64) __attribute__((weak));
+bool ggml_backend_cuda_devplane_pci_bus_id(int device, char * out, size_t out_size) __attribute__((weak));
+bool ggml_backend_cuda_devplane_unified_memory(void) __attribute__((weak));
+int  ggml_backend_cuda_get_device_count(void) __attribute__((weak));
+ggml_backend_buffer_type_t ggml_backend_cuda_buffer_type(int device) __attribute__((weak));
+}
 
 #include <algorithm>
 #include <numeric>
+#include <unistd.h>
 #include <array>
 #include <atomic>
 #include <cmath>
@@ -26,6 +41,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <shared_mutex>
 #include <set>
 #include <sstream>
 #include <stdexcept>
@@ -38,12 +54,25 @@
 // poll() for concurrent harvest of worker responses (POSIX; the dispatcher
 // already assumes POSIX sockets).
 #include <poll.h>
+#include <arpa/inet.h>
+#include <ifaddrs.h>
+#include <netinet/in.h>
 #include <cerrno>
 
 namespace pipe_expert_dispatcher {
 namespace {
 
 inproc_backend_factory g_inproc_factory = nullptr;
+
+// WP_TRUNK_INPROC_ASYNC_MIN_TOKENS (default 64; 0 disables the async path). Requests
+// with n_tokens below this run synchronously at wait, as before the async engine.
+int32_t inproc_async_min_tokens() {
+    static const int32_t value = [] {
+        const char * e = std::getenv("WP_TRUNK_INPROC_ASYNC_MIN_TOKENS");
+        return (e != nullptr && e[0] != '\0') ? (int32_t) std::strtol(e, nullptr, 10) : (int32_t) 64;
+    }();
+    return value;
+}
 
 static bool dispatch_hash_trace_enabled() {
     static const bool enabled = [] {
@@ -150,10 +179,35 @@ bool split_frame_enabled() {
 }
 
 // WP_LOCAL_SHM=1 enables the per-worker shared-memory transport. It is only
-// selected after HELLO and only for an exact 127.0.0.1 endpoint.
+// selected after HELLO and only for an endpoint on this host (see endpoint_is_local).
 bool local_shm_enabled() {
     const char * value = std::getenv("WP_LOCAL_SHM");
     return value != nullptr && std::strcmp(value, "1") == 0;
+}
+
+// Whether a worker endpoint host is this machine: a loopback address, or an IPv4 address assigned to one of
+// this host's interfaces. The router health-checks workers on their LAN/tailnet address, so a co-located
+// worker listens there rather than on 127.0.0.1, and its shm ring must still be used.
+bool endpoint_is_local(const std::string & host) {
+    if (host == "127.0.0.1" || host == "localhost") {
+        return true;
+    }
+    in_addr want{};
+    if (inet_pton(AF_INET, host.c_str(), &want) != 1) {
+        return false;
+    }
+    ifaddrs * ifs = nullptr;
+    if (getifaddrs(&ifs) != 0) {
+        return false;
+    }
+    bool local = false;
+    for (const ifaddrs * it = ifs; it != nullptr && !local; it = it->ifa_next) {
+        if (it->ifa_addr != nullptr && it->ifa_addr->sa_family == AF_INET) {
+            local = ((const sockaddr_in *) it->ifa_addr)->sin_addr.s_addr == want.s_addr;
+        }
+    }
+    freeifaddrs(ifs);
+    return local;
 }
 
 // WP_CONCURRENT_ISSUE -- default OFF. Independent of, and deliberately NOT
@@ -473,7 +527,35 @@ size_t gpu_unpack_min_tokens() {
 extern "C" {
 __attribute__((weak)) bool ggml_cuda_expert_wire_unpack_ml8_4_fold(
     const uint8_t * packed, int64_t ne, bool accumulate);
+__attribute__((weak)) bool ggml_cuda_expert_wire_unpack_ml8_4_fold_on(
+    int device, const uint8_t * packed, int64_t ne, bool accumulate);
 __attribute__((weak)) bool ggml_cuda_expert_wire_unpack_ml8_4_download(float * dst, int64_t ne);
+}
+
+// WP_EXPERT_WIRE_GPU_UNPACK_DEVICE: HIP ordinal of the spine GPU that runs the
+// dequant (physical ordinal, as hipSetDevice sees it). Unset = the calling
+// thread's current device (the old behaviour). Set it explicitly on multi-GPU
+// hosts: a fresh dispatcher thread's current device is whatever HIP defaults
+// to, which says nothing about where the spine lives.
+int gpu_unpack_device() {
+    static const int d = [] {
+        const char * value = std::getenv("WP_EXPERT_WIRE_GPU_UNPACK_DEVICE");
+        if (value == nullptr || value[0] == '\0') {
+            return -1;
+        }
+        return std::atoi(value);
+    }();
+    return d;
+}
+
+// Dequant on the configured device when the build has the _on entry point;
+// otherwise the legacy current-device entry point.
+bool gpu_unpack_fold(const uint8_t * packed, int64_t ne, bool accumulate) {
+    if (ggml_cuda_expert_wire_unpack_ml8_4_fold_on != nullptr) {
+        return ggml_cuda_expert_wire_unpack_ml8_4_fold_on(gpu_unpack_device(), packed, ne, accumulate);
+    }
+    return ggml_cuda_expert_wire_unpack_ml8_4_fold != nullptr &&
+           ggml_cuda_expert_wire_unpack_ml8_4_fold(packed, ne, accumulate);
 }
 
 // WP_DISPATCH_UNION=1 -- measurement only, no behaviour change. Logs how many
@@ -1062,6 +1144,7 @@ struct dispatcher::impl {
         int32_t                  layer       = -1;
         uint32_t                 total_rows  = 0;
         uint32_t                 chunk_count = 0;
+        uint64_t                 seq_id      = 0;   // the dispatch's seq: every response frame must echo it
         std::vector<uint32_t>    token_ids;   // copy; empty means identity rows
         std::string              endpoint;
         std::string              assignment_desc;
@@ -1083,24 +1166,40 @@ struct dispatcher::impl {
     };
 
     // WP_DISPATCH_RECV_AHEAD: one persistent reader thread per worker socket,
-    // mirroring socket_writer's lifecycle exactly (start/stop, failure latch,
-    // shutdown-on-destruction) but for the RECEIVE side. Unlike socket_writer
-    // there is no FIFO queue -- like concurrent_sender, one job slot posted
-    // then waited-on by the graph thread (via the job's own mutex/cv, not
-    // this one) -- because a worker never has two stream_wire requests
-    // outstanding on its socket at once (see start_recv_ahead()).
+    // mirroring socket_writer's lifecycle (start/stop, failure latch,
+    // shutdown-on-destruction) but for the RECEIVE side. A worker answers its
+    // requests strictly in the order they were sent on its socket, so the
+    // reader drains `jobs` front to back, one job at a time, each exactly as
+    // a lone job always was. Several are queued when up to four dispatches are open
+    // on the same worker (row-group lanes). The graph thread waits on each
+    // job's own mutex/cv, not this one.
     struct socket_reader {
-        pipe_socket_ptr                 socket;
-        std::string                     endpoint;
-        std::thread                     thread;
-        std::mutex                      mutex;
-        std::condition_variable         cv;
-        bool                            stop    = false;
-        bool                            failed  = false;
-        std::string                     error_msg;
-        bool                            has_job = false;
-        std::shared_ptr<recv_ahead_job> job;
+        pipe_socket_ptr                                 socket;
+        std::string                                     endpoint;
+        int                                             worker_index = -1;   // WP_SPINE_SPAN_TRACE aux
+        std::thread                                     thread;
+        std::mutex                                      mutex;
+        std::condition_variable                         cv;
+        bool                                            stop   = false;
+        bool                                            failed = false; // latched by a failed job: the stream is not resynced
+        std::string                                     error_msg;
+        std::deque<std::shared_ptr<recv_ahead_job>>     jobs;   // FIFO, front is running
     };
+
+    // WP_DISPATCH_DEVICE_PLANE (default off): two spine-side slots on the spine GPU, shared by every worker that
+    // engages. Slot 0 = group 0 / non-lane dispatches, slot 1 = group 1. Each slot is its own ggml context and
+    // buffer (buffer base == tensor data, so the whole allocation is one hipMalloc and one IPC handle).
+    struct devplane_slot_state {
+        ggml_context *          ctx    = nullptr;
+        ggml_backend_buffer_t   buf    = nullptr;
+        ggml_tensor *           tensor = nullptr;
+        std::array<uint8_t, 64> handle{};
+    };
+    std::array<devplane_slot_state, 2> devplane_slots_{};
+    bool     devplane_slots_ready_ = false;   // slots allocated and exported
+    bool     devplane_engaged_     = false;   // at least one worker accepted the attach
+    int      devplane_device_      = -1;      // spine device index the slots live on
+    uint32_t devplane_max_tokens_  = 0;
 
     struct worker {
         endpoint                                 target;
@@ -1109,6 +1208,7 @@ struct dispatcher::impl {
         std::unique_ptr<inproc_backend>          inproc;
         pipe_socket_ptr                          socket;
         std::unique_ptr<pipe_expert_shm_ring>    shm;
+        bool                                     devplane = false;   // attach accepted; rows may come from the slot
         std::unique_ptr<socket_writer>           writer;
         std::unique_ptr<socket_reader>           reader;   // WP_DISPATCH_RECV_AHEAD
         std::unique_ptr<concurrent_sender>       sender;
@@ -1143,6 +1243,9 @@ struct dispatcher::impl {
         // flush_writer()s to enforce the same "not sent yet" error contract
         // before returning.
         bool                                stream_sent_via_writer = false;
+        // WP_DISPATCH_DEVICE_PLANE: payload/stream_payloads are PIPE_EXPERT_DEVPLANE_REQ/_CHUNK frames (control +
+        // slot reference, no activation bytes). Selects the frame type at every send site in issue_requests.
+        bool                                devplane_frame = false;
         // PER-REQUEST split-frame decision (2026-08-27). WP_SPLIT_FRAME used to
         // be a connection-lifetime latch, so EVERY request paid two frames --
         // but split-frame exists only to carry WP_DISPATCH_DEDUP_ACTIVATIONS,
@@ -1222,6 +1325,9 @@ struct dispatcher::impl {
         // In-process trunk workers: skip encode/TCP. Dispatch runs in
         // await/finish, not issue — HIP graph capture is still open then.
         pipe_expert_dispatch_req            inproc_wire;
+        // WP_TRUNK_INPROC_ASYNC_MIN_TOKENS: nonzero when issue submitted inproc_wire to the
+        // engine (moved out of inproc_wire); await_response collects it. 0 = dispatch at wait.
+        uint64_t                            inproc_ticket = 0;
 
         // WP_DISPATCH_RECV_AHEAD: set by start_recv_ahead() right after this
         // request is issued; non-null means a reader thread is (or will be)
@@ -1316,6 +1422,17 @@ struct dispatcher::impl {
     prefetch_hint_stats                                 hint_stats;
     pending_deferred_batch                              pending_def;
     size_t                                              in_flight     = 0;
+    // WP_ISSUE_OFFLOAD: begin_dispatch may run on the graph dispatcher's issue
+    // thread while finish_dispatch runs on the graph thread (two different
+    // handles). stats_mu_ guards in_flight, the gap accounting that
+    // note_in_flight_delta() maintains, last_stats and the poison() counters.
+    // residency_mu_ guards each worker's residency LRU and speed fit: written
+    // by update_residency()/update_speed_estimate() (finish side), read by
+    // choose_worker()'s balancing branch (plan side, shared). Lock order:
+    // stats_mu_ -> dispatch_map_mutex_. Nothing else is shared between the two
+    // threads; see offload_safe().
+    mutable std::mutex                                  stats_mu_;
+    mutable std::shared_mutex                           residency_mu_;
     int32_t                                             n_embd        = 0;
     int32_t                                             n_ff_exp      = 0;
     int32_t                                             n_expert      = 0;
@@ -1346,10 +1463,40 @@ struct dispatcher::impl {
     // one map is present in the other; consumers look it up with .at(layer)
     // rather than re-deriving it.
     std::map<int32_t, bool>                             layer_slice_mode;
+    // WP_LOCAL_EXPERT_OWNER: per-layer local table (1 = local). Built once in build_routes().
+    // Empty map = feature off.
+    std::map<int32_t, std::vector<uint8_t>>             local_expert_masks;
+    // WP_DISPATCH_ALLOW_LOCAL_ONLY: last main-stack layer (n_layer-1), -1 = unknown.
+    int32_t                                             local_universe_last_layer_ = -1;
+    // WP_DISPATCH_ALLOW_LOCAL_ONLY=1 with WP_LOCAL_EXPERT_OWNER: layers 0..local_universe_last_layer_ are
+    // routed on top of the worker-claimed set. A layer no worker claims is legal only when the local owner holds
+    // every one of its experts (build_routes then gives it an empty route table; begin_dispatch never sees it).
+    bool local_only_universe_enabled() const {
+        const char * gate  = std::getenv("WP_DISPATCH_ALLOW_LOCAL_ONLY");
+        const char * owner = std::getenv("WP_LOCAL_EXPERT_OWNER");
+        return gate != nullptr && gate[0] == '1' && owner != nullptr && owner[0] != '\0' &&
+               local_universe_last_layer_ >= 0;
+    }
+    std::set<int32_t> local_route_layers(const std::set<int32_t> & claimed) const {
+        std::set<int32_t> layers = claimed;
+        if (local_only_universe_enabled()) {
+            for (int32_t layer = 0; layer <= local_universe_last_layer_; ++layer) {
+                layers.insert(layer);
+            }
+        }
+        return layers;
+    }
+    const std::vector<uint8_t> * local_mask_of(int32_t layer) const {
+        if (local_expert_masks.empty()) {
+            return nullptr;
+        }
+        const auto it = local_expert_masks.find(layer);
+        return it != local_expert_masks.end() ? &it->second : nullptr;
+    }
     int                                                 defer_k_value = 0;
     uint32_t                                            defer_max_width_ = 32;
     std::string                                         model_identity;
-    bool                                                poisoned = false;
+    std::atomic<bool>                                   poisoned{ false };
     bool                                                collect_stats = false;
     bool                                                speed_split   = false;
     // WP_DISPATCH_STATIC_ASSIGN, latched once per dispatcher. Read by BOTH
@@ -1450,7 +1597,8 @@ struct dispatcher::impl {
     // WP_DISPATCH_WEIGHTS="port=w[,port=w...]" and the sugar
     // WP_DISPATCH_BIAS_1070=N (port 8803). Indexed by workers[] index.
     std::vector<int>                                    worker_weights_;
-    int                                                 decode_prefer_port_ = 8803;
+    // Off unless WP_DISPATCH_DECODE_PORT is set: the ctor always assigns this from the env, so no machine's port is a default.
+    int                                                 decode_prefer_port_ = 0;
     uint32_t                                            decode_max_tokens_  = 8;
     uint64_t                                            temporal_n_pairs = 0;
     uint64_t                                            temporal_sum_overlap = 0;
@@ -1483,7 +1631,9 @@ struct dispatcher::impl {
     dispatch_clock::time_point window_wall_begin{};
     bool                       window_sample_ok = false;
 
-    explicit impl(const std::vector<endpoint> & endpoints, const std::map<int32_t, int32_t> & layer_n_expert) :
+    explicit impl(const std::vector<endpoint> & endpoints, const std::map<int32_t, int32_t> & layer_n_expert,
+                  int32_t last_layer, int32_t n_embd_hint, int32_t n_ff_exp_hint,
+                  int32_t n_expert_hint, int32_t n_expert_used_hint) :
                 speed_split(speed_split_enabled()),
                 static_assign(static_assign_enabled()),
                 plan_threads_(dispatch_plan_threads_enabled(static_assign)),
@@ -1495,6 +1645,15 @@ struct dispatcher::impl {
                 dispatch_stream_chunks_(dispatch_stream_chunks_enabled()),
                 dispatch_chunks_(dispatch_chunks_enabled()) {
         layer_n_expert_ = layer_n_expert;
+        local_universe_last_layer_ = last_layer;
+        // WP_DISPATCH_ALLOW_LOCAL_ONLY: with no worker connected, n_expert is otherwise only learned from HELLO
+        // (0 here), which makes every layer's expert count 0. The model's n_expert is the hint.
+        if (local_only_universe_enabled()) {
+            n_embd        = n_embd_hint;
+            n_ff_exp      = n_ff_exp_hint;
+            n_expert      = n_expert_hint;
+            n_expert_used = n_expert_used_hint;
+        }
         if (dispatch_chunks_ > 1) {
             if (!static_assign) {
                 static_assign = true;
@@ -1573,8 +1732,32 @@ struct dispatcher::impl {
             throw std::runtime_error("expert dispatcher failed to initialize TCP transport");
         }
 
+        // WP_DISPATCH_ALLOW_LOCAL_ONLY=1: when the local owner holds every routed expert of every main-stack
+        // layer, no remote worker is needed at all. Skip the connect (and so HELLO and every send) entirely.
+        bool skip_connect = false;
+        if (local_only_universe_enabled()) {
+            const std::set<int32_t> universe = local_route_layers({});
+            build_local_expert_masks(universe);
+            skip_connect = true;
+            for (int32_t layer : universe) {
+                if (layer_expert_count(layer) <= 0) {
+                    continue;
+                }
+                const std::vector<uint8_t> * mask = local_mask_of(layer);
+                if (mask == nullptr || std::find(mask->begin(), mask->end(), (uint8_t) 0) != mask->end()) {
+                    skip_connect = false;
+                    break;
+                }
+            }
+            if (skip_connect) {
+                std::fprintf(stderr, "expert dispatch: WP_DISPATCH_ALLOW_LOCAL_ONLY=1: local owner holds every "
+                                     "routed expert of layers 0..%d; no remote worker is connected\n",
+                             (int) local_universe_last_layer_);
+            }
+        }
+
         std::set<std::string> seen_endpoints;
-        for (endpoint target : endpoints) {
+        for (endpoint target : (skip_connect ? std::vector<endpoint>{} : endpoints)) {
             if (target.host.empty() || target.port <= 0 || target.port > 65535) {
                 throw std::invalid_argument("expert dispatcher has an invalid worker endpoint");
             }
@@ -1600,6 +1783,7 @@ struct dispatcher::impl {
                              label.c_str(),
                              connected.hello.expert_first, connected.hello.expert_last,
                              connected.hello.n_slots, connected.hello.layers.size());
+                devplane_attach_inproc(connected, label);
             } else {
             bool retryable_connect = false;
             do {
@@ -1677,6 +1861,9 @@ struct dispatcher::impl {
             client.coverage.clear();
             client.shm_name.clear();
             client.shm_tokens         = 0;
+            // WP_DISPATCH_DEVICE_PLANE tail belongs to the worker's advertisement, not the spine's client HELLO.
+            client.devplane_flags     = 0;
+            client.pci_bus_id.clear();
             std::vector<uint8_t> payload = pipe_encode_expert_hello(client);
             if (!pipe_send_frame(*connected.socket, PIPE_HELLO, 0, payload.data(), payload.size())) {
                 throw std::runtime_error("expert dispatcher failed to send HELLO to worker " + label);
@@ -1704,7 +1891,7 @@ struct dispatcher::impl {
             }
             }
 
-            if (local_shm_enabled() && target.host == "127.0.0.1" &&
+            if (local_shm_enabled() && endpoint_is_local(target.host) &&
                 !connected.hello.shm_name.empty()) {
                 connected.shm = pipe_expert_shm_ring::attach(connected.hello.shm_name);
                 if (!connected.shm) {
@@ -1714,9 +1901,14 @@ struct dispatcher::impl {
                 }
             }
 
+            // WP_DISPATCH_DEVICE_PLANE (default off): attach the worker to the spine-side slots if it engages.
+            devplane_try_attach(connected, label);
+
             public_workers.push_back(connected.info);
             workers.push_back(std::move(connected));
         }
+
+        doorbell_setup();
 
         // WP_ISSUE_WIDEST_FIRST: precompute a widest-slice-first SEND order from
         // the width already advertised in HELLO (expert_last-expert_first+1). A
@@ -1759,6 +1951,373 @@ struct dispatcher::impl {
         if (req_log_ != nullptr) fclose(req_log_);
         if (writer_log_ != nullptr) fclose(writer_log_);
         if (routing_dump_ != nullptr) fclose(routing_dump_);
+        devplane_free_slots();
+    }
+
+    // ---- WP_DOORBELL: shm ring shared with the single worker (pipe-doorbell.h) ----------------------------
+
+    std::unique_ptr<pipe_doorbell_segment> doorbell_seg;
+    bool                                   doorbell_engaged = false;
+    float                                  doorbell_clamp   = 0.0f;
+
+    static bool doorbell_gate_on() {
+        static const bool on = [] {
+            const char * e = std::getenv("WP_DOORBELL");
+            return e != nullptr && std::strcmp(e, "1") == 0;
+        }();
+        return on;
+    }
+
+    static size_t doorbell_align(size_t v) {
+        return pipe_doorbell_round_up(v, PIPE_DOORBELL_ALIGN);
+    }
+
+    static void doorbell_refuse(const std::string & why) {
+        std::fprintf(stderr, "WARN expert dispatch: WP_DOORBELL refused: %s; using the socket path\n", why.c_str());
+    }
+
+    // Runs once, after every worker connected. Engages only for exactly one worker socket: with one static worker every
+    // expert has at most one candidate, so the worker can rebuild the routing from the ring. Any failure leaves the
+    // connection on the socket path (doorbell_engaged stays false). Ring blocks are allocated here, for every ring entry,
+    // so the table is complete at ATTACH.
+    void doorbell_setup() {
+        if (!doorbell_gate_on()) {
+            return;
+        }
+        std::string why;
+        if (!wp_doorbell_prereqs_ok(&why)) {
+            doorbell_refuse(why);
+            return;
+        }
+        if (workers.size() != 1 || workers[0].inproc || !workers[0].socket) {
+            doorbell_refuse("needs exactly one worker socket (have " + std::to_string(workers.size()) + ")");
+            return;
+        }
+        const int64_t depth = wp_doorbell_ring_depth();
+        const int64_t cap   = wp_doorbell_ring_cap_tokens();
+        if (n_embd <= 0 || n_expert_used <= 0 || depth <= 0 || cap <= 0) {
+            doorbell_refuse("unknown n_embd or n_expert_used, or WP_WAIT_RING_SLOTS is 0");
+            return;
+        }
+        const size_t n_e       = (size_t) n_embd;
+        const size_t k         = (size_t) n_expert_used;
+        const size_t row_bytes = pipe_expert_wire_row_bytes(n_embd);
+        const size_t ucap      = (size_t) cap;
+        const size_t per_entry = doorbell_align(sizeof(ggml_wait_ctrl)) + doorbell_align(ucap * n_e * 4) +
+                                 doorbell_align(ucap * row_bytes) + 2 * doorbell_align(ucap * k * 4) +
+                                 doorbell_align(ucap);
+        const size_t tag_bytes = doorbell_align((size_t) wp_doorbell_tag_slots() * sizeof(int32_t));
+        const size_t bytes = pipe_doorbell_round_up(PIPE_DOORBELL_HEADER_BYTES + (size_t) depth * per_entry + tag_bytes,
+                                                    PIPE_DOORBELL_PAGE);
+
+        static std::atomic<uint32_t> seg_seq{ 0 };
+        const std::string name = "/llpp-db-" + std::to_string((long) getpid()) + "-" +
+                                 std::to_string(seg_seq.fetch_add(1, std::memory_order_relaxed));
+        std::string err;
+        std::unique_ptr<pipe_doorbell_segment> seg = pipe_doorbell_segment::create(name, bytes, &err);
+        if (!seg) {
+            doorbell_refuse("shm create failed: " + err);
+            return;
+        }
+        // Unset WP_DOORBELL_DEVICE: the spine GPU whose PCI bus id is the worker's (the device its ops run on), not ordinal 0.
+        // Same bus-id match as devplane_try_attach(). An explicit WP_DOORBELL_DEVICE always wins.
+        const char * dev_env = std::getenv("WP_DOORBELL_DEVICE");
+        int          device  = 0;
+        if (dev_env != nullptr && dev_env[0] != '\0') {
+            device = std::atoi(dev_env);
+        } else {
+            const std::string & bus = workers[0].hello.pci_bus_id;
+            const int n_devices = ggml_backend_cuda_get_device_count != nullptr ? ggml_backend_cuda_get_device_count() : 0;
+            int found = -1;
+            std::string available;
+            for (int d = 0; d < n_devices; ++d) {
+                char dbus[32] = {};
+                if (ggml_backend_cuda_devplane_pci_bus_id == nullptr || !ggml_backend_cuda_devplane_pci_bus_id(d, dbus, sizeof(dbus))) {
+                    continue;
+                }
+                available += (available.empty() ? "" : ", ") + std::string("device ") + std::to_string(d) + "=" + dbus;
+                if (found < 0 && !bus.empty() && bus == dbus) {
+                    found = d;
+                }
+            }
+            if (found < 0) {
+                throw std::runtime_error("WP_DOORBELL: no GPU has the worker's pci bus id '" + bus +
+                                         "' (available: " + (available.empty() ? std::string("none") : available) +
+                                         "); set WP_DOORBELL_DEVICE explicitly");
+            }
+            device = found;
+        }
+        if (!seg->register_device(device, &err)) {
+            doorbell_refuse("register on device " + std::to_string(device) + " failed: " + err);
+            return;
+        }
+        // The GPU ops take host pointers as device pointers. Only engage when the two address spaces coincide.
+        if (seg->device_base() != seg->host_base()) {
+            doorbell_refuse("device address differs from host address; the publish and wait ops need host pointers");
+            return;
+        }
+        for (int64_t r = 0; r < depth; ++r) {
+            pipe_doorbell_slot s;
+            const uint32_t ri = (uint32_t) r;
+            const bool ok =
+                seg->alloc(sizeof(ggml_wait_ctrl), PIPE_DOORBELL_KIND_WAIT_CTRL, -1, 0, ri, &s, &err) &&
+                seg->alloc(ucap * n_e * 4, PIPE_DOORBELL_KIND_WAIT_DATA, -1, 0, ri, &s, &err) &&
+                seg->alloc(ucap * row_bytes, PIPE_DOORBELL_KIND_RING_PACKED, -1, 0, ri, &s, &err) &&
+                seg->alloc(ucap * k * 4, PIPE_DOORBELL_KIND_RING_IDS, -1, 0, ri, &s, &err) &&
+                seg->alloc(ucap * k * 4, PIPE_DOORBELL_KIND_RING_WTS, -1, 0, ri, &s, &err) &&
+                seg->alloc(ucap, PIPE_DOORBELL_KIND_RING_VALID, -1, 0, ri, &s, &err);
+            if (!ok) {
+                doorbell_refuse("segment alloc failed: " + err);
+                return;
+            }
+        }
+
+        // Tag -> layer table (see the graph's publish build). Key: OPAQUE, layer -1, group 0, ring_index 0.
+        {
+            pipe_doorbell_slot s;
+            if (!seg->alloc(tag_bytes, PIPE_DOORBELL_KIND_OPAQUE, -1, 0, 0, &s, &err)) {
+                doorbell_refuse("segment alloc failed (tag table): " + err);
+                return;
+            }
+        }
+
+        const char * clamp_env = std::getenv("WP_DOORBELL_SWIGLU_CLAMP");
+        pipe_expert_doorbell_attach attach;
+        attach.shm_name    = seg->name();
+        attach.shm_size    = (uint64_t) seg->size();
+        attach.swiglu_clamp = (clamp_env != nullptr && clamp_env[0] != '\0') ? (float) std::atof(clamp_env) : 0.0f;
+        attach.slots       = seg->slots();
+
+        worker & w = workers[0];
+        try {
+            const std::vector<uint8_t> payload = pipe_encode_expert_doorbell_attach(attach);
+            if (!pipe_send_frame(*w.socket, PIPE_EXPERT_DOORBELL_ATTACH, 0, payload.data(), payload.size())) {
+                doorbell_refuse("failed to send DOORBELL_ATTACH");
+                return;
+            }
+            pipe_frame_type type = PIPE_HELLO;
+            uint64_t        seq_id = 0;
+            std::vector<uint8_t> reply;
+            if (!pipe_recv_frame(*w.socket, type, seq_id, reply) || type != PIPE_EXPERT_DOORBELL_ATTACH_ACK || seq_id != 0) {
+                doorbell_refuse("worker sent no DOORBELL_ATTACH_ACK");
+                return;
+            }
+            const pipe_expert_doorbell_attach_ack ack = pipe_decode_expert_doorbell_attach_ack(reply.data(), reply.size());
+            if (!ack.accepted) {
+                doorbell_refuse("worker refused: " + ack.reason);
+                return;
+            }
+        } catch (const std::exception & e) {
+            doorbell_refuse(std::string("attach exchange failed: ") + e.what());
+            return;
+        }
+        doorbell_seg     = std::move(seg);
+        doorbell_clamp   = attach.swiglu_clamp;
+        doorbell_engaged = true;
+        std::fprintf(stderr, "WARN expert dispatch: WP_DOORBELL engaged (shm %s, %lld ring entries x %lld tokens, device %d)\n",
+                     name.c_str(), (long long) depth, (long long) cap, device);
+    }
+
+    // ---- WP_DISPATCH_DEVICE_PLANE (items 3-4) -------------------------------------------------------------
+
+    static bool devplane_gate_on() {
+        static const bool on = [] {
+            const char * e = std::getenv("WP_DISPATCH_DEVICE_PLANE");
+            return e != nullptr && std::strcmp(e, "1") == 0;
+        }();
+        return on;
+    }
+
+    // WP_DISPATCH_DEVICE_PLANE_MAX_TOKENS: slot capacity in tokens. Default 8192 (the production prefill ubatch).
+    static uint32_t devplane_env_max_tokens() {
+        static const uint32_t v = [] {
+            const char * e = std::getenv("WP_DISPATCH_DEVICE_PLANE_MAX_TOKENS");
+            const long n = (e != nullptr && e[0] != '\0') ? std::strtol(e, nullptr, 10) : 8192;
+            return n > 0 ? (uint32_t) n : (uint32_t) 8192;
+        }();
+        return v;
+    }
+
+    // One WARN per refusal. The worker stays on the host path.
+    static bool devplane_refuse(const std::string & label, const std::string & why) {
+        std::fprintf(stderr, "WARN expert dispatch: WP_DISPATCH_DEVICE_PLANE refused for %s: %s; using the host path\n",
+                     label.c_str(), why.c_str());
+        return false;
+    }
+
+    void devplane_free_slots() {
+        for (devplane_slot_state & s : devplane_slots_) {
+            if (s.buf != nullptr) {
+                ggml_backend_buffer_free(s.buf);
+            }
+            if (s.ctx != nullptr) {
+                ggml_free(s.ctx);
+            }
+            s = devplane_slot_state{};
+        }
+        devplane_slots_ready_ = false;
+    }
+
+    // Allocates the two slots on the spine GPU `device` (plain device allocations through its CUDA buffer type) and
+    // exports their base pointers. Called once, by the first worker that passes the checks in devplane_try_attach().
+    bool devplane_alloc_slots(int device, std::string & why) {
+        if (ggml_backend_cuda_devplane_ipc_get_handle == nullptr || ggml_backend_cuda_buffer_type == nullptr) {
+            why = "this build has no HIP IPC device plane";
+            return false;
+        }
+        ggml_backend_buffer_type_t buft = ggml_backend_cuda_buffer_type(device);
+        if (buft == nullptr) {
+            why = "no CUDA buffer type for spine device " + std::to_string(device);
+            return false;
+        }
+        const uint32_t max_tokens = devplane_env_max_tokens();
+        for (devplane_slot_state & s : devplane_slots_) {
+            ggml_init_params params{ ggml_tensor_overhead() + 64, nullptr, true };
+            s.ctx = ggml_init(params);
+            if (s.ctx == nullptr) {
+                why = "ggml_init failed for a device-plane slot";
+                devplane_free_slots();
+                return false;
+            }
+            s.tensor = ggml_new_tensor_2d(s.ctx, GGML_TYPE_F32, n_embd, (int64_t) max_tokens);
+            s.buf = ggml_backend_alloc_ctx_tensors_from_buft(s.ctx, buft);
+            if (s.buf == nullptr || s.tensor->data == nullptr) {
+                why = "device allocation of " + std::to_string((size_t) n_embd * max_tokens * sizeof(float)) +
+                      " bytes failed on spine device " + std::to_string(device);
+                devplane_free_slots();
+                return false;
+            }
+            if (!ggml_backend_cuda_devplane_ipc_get_handle(s.tensor->data, s.handle.data())) {
+                why = "hipIpcGetMemHandle failed for a device-plane slot";
+                devplane_free_slots();
+                return false;
+            }
+        }
+        devplane_device_     = device;
+        devplane_max_tokens_ = max_tokens;
+        devplane_slots_ready_ = true;
+        return true;
+    }
+
+    // Attaches one freshly connected worker to the device plane. Returns true when the worker engaged; every refusal
+    // logs one WARN and leaves the worker on the host path. Silent (no-op) when the gate is off or the worker is
+    // in-process. Runs on the connect path, after HELLO_ACK.
+    bool devplane_try_attach(worker & w, const std::string & label) {
+        if (!devplane_gate_on() || w.inproc || !w.socket) {
+            return false;
+        }
+        if ((w.hello.devplane_flags & 1u) == 0u || w.hello.pci_bus_id.empty()) {
+            return devplane_refuse(label, "worker does not advertise the device plane");
+        }
+        if (ggml_backend_cuda_get_device_count == nullptr || ggml_backend_cuda_devplane_pci_bus_id == nullptr ||
+            ggml_backend_cuda_devplane_unified_memory == nullptr) {
+            return devplane_refuse(label, "this build has no HIP device plane");
+        }
+        int spine_device = -1;
+        const int n_devices = ggml_backend_cuda_get_device_count();
+        for (int d = 0; d < n_devices && spine_device < 0; ++d) {
+            char bus[32] = {};
+            if (ggml_backend_cuda_devplane_pci_bus_id(d, bus, sizeof(bus)) && w.hello.pci_bus_id == bus) {
+                spine_device = d;
+            }
+        }
+        if (spine_device < 0) {
+            return devplane_refuse(label, "no spine GPU has pci bus id " + w.hello.pci_bus_id);
+        }
+        if (ggml_backend_cuda_devplane_unified_memory()) {
+            return devplane_refuse(label, "GGML_CUDA_ENABLE_UNIFIED_MEMORY is on (slots need plain device allocations)");
+        }
+        if (devplane_slots_ready_ && spine_device != devplane_device_) {
+            return devplane_refuse(label, "its GPU differs from the device of the slots already allocated");
+        }
+        if (!devplane_slots_ready_) {
+            std::string why;
+            if (!devplane_alloc_slots(spine_device, why)) {
+                return devplane_refuse(label, why);
+            }
+        }
+
+        pipe_expert_devplane_attach attach;
+        attach.max_tokens = devplane_max_tokens_;
+        attach.n_embd     = (uint32_t) n_embd;
+        for (const devplane_slot_state & s : devplane_slots_) {
+            attach.handles.push_back(s.handle);
+        }
+        const std::vector<uint8_t> payload = pipe_encode_expert_devplane_attach(attach);
+        if (!pipe_send_frame(*w.socket, PIPE_EXPERT_DEVPLANE_ATTACH, 0, payload.data(), payload.size())) {
+            throw std::runtime_error("expert dispatcher failed to send the device-plane attach to worker " + label);
+        }
+        pipe_frame_type type = PIPE_HELLO;
+        uint64_t        seq_id = 0;
+        std::vector<uint8_t> reply;
+        if (!pipe_recv_frame(*w.socket, type, seq_id, reply)) {
+            throw std::runtime_error("expert dispatcher worker " + label + " died during the device-plane attach");
+        }
+        if (type != PIPE_EXPERT_DEVPLANE_ATTACH_ACK || seq_id != 0) {
+            throw std::runtime_error("expert dispatcher worker " + label + " sent an invalid device-plane attach reply");
+        }
+        const pipe_expert_devplane_attach_ack ack = pipe_decode_expert_devplane_attach_ack(reply.data(), reply.size());
+        if (!ack.accepted) {
+            return devplane_refuse(label, "worker refused: " + ack.reason);
+        }
+        w.devplane        = true;
+        devplane_engaged_ = true;
+        std::fprintf(stderr,
+                     "WARN expert dispatch: WP_DISPATCH_DEVICE_PLANE engaged for %s (spine device %d, %d slots x %u tokens, n_embd %d)\n",
+                     label.c_str(), devplane_device_, (int) devplane_slots_.size(), devplane_max_tokens_, (int) n_embd);
+        return true;
+    }
+
+    // In-process worker (WP_TRUNK_INPROC): same process, same GPU as the spine. No HELLO/attach frames and no IPC: its
+    // requests carry the slot's own device pointer (plan_requests). Engaged only when the worker's GPU is a spine GPU.
+    bool devplane_attach_inproc(worker & w, const std::string & label) {
+        if (!devplane_gate_on() || !w.inproc) {
+            return false;
+        }
+        if (w.hello.pci_bus_id.empty()) {
+            return devplane_refuse(label, "in-process worker reports no pci bus id");
+        }
+        if (ggml_backend_cuda_get_device_count == nullptr || ggml_backend_cuda_devplane_pci_bus_id == nullptr ||
+            ggml_backend_cuda_devplane_unified_memory == nullptr) {
+            return devplane_refuse(label, "this build has no HIP device plane");
+        }
+        int spine_device = -1;
+        const int n_devices = ggml_backend_cuda_get_device_count();
+        for (int d = 0; d < n_devices && spine_device < 0; ++d) {
+            char bus[32] = {};
+            if (ggml_backend_cuda_devplane_pci_bus_id(d, bus, sizeof(bus)) && w.hello.pci_bus_id == bus) {
+                spine_device = d;
+            }
+        }
+        if (spine_device < 0) {
+            return devplane_refuse(label, "no spine GPU has pci bus id " + w.hello.pci_bus_id);
+        }
+        if (ggml_backend_cuda_devplane_unified_memory()) {
+            return devplane_refuse(label, "GGML_CUDA_ENABLE_UNIFIED_MEMORY is on (slots need plain device allocations)");
+        }
+        if (devplane_slots_ready_ && spine_device != devplane_device_) {
+            return devplane_refuse(label, "its GPU differs from the device of the slots already allocated");
+        }
+        if (!devplane_slots_ready_) {
+            std::string why;
+            if (!devplane_alloc_slots(spine_device, why)) {
+                return devplane_refuse(label, why);
+            }
+        }
+        w.devplane        = true;
+        devplane_engaged_ = true;
+        std::fprintf(stderr,
+                     "WARN expert dispatch: WP_DISPATCH_DEVICE_PLANE engaged in-process for %s (spine device %d, %d slots x %u tokens)\n",
+                     label.c_str(), devplane_device_, (int) devplane_slots_.size(), devplane_max_tokens_);
+        return true;
+    }
+
+    // Slot tensor for `slot` (0 or 1), or nullptr when the plane is off or nothing engaged.
+    ggml_tensor * devplane_slot(int32_t slot) const {
+        if (!devplane_engaged_ || slot < 0 || slot >= (int32_t) devplane_slots_.size()) {
+            return nullptr;
+        }
+        return devplane_slots_[(size_t) slot].tensor;
     }
 
     // Residency key (layer, expert) -> uint64 for the D9 LRU map.
@@ -1799,10 +2358,18 @@ struct dispatcher::impl {
                               std::atoi(item.substr(eq + 1).c_str()));
             }
         }
+        // WP_DISPATCH_BIAS_PORT=<port>:<weight>: general form of the bias knob for any worker port. Malformed
+        // entries are ignored, like WP_DISPATCH_WEIGHTS.
+        if (const char * p = std::getenv("WP_DISPATCH_BIAS_PORT"); p != nullptr && p[0] != '\0') {
+            const std::string spec(p);
+            const size_t colon = spec.find(':');
+            if (colon != std::string::npos && colon > 0) {
+                apply_by_port(std::atoi(spec.substr(0, colon).c_str()), std::atoi(spec.substr(colon + 1).c_str()));
+            }
+        }
+        // Alias kept for existing configs: WP_DISPATCH_BIAS_1070=N == WP_DISPATCH_BIAS_PORT=8803:N.
+        // Fleet convention: the GTX 1070 listens on 8803. Pure function of (layer, expert) still -- see choose_worker.
         if (const char * b = std::getenv("WP_DISPATCH_BIAS_1070"); b != nullptr && b[0] != '\0') {
-            // Fleet convention: the GTX 1070 listens on 8803. Bias its weight so
-            // severe-tail (RX 480) layers shift to the card that drains at
-            // 2.9 GB/s. Pure function of (layer, expert) still -- see choose_worker.
             apply_by_port(8803, std::atoi(b));
         }
     }
@@ -1894,7 +2461,9 @@ struct dispatcher::impl {
     // failure, record it and exit -- the dispatch thread observes the failure at
     // the next enqueue or await_response entry and poisons. Never throws.
     void writer_loop(socket_writer * w) {
+        pipe_span::ThreadGuard span_role(pipe_span::ROLE_WRITER);
         while (true) {
+            pipe_span::set_state(pipe_span::S_WR_IDLE, -1, 0, 0);
             wire_frame frame;
             bool       have = false;
             {
@@ -1916,10 +2485,12 @@ struct dispatcher::impl {
             if (!have) {
                 continue;
             }
+            pipe_span::set_state(pipe_span::S_WR_SEND, frame.layer, (uint32_t) frame.seq_id, (int64_t) frame.payload.size());
             const dispatch_clock::time_point send_started = dispatch_clock::now();
             const uint64_t send_started_realtime_ns = req_log_timeline_ ? realtime_ns_now() : 0;
             const bool send_ok = pipe_send_frame(*w->socket, frame.type, frame.seq_id,
                                                  frame.payload.data(), frame.payload.size());
+            pipe_span::set_state(pipe_span::S_WR_BOOK, frame.layer, (uint32_t) frame.seq_id, 0);
             if (layer_trace_enabled() && frame.layer >= 0) {
                 add_layer_trace(frame.layer, &layer_trace_stats::send_ns,
                                 elapsed_ns(send_started, dispatch_clock::now()));
@@ -1982,6 +2553,7 @@ struct dispatcher::impl {
                 value.reader.reset(new socket_reader{});
                 value.reader->socket   = value.socket;
                 value.reader->endpoint = value.info.endpoint;
+                value.reader->worker_index = (int) (&value - workers.data());
                 socket_reader * r = value.reader.get();
                 r->thread = std::thread([this, r]() { reader_loop(r); });
             }
@@ -2014,7 +2586,7 @@ struct dispatcher::impl {
                     continue;
                 }
                 std::unique_lock<std::mutex> lock(r->mutex);
-                r->cv.wait_until(lock, deadline, [r]() { return !r->has_job; });
+                r->cv.wait_until(lock, deadline, [r]() { return r->jobs.empty(); });
             }
         }
         for (worker & value : workers) {
@@ -2023,7 +2595,7 @@ struct dispatcher::impl {
                 continue;
             }
             std::lock_guard<std::mutex> lock(r->mutex);
-            if (r->has_job && r->socket) {
+            if (!r->jobs.empty() && r->socket) {
                 r->socket->shutdown();
             }
         }
@@ -2039,28 +2611,43 @@ struct dispatcher::impl {
         }
     }
 
-    // Reader thread body: wait for one job, run it to completion (success or
+    // Reader thread body: take the front queued job, run it to completion (success or
     // error -- run_recv_ahead_job() never throws), publish `done` under the
     // JOB's own mutex (not `r->mutex` -- the graph thread waits on the job
-    // directly and must never have to touch a worker's reader lock), then go
-    // back to waiting. Never throws.
+    // directly and must never have to touch a worker's reader lock), then take the next
+    // one, and wait when the queue is empty. Never throws.
     void reader_loop(socket_reader * r) {
+        pipe_span::ThreadGuard span_role(pipe_span::ROLE_RA_READER);
         for (;;) {
             std::shared_ptr<recv_ahead_job> job;
+            pipe_span::set_state(pipe_span::S_RA_IDLE, -1, 0, r->worker_index);
             {
                 std::unique_lock<std::mutex> lock(r->mutex);
-                r->cv.wait(lock, [r]() { return r->stop || r->has_job; });
-                if (r->has_job) {
-                    job = r->job;
-                } else {
+                r->cv.wait(lock, [r]() { return r->stop || !r->jobs.empty(); });
+                if (r->jobs.empty()) {
                     break;
                 }
+                job = r->jobs.front();
             }
+            const int64_t span_job_t0 = pipe_span::now_ns();
             run_recv_ahead_job(*r, *job);
+            pipe_span::span(pipe_span::K_RA_JOB, job->layer, (uint32_t) job->seq_id, span_job_t0, pipe_span::now_ns(), r->worker_index);
+            pipe_span::set_state(pipe_span::S_RA_BOOK, job->layer, (uint32_t) job->seq_id, r->worker_index);
+            // a failed job leaves its stream unread past the error, so nothing queued behind it can be
+            // matched to its response: latch the reader and fail every queued job
+            std::deque<std::shared_ptr<recv_ahead_job>> rest;
+            std::string                                 fail_msg;
             {
                 std::lock_guard<std::mutex> lock(r->mutex);
-                r->has_job = false;
-                r->job.reset();
+                r->jobs.pop_front();
+                if (job->has_error && !r->failed) {
+                    r->failed    = true;
+                    r->error_msg = job->error_msg;
+                }
+                if (r->failed) {
+                    rest.swap(r->jobs);
+                    fail_msg = "expert dispatcher worker " + r->endpoint + " reader failed: " + r->error_msg;
+                }
             }
             {
                 std::lock_guard<std::mutex> lock(job->mutex);
@@ -2077,15 +2664,25 @@ struct dispatcher::impl {
                 job->done = true;
             }
             job->cv.notify_all();
-            r->cv.notify_all();   // wake stop_readers()'s wait_until on !has_job
+            for (const std::shared_ptr<recv_ahead_job> & queued : rest) {
+                {
+                    std::lock_guard<std::mutex> lock(queued->mutex);
+                    queued->has_error = true;
+                    queued->error_msg = fail_msg;
+                    queued->done      = true;
+                }
+                queued->cv.notify_all();
+            }
+            r->cv.notify_all();   // wake stop_readers()'s wait_until on an empty queue
         }
     }
 
-    // Post one job to a worker's reader thread. At most one job is ever
-    // outstanding per socket: a worker never has two stream_wire requests
-    // in flight on the same connection at once (start_recv_ahead() only
-    // calls this right after issue_requests() sent this layer's immediate
-    // requests, one per worker).
+    // Post one job to a worker's reader thread, behind any jobs already queued there. Jobs go out in the
+    // order the worker receives them, so its responses come back in that order too (see socket_reader).
+    // start_recv_ahead() calls this right after issue_requests() sent each dispatch's immediate requests.
+    // The bound covers the open dispatches on each socket (k_max_open_dispatches = 4, two jobs each), with headroom.
+    static constexpr size_t k_recv_ahead_queue_max = 8;
+
     void post_recv_ahead_job(worker & value, std::shared_ptr<recv_ahead_job> job) {
         socket_reader * r = value.reader.get();
         if (!r) {
@@ -2098,12 +2695,12 @@ struct dispatcher::impl {
                 throw std::runtime_error("expert dispatcher worker " + value.info.endpoint +
                                          " reader failed: " + r->error_msg);
             }
-            if (r->has_job) {
+            if (r->jobs.size() >= k_recv_ahead_queue_max) {
                 throw std::runtime_error("expert dispatcher worker " + value.info.endpoint +
-                                         " reader already has an outstanding job");
+                                         " reader queue is full (" + std::to_string(k_recv_ahead_queue_max) +
+                                         " outstanding requests)");
             }
-            r->job     = std::move(job);
-            r->has_job = true;
+            r->jobs.push_back(std::move(job));
         }
         r->cv.notify_one();
     }
@@ -2143,6 +2740,7 @@ struct dispatcher::impl {
         std::vector<uint8_t> payload;
         for (uint32_t chunk_index = 0; chunk_index < chunk_count; ++chunk_index) {
             chunk_capture cap;
+            pipe_span::set_state(pipe_span::S_RA_RECV, job.layer, (uint32_t) job.seq_id, r.worker_index);
             cap.await_started_at = dispatch_clock::now();
             pipe_frame_type type;
             uint64_t        seq_id_recv = 0;
@@ -2151,6 +2749,12 @@ struct dispatcher::impl {
                 job.has_error = true;
                 job.error_msg = "expert dispatcher worker " + job.endpoint +
                                  " died while computing expert(s) " + job.assignment_desc;
+                return;
+            }
+            if (seq_id_recv != job.seq_id) {
+                job.has_error = true;
+                job.error_msg = "expert dispatcher worker " + job.endpoint + " returned sequence " +
+                                 std::to_string(seq_id_recv) + " while awaiting " + std::to_string(job.seq_id);
                 return;
             }
             cap.hdr_done_ns = hdr_done_ns;
@@ -2187,6 +2791,7 @@ struct dispatcher::impl {
             cap.want_start = want_start;
             cap.want_end   = want_end;
 
+            pipe_span::set_state(pipe_span::S_RA_DECODE, job.layer, (uint32_t) job.seq_id, r.worker_index);
             const dispatch_clock::time_point decode_started = dispatch_clock::now();
             // Foldtail instrumentation: layer_trace_stats::recv_frame_ns
             // (frame-receive-and-parse cost, separate from decode/copy) and
@@ -2209,6 +2814,7 @@ struct dispatcher::impl {
                 return;
             }
             cap.decode_ns = elapsed_ns(decode_started, dispatch_clock::now());
+            pipe_span::set_state(pipe_span::S_RA_COPY, job.layer, (uint32_t) job.seq_id, r.worker_index);
             if (response.chunk_index != chunk_index || response.chunk_count != chunk_count ||
                 response.total_tokens != total_rows || response.token_start != want_start ||
                 response.token_end != want_end || response.partial.layer != job.layer ||
@@ -2282,7 +2888,7 @@ struct dispatcher::impl {
     // WP_DISPATCH_RECV_AHEAD: called right after issue_requests() sends this
     // layer's immediate requests. Hands off every stream_wire request to its
     // worker's reader thread. See recv_ahead_enabled() for full scope.
-    void start_recv_ahead(std::vector<planned_request> & requests, dispatch_state & state) {
+    void start_recv_ahead(std::vector<planned_request> & requests, dispatch_state & state, uint64_t seq_id) {
         if (!recv_ahead_) {
             return;
         }
@@ -2300,6 +2906,7 @@ struct dispatcher::impl {
             job->layer           = request.layer;
             job->total_rows      = total_rows;
             job->chunk_count     = (uint32_t) request.stream_payloads.size();
+            job->seq_id          = seq_id;
             job->token_ids       = request.token_ids;
             job->endpoint        = value.info.endpoint;
             job->assignment_desc = assignment_experts(request.assignments);
@@ -2380,6 +2987,7 @@ struct dispatcher::impl {
     // Enqueue one frame onto a worker's writer FIFO. Throws if the writer has
     // already failed or the queue is over its cap (a wedged worker).
     void enqueue_frame(worker & value, wire_frame frame) {
+        pipe_span::Scope span_enq(pipe_span::S_ISS_ENQ, frame.layer, (uint32_t) frame.seq_id, (int64_t) frame.payload.size());
         const uint64_t it_eq = wp_issue_trace::mark();
         socket_writer * w = value.writer.get();
         if (!w) {
@@ -2555,6 +3163,57 @@ struct dispatcher::impl {
         return s.ok;
     }
 
+    // WP_LOCAL_EXPERT_OWNER: local pairs come from the placement file (same parser and ownership rule as
+    // the worker's --placement / --placement-owner / --placement-default).
+    void build_local_expert_masks(const std::set<int32_t> & layers) {
+        local_expert_masks.clear();
+        const char * owner_env = std::getenv("WP_LOCAL_EXPERT_OWNER");
+        if (owner_env == nullptr || owner_env[0] == '\0') {
+            return;
+        }
+        const char * path_env = std::getenv("WP_LOCAL_EXPERT_PLACEMENT");
+        if (path_env == nullptr || path_env[0] == '\0') {
+            throw std::runtime_error("WP_LOCAL_EXPERT_OWNER requires WP_LOCAL_EXPERT_PLACEMENT");
+        }
+        const char * default_env = std::getenv("WP_LOCAL_EXPERT_PLACEMENT_DEFAULT");
+        const bool is_default = default_env != nullptr && default_env[0] == '1';
+        const wp::PlacementFile file = wp::load_placement_file(path_env);
+        size_t n_local = 0;
+        for (int32_t layer : layers) {
+            const int32_t layer_n = layer_expert_count(layer);
+            std::vector<wp::placement_key> universe;
+            universe.reserve((size_t) layer_n);
+            for (int32_t expert = 0; expert < layer_n; ++expert) {
+                universe.push_back({ layer, expert });
+            }
+            const std::set<wp::placement_key> owned =
+                wp::placement_owned_pairs(file, owner_env, is_default, universe);
+            if (owned.empty()) {
+                continue;
+            }
+            std::vector<uint8_t> mask((size_t) layer_n, 0);
+            for (const wp::placement_key & key : owned) {
+                mask[(size_t) key.second] = 1;
+                ++n_local;
+            }
+            local_expert_masks.emplace(layer, std::move(mask));
+        }
+        if (n_local == 0) {
+            throw std::runtime_error(std::string("WP_LOCAL_EXPERT_OWNER=") + owner_env +
+                                     " owns no (layer, expert) pairs of this dispatch" +
+                                     " (layers considered=" + std::to_string(layers.size()) +
+                                     ", local_only_universe=" +
+                                     (local_only_universe_enabled() ? "on" : "off") +
+                                     ", last_layer=" + std::to_string(local_universe_last_layer_) +
+                                     ", zero_count_layers=" + std::to_string(std::count_if(layers.begin(),
+                                         layers.end(), [this](int32_t l) { return layer_expert_count(l) == 0; })) +
+                                     ", layer_n_expert_entries=" + std::to_string(layer_n_expert_.size()) +
+                                     ", placement_default=" + (is_default ? "1" : "0") + ")");
+        }
+        std::fprintf(stderr, "expert dispatch: local owner=%s default=%d local_pairs=%zu layers=%zu\n",
+                     owner_env, is_default ? 1 : 0, n_local, local_expert_masks.size());
+    }
+
     void build_routes() {
         // Per-worker explicit (layer, expert) sets, for workers that advertised
         // placement coverage. Rectangular workers leave theirs empty.
@@ -2568,8 +3227,12 @@ struct dispatcher::impl {
         }
         last_routed_layer = claimed_layers.empty() ? -1 : *claimed_layers.rbegin();
         layer_slice_mode.clear();
-        for (int32_t layer : claimed_layers) {
+        const std::set<int32_t> route_layers = local_route_layers(claimed_layers);
+        build_local_expert_masks(route_layers);
+        for (int32_t layer : route_layers) {
             std::vector<std::vector<size_t>> layer_routes((size_t) n_expert);
+            // Local pairs (WP_LOCAL_EXPERT_OWNER) keep an empty candidate list: no worker is asked for them.
+            const std::vector<uint8_t> * local_mask = local_mask_of(layer);
             // The workers that actually advertise THIS layer -- a mixed fleet
             // has different bands of layers claimed by disjoint worker sets
             // (e.g. slice workers for 0..42, classic CPU workers for 43..45),
@@ -2603,6 +3266,9 @@ struct dispatcher::impl {
 
             const int32_t layer_n_expert = layer_expert_count(layer);
             for (int32_t expert = 0; expert < layer_n_expert; ++expert) {
+                if (local_mask != nullptr && (*local_mask)[(size_t) expert] != 0) {
+                    continue;
+                }
                 std::set<std::string> machines;
                 for (size_t i = 0; i < workers.size(); ++i) {
                     const worker & value = workers[i];
@@ -2651,6 +3317,7 @@ struct dispatcher::impl {
     }
 
     void note_in_flight_delta(dispatch_state & state, int delta) {
+        std::lock_guard<std::mutex> stats_lock(stats_mu_);
         if (delta > 0) {
             if (gap_at_zero) {
                 deferral.ns_gap += elapsed_ns(gap_zero_since, dispatch_clock::now());
@@ -2785,6 +3452,8 @@ struct dispatcher::impl {
             return candidates.front();
         }
 
+        // Residency and speed fits are written by finish_dispatch() on the graph thread (see residency_mu_).
+        std::shared_lock<std::shared_mutex> residency_lock(residency_mu_);
         bool any_resident = false;
         for (size_t candidate : candidates) {
             any_resident = any_resident || is_resident(candidate, layer, expert);
@@ -2848,6 +3517,7 @@ struct dispatcher::impl {
         if (!speed_split || !collect_stats || request.assignments.empty() || request.wait_ns == 0) {
             return;
         }
+        std::unique_lock<std::shared_mutex> residency_lock(residency_mu_);
         worker & value = workers[request.worker_index];
         value.speed_history[value.speed_history_next] = {
             request.assignments.size(), request.wait_ns * 1.0e-6,
@@ -2912,6 +3582,7 @@ struct dispatcher::impl {
     }
 
     void update_residency(size_t worker_index, int32_t layer, const std::vector<pipe_expert_assignment> & assignments) {
+        std::unique_lock<std::shared_mutex> residency_lock(residency_mu_);
         worker & value = workers[worker_index];
         for (const pipe_expert_assignment & assignment : assignments) {
             const uint64_t key = residency_key(layer, assignment.expert_id);
@@ -3070,8 +3741,11 @@ struct dispatcher::impl {
 
     void poison() {
         poisoned  = true;
-        in_flight = 0;
-        gap_at_zero = false;
+        {
+            std::lock_guard<std::mutex> lock(stats_mu_);
+            in_flight = 0;
+            gap_at_zero = false;
+        }
         pending_def = {};
         {
             std::lock_guard<std::mutex> lock(dispatch_map_mutex_);
@@ -3123,6 +3797,7 @@ struct dispatcher::impl {
                                    uint64_t * hdr_done_ns_out = nullptr) {
         if (!state.stats.first_await_recorded) {
             state.stats.first_await_recorded  = true;
+            std::lock_guard<std::mutex> lock(stats_mu_);
             state.stats.first_await_in_flight = in_flight;
         }
         pipe_frame_type type;
@@ -3132,7 +3807,14 @@ struct dispatcher::impl {
         // not complete), the partial we are about to await will never arrive.
         // Surface that now instead of blocking on a dead socket.
         if (value.inproc) {
-            const pipe_expert_partial partial = value.inproc->dispatch(request.inproc_wire);
+            pipe_expert_partial partial;
+            if (request.inproc_ticket != 0) {
+                const uint64_t ticket = request.inproc_ticket;
+                request.inproc_ticket = 0;
+                partial = value.inproc->collect(ticket);
+            } else {
+                partial = value.inproc->dispatch(request.inproc_wire);
+            }
             payload = pipe_encode_expert_partial(partial);
             return PIPE_EXPERT_PARTIAL;
         }
@@ -3196,7 +3878,10 @@ struct dispatcher::impl {
                                                const std::vector<std::vector<size_t>> &   layer_routes,
                                                std::vector<size_t> &                       assigned_counts,
                                                float                                       swiglu_clamp,
-                                               uint64_t                                    seq_id = 0) {
+                                               uint64_t                                    seq_id = 0,
+                                               int32_t                                     devplane_slot_index = -1,
+                                               int64_t                                     devplane_row0 = 0,
+                                               const uint8_t *                             prepacked_all = nullptr) {
         std::vector<planned_request> by_worker(workers.size());
         for (size_t i = 0; i < workers.size(); ++i) {
             by_worker[i].worker_index = i;
@@ -3307,8 +3992,15 @@ struct dispatcher::impl {
             wire_dtype_now == PIPE_HIDDEN_F32 || wire_dtype_now == PIPE_HIDDEN_BF16 ||
             (n_embd % 32) == 0;
         const uint64_t packed_row_bytes = wire_pack_row_separable ? pipe_expert_wire_row_bytes(n_embd) : 0;
-        std::vector<uint8_t> packed_all;
+        // reused across calls, same reason as compute_issue_impl's wire_activations: only sliced from below
+        thread_local std::vector<uint8_t> packed_all;
         bool                 packed_all_ready = false;
+        // WP_ISSUE_GPU_PACK: the caller already packed the matrix on the GPU (prepacked_all, same bytes as the pack
+        // below), so this only points at it. packed_base is what every slice below reads.
+        if (prepacked_all != nullptr && !wire_pack_row_separable) {
+            throw std::logic_error("expert dispatcher: prepacked activations need a row-separable wire dtype");
+        }
+        const uint8_t * packed_base = prepacked_all;
         const auto ensure_packed_all = [&]() {
             if (packed_all_ready) {
                 return;
@@ -3316,8 +4008,11 @@ struct dispatcher::impl {
             const dispatch_clock::time_point pack_started =
                 layer_trace_enabled() ? dispatch_clock::now() : dispatch_clock::time_point{};
             const uint64_t it_pk = wp_issue_trace::mark();
-            packed_all.resize((size_t) n_tokens * (size_t) packed_row_bytes);
-            pipe_expert_wire_pack_matrix(packed_all.data(), activations.data(), n_tokens, n_embd);
+            if (prepacked_all == nullptr) {
+                packed_all.resize((size_t) n_tokens * (size_t) packed_row_bytes);
+                pipe_expert_wire_pack_matrix(packed_all.data(), activations.data(), n_tokens, n_embd);
+                packed_base = packed_all.data();
+            }
             packed_all_ready = true;
             wp_issue_trace::add(wp_issue_trace::PH_PR_PACK, it_pk);
             // Counts against encode_ns, same bucket the per-request pack this
@@ -3403,6 +4098,14 @@ struct dispatcher::impl {
                 !workers[request.worker_index].inproc &&
                 workers[request.worker_index].shm == nullptr &&
                 wire_pack_row_separable;
+            // In-process device plane: the rows are read straight from the spine's slot by the worker (same process,
+            // same GPU). No host activation copy and no gather (gather needs host rows).
+            const bool inproc_devplane =
+                devplane_slot_index >= 0 && workers[request.worker_index].inproc &&
+                workers[request.worker_index].devplane && devplane_slot(devplane_slot_index) != nullptr;
+            if (prepacked_all != nullptr && !use_packed_activations) {
+                throw std::logic_error("expert dispatcher: prepacked activations reached an in-process or shm worker");
+            }
             const uint8_t *      packed_ptr = nullptr;
             size_t                packed_len = 0;
             std::vector<uint8_t> gathered_packed; // only used by the gather branch below
@@ -3427,7 +4130,7 @@ struct dispatcher::impl {
             // only clears it below roughly E=110 experts.
             const size_t gather_max_rows =
                 (size_t) ((double) n_tokens * s_gather_max_frac);
-            if (s_gather && !needed.empty() && needed.size() <= gather_max_rows) {
+            if (!inproc_devplane && s_gather && !needed.empty() && needed.size() <= gather_max_rows) {
                 const size_t rows = needed.size();
                 wire_request.n_tokens = (uint32_t) rows;
                 wire_request.assignments.reserve(request.assignments.size());
@@ -3445,12 +4148,14 @@ struct dispatcher::impl {
                     // then packing: same bytes (row-separable, see the
                     // pack-once comment above), no re-pack per worker.
                     ensure_packed_all();
+                    const uint64_t it_gp = wp_issue_trace::mark();
                     gathered_packed.resize(rows * (size_t) packed_row_bytes);
                     for (size_t r = 0; r < rows; ++r) {
                         std::memcpy(gathered_packed.data() + r * (size_t) packed_row_bytes,
-                                    packed_all.data() + (size_t) needed[r] * (size_t) packed_row_bytes,
+                                    packed_base + (size_t) needed[r] * (size_t) packed_row_bytes,
                                     (size_t) packed_row_bytes);
                     }
+                    wp_issue_trace::add(wp_issue_trace::PH_PR_PACK, it_gp);
                     packed_ptr = gathered_packed.data();
                     packed_len = gathered_packed.size();
                 } else {
@@ -3467,17 +4172,94 @@ struct dispatcher::impl {
                 wire_request.assignments = request.assignments;
                 if (use_packed_activations) {
                     ensure_packed_all();
-                    packed_ptr = packed_all.data();
-                    packed_len = packed_all.size();
-                } else {
+                    packed_ptr = packed_base;
+                    packed_len = (size_t) n_tokens * (size_t) packed_row_bytes;
+                } else if (!inproc_devplane) {
                     wire_request.activations = activations;
                 }
             }
             if (workers[request.worker_index].inproc) {
+                if (inproc_devplane && request.token_ids.empty()) {
+                    // Rows stay in the spine's slot. The issue op's copy node has already written them (the CPU
+                    // issue runs after the GPU split completes), and the slot is not rewritten before this request's
+                    // collect -- the same ordering the socket device plane relies on. Row 0 of this request is
+                    // devplane_row0 (identity path, no chunking for in-process workers).
+                    ggml_tensor * slot = devplane_slot(devplane_slot_index);
+                    wire_request.devplane       = true;
+                    wire_request.devplane_slot  = (uint32_t) devplane_slot_index;
+                    wire_request.devplane_row0  = (uint32_t) devplane_row0;
+                    wire_request.devplane_count = (size_t) n_tokens * (size_t) n_embd;
+                    wire_request.devplane_base  = slot->data;
+                }
                 // use_packed_activations is false whenever inproc is true, so
                 // wire_request.activations already holds the real f32 rows
-                // this dispatch needs -- unchanged from before this change.
+                // this dispatch needs -- unless the device plane supplies them.
                 request.inproc_wire = std::move(wire_request);
+                requests.push_back(std::move(request));
+                continue;
+            }
+            // WP_DISPATCH_DEVICE_PLANE (item 5). An engaged worker on the identity path (token_ids empty: no gather)
+            // gets control frames only. Its rows are in the spine's device slot, written by the issue op's copy node at
+            // absolute row devplane_row0 of the issued tensor, so a chunk's slot row is devplane_row0 + token_start.
+            // No activation bytes are encoded for it. Every other case takes the host path below.
+            if (devplane_slot_index >= 0 && workers[request.worker_index].devplane && request.token_ids.empty() &&
+                !workers[request.worker_index].inproc && workers[request.worker_index].shm == nullptr) {
+                const uint32_t slot_index = (uint32_t) devplane_slot_index;
+                if (dispatch_stream_chunks_ > 1 && n_tokens >= dispatch_stream_min_tokens()) {
+                    const uint32_t total_tokens = n_tokens;
+                    const uint32_t chunk_count  = std::min(dispatch_stream_chunks_, total_tokens);
+                    const uint32_t chunk_rows   = total_tokens / chunk_count;
+                    request.stream_payloads.assign(chunk_count, {});
+                    for (uint32_t chunk_index = 0; chunk_index < chunk_count; ++chunk_index) {
+                        const uint32_t token_start = chunk_index * chunk_rows;
+                        const uint32_t token_end   = chunk_index + 1 == chunk_count
+                            ? total_tokens : token_start + chunk_rows;
+                        pipe_expert_devplane_chunk chunk;
+                        chunk.chunk_index  = chunk_index;
+                        chunk.chunk_count  = chunk_count;
+                        chunk.total_tokens = total_tokens;
+                        chunk.token_start  = token_start;
+                        chunk.token_end    = token_end;
+                        chunk.request.request.layer        = layer;
+                        chunk.request.request.n_tokens     = token_end - token_start;
+                        chunk.request.request.swiglu_clamp = swiglu_clamp;
+                        for (const pipe_expert_assignment & assignment : request.assignments) {
+                            pipe_expert_assignment sliced;
+                            sliced.expert_id = assignment.expert_id;
+                            sliced.weights.assign(assignment.weights.begin() + token_start,
+                                                  assignment.weights.begin() + token_end);
+                            chunk.request.request.assignments.push_back(std::move(sliced));
+                        }
+                        chunk.request.slot       = slot_index;
+                        chunk.request.row_offset = (uint32_t) devplane_row0 + token_start;
+                        request.stream_payloads[chunk_index] = pipe_encode_expert_devplane_chunk(chunk);
+                    }
+                    request.stream_wire    = true;
+                    request.devplane_frame = true;
+                    if (stream_send_overlap_ && workers[request.worker_index].socket) {
+                        for (uint32_t chunk_index = 0; chunk_index < chunk_count; ++chunk_index) {
+                            wire_frame frame;
+                            frame.type        = PIPE_EXPERT_DEVPLANE_CHUNK;
+                            frame.seq_id      = seq_id;
+                            frame.layer       = layer;
+                            frame.chunk_index = chunk_index;
+                            frame.payload     = std::move(request.stream_payloads[chunk_index]);
+                            enqueue_frame(workers[request.worker_index], std::move(frame));
+                        }
+                        request.stream_sent_via_writer = true;
+                    }
+                    requests.push_back(std::move(request));
+                    continue;
+                }
+                pipe_expert_devplane_req plain;
+                plain.request.layer        = layer;
+                plain.request.n_tokens     = n_tokens;
+                plain.request.swiglu_clamp = swiglu_clamp;
+                plain.request.assignments  = request.assignments;
+                plain.slot                 = slot_index;
+                plain.row_offset           = (uint32_t) devplane_row0;
+                request.payload            = pipe_encode_expert_devplane_req(plain);
+                request.devplane_frame     = true;
                 requests.push_back(std::move(request));
                 continue;
             }
@@ -3890,6 +4672,12 @@ struct dispatcher::impl {
         }
         std::map<std::string, std::vector<size_t>> groups; // machine -> indices into `requests`
         for (size_t i = 0; i < requests.size(); ++i) {
+            if (workers[requests[i].worker_index].inproc) {
+                // In-process engines have no socket: they cannot receive a dedup
+                // publish or ACTS_REF. Never group them (a primary here would send
+                // to a null socket).
+                continue;
+            }
             if (!requests[i].token_ids.empty()) {
                 // A gathered (compacted) request on a layer this function
                 // otherwise treats as slice-mode-identical. Should not happen
@@ -4018,13 +4806,28 @@ struct dispatcher::impl {
             }
             worker & value = workers[request.worker_index];
             if (value.inproc) {
-                // Do NOT HIP-compute here. Issue runs inside the spine's
-                // graph_compute while WP_HIP_GRAPHS may be capturing the next
-                // GPU split; hipMemcpy from a second backend then aborts
-                // ("legacy stream depend on a capturing blocking stream").
-                // Wait/finish_dispatch is after that capture window.
+                // Issue never computes on the spine's thread. Prefill-sized requests are
+                // handed to the engine's thread now (try_submit returns at once), so the
+                // expert kernels overlap the spine's own queued work. Everything else, and
+                // any submit the engine declines (capture open, lanes full), computes at
+                // wait/finish_dispatch as before -- the engine refuses while a HIP graph
+                // capture is open, so nothing is issued into a capturing stream.
                 if (collect_stats || req_log_ != nullptr) {
                     request.issued_at = dispatch_clock::now();
+                }
+                const int32_t min_tokens = inproc_async_min_tokens();
+                if (min_tokens > 0 && (int32_t) state.n_tokens >= min_tokens) {
+                    uint64_t ticket = 0;
+                    const char * reason = nullptr;
+                    if (value.inproc->try_submit(request.inproc_wire, ticket, &reason)) {
+                        request.inproc_ticket = ticket;
+                    } else {
+                        std::fprintf(stderr,
+                                     "WARN wp inproc async fallback: layer=%d n_tokens=%u worker=%s "
+                                     "reason=%s (computed at wait)\n",
+                                     request.layer, state.n_tokens, value.info.endpoint.c_str(),
+                                     reason != nullptr ? reason : "unknown");
+                    }
                 }
                 note_in_flight_delta(state, +1);
                 ++state.stats.requests_issued;
@@ -4076,7 +4879,8 @@ struct dispatcher::impl {
                 flush_writer(value);
             } else if (request.stream_wire) {
                 for (const std::vector<uint8_t> & payload : request.stream_payloads) {
-                    if (!send_frame(PIPE_EXPERT_DISPATCH_CHUNK, payload)) {
+                    if (!send_frame(request.devplane_frame ? PIPE_EXPERT_DEVPLANE_CHUNK : PIPE_EXPERT_DISPATCH_CHUNK,
+                                    payload)) {
                         throw std::runtime_error(
                             "expert dispatcher failed to send streamed expert request to worker " +
                             value.info.endpoint);
@@ -4116,17 +4920,20 @@ struct dispatcher::impl {
                 // layer immediately. payload is moved out (bytes only) -- the
                 // request keeps its assignments/token_ids for the await path.
                 wire_frame frame;
-                frame.type    = PIPE_EXPERT_DISPATCH_REQ;
+                frame.type    = request.devplane_frame ? PIPE_EXPERT_DEVPLANE_REQ : PIPE_EXPERT_DISPATCH_REQ;
                 frame.seq_id  = seq_id;
                 frame.layer   = request.layer;
                 frame.payload = std::move(request.payload);
                 enqueue_frame(value, std::move(frame));
             } else if (concurrent_issue) {
                 // Scatter (non-split path); see the split_frame branch above.
-                post_concurrent_job(*value.sender, PIPE_EXPERT_DISPATCH_REQ, request.payload, seq_id);
+                post_concurrent_job(*value.sender,
+                                    request.devplane_frame ? PIPE_EXPERT_DEVPLANE_REQ : PIPE_EXPERT_DISPATCH_REQ,
+                                    request.payload, seq_id);
                 concurrent_pending.emplace_back(&value, &request);
                 continue;
-            } else if (!send_frame(PIPE_EXPERT_DISPATCH_REQ, request.payload)) {
+            } else if (!send_frame(request.devplane_frame ? PIPE_EXPERT_DEVPLANE_REQ : PIPE_EXPERT_DISPATCH_REQ,
+                                   request.payload)) {
                 throw std::runtime_error("expert dispatcher failed to send expert(s) " +
                                          assignment_experts(request.assignments) + " to worker " +
                                          value.info.endpoint);
@@ -4428,9 +5235,8 @@ struct dispatcher::impl {
                         throw std::runtime_error("expert dispatcher worker " + value.info.endpoint +
                                                  " returned the wrong packed ml8_4 streamed chunk size");
                     }
-                    bool gpu_ok = ggml_cuda_expert_wire_unpack_ml8_4_fold != nullptr &&
-                                 ggml_cuda_expert_wire_unpack_ml8_4_download != nullptr &&
-                                 ggml_cuda_expert_wire_unpack_ml8_4_fold(
+                    bool gpu_ok = ggml_cuda_expert_wire_unpack_ml8_4_download != nullptr &&
+                                 gpu_unpack_fold(
                                      response.partial.wire_bytes.data(), (int64_t) chunk_values,
                                      /*accumulate=*/false) &&
                                  ggml_cuda_expert_wire_unpack_ml8_4_download(dst_row, (int64_t) chunk_values);
@@ -4711,9 +5517,8 @@ struct dispatcher::impl {
             const dispatch_clock::time_point decode_started =
                 layer_trace_enabled() ? dispatch_clock::now() : dispatch_clock::time_point{};
             out.resize(want_vals);
-            bool gpu_ok = ggml_cuda_expert_wire_unpack_ml8_4_fold != nullptr &&
-                         ggml_cuda_expert_wire_unpack_ml8_4_download != nullptr &&
-                         ggml_cuda_expert_wire_unpack_ml8_4_fold(
+            bool gpu_ok = ggml_cuda_expert_wire_unpack_ml8_4_download != nullptr &&
+                         gpu_unpack_fold(
                              partial.wire_bytes.data(), (int64_t) want_vals, /*accumulate=*/false) &&
                          ggml_cuda_expert_wire_unpack_ml8_4_download(out.data(), (int64_t) want_vals);
             if (gpu_ok) {
@@ -4922,6 +5727,19 @@ struct dispatcher::impl {
         size_t                          remaining = n;
 
         while (remaining > 0) {
+            // WP_DISPATCH_RECV_AHEAD: a request whose chunks a reader owns is folded from its job, never polled.
+            // Its bytes may already be drained, so a poll on its socket would wait for data that will not come.
+            for (size_t i = 0; i < n; ++i) {
+                if (done[i] || !requests[i].recv_ahead_job_) {
+                    continue;
+                }
+                receive_partial(partials[i], 0, requests[i], seq_id, layer, n_tokens, last_response, state);
+                done[i] = 1;
+                --remaining;
+            }
+            if (remaining == 0) {
+                break;
+            }
             // Poll set = the FIRST outstanding request per socket. Two requests
             // sharing a worker must stay in FIFO order on that socket, and
             // await_response's seq_id check would throw if they were reordered.
@@ -5106,7 +5924,23 @@ struct dispatcher::impl {
         return fold;
     }
 
-    static constexpr size_t k_max_open_dispatches = 2;
+    // WP_ISSUE_OFFLOAD gate (see graph_dispatcher). True when begin_dispatch and
+    // finish_dispatch may interleave on two threads: no deferral (pending_def
+    // stays empty), no dedup (the only finish-side socket write), no in-process
+    // worker (its submit/wait are not audited for cross-thread use).
+    bool offload_safe() const {
+        if (dedup_activations || defer_k_value > 0) {
+            return false;
+        }
+        for (const worker & w : workers) {
+            if (w.inproc != nullptr) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    static constexpr size_t k_max_open_dispatches = 4;   // one per row-group lane (WP_SPINE_ROW_GROUPS up to 4)
 
     // Guards dispatch_slots_ occupancy (allocate / look up / release) and
     // next_dispatch_handle_ only -- NOT the blocking wait in finish_dispatch()
@@ -5235,6 +6069,34 @@ struct dispatcher::impl {
         return k_invalid_handle;
     }
 
+    // Wire dtypes whose packed rows the GPU pack op (GGML_OP_ML8_WIRE_PACK) and the CPU encoder produce identically:
+    // ml8_4 blocks and bf16 values (ggml_bf16_wire_pack). f32 and q8_0 keep the host pack.
+    bool prepacked_wire_dtype_ok() const {
+        const int32_t dt = pipe_expert_wire_dtype();
+        return dt == PIPE_HIDDEN_ML8_4 || dt == PIPE_HIDDEN_BF16;
+    }
+
+    // Everything accepts_prepacked_activations() checks besides the wire dtype.
+    bool prepacked_topology_ok(int32_t n_embd_in) const {
+        const bool ok = n_embd_in > 0 && n_embd_in == n_embd && (n_embd_in % 32) == 0 && !dedup_activations && !poisoned &&
+               std::none_of(workers.begin(), workers.end(), [](const worker & w) {
+                   return w.inproc || w.shm != nullptr;
+               });
+        static const bool why_on = [] { const char * e = std::getenv("WP_PUBLISH_WHY"); return e && e[0] == '1'; }();
+        static std::atomic<int> why_n{ 0 };
+        if (why_on && !ok && why_n.fetch_add(1) < 4) {
+            int n_inproc = 0, n_shm = 0;
+            for (const worker & w : workers) { n_inproc += w.inproc ? 1 : 0; n_shm += w.shm != nullptr ? 1 : 0; }
+            std::fprintf(stderr, "WP_PUBLISH_WHY topology n_embd_in=%d n_embd=%d dedup=%d poisoned=%d workers=%zu inproc=%d shm=%d\n",
+                         (int) n_embd_in, (int) n_embd, (int) dedup_activations, (int) poisoned, workers.size(), n_inproc, n_shm);
+        }
+        return ok;
+    }
+
+    bool accepts_prepacked_activations(int32_t n_embd_in) const {
+        return prepacked_wire_dtype_ok() && prepacked_topology_ok(n_embd_in);
+    }
+
     dispatch_handle begin_dispatch(int32_t                          layer,
                         uint64_t                                    seq_id,
                         uint32_t                                    n_tokens,
@@ -5244,7 +6106,10 @@ struct dispatcher::impl {
                         uint32_t                                    chunk_index,
                         const std::vector<pipe_expert_assignment> * layer_assignments,
                         uint32_t                                    layer_n_tokens,
-                        const char *                                caller_tag) {
+                        const char *                                caller_tag,
+                        int32_t                                     devplane_slot_index = -1,
+                        int64_t                                     devplane_row0 = 0,
+                        const uint8_t *                             prepacked_activations = nullptr) {
         wp_issue_trace::note_workers((uint32_t) workers.size());
         if (dispatch_chunks_trace_enabled()) {
             LLAMA_LOG_WARN("expert dispatch chunks trace: begin_dispatch caller=%s layer=%d chunk=%u open_slots=%zu\n",
@@ -5265,7 +6130,12 @@ struct dispatcher::impl {
             throw std::invalid_argument("expert dispatcher has no workers for layer " + std::to_string(layer));
         }
         const uint64_t activation_count = (uint64_t) n_tokens * (uint64_t) n_embd;
-        if (n_tokens == 0 || activation_count != activations.size()) {
+        if (prepacked_activations != nullptr) {
+            // WP_ISSUE_GPU_PACK: the f32 vector is not used on this path; dedup needs f32 rows and is refused.
+            if (!activations.empty() || dedup_activations || n_tokens == 0) {
+                throw std::invalid_argument("expert dispatcher prepacked activations need an empty f32 input and no dedup");
+            }
+        } else if (n_tokens == 0 || activation_count != activations.size()) {
             throw std::invalid_argument("expert dispatcher activation shape does not match n_tokens and n_embd");
         }
         if (assignments.empty()) {
@@ -5275,14 +6145,28 @@ struct dispatcher::impl {
         const bool hash_trace = dispatch_hash_trace_enabled();
         const uint64_t hash_seq = hash_trace
             ? g_dispatch_hash_seq.fetch_add(1, std::memory_order_relaxed) : 0;
-        const uint64_t hash_pre = hash_trace
+        const uint64_t hash_pre = hash_trace && prepacked_activations == nullptr
             ? dispatch_hash_fnv1a(activations.data(), activations.size() * sizeof(float)) : 0;
 
-        std::set<int32_t> seen_experts;
-        for (const pipe_expert_assignment & assignment : assignments) {
-            if (assignment.expert_id < 0 || assignment.expert_id >= layer_expert_count(layer) ||
-                !seen_experts.insert(assignment.expert_id).second || assignment.weights.size() != n_tokens) {
-                throw std::invalid_argument("expert dispatcher has an invalid or repeated expert assignment");
+        {
+            // Same validation as the former std::set<int32_t> (one node allocation per expert): a reused bitmap.
+            thread_local std::vector<uint8_t> seen_experts;
+            const int32_t n_exp_layer = layer_expert_count(layer);
+            seen_experts.assign((size_t) std::max<int32_t>(n_exp_layer, 0), 0);
+            for (const pipe_expert_assignment & assignment : assignments) {
+                if (assignment.expert_id < 0 || assignment.expert_id >= n_exp_layer ||
+                    seen_experts[(size_t) assignment.expert_id] != 0 || assignment.weights.size() != n_tokens) {
+                    throw std::invalid_argument("expert dispatcher has an invalid or repeated expert assignment");
+                }
+                seen_experts[(size_t) assignment.expert_id] = 1;
+            }
+        }
+        // WP_LOCAL_EXPERT_OWNER: the graph drops local experts before this call; a local expert here is a caller bug.
+        if (const std::vector<uint8_t> * local_mask = local_mask_of(layer); local_mask != nullptr) {
+            for (const pipe_expert_assignment & assignment : assignments) {
+                if ((*local_mask)[(size_t) assignment.expert_id] != 0) {
+                    throw std::invalid_argument("expert dispatcher received a local-owned expert");
+                }
             }
         }
         if (chunk_index == 0) {
@@ -5343,9 +6227,9 @@ struct dispatcher::impl {
             const uint64_t it_split = wp_issue_trace::mark();
             if (may_defer) {
                 split_immediate_deferred(assignments, n_tokens, defer_k_value, immediate, deferred, n_def);
-            } else {
-                immediate = assignments;
             }
+            // No defer: plan straight from `assignments` (it was deep-copied per call: one heap vector per expert).
+            const std::vector<pipe_expert_assignment> & immediate_ref = may_defer ? immediate : assignments;
             wp_issue_trace::add(wp_issue_trace::PH_BD_SPLIT_DEFER, it_split);
             deferral.n_deferred += n_def;
 
@@ -5363,8 +6247,8 @@ struct dispatcher::impl {
                 layer_trace_enabled() ? dispatch_clock::now() : dispatch_clock::time_point{};
             const uint64_t it_pi = wp_issue_trace::mark();
             std::vector<planned_request> imm_requests =
-                plan_requests(layer, n_tokens, activations, immediate, route_it->second, assigned_counts,
-                              swiglu_clamp, seq_id);
+                plan_requests(layer, n_tokens, activations, immediate_ref, route_it->second, assigned_counts,
+                              swiglu_clamp, seq_id, devplane_slot_index, devplane_row0, prepacked_activations);
             wp_issue_trace::add(wp_issue_trace::PH_BD_PLAN_IMM, it_pi);
             if (layer_trace_enabled()) {
                 add_layer_trace(layer, &layer_trace_stats::plan_ns, elapsed_ns(plan_started, dispatch_clock::now()));
@@ -5374,7 +6258,7 @@ struct dispatcher::impl {
                 deferred.empty()
                     ? std::vector<planned_request>{}
                     : plan_requests(layer, n_tokens, activations, deferred, route_it->second, assigned_counts,
-                                    swiglu_clamp, seq_id);
+                                    swiglu_clamp, seq_id, devplane_slot_index, devplane_row0, prepacked_activations);
 
             wp_issue_trace::add(wp_issue_trace::PH_BD_PLAN_DEF, it_pd);
             state.stats              = {};
@@ -5428,7 +6312,7 @@ struct dispatcher::impl {
             // that worker's reader thread by mistake -- start_recv_ahead()
             // only ever sees imm_requests).
             const uint64_t it_ra = wp_issue_trace::mark();
-            start_recv_ahead(imm_requests, state);
+            start_recv_ahead(imm_requests, state, seq_id);
             wp_issue_trace::add(wp_issue_trace::PH_BD_RECV_AHEAD, it_ra);
             const uint64_t it_id = wp_issue_trace::mark();
             if (!def_requests.empty()) {
@@ -5455,7 +6339,10 @@ struct dispatcher::impl {
             state.assigned_counts = std::move(assigned_counts);
             state.wait_start      = collect_stats ? dispatch_clock::now()
                                                    : dispatch_clock::time_point{};
-            last_stats = state.stats;
+            {
+                std::lock_guard<std::mutex> lock(stats_mu_);
+                last_stats = state.stats;
+            }
             return handle;
         } catch (...) {
             poison();
@@ -5603,7 +6490,10 @@ struct dispatcher::impl {
             if (completed_stats != nullptr) {
                 *completed_stats = slot.stats;
             }
-            last_stats = slot.stats;
+            {
+                std::lock_guard<std::mutex> lock(stats_mu_);
+                last_stats = slot.stats;
+            }
             release_dispatch_slot(handle);
             return result;
         } catch (...) {
@@ -5675,8 +6565,11 @@ void set_inproc_backend_factory(inproc_backend_factory factory) {
     g_inproc_factory = factory;
 }
 
-dispatcher::dispatcher(const std::vector<endpoint> & endpoints, const std::map<int32_t, int32_t> & layer_n_expert) :
-    pimpl(new impl(endpoints, layer_n_expert)) {}
+dispatcher::dispatcher(const std::vector<endpoint> & endpoints, const std::map<int32_t, int32_t> & layer_n_expert,
+                       int32_t last_layer, int32_t n_embd_hint, int32_t n_ff_exp_hint,
+                       int32_t n_expert_hint, int32_t n_expert_used_hint) :
+    pimpl(new impl(endpoints, layer_n_expert, last_layer, n_embd_hint, n_ff_exp_hint, n_expert_hint,
+                   n_expert_used_hint)) {}
 
 dispatcher::~dispatcher() = default;
 
@@ -5703,9 +6596,23 @@ dispatcher::dispatch_handle dispatcher::begin_dispatch(
         const std::vector<pipe_expert_assignment> & assignments,
         float swiglu_clamp, uint32_t chunk_index,
         const std::vector<pipe_expert_assignment> * layer_assignments, uint32_t layer_n_tokens,
-        const char * caller_tag) {
+        const char * caller_tag, int32_t devplane_slot_index, int64_t devplane_row0,
+        const uint8_t * prepacked_activations) {
     return pimpl->begin_dispatch(layer, seq_id, n_tokens, activations, assignments, swiglu_clamp, chunk_index,
-                                 layer_assignments, layer_n_tokens, caller_tag);
+                                 layer_assignments, layer_n_tokens, caller_tag, devplane_slot_index, devplane_row0,
+                                 prepacked_activations);
+}
+
+bool dispatcher::accepts_prepacked_activations(int32_t n_embd_in) const {
+    return pimpl->accepts_prepacked_activations(n_embd_in);
+}
+
+bool dispatcher::prepacked_wire_dtype_ok() const {
+    return pimpl->prepacked_wire_dtype_ok();
+}
+
+bool dispatcher::prepacked_topology_ok(int32_t n_embd_in) const {
+    return pimpl->prepacked_topology_ok(n_embd_in);
 }
 
 std::vector<float> dispatcher::finish_dispatch() {
@@ -5730,6 +6637,14 @@ bool dispatcher::has_open_dispatch(dispatch_handle handle) const {
 
 int dispatcher::dispatch_chunks() const {
     return pimpl->dispatch_chunks_;
+}
+
+ggml_tensor * dispatcher::devplane_slot(int32_t slot) const {
+    return pimpl->devplane_slot(slot);
+}
+
+uint32_t dispatcher::devplane_max_tokens() const {
+    return pimpl->devplane_engaged_ ? pimpl->devplane_max_tokens_ : 0u;
 }
 
 dispatch_stats dispatcher::stats_for(dispatch_handle handle) const {
@@ -5765,6 +6680,16 @@ int32_t dispatcher::n_expert() const {
     return pimpl->n_expert;
 }
 
+bool dispatcher::local_experts_enabled() const {
+    return !pimpl->local_expert_masks.empty();
+}
+
+const std::vector<uint8_t> & dispatcher::local_expert_mask(int32_t layer) const {
+    static const std::vector<uint8_t> none;
+    const std::vector<uint8_t> * mask = pimpl->local_mask_of(layer);
+    return mask != nullptr ? *mask : none;
+}
+
 int32_t dispatcher::n_expert_used() const {
     return pimpl->n_expert_used;
 }
@@ -5777,8 +6702,21 @@ const std::vector<worker_info> & dispatcher::workers() const {
     return pimpl->public_workers;
 }
 
+pipe_doorbell_segment * dispatcher::doorbell_segment() const {
+    return pimpl->doorbell_engaged ? pimpl->doorbell_seg.get() : nullptr;
+}
+
+float dispatcher::doorbell_swiglu_clamp() const {
+    return pimpl->doorbell_clamp;
+}
+
 size_t dispatcher::in_flight_requests() const {
+    std::lock_guard<std::mutex> lock(pimpl->stats_mu_);
     return pimpl->in_flight;
+}
+
+bool dispatcher::offload_safe() const {
+    return pimpl->offload_safe();
 }
 
 const dispatch_stats & dispatcher::last_dispatch_stats() const {

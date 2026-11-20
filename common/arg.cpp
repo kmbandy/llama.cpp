@@ -2872,12 +2872,15 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         {"--pipeline-streams"}, "N",
         string_format(
             "MAD-LAB DS4-Flash: number of independently-progressing spine "
-            "streams, each with its own llama_context and its own "
-            "expert-dispatch connection (default: %d = today's single-"
+            "streams, each with its own llama_context (and its own "
+            "expert connection: a dispatch connection with --expert-dispatch, "
+            "none with in-process experts) (default: %d = today's single-"
             "context path, byte-identical). --ctx-size is split evenly "
-            "across streams when N > 1. As of this build, N > 1 wires up "
-            "the extra context(s)/dispatcher(s) only; update_slots() still "
-            "serves everything on stream A",
+            "across streams when N > 1. N > 1 only takes effect when the "
+            "environment variable LLAMA_PIPELINE_STREAMS_RUN=1 is set "
+            "(otherwise the server runs single-stream and stream B is not "
+            "constructed); slots are split evenly across streams and each "
+            "stream decodes concurrently on its own thread",
             params.n_pipeline_streams),
         [](common_params & params, int value) {
             if (value < 1) {
@@ -3218,8 +3221,8 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     ).set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI, LLAMA_EXAMPLE_PERPLEXITY, LLAMA_EXAMPLE_COMPLETION}).set_env("LLAMA_ARG_WEIGHT_PAGING_RESIDENT_DEVICE"));
     add_opt(common_arg(
         {"--weight-paging-ffn-island-device"}, "<dev|auto|off>",
-        "device hosting the shared experts and FFN island; \"auto\" selects the first\n"
-        "resident device; \"off\" or unset disables the role and keeps those tensors on\n"
+        "device hosting the shared experts and FFN island; \"auto\" selects the\n"
+        "resident device with the most free VRAM; \"off\" or unset disables the role and keeps those tensors on\n"
         "the paging device (default: off)",
         [](common_params & params, const std::string & value) {
             if (value.empty()) {

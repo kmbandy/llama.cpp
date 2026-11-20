@@ -83,6 +83,9 @@ file(GLOB   GGML_HEADERS_ROCM "../ggml-cuda/*.cuh")
 list(APPEND GGML_HEADERS_ROCM "../../include/ggml-cuda.h")
 
 file(GLOB   GGML_SOURCES_ROCM "../ggml-cuda/*.cu")
+# hc-fuse/: GGML_OP_HC_READ_DOWN / _MIX (self-contained kernels + adapter, shared with the CUDA build).
+file(GLOB   GGML_SOURCES_ROCM_HC_FUSE "../ggml-cuda/hc-fuse/*.cu")
+list(APPEND GGML_SOURCES_ROCM ${GGML_SOURCES_ROCM_HC_FUSE})
 # ml8-4 fused MoE op kernels (GGML_OP_ML8_MOE_FFN, ggml-cuda/ml8-moe/). HIP-only (hip_runtime.h), so
 # they are added here and not to ggml-cuda/CMakeLists.txt, whose CUDA build would not compile them.
 # The kernels use gfx12 WMMA and fp8-conversion builtins, so they are built only when EVERY
@@ -204,6 +207,8 @@ if (GGML_HIP_R4D)
     endif()
     list(APPEND GGML_SOURCES_ROCM
         ../ggml-cuda/r4d/r4d_attn_paged_h256_gqa6.hip
+        # gqa 12, page 1, turbo4kv decode: per-query QSA sparse attention (fattn-r4d-sel.cu)
+        ../ggml-cuda/r4d/r4d_attn_paged_h256_gqa12_bs1.hip
         # Gated DeltaNet: the two kernels mt_gdn_r4d.cu (ggml-cuda/, globbed above) actually calls
         # -- kkt_solve (the chunk KKT preamble) and chunk_scan (the WY-transform chunked scan
         # itself). See mt_gdn_r4d.cu's header comment for the ggml<->libr4d ABI mapping and why
@@ -279,6 +284,46 @@ if (GGML_HIP_R4D_MOE)
     # Radiance builds this unit with -std=c++20 and -ffp-contract=off (tests/test-r4d-moe-ml8.hip).
     set_source_files_properties(../ggml-cuda/r4d-moe/r4d_moe.hip
         PROPERTIES COMPILE_OPTIONS "-std=c++20;-ffp-contract=off;-O3;-Wno-unused-result")
+endif()
+
+# Radiance fp8a8 tiled prefill GEMM for GGML_TYPE_ML8_FP8 (MT_ML8_FP8_RADIANCE=1, default off).
+# ggml-cuda/r4d-fp8a8/: r4d_gemm_fp8a8.hip, r4d_quant_act_fp8.hip are radiance b4c04b6 verbatim
+# (with their headers); ml8fp8_radiance.hip is our adapter (repack, cast, launch glue). Same
+# gfx1201-only rule as GGML_HIP_R4D (the fp8 WMMA builtins are gfx12 only).
+option(GGML_HIP_R4D_FP8A8 "Enable the radiance fp8a8 GEMM for ML8_FP8 prefill (MT_ML8_FP8_RADIANCE=1, gfx1201 only)" ${GGML_HIP_R4D_DEFAULT})
+if (GGML_HIP_R4D_FP8A8)
+    if (NOT _r4d_targets MATCHES "gfx1201")
+        message(FATAL_ERROR
+            "GGML_HIP_R4D_FP8A8=ON but gfx1201 is not in AMDGPU_TARGETS/GPU_TARGETS "
+            "('${AMDGPU_TARGETS}' / '${GPU_TARGETS}'). Add gfx1201 or set -DGGML_HIP_R4D_FP8A8=OFF.")
+    endif()
+    list(APPEND GGML_SOURCES_ROCM
+        ../ggml-cuda/r4d-fp8a8/r4d_gemm_fp8a8.hip
+        ../ggml-cuda/r4d-fp8a8/r4d_quant_act_fp8.hip
+        ../ggml-cuda/r4d-fp8a8/ml8fp8_radiance.hip)
+    add_compile_definitions(GGML_HIP_R4D_FP8A8)
+    set_source_files_properties(
+        ../ggml-cuda/r4d-fp8a8/r4d_gemm_fp8a8.hip
+        ../ggml-cuda/r4d-fp8a8/r4d_quant_act_fp8.hip
+        ../ggml-cuda/r4d-fp8a8/ml8fp8_radiance.hip
+        PROPERTIES COMPILE_OPTIONS "-O3;-Wno-unused-result")
+endif()
+
+# Radiance bf16 PF2 HC read (WP_HC_FUSE_IMPL=radiance, default off). ggml-cuda/hc-fuse/radiance/:
+# r4d_hc_bf16.hip is radiance verbatim (with its headers); hc_radiance.hip is our adapter and
+# #includes it, so its anonymous-namespace PF2 kernels are visible. Same gfx1201-only rule.
+option(GGML_HIP_R4D_HC "Enable the radiance bf16 PF2 HC read for GGML_OP_HC_READ_DOWN/_MIX (WP_HC_FUSE_IMPL=radiance, gfx1201 only)" ${GGML_HIP_R4D_DEFAULT})
+if (GGML_HIP_R4D_HC)
+    if (NOT _r4d_targets MATCHES "gfx1201")
+        message(FATAL_ERROR
+            "GGML_HIP_R4D_HC=ON but gfx1201 is not in AMDGPU_TARGETS/GPU_TARGETS "
+            "('${AMDGPU_TARGETS}' / '${GPU_TARGETS}'). Add gfx1201 or set -DGGML_HIP_R4D_HC=OFF.")
+    endif()
+    list(APPEND GGML_SOURCES_ROCM ../ggml-cuda/hc-fuse/radiance/hc_radiance.hip)
+    add_compile_definitions(GGML_HIP_R4D_HC)
+    set_source_files_properties(
+        ../ggml-cuda/hc-fuse/radiance/hc_radiance.hip
+        PROPERTIES COMPILE_OPTIONS "-O3;-Wno-unused-result")
 endif()
 
 file(GLOB   SRCS "../ggml-cuda/template-instances/fattn-tile*.cu")
@@ -426,5 +471,13 @@ if (GGML_HIP_AITER)
             "Python that has triton, e.g. -DPython3_EXECUTABLE=/path/to/venv/bin/python "
             "— or, to build an ml8-less HIP backend on purpose, reconfigure with "
             "-DGGML_HIP_AITER=OFF.")
+    endif()
+endif()
+
+# GGML_HIP_XGATE: XGATE_SCOPE() on-GPU kernel ordering for libxgate.so (clears AQL barrier bits on the TB3 RX 9070 XT)
+if (GGML_HIP_XGATE)
+    add_compile_definitions(GGML_HIP_XGATE)
+    if (GGML_HIP_XGATE_DEBUG)
+        add_compile_definitions(XGATE_DEBUG)
     endif()
 endif()

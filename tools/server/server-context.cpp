@@ -31,6 +31,7 @@
 #include "sampling.h"
 #include "reasoning-budget.h"
 #include "speculative.h"
+#include "wp-spec-timers.h"
 #include "mtmd.h"
 #include "mtmd-helper.h"
 #include "base64.hpp"
@@ -83,6 +84,16 @@ static bool server_ds4_const_shape_enabled() {
     return value != nullptr && value[0] == '1';
 }
 
+// WP_SPEC_FULL_CLONE=1: post_decode() snapshots the sampler with the full clone (scratch included).
+// Unset: the snapshot skips the scratch buffers, the rollback state is the same.
+static bool server_spec_full_clone() {
+    static const bool enabled = [] {
+        const char * value = std::getenv("WP_SPEC_FULL_CLONE");
+        return value != nullptr && value[0] == '1';
+    }();
+    return enabled;
+}
+
 // MAD-LAB / verify-width padding is a separate, opt-in knob from
 // WP_DS4_CONST_SHAPE (2026-08-24 split). WP_DS4_CONST_SHAPE=1 alone no
 // longer implies a default width of 7: measured live, that implicit pad
@@ -132,6 +143,25 @@ static int32_t server_spec_dynw_min_batch() {
         return value != nullptr ? std::atoi(value) : 5;
     }();
     return min_batch;
+}
+
+// WP_SPEC_BUSY_NMAX=N (unset or <= 0 = off): load-based draft cap. WP_SPEC_BUSY_MIN=K (default 2)
+// is the generating-slot count at which drafts are cut to N. Measured on this rig: par3 is fastest
+// at draft length 3 while par1 prefers 5, so a single fixed cap cannot suit both.
+static int32_t server_spec_busy_nmax() {
+    static const int32_t nmax = [] {
+        const char * value = std::getenv("WP_SPEC_BUSY_NMAX");
+        return value != nullptr ? std::atoi(value) : 0;
+    }();
+    return nmax;
+}
+
+static int32_t server_spec_busy_min() {
+    static const int32_t min_busy = [] {
+        const char * value = std::getenv("WP_SPEC_BUSY_MIN");
+        return value != nullptr ? std::atoi(value) : 2;
+    }();
+    return min_busy;
 }
 
 // WP_STEP_STATS=1: per-server-decode-step wall-clock breakdown. One "step"
@@ -1893,6 +1923,48 @@ static bool add_mtmd_chunk(const server_slot & slot, const mtmd_input_chunk * ch
 // server_context_impl (private implementation)
 //
 
+// MAD-LAB pipeline-streams: LLAMA_PIPELINE_STREAM_B_BATCH (default 512) caps stream B's n_batch / n_ubatch
+// (and its draft context's, see the params_dft2 block). Stream B is decode-only in practice, but prompts on its
+// slots still prefill, chunked by stream B's own llama_n_batch(stream.ctx_tgt) in pre_decode().
+static int32_t pipeline_stream_b_batch() {
+    static const int32_t v = [] {
+        const char * e = std::getenv("LLAMA_PIPELINE_STREAM_B_BATCH");
+        const long n = (e != nullptr && e[0] != '\0') ? std::strtol(e, nullptr, 10) : 512;
+        return n > 0 ? (int32_t) n : (int32_t) 512;
+    }();
+    return v;
+}
+
+// MAD-LAB pipeline-streams: memory snapshot for host RAM accounting. MemAvailable from /proc/meminfo, the rest from
+// /proc/self/status. Values are reported in MB (kB / 1024), -1 when the field is missing.
+static void pipeline_streams_mem_log(const char * stage) {
+    auto read_kb = [](const char * path, const char * key) -> long long {
+        FILE * f = std::fopen(path, "r");
+        if (f == nullptr) {
+            return -1;
+        }
+        char line[256];
+        long long out = -1;
+        const size_t klen = std::strlen(key);
+        while (std::fgets(line, sizeof(line), f) != nullptr) {
+            if (std::strncmp(line, key, klen) == 0) {
+                out = std::strtoll(line + klen, nullptr, 10);
+                break;
+            }
+        }
+        std::fclose(f);
+        return out;
+    };
+    auto to_mb = [](long long kb) -> long long { return kb < 0 ? -1 : kb / 1024; };
+    const long long mem_avail  = to_mb(read_kb("/proc/meminfo",     "MemAvailable:"));
+    const long long vm_rss     = to_mb(read_kb("/proc/self/status", "VmRSS:"));
+    const long long rss_anon   = to_mb(read_kb("/proc/self/status", "RssAnon:"));
+    const long long rss_file   = to_mb(read_kb("/proc/self/status", "RssFile:"));
+    const long long rss_shmem  = to_mb(read_kb("/proc/self/status", "RssShmem:"));
+    SRV_INF("pipeline-streams mem: %s MemAvailable=%lld VmRSS=%lld RssAnon=%lld RssFile=%lld RssShmem=%lld\n",
+            stage, mem_avail, vm_rss, rss_anon, rss_file, rss_shmem);
+}
+
 struct server_context_impl {
     friend struct server_context;
     friend struct server_routes;
@@ -1966,9 +2038,11 @@ private:
     // llama_init_from_model() (NOT common_init_from_params(), which would
     // reload the model) so it shares model_tgt's already-loaded weights but
     // gets its own KV cache and -- because llama_context_params::ctx_other
-    // is left null, see src/llama-context.cpp:622-660 -- its own expert-
-    // dispatch connection (design (b), see update_slots() PIPELINE-STREAMS
-    // comment). Owned here; freed in destroy() with llama_free().
+    // is left null, see src/llama-context.cpp:622-660 -- its own expert
+    // connection (remote-worker layout: a second --expert-dispatch connection;
+    // in-process layout: no connection, see the local provider). Design (b),
+    // see update_slots() PIPELINE-STREAMS comment. Owned here; freed in
+    // destroy() with llama_free().
     llama_context * ctx_tgt2 = nullptr;
 
     server_batch batch;
@@ -2090,6 +2164,10 @@ private:
     bool                     stream_b_done_ = true; // starts "done" (idle)
     std::atomic<bool>        stream_b_thread_stop_{false};
 
+    // pipeline-streams per-tick telemetry (see update_slots(); LLAMA_PIPELINE_STREAMS_LOG_EVERY, default 64)
+    std::atomic<int64_t>     ps_b_t0_{0}, ps_b_t1_{0};
+    int64_t ps_ticks = 0, ps_sum_na = 0, ps_sum_nb = 0, ps_sum_ta = 0, ps_sum_tb = 0, ps_both = 0, ps_overlap = 0;
+
     // MAD-LAB DS4-Flash pipeline-streams (stage 2) metrics decision: a
     // narrow lock around the handful of server_metrics calls inside
     // decode()/post_decode() (on_decoded/on_prompt_eval/on_prediction),
@@ -2105,7 +2183,7 @@ private:
     // enough (increment-sized critical sections) not to meaningfully
     // serialize the two streams' actual decode work, which is what this
     // whole design is for.
-    std::mutex metrics_mtx_;
+    std::recursive_mutex metrics_mtx_; // recursive: metrics_post_decode() -> metrics_queue/flush_prompt()
 
     std::unique_ptr<server_prompt_cache> prompt_cache;
 
@@ -2443,6 +2521,19 @@ private:
 
         params_base = params;
 
+        // MAD-LAB DS4-Flash pipeline-streams: run-gate. --pipeline-streams N>=2 only takes effect
+        // when LLAMA_PIPELINE_STREAMS_RUN=1. Otherwise it is forced back to 1 HERE, before ctx
+        // splitting / ctx_tgt2 / spec2 / batch_b / stream_b_thread_ are constructed, so stream B
+        // costs no RAM/VRAM and the run is byte-identical to the single-stream path.
+        if (params_base.n_pipeline_streams >= 2) {
+            const char * v = getenv("LLAMA_PIPELINE_STREAMS_RUN");
+            if (!(v && v[0] == '1')) {
+                SRV_WRN("pipeline-streams: --pipeline-streams %d requested but LLAMA_PIPELINE_STREAMS_RUN != 1; "
+                        "running single-stream (stream B is NOT constructed)\n", params_base.n_pipeline_streams);
+                params_base.n_pipeline_streams = 1;
+            }
+        }
+
         // MAD-LAB DS4-Flash pipeline-streams: split --ctx-size evenly across
         // streams up front, before ctx_tgt (stream A) is built below, so
         // both/all streams are sized symmetrically and stream A's
@@ -2639,7 +2730,8 @@ private:
         // Because llama_context_params::ctx_other is left at its default
         // (null) here, the llama_context constructor takes the "not
         // borrowed" branch at src/llama-context.cpp:642-660 and opens its
-        // OWN expert-dispatch connection -- this is the entirety of design
+        // OWN expert connection (remote-worker layout: a second dispatch
+        // connection; in-process layout: no connection) -- this is design
         // (b) (two independent dispatchers) from the pipeline-streams task;
         // no change to src/llama-context.cpp was needed. Contrast with the
         // existing MTP/draft context further below, which sets
@@ -2648,23 +2740,36 @@ private:
         // to llama_context_params::ctx_other) to deliberately borrow
         // (design (a)) -- appropriate there because the draft context's
         // expert traffic is meant to ride the SAME worker connection as the
-        // target's, not a design to copy for pipeline-streams.
+        // target's (remote-worker layout), not a design to copy for pipeline-streams.
         if (params_base.n_pipeline_streams >= 2) {
+            pipeline_streams_mem_log("before stream B construction");
             llama_context_params cparams2 = common_context_params_to_llama(params_base);
+            {
+                // LLAMA_PIPELINE_STREAM_B_BATCH: cap stream B's batch shape. llama_context clamps n_ubatch to n_batch
+                // (src/llama-context.cpp, cparams.n_ubatch = min(n_batch, ...)), so setting both to min(value, original) is enough.
+                const uint32_t b_cap   = (uint32_t) pipeline_stream_b_batch();
+                const uint32_t nb_orig = cparams2.n_batch;
+                const uint32_t nu_orig = cparams2.n_ubatch == 0 ? nb_orig : cparams2.n_ubatch;
+                cparams2.n_batch  = std::min(b_cap, nb_orig);
+                cparams2.n_ubatch = std::min(b_cap, nu_orig);
+                SRV_INF("pipeline-streams: stream B n_batch=%u n_ubatch=%u (orig n_batch=%u n_ubatch=%u, LLAMA_PIPELINE_STREAM_B_BATCH=%u)\n",
+                        cparams2.n_batch, cparams2.n_ubatch, nb_orig, nu_orig, b_cap);
+            }
             ctx_tgt2 = llama_init_from_model(model_tgt, cparams2);
             if (ctx_tgt2 == nullptr) {
+                // the failure can come from either expert layout: a remote worker refusing a second
+                // connection (--expert-dispatch) or the in-process local provider (no connection)
                 SRV_ERR("%s", "pipeline-streams: failed to create stream B context "
-                               "(second expert-dispatch connection likely refused by "
-                               "the worker -- check WP_WORKER_MULTI_CONN on the worker "
-                               "side)\n");
+                               "(remote layout: the worker may refuse a second expert-dispatch "
+                               "connection, check WP_WORKER_MULTI_CONN on the worker side; "
+                               "in-process layout: check the local expert provider)\n");
                 return false;
             }
             SRV_INF("pipeline-streams: stream B context constructed with its own "
                     "expert-dispatch connection (n_ctx=%d)\n", llama_n_ctx(ctx_tgt2));
-            SRV_WRN("%s", "pipeline-streams: serving loop is not yet dual-stream -- "
-                          "all slots still run on stream A (see the PIPELINE-STREAMS "
-                          "comment at update_slots()); stream B's context/dispatcher "
-                          "is constructed and idle\n");
+            pipeline_streams_mem_log("after ctx_tgt2");
+            SRV_INF("%s", "pipeline-streams: dual-stream serving enabled (LLAMA_PIPELINE_STREAMS_RUN=1): "
+                          "slots [n_a, n_parallel) decode on stream B's context/thread\n");
         }
 
         vocab = llama_model_get_vocab(model_tgt);
@@ -2863,6 +2968,17 @@ private:
                 params_dft2.load_progress_callback           = load_progress_callback;
                 params_dft2.load_progress_callback_user_data = &load_progress_spec;
 
+                // LLAMA_PIPELINE_STREAM_B_BATCH: stream B's draft context gets the same batch cap as ctx_tgt2, so the
+                // draft's embd inject batch (common/speculative.cpp, sized from llama_n_ubatch(ctx_dft) on the fused
+                // path) follows the B context's n_ubatch instead of the global -ub.
+                {
+                    const int32_t b_cap   = pipeline_stream_b_batch();
+                    const int32_t nb_orig = params_dft2.n_batch;
+                    const int32_t nu_orig = params_dft2.n_ubatch == 0 ? nb_orig : params_dft2.n_ubatch;
+                    params_dft2.n_batch  = std::min(b_cap, nb_orig);
+                    params_dft2.n_ubatch = std::min(b_cap, nu_orig);
+                }
+
                 if (params_base.speculative.draft.n_ctx > 0) {
                     const uint32_t tgt_n_ctx   = llama_n_ctx_seq(ctx_tgt2);
                     const int32_t  draft_n_ctx = params_base.speculative.draft.n_ctx;
@@ -2904,6 +3020,7 @@ private:
 
                 SRV_INF("%s", "pipeline-streams: stream B draft/MTP context constructed, "
                               "bound to ctx_tgt2\n");
+                pipeline_streams_mem_log("after ctx_dft2/spec2");
             }
         }
 
@@ -6278,6 +6395,24 @@ private:
     // `server_stream&`) to find the right stream. Falls back to stream_a
     // if stream_b was never constructed (n_pipeline_streams < 2) or if the
     // slot somehow doesn't match either (should not happen; defensive).
+    // MAD-LAB pipeline-streams: true only on stream_b_thread_. queue_tasks.yield_to_queue() is
+    // single-owner (asserts !worker.busy, "cannot be nested"), so stream B must NOT use it while
+    // stream A may be inside it; B runs the work inline instead (metrics tasks are still served
+    // during A's yields).
+    static bool & tl_is_stream_b_thread() {
+        static thread_local bool v = false;
+        return v;
+    }
+
+    template <typename F>
+    void yield_or_run(F && work) {
+        if (tl_is_stream_b_thread()) {
+            work();
+        } else {
+            queue_tasks.yield_to_queue(std::function<void()>(std::forward<F>(work)));
+        }
+    }
+
     server_stream & stream_for_slot(server_slot & slot) {
         if (stream_b.ctx_tgt != nullptr && slot.ctx_tgt == stream_b.ctx_tgt) {
             return stream_b;
@@ -6377,39 +6512,12 @@ private:
         return false;
     }
 
-    // PIPELINE-STREAMS (MAD-LAB DS4-Flash, NOT YET WIRED): this function is
-    // still single-context / single-thread regardless of
-    // params_base.n_pipeline_streams. All slots are pinned to slot.ctx_tgt
-    // == ctx_tgt (stream A) at slot construction above; decode() below
-    // always calls llama_decode() against the server_context_impl::ctx_tgt
-    // MEMBER (not slot.ctx_tgt), and the batch built at the top of this
-    // function mixes every ready slot's tokens into ONE llama_batch/
-    // llama_decode() call. ctx_tgt2 (stream B, constructed in init() with
-    // its own KV cache and its own expert-dispatch connection -- see the
-    // comment there) exists and is live, but nothing currently drives it.
-    //
-    // What full wiring needs, concretely:
-    //   1. Split `slots` into a stream-A group and a stream-B group (e.g.
-    //      by slot.id parity, or a new slot.stream_id), each with its
-    //      slot.ctx_tgt/slot.spec pointing at its own stream's ctx_tgt(2)/
-    //      spec(2).
-    //   2. Build TWO independent llama_batch views (one per group) instead
-    //      of the single `batch` below, and run pre_decode/decode/
-    //      post_decode against each group's OWN context.
-    //   3. Run stream B's decode() on a second OS thread (per the task's
-    //      "smallest honest seam") so its blocking llama_decode() call can
-    //      overlap stream A's -- join before this function returns so a
-    //      "tick" still completes both streams before the task-queue loop
-    //      advances. decode()/post_decode() touch slot state and call
-    //      queue_results.send(...); confirm server_response's internal
-    //      locking (tools/server/server-*.h, class server_response) is
-    //      actually safe for two concurrent senders before relying on it --
-    //      it was written for the existing single-decode-thread model
-    //      where callers are otherwise serialized.
-    //   4. Everything downstream of a batch/decode (post_decode, sampling,
-    //      speculative harvest at ~:4990-ish) already reads ctx_tgt off the
-    //      slot or off `batch_view` sizes, so it should generalize once (1)
-    //      and (2) are in place; audit rather than assume.
+    // PIPELINE-STREAMS (MAD-LAB DS4-Flash): WIRED, gated by LLAMA_PIPELINE_STREAMS_RUN=1 (see
+    // init()). Per tick: pre_decode/render for both streams serially on this thread, stream B's
+    // decode/post_decode on stream_b_thread_ concurrently with stream A's here, then join. Shared
+    // state touched from both threads: queue_results.send (mutex-protected), metrics (metrics_mtx_),
+    // queue_tasks.yield_to_queue (A only; B runs inline via yield_or_run), wp_step_stats (diagnostic
+    // only, unsynchronized -- do not enable WP_STEP_STATS together with dual-stream).
     void update_slots() {
 #ifdef DEBUG_TIMINGS
         static int64_t t_prev = 0;
@@ -6575,11 +6683,43 @@ private:
             }
         }
 
+        const int32_t ps_na = batch.size();
+        const int32_t ps_nb = stream_b.ctx_tgt != nullptr ? batch_b.size() : 0;
+        const int64_t ta0 = ggml_time_us();
         run_stream_decode_loop(stream_a);
+        const int64_t ta1 = ggml_time_us();
 
         if (stream_b_dispatched) {
             std::unique_lock<std::mutex> lock(stream_b_mtx_);
             stream_b_done_cv_.wait(lock, [this] { return stream_b_done_; });
+        }
+
+        if (stream_b.ctx_tgt != nullptr && (ps_na > 0 || ps_nb > 0)) {
+            const int64_t tb0 = ps_b_t0_.load(), tb1 = ps_b_t1_.load();
+            ps_ticks++;
+            ps_sum_na += ps_na;
+            ps_sum_nb += ps_nb;
+            ps_sum_ta += ps_na > 0 ? ta1 - ta0 : 0;
+            if (stream_b_dispatched) {
+                ps_sum_tb += tb1 - tb0;
+                if (ps_na > 0) {
+                    ps_both++;
+                    ps_overlap += std::max<int64_t>(0, std::min(ta1, tb1) - std::max(ta0, tb0));
+                }
+            }
+            static const int64_t log_every = [] {
+                const char * e = getenv("LLAMA_PIPELINE_STREAMS_LOG_EVERY");
+                return (int64_t) (e ? std::max(1, atoi(e)) : 64);
+            }();
+            if (ps_ticks % log_every == 0) {
+                SRV_INF("pipeline-streams: last %lld ticks: A avg batch %.1f, avg decode %.2f ms | "
+                        "B avg batch %.1f, avg decode %.2f ms | both-active ticks %lld, avg overlap %.2f ms\n",
+                        (long long) log_every,
+                        (double) ps_sum_na / log_every, ps_sum_ta / 1000.0 / log_every,
+                        (double) ps_sum_nb / log_every, ps_sum_tb / 1000.0 / log_every,
+                        (long long) ps_both, ps_both ? ps_overlap / 1000.0 / ps_both : 0.0);
+                ps_sum_na = ps_sum_nb = ps_sum_ta = ps_sum_tb = ps_both = ps_overlap = 0;
+            }
         }
 
         // MAD-LAB DS4-Flash pipeline-streams: the n_cmpl>1 parent/child
@@ -6851,6 +6991,7 @@ private:
     // update_slots()); signals stream_b_done_cv_ when finished. Exits when
     // stream_b_thread_stop_ is set (destroy()).
     void stream_b_thread_main() {
+        tl_is_stream_b_thread() = true;
         for (;;) {
             std::unique_lock<std::mutex> lock(stream_b_mtx_);
             stream_b_cv_.wait(lock, [this] {
@@ -6862,7 +7003,23 @@ private:
             stream_b_has_work_ = false;
             lock.unlock();
 
-            run_stream_decode_loop(stream_b);
+            const int64_t tb0 = ggml_time_us();
+            try {
+                run_stream_decode_loop(stream_b);
+            } catch (const std::exception & e) {
+                SRV_ERR("stream B decode loop failed: %s\n", e.what());
+            }
+            // MAD-LAB: stream B has no explicit warmup pass (common_init_from_params only warms ctx_tgt), so the
+            // first completed stream B decode loop is logged as its "warmup" point. Stream B thread only.
+            {
+                static bool s_mem_logged_first_b = false;
+                if (!s_mem_logged_first_b) {
+                    s_mem_logged_first_b = true;
+                    pipeline_streams_mem_log("after first stream B warmup");
+                }
+            }
+            ps_b_t0_.store(tb0);
+            ps_b_t1_.store(ggml_time_us());
 
             lock.lock();
             stream_b_done_ = true;
@@ -7084,6 +7241,7 @@ private:
                         }
                     } else {
                         GGML_ASSERT(slot.spec_i_batch.empty());
+                        wp_spec_timers::scope tm_setup(wp_spec_timers::PH_SETUP_PER_SLOT);
 
                         slot.spec_ckpt.update_pos(
                                 slot.prompt.n_tokens(),
@@ -7132,9 +7290,10 @@ private:
         if (!drafting.empty()) {
             const int64_t t0 = spec_phase ? ggml_time_us() : 0;
             const auto wp_step_t0 = wp_step_stats_enabled() ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point();
-            queue_tasks.yield_to_queue([&]() {
+            yield_or_run([&]() {
                 common_speculative_draft(spec); // MAD-LAB: spec is now a raw ptr
             });
+            wp_spec_timers::step_done();
             if (server_spec_dynw_enabled() && generating.size() >= (size_t) server_spec_dynw_min_batch()) {
                 // WP_SPEC_DYNW_COMMON=1: one width per step (max over the drafting slots) bounds the verify shapes
                 size_t w_common = 0;
@@ -7143,6 +7302,12 @@ private:
                 }
                 for (auto * s : drafting) {
                     s->spec_dynw_truncate(server_spec_dynw_common() ? w_common : s->spec_dynw_width());
+                }
+            }
+            // WP_SPEC_BUSY_NMAX: with >= WP_SPEC_BUSY_MIN generating slots, cap every draft at N tokens
+            if (server_spec_busy_nmax() > 0 && generating.size() >= (size_t) server_spec_busy_min()) {
+                for (auto * s : drafting) {
+                    s->spec_dynw_truncate((size_t) server_spec_busy_nmax());
                 }
             }
             if (wp_step_stats_enabled()) {
@@ -7980,7 +8145,7 @@ private:
                         // encode on the worker thread, so we can still handle metrics tasks
                         size_t n_tokens_out = 0;
                         int32_t res = 0;
-                        queue_tasks.yield_to_queue([&]() {
+                        yield_or_run([&]() {
                             res = process_mtmd_chunk(slot, slot.mbatch, cur_token_idx, n_tokens_out);
                         });
 
@@ -8341,7 +8506,7 @@ private:
             if (!embd) {
                 // encode on the worker thread, so we can still handle metrics tasks
                 int32_t res = 0;
-                queue_tasks.yield_to_queue([&]() {
+                yield_or_run([&]() {
                     res = encode_mtmd_chunk(slot, slot.mbatch, cur_token_idx);
                 });
                 embd = res == 0 ? mtmd_batch_get_output_embd(slot.mbatch.get(), chunk.get()) : nullptr;
@@ -8435,7 +8600,7 @@ private:
         // note: the sync is done here too, so that the wait is also covered by the yield
         int ret = 0;
         uint64_t wp_pp_d2_ns = 0;
-        queue_tasks.yield_to_queue([&]() {
+        yield_or_run([&]() {
             {
                 wp_ss_timer t_ld(&wp_step_stats().tick_sub.llama_decode_ns);
                 if (batch.needs_ext()) {
@@ -8486,7 +8651,7 @@ private:
         // are not otherwise thread-safe, and this can now be called from
         // either stream's thread.
         {
-            std::lock_guard<std::mutex> lock(metrics_mtx_);
+            std::lock_guard<std::recursive_mutex> lock(metrics_mtx_);
             metrics.n_decode++;
             for (const auto * slot : slots) {
                 if (slot->is_processing()) {
@@ -8550,7 +8715,7 @@ private:
             return false; // retry with the updated n_batch
         } else {
             // success, apply batch metrics
-            metrics_post_decode(off, batch_view.n_tokens, has_output);
+            metrics_post_decode(stream, off, batch_view.n_tokens, has_output);
         }
 
         if (segment_client && segment_client->has_remote_segments()) {
@@ -8764,7 +8929,7 @@ private:
 
         if (spec && !spec_defer_slot && !spec_skip_batch) {
             bool ok = true;
-            queue_tasks.yield_to_queue([&]() {
+            yield_or_run([&]() {
                 wp_ss_timer t_sp(&wp_step_stats().tick_sub.spec_ns);
                 ok = common_speculative_process(spec, batch_view); // MAD-LAB: spec is a raw ptr
             });
@@ -8890,7 +9055,7 @@ private:
             slot.spec_prompt_deferred = false;
 
             bool ok = true;
-            queue_tasks.yield_to_queue([&]() {
+            yield_or_run([&]() {
                 wp_ss_timer t_sp(&wp_step_stats().tick_sub.spec_post_ns);
                 ok = common_speculative_process(spec, batch_view); // MAD-LAB: spec is a raw ptr
             });
@@ -9093,7 +9258,13 @@ private:
             // verify and try to accept the draft
             bool segment_trim_required = false;
             {
-                common_sampler_ptr smpl_save(common_sampler_clone(slot.smpl.get()));
+                common_sampler_ptr smpl_save;
+                {
+                    wp_spec_timers::scope tm_clone(wp_spec_timers::PH_VERIFY_CLONE);
+                    smpl_save.reset(server_spec_full_clone()
+                        ? common_sampler_clone(slot.smpl.get())
+                        : common_sampler_clone_state(slot.smpl.get()));
+                }
 
                 GGML_ASSERT(spec_i_batch.size() == n_draft + 1);
                 GGML_ASSERT(slot.spec_draft_q.empty() || (slot.spec_draft_q.size() == slot.spec_draft.size()));
@@ -9112,6 +9283,8 @@ private:
                 const bool use_rejection = !use_stoch && slot.use_spec_rejection() && !slot.spec_draft_q.empty();
 
                 std::vector<llama_token> accepted;
+                {
+                wp_spec_timers::scope tm_vs(wp_spec_timers::PH_VERIFY_SAMPLE);
                 if (!synth_probs.empty()) {
                     // synthetic acceptance replaces verification entirely, so it comes first
                     accepted = server_sample_and_accept_synth(
@@ -9137,6 +9310,7 @@ private:
                     accepted = common_sampler_sample_and_accept_n_rejection(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft, slot.spec_draft_q);
                 } else {
                     accepted = common_sampler_sample_and_accept_n(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft);
+                }
                 }
                 slot.spec_draft_q.clear();
                 slot.spec_dspark_q.clear(); // consumed with its draft
@@ -9238,6 +9412,7 @@ private:
                         SLT_DBG(slot, "restoring speculative checkpoint (pos_min = %d, pos_max = %d, size = %zu)\n", ckpt.pos_min, ckpt.pos_max, ckpt.size());
 
                         // fork: warn instead of aborting, as before the sync (the restore result used to be ignored)
+                        wp_spec_timers::scope tm_rb(wp_spec_timers::PH_ROLLBACK_RESTORE);
                         if (!ckpt.load_tgt(slot.ctx_tgt, slot.stream_slot_idx, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY)) {
                             SLT_WRN(slot, "%s", "failed to restore the speculative checkpoint (target)\n");
                         }
@@ -9270,7 +9445,10 @@ private:
                     wp_step_stats().tick_n_accepted += accepted.size() - 1;
                     wp_step_stats().tick_n_spec++;
                 }
-                common_speculative_accept(spec, slot.stream_slot_idx, accepted.size() - 1); // MAD-LAB: spec is a raw ptr
+                {
+                    wp_spec_timers::scope tm_acc(wp_spec_timers::PH_SPEC_ACCEPT);
+                    common_speculative_accept(spec, slot.stream_slot_idx, accepted.size() - 1); // MAD-LAB: spec is a raw ptr
+                }
 
                 slot.spec_draft = std::move(accepted);
             }
@@ -9406,11 +9584,13 @@ private:
 
     // call before submitting a decode, so that the queued prompt stats can be timed
     void metrics_pre_decode() {
+        std::lock_guard<std::recursive_mutex> lock(metrics_mtx_);
         t_decode_start = ggml_time_us();
     }
 
     // the batch is submitted, but its compute may not be done yet
     void metrics_queue_prompt(uint64_t n_tokens) {
+        std::lock_guard<std::recursive_mutex> lock(metrics_mtx_);
         if (n_tokens == 0) {
             return;
         }
@@ -9422,6 +9602,7 @@ private:
 
     // call only after the context is synchronized, otherwise the time is meaningless
     void metrics_flush_prompt() {
+        std::lock_guard<std::recursive_mutex> lock(metrics_mtx_);
         if (n_prompt_queued == 0) {
             return;
         }
@@ -9430,7 +9611,11 @@ private:
     }
 
     // has_output is computed by the caller, which also already synchronized the context if it is set
-    void metrics_post_decode(int32_t off, int32_t n_tokens, bool has_output) {
+    void metrics_post_decode(server_stream & stream, int32_t off, int32_t n_tokens, bool has_output) {
+        std::lock_guard<std::recursive_mutex> lock(metrics_mtx_);
+        // MAD-LAB pipeline-streams: batch + t.id_slot are STREAM-local (id_slot is
+        // slot.stream_slot_idx), so index through the stream, not the impl-level batch/slots.
+        server_batch & batch = *stream.batch;
         metrics.n_decode++;
         for (const auto & slot : slots) {
             if (slot.is_processing()) {
@@ -9453,7 +9638,7 @@ private:
 
             n_prompt_tokens++;
 
-            auto & slot = slots[t.id_slot];
+            auto & slot = *stream.slots[t.id_slot];
             if (slot.stats.is_set()) {
                 slot.stats.n_prompt_processed++;
             }
@@ -9471,7 +9656,7 @@ private:
         const int64_t t_now = ggml_time_us();
         for (int i = off; i < off + n_tokens; ++i) {
             const auto & t = batch.tokens[i];
-            auto & slot = slots[t.id_slot];
+            auto & slot = *stream.slots[t.id_slot];
             if (t.is_prompt && slot.stats.is_set()) {
                 slot.stats.set_prompt_last(t_now);
             }
@@ -9480,6 +9665,7 @@ private:
 
     // flush any queued prompt metrics if all slots are now idle
     void metrics_flush_idle() {
+        std::lock_guard<std::recursive_mutex> lock(metrics_mtx_);
         if (n_prompt_queued == 0) {
             return;
         }
@@ -9489,6 +9675,7 @@ private:
     }
 
     void metrics_on_prediction(const server_slot & slot) {
+        std::lock_guard<std::recursive_mutex> lock(metrics_mtx_);
         const uint64_t t_us    = slot.stats.t_gen_us();
         const uint64_t n       = slot.stats.n_gen;
         const uint64_t n_steps = slot.stats.n_gen_steps();

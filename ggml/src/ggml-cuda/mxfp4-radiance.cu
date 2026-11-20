@@ -26,6 +26,11 @@
 
 #if __has_include("aiter-integration/rdna4_fp8_gemm/gemm_mxfp4_radiance.h")
 #include "aiter-integration/rdna4_fp8_gemm/gemm_mxfp4_radiance.h"
+
+// WP_ASYNC_GATE_DIAG copy-stream ring (ggml-cuda.cu). Both are no-ops unless the diag env is set.
+uint64_t ggml_cuda_wp_copy_note_ext(const char * kind, size_t bytes, const void * src, const char * site, const void * ev,
+                                    int on_copy);
+void     ggml_cuda_wp_copy_note_done_ext(uint64_t seq, cudaStream_t stream);
 #define MXFP4_RADIANCE_AVAILABLE 1
 #else
 #define MXFP4_RADIANCE_AVAILABLE 0
@@ -368,13 +373,20 @@ bool ggml_backend_cuda_wp_mxfp4_radiance_stage(ggml_backend_t backend, void * ro
     if (st == nullptr) {
         return false;
     }
+    const int rad_on_copy = use_copy ? 1 : 0;
+    uint64_t  rad_note = ggml_cuda_wp_copy_note_ext("RAD_D2D_SCRATCH", stock_bytes, nullptr, "radiance_stage", nullptr, rad_on_copy);
     if (cudaMemcpyAsync(scratch_dev, role_dev, stock_bytes, cudaMemcpyDeviceToDevice, st) != cudaSuccess) {
         return false;
     }
+    ggml_cuda_wp_copy_note_done_ext(rad_note, st);
+    rad_note = ggml_cuda_wp_copy_note_ext("RAD_REPACK_KERNEL", stock_bytes, nullptr, "radiance_stage", nullptr, rad_on_copy);
     if (!rdna4_mxfp4_radiance_repack(scratch_dev, (int) N, (int) K, role_dev, st)) {
         return false;
     }
+    ggml_cuda_wp_copy_note_done_ext(rad_note, st);
     if (use_copy) {
+        rad_note = ggml_cuda_wp_copy_note_ext("LATEST_EVENT_RECORD", 0, nullptr, "radiance_stage", nullptr, 1);
+        ggml_cuda_wp_copy_note_done_ext(rad_note, st);
         if (cudaEventRecord(cctx->wp_copy_latest_event, st) != cudaSuccess) {
             return false;
         }
@@ -382,6 +394,7 @@ bool ggml_backend_cuda_wp_mxfp4_radiance_stage(ggml_backend_t backend, void * ro
     }
     // Without the copy stream nothing orders the compute stream after this work for the caller, so always wait.
     if (host_wait || !use_copy) {
+        ggml_cuda_wp_copy_note_ext("HOST_SYNC_COPYSTREAM", 0, nullptr, "radiance_stage_host_wait", nullptr, 0);
         return cudaStreamSynchronize(st) == cudaSuccess;
     }
     return true;
@@ -452,6 +465,9 @@ bool ggml_backend_cuda_wp_mxfp4_radiance_unstage(ggml_backend_t backend, const v
     cudaStream_t st = rad_thread_stream(cctx->device);
     // The slot's repack may still be queued on the WP copy stream (page-ins no longer host-wait for it): drain that
     // stream first so the unpack reads finished packed bytes. Idle in the common case.
+    if (cctx->wp_copy_enabled && cctx->wp_copy_stream != nullptr) {
+        ggml_cuda_wp_copy_note_ext("HOST_SYNC_COPYSTREAM", 0, nullptr, "radiance_unstage_drain", nullptr, 0);
+    }
     if (cctx->wp_copy_enabled && cctx->wp_copy_stream != nullptr &&
         cudaStreamSynchronize(cctx->wp_copy_stream) != cudaSuccess) {
         return false;

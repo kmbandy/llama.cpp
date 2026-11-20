@@ -1228,6 +1228,7 @@ constexpr __device__ dequantize_V_t get_dequantize_V() {
     }
 }
 
+
 template <int ncols1>
 __launch_bounds__(FATTN_KQ_STRIDE/2, 1)
 static __global__ void flash_attn_mask_to_KV_max(
@@ -1616,6 +1617,7 @@ void launch_fattn(
 
         GGML_ASSERT(f16_extra.K != 0);
         half * K_f16 = (half *) f16_extra.K;
+        GGML_ASSERT(K->type != GGML_TYPE_TURBO4_FP8_BS256 && "ml8_4_kv is never converted to F16");
         if (ggml_is_contiguously_allocated(K)) {
             to_fp16_cuda_t to_fp16 = ggml_get_to_fp16_cuda(K->type);
             to_fp16(K_data, K_f16, ggml_nelements(K), main_stream);
@@ -1650,6 +1652,7 @@ void launch_fattn(
 
             GGML_ASSERT(f16_extra.V != 0);
             half * V_f16 = (half *) f16_extra.V;
+            GGML_ASSERT(V->type != GGML_TYPE_TURBO4_FP8_BS256 && "ml8_4_kv is never converted to F16");
             if (ggml_is_contiguously_allocated(V)) {
                 to_fp16_cuda_t to_fp16 = ggml_get_to_fp16_cuda(V->type);
                 to_fp16(V_data, V_f16, ggml_nelements(V), main_stream);
@@ -1799,6 +1802,21 @@ void launch_fattn(
                 nwaves_best = nwaves;
                 efficiency_percent_best = efficiency_percent;
                 parallel_blocks = parallel_blocks_test;
+            }
+        }
+
+        // Cap the KV split by its scratch size: dst_tmp holds parallel_blocks copies of KQV in f32 and comes
+        // from the device pool, which never frees. At prefill KQV is ~200 MiB, so 6 blocks pinned ~1.2 GiB of
+        // VRAM for good, while there were already thousands of tiles to fill the GPU. Decode is far below the
+        // budget and is unchanged. GGML_FA_DST_TMP_MAX_MB overrides the default 128 MiB budget.
+        {
+            static const size_t dst_tmp_budget = []() {
+                const char * e = getenv("GGML_FA_DST_TMP_MAX_MB");
+                return (size_t) (e != nullptr && e[0] != '\0' ? atoll(e) : 128) << 20;
+            }();
+            const size_t per_block = ggml_nbytes(KQV) + ggml_nrows(KQV)*sizeof(float2);
+            while (parallel_blocks > 1 && size_t(parallel_blocks)*per_block > dst_tmp_budget) {
+                parallel_blocks--;
             }
         }
 

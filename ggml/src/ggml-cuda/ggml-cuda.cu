@@ -1,6 +1,9 @@
 #include "ggml-cuda.h"
 #include "ggml-impl.h"
 #include "ggml-backend-impl.h"
+#include "ggml-wp-gate.h"
+#include <chrono>
+#include <thread>
 
 #include "ggml-cuda/allreduce.cuh"
 #include "ggml-cuda/wp-tp-trace.cuh"
@@ -36,9 +39,11 @@
 #include "ggml-cuda/getrows.cuh"
 #include "ggml-cuda/im2col.cuh"
 #include "ggml-cuda/ml8.cuh"
+#include "ggml-cuda/hc-fuse/hc-fuse.cuh"  // GGML_OP_HC_READ_DOWN / _MIX
 #include "ggml-cuda/ml8_3.cuh"
 #if defined(GGML_USE_HIP) && defined(GGML_HIP_ML8_MOE)
 #include "ggml-cuda/ml8-moe/ml8-moe-op.cuh"  // GGML_OP_ML8_MOE_FFN (HIP, gfx12 builds only)
+#include "ggml-cuda/wp-ml8-phased.cuh"     // WP_LOCAL_PHASED (definitions; included only here)
 #endif
 #include "ggml-ml8.h"  // FP8_B128 phase 2: GGML_FP8_QUANT_ROT_KIND_* constants
 #if defined(GGML_HIP_R4D_MOE)
@@ -196,6 +201,7 @@ static inline bool rdna4_ml8_qrot_gated_norm_tiled_r4d(
 #include "ggml-cuda/mmq.cuh"
 #include "ggml-cuda/mmq-few.cuh"
 #include "ggml-cuda/mmvf.cuh"
+#include "ggml-cuda/mmv-smallm.cuh"
 #include "ggml-cuda/mmvq.cuh"
 #include "ggml-cuda/moe-weighted-reduction.cuh"
 #include "ggml-cuda/norm.cuh"
@@ -226,6 +232,25 @@ static inline bool rdna4_ml8_qrot_gated_norm_tiled_r4d(
 #include "ggml-cuda/wkv.cuh"
 #include "ggml-cuda/gla.cuh"
 #include "ggml-cuda/gated_delta_net.cuh"
+
+// BEGIN GDN-GLUE-FUSE
+#include "ggml-cuda/gdn-glue.cuh"   // WP_GDN_GLUE_FUSE=1: exact batching of heterogeneous F32 state copies (gdn-glue.cu)
+// END GDN-GLUE-FUSE
+// gdn_mix.cu: fused qwen4exp GatedDeltaNet token mixer (GGML_OP_GDN_MIX)
+void ggml_cuda_op_gdn_mix(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+bool ggml_cuda_gdn_mix_supported(const ggml_tensor * dst);
+// moe-route-fused.cu: fused qwen4exp MoE routing (GGML_OP_MOE_ROUTE_POST) and tail (GGML_OP_MOE_TAIL)
+void ggml_cuda_op_moe_route_post(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+bool ggml_cuda_moe_route_post_supported(const ggml_tensor * dst);
+void ggml_cuda_op_moe_tail(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+bool ggml_cuda_moe_tail_supported(const ggml_tensor * dst);
+// qsa-fused-op.cu: fused qwen4exp QSA k-pool indexer and attention prologue/epilogue (GGML_OP_QSA_*)
+void ggml_cuda_op_qsa_pool_qprep(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+void ggml_cuda_op_qsa_score(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+void ggml_cuda_op_qsa_select_mask(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+void ggml_cuda_op_qsa_prologue(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+void ggml_cuda_op_qsa_epilogue(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+bool ggml_cuda_qsa_supported(const ggml_tensor * dst);
 #include "ggml-cuda/dflash_conv.cuh"
 #include "ggml-cuda/tp-allreduce.cuh"
 #include "ggml-cuda/mt_gdn_r4d.cuh"  // ggml_cuda_try_gdn_conv_prep_fusion (MAD-406 follow-up; no-op unless MAD_USE_R4D_GDN_CONV=1)
@@ -235,6 +260,8 @@ static inline bool rdna4_ml8_qrot_gated_norm_tiled_r4d(
 #include "ggml-cuda/turbo-wht.cuh"
 #include "ggml-cuda/wp-node-trace.cuh"
 #include "ggml-cuda/wp-op-profile.cuh"
+#include "ggml-cuda/wp-flag-gate.cuh"  // GGML_OP_WP_FLAG_GATE (HIP only)
+#include "ggml-cuda/wp-issue-publish.cuh"  // GGML_OP_WP_ISSUE_PUBLISH (HIP only)
 #include "ggml-cuda/mmvq-tq.cuh"
 #include "ggml-cuda/pad_reflect_1d.cuh"
 #include "ggml-cuda/solve_tri.cuh"
@@ -243,6 +270,7 @@ static inline bool rdna4_ml8_qrot_gated_norm_tiled_r4d(
 #include "ggml-cuda/fill.cuh"
 #include "ggml-cuda/lightning-indexer.cuh"
 #include "ggml-cuda/wait-add.cuh"
+#include "ggml-cuda/xdev-p2p.cuh"
 #include "ggml-cuda/top-k-mask.cuh"
 #include "ggml.h"
 
@@ -262,6 +290,10 @@ static inline bool rdna4_ml8_qrot_gated_norm_tiled_r4d(
 #include <deque>
 #include <memory>
 #include <mutex>
+#if defined(__linux__)
+#include <sys/syscall.h>
+#include <unistd.h>
+#endif
 #include <set>
 #include <cstdarg>
 #include <cstdio>
@@ -1435,6 +1467,39 @@ static std::mutex ggml_cuda_lock;
 static std::condition_variable ggml_cuda_lock_cv;
 static std::atomic<int> ggml_cuda_lock_counter;
 
+// In-process expert engine gate. An external job (the expert engine's dispatch,
+// which runs on its own thread and its own backends, in this process) brackets
+// itself with enter/exit. Enter waits while a graph capture is open; capture
+// begin on a non-exempt context waits while an external job is in flight. Both
+// sides use ggml_cuda_lock, so a capture and an external job never overlap and
+// the engine never issues on a stream while the spine is capturing.
+// Guarded by ggml_cuda_lock.
+static int ggml_cuda_external_work = 0;
+
+void ggml_backend_cuda_external_work_enter(void) {
+    std::unique_lock<std::mutex> lock(ggml_cuda_lock);
+    ggml_cuda_lock_cv.wait(lock, []{ return ggml_cuda_lock_counter.load(std::memory_order_relaxed) == 0; });
+    ++ggml_cuda_external_work;
+}
+
+void ggml_backend_cuda_external_work_exit(void) {
+    std::lock_guard<std::mutex> lock(ggml_cuda_lock);
+    if (--ggml_cuda_external_work == 0) {
+        ggml_cuda_lock_cv.notify_all();
+    }
+}
+
+void ggml_backend_cuda_set_capture_exempt(ggml_backend_t backend, bool exempt) {
+    if (backend == nullptr || !ggml_backend_is_cuda(backend)) {
+        return;
+    }
+    static_cast<ggml_backend_cuda_context *>(backend->context)->capture_exempt = exempt;
+}
+
+bool ggml_backend_cuda_capture_open(void) {
+    return ggml_cuda_lock_counter.load(std::memory_order_relaxed) > 0;
+}
+
 #ifdef USE_CUDA_GRAPH
 // vram-budget (2026-09-20 regression): contexts sharing a device -- main
 // model + DFlash draft context, or one context per GGML_META_OVERLAP_SPLIT
@@ -1507,6 +1572,16 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
     }
     if (wp_copy_stream != nullptr) {
         CUDA_CHECK(cudaStreamDestroy(wp_copy_stream));
+    }
+    for (int l = 0; l < wp_lane_max; ++l) {   // WP_COPY_SPLIT lanes (lane 0 is wp_copy_stream itself)
+        for (int e = 0; e < wp_lane_ev_ring; ++e) {
+            if (wp_lane_ev[l][e] != nullptr) {
+                (void) cudaEventDestroy(wp_lane_ev[l][e]);
+            }
+        }
+        if (l > 0 && wp_copy_lane[l] != nullptr) {
+            (void) cudaStreamDestroy(wp_copy_lane[l]);
+        }
     }
     for (int i = 0; i < GGML_CUDA_MAX_DEVICES; ++i) {
         for (int j = 0; j < GGML_CUDA_MAX_STREAMS; ++j) {
@@ -1591,6 +1666,26 @@ static bool ggml_cuda_wp_copy_requested(ggml_backend_t backend) {
 
 static cudaError_t ggml_cuda_wp_copy_stream_create(cudaStream_t * stream) {
 #if defined(GGML_USE_HIP)
+    // WP_COPY_STREAM_HIPRIO=1 (explicit opt-in only, default off): highest-priority stream -> its own priority hardware
+    // queue. Default: normal priority. The priority in use is printed once.
+    static const bool hiprio = [] { const char * e = getenv("WP_COPY_STREAM_HIPRIO"); return e != nullptr && e[0] == '1'; }();
+    int  prio = 0;
+    bool high = false;
+    if (hiprio) {
+        int least = 0, greatest = 0;
+        if (hipDeviceGetStreamPriorityRange(&least, &greatest) == hipSuccess) {
+            prio = greatest;
+            high = true;
+        }
+    }
+    static const bool logged = [prio, high] {
+        fprintf(stderr, "wp copy stream priority: %s (%d)\n", high ? "highest" : "normal", prio);
+        return true;
+    }();
+    (void) logged;
+    if (high) {
+        return hipStreamCreateWithPriority(stream, hipStreamNonBlocking, prio);
+    }
     return hipStreamCreateWithFlags(stream, hipStreamNonBlocking);
 #else
     return cudaStreamCreateWithFlags(stream, cudaStreamNonBlocking);
@@ -1605,11 +1700,479 @@ static cudaError_t ggml_cuda_wp_copy_async(void * dst, const void * src, size_t 
 #endif
 }
 
+static uint64_t ggml_cuda_wp_copy_note(const char * kind, size_t bytes, const void * src, const char * site,
+                                       const void * ev, int on_copy = 1);   // WP_ASYNC_GATE_DIAG ring, defined below
+
+// Drains only the WP copy stream. A device-wide sync would also wait on the compute stream, which under async decode
+// can be parked in a host-gate callback that is waiting for the very prepare that is disarming here.
 static void ggml_cuda_wp_copy_disarm(ggml_backend_cuda_context * ctx) {
-    if (ctx->wp_copy_enabled) {
-        cudaDeviceSynchronize();
+    if (ctx->wp_copy_enabled && ctx->wp_copy_stream != nullptr) {
+        ggml_cuda_wp_copy_note("HOST_SYNC_COPYSTREAM", 0, nullptr, "disarm", nullptr, 0);
+        cudaStreamSynchronize(ctx->wp_copy_stream);
     }
     ctx->wp_copy_enabled = false;
+}
+
+// WP_ASYNC_GATE_DIAG=1: ring of the last copy-stream enqueues, dumped by the provider on COPY_STREAM_STALL.
+// Per entry: kind (destination tensor name, EVENT_RECORD, WAIT_EVENT), bytes, source pinned?, call site, the event
+// involved, what this process knew about that event (never recorded / recorded on the copy stream / recorded on
+// another stream), whether a waited event was already complete when the wait was enqueued, and a per-entry marker
+// event recorded on the copy stream right after the entry (done_ev): at dump time the OLDEST entry whose marker is
+// still pending is what the copy stream is stuck on (or directly behind).
+struct ggml_cuda_wp_copy_rec {
+    char         kind[40];
+    size_t       bytes;
+    int          src_pinned;   // 1 host-pinned/registered, 0 pageable, -1 unknown
+    uint64_t     t_us;
+    uint64_t     seq;
+    const char * site;
+    const void * ev;           // user event (record/wait entries)
+    int          ev_state;     // at enqueue: -1 n/a, 0 never recorded, 1 recorded on copy stream, 2 recorded on another stream
+    int          complete_at_enqueue;   // wait entries: cudaEventQuery at enqueue (1 done, 0 pending), -1 n/a
+    cudaEvent_t  done_ev;
+    unsigned     tid;          // issuing thread (gettid)
+    int          marker_valid; // done_ev was recorded for THIS entry
+    int          on_copy;      // 1 = enqueued on the WP copy stream; 0 = other stream / host-side event (informational)
+};
+static constexpr int k_wp_copy_ring_n = 64;
+static ggml_cuda_wp_copy_rec g_wp_copy_ring[k_wp_copy_ring_n];
+static uint64_t              g_wp_copy_ring_n = 0;
+static std::mutex            g_wp_copy_ring_mu;
+// cudaEvent_t -> 1 recorded on the WP copy stream, 2 recorded on another stream (diag only; erased when the event is freed).
+static std::unordered_map<void *, int> g_wp_ev_state;
+
+static bool ggml_cuda_wp_copy_diag() {
+    static const bool on = [] { const char * e = getenv("WP_ASYNC_GATE_DIAG"); return e != nullptr && e[0] == '1'; }();
+    return on;
+}
+
+static void ggml_cuda_wp_ev_mark(void * ev, int state) {
+    if (!ggml_cuda_wp_copy_diag() || ev == nullptr) {
+        return;
+    }
+    std::lock_guard<std::mutex> lk(g_wp_copy_ring_mu);
+    g_wp_ev_state[ev] = state;
+}
+
+static void ggml_cuda_wp_ev_forget(void * ev) {
+    if (!ggml_cuda_wp_copy_diag() || ev == nullptr) {
+        return;
+    }
+    std::lock_guard<std::mutex> lk(g_wp_copy_ring_mu);
+    g_wp_ev_state.erase(ev);
+}
+
+static uint64_t ggml_cuda_wp_copy_now_us() {
+    return (uint64_t) std::chrono::duration_cast<std::chrono::microseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+static int ggml_cuda_wp_src_is_pinned(const void * p) {
+#if defined(GGML_USE_HIP)
+    hipPointerAttribute_t a;
+    if (hipPointerGetAttributes(&a, p) != hipSuccess) {
+        (void) hipGetLastError();
+        return 0;   // unregistered (pageable) host memory is reported as an error
+    }
+#if defined(HIP_VERSION_MAJOR) && HIP_VERSION_MAJOR >= 6
+    return a.type == hipMemoryTypeHost || a.type == hipMemoryTypeManaged ? 1 : 0;
+#else
+    return a.memoryType == hipMemoryTypeHost ? 1 : 0;
+#endif
+#else
+    cudaPointerAttributes a;
+    if (cudaPointerGetAttributes(&a, p) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return 0;
+    }
+    return a.type == cudaMemoryTypeHost ? 1 : 0;
+#endif
+}
+
+static unsigned ggml_cuda_wp_tid() {
+#if defined(__linux__)
+    return (unsigned) syscall(SYS_gettid);
+#else
+    return (unsigned) (std::hash<std::thread::id>{}(std::this_thread::get_id()) & 0xffffff);
+#endif
+}
+
+// Called BEFORE the enqueue. Returns the entry's seq (pass to ggml_cuda_wp_copy_note_done), or UINT64_MAX when diag is off.
+static uint64_t ggml_cuda_wp_copy_note(const char * kind, size_t bytes, const void * src, const char * site,
+                                       const void * ev, int on_copy) {
+    if (!ggml_cuda_wp_copy_diag()) {
+        return UINT64_MAX;
+    }
+    const int pinned = src != nullptr ? ggml_cuda_wp_src_is_pinned(src) : -1;
+    std::lock_guard<std::mutex> lk(g_wp_copy_ring_mu);
+    const uint64_t seq = g_wp_copy_ring_n++;
+    ggml_cuda_wp_copy_rec & r = g_wp_copy_ring[seq % k_wp_copy_ring_n];
+    snprintf(r.kind, sizeof(r.kind), "%s", kind != nullptr ? kind : "?");
+    r.bytes      = bytes;
+    r.src_pinned = pinned;
+    r.t_us       = ggml_cuda_wp_copy_now_us();
+    r.seq        = seq;
+    r.tid        = ggml_cuda_wp_tid();
+    r.on_copy    = on_copy;
+    r.site       = site != nullptr ? site : "?";
+    r.ev         = ev;
+    r.ev_state   = -1;
+    r.complete_at_enqueue = -1;
+    r.marker_valid = 0;
+    if (ev != nullptr) {
+        const auto it = g_wp_ev_state.find((void *) ev);
+        r.ev_state = it == g_wp_ev_state.end() ? 0 : it->second;
+    }
+    return seq;
+}
+
+// Called AFTER the enqueue: records the entry's marker event on the copy stream. For a wait entry, `waited` is
+// queried (non-blocking) for the complete-at-enqueue flag.
+static void ggml_cuda_wp_copy_note_done(uint64_t seq, cudaStream_t stream, cudaEvent_t waited) {
+    if (seq == UINT64_MAX) {
+        return;
+    }
+    std::lock_guard<std::mutex> lk(g_wp_copy_ring_mu);
+    ggml_cuda_wp_copy_rec & r = g_wp_copy_ring[seq % k_wp_copy_ring_n];
+    if (r.seq != seq) {
+        return;   // overwritten by a concurrent enqueue
+    }
+    if (waited != nullptr) {
+        const cudaError_t q = cudaEventQuery(waited);
+        r.complete_at_enqueue = q == cudaSuccess ? 1 : 0;
+        if (q != cudaSuccess && q != cudaErrorNotReady) {
+            (void) cudaGetLastError();
+        }
+    }
+    if (stream == nullptr) {
+        return;   // host-side / compute-side entry: no marker
+    }
+    if (r.done_ev == nullptr) {
+        if (cudaEventCreateWithFlags(&r.done_ev, cudaEventDisableTiming) != cudaSuccess) {
+            (void) cudaGetLastError();
+            r.done_ev = nullptr;
+            return;
+        }
+    }
+    cudaEventRecord(r.done_ev, stream);
+    r.marker_valid = 1;
+}
+
+// Non-static entry points for other ggml-cuda translation units (mxfp4-radiance.cu).
+uint64_t ggml_cuda_wp_copy_note_ext(const char * kind, size_t bytes, const void * src, const char * site, const void * ev,
+                                    int on_copy) {
+    return ggml_cuda_wp_copy_note(kind, bytes, src, site, ev, on_copy);
+}
+void ggml_cuda_wp_copy_note_done_ext(uint64_t seq, cudaStream_t stream) {
+    ggml_cuda_wp_copy_note_done(seq, stream, nullptr);
+}
+
+// WP_ASYNC_GATE_DIAG=1: async host<->device copies enqueued on a backend's COMPUTE stream (set/get_tensor_async), each
+// with a marker event recorded on that stream after it. The copy-stream ring does not see these; a pending one that was
+// enqueued behind a parked gate is the candidate for anything the WP copy stream is FIFO-ordered behind at the runtime
+// level (shared copy engine / blit queue). Dumped with the stream registry on COPY_STREAM_STALL.
+struct ggml_cuda_wp_xcopy_rec {
+    char         kind[8];
+    size_t       bytes;
+    const void * owner;
+    cudaStream_t stream;
+    uint64_t     t_us;
+    uint64_t     seq;
+    unsigned     tid;
+    cudaEvent_t  done_ev;
+    int          marker_valid;
+};
+static constexpr int          k_wp_xcopy_n = 32;
+static ggml_cuda_wp_xcopy_rec g_wp_xcopy[k_wp_xcopy_n];
+static uint64_t               g_wp_xcopy_cnt = 0;
+static std::mutex             g_wp_xcopy_mu;
+
+static void ggml_cuda_wp_xcopy_note(const char * kind, size_t bytes, const void * owner, cudaStream_t stream) {
+    if (!ggml_cuda_wp_copy_diag() || stream == nullptr) {
+        return;
+    }
+    cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(stream, &cap) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return;
+    }
+    if (cap != cudaStreamCaptureStatusNone) {
+        return;   // no marker inside a capture
+    }
+    std::lock_guard<std::mutex> lk(g_wp_xcopy_mu);
+    const uint64_t seq = g_wp_xcopy_cnt++;
+    ggml_cuda_wp_xcopy_rec & r = g_wp_xcopy[seq % k_wp_xcopy_n];
+    snprintf(r.kind, sizeof(r.kind), "%s", kind);
+    r.bytes = bytes;
+    r.owner = owner;
+    r.stream = stream;
+    r.t_us = ggml_cuda_wp_copy_now_us();
+    r.seq = seq;
+    r.tid = ggml_cuda_wp_tid();
+    r.marker_valid = 0;
+    if (r.done_ev == nullptr && cudaEventCreateWithFlags(&r.done_ev, cudaEventDisableTiming) != cudaSuccess) {
+        (void) cudaGetLastError();
+        r.done_ev = nullptr;
+        return;
+    }
+    if (cudaEventRecord(r.done_ev, stream) == cudaSuccess) {
+        r.marker_valid = 1;
+    } else {
+        (void) cudaGetLastError();
+    }
+}
+
+static size_t ggml_cuda_wp_xcopy_dump(char * out, size_t cap) {
+    std::lock_guard<std::mutex> lk(g_wp_xcopy_mu);
+    const uint64_t now   = ggml_cuda_wp_copy_now_us();
+    const uint64_t total = g_wp_xcopy_cnt;
+    const uint64_t first = total > (uint64_t) k_wp_xcopy_n ? total - k_wp_xcopy_n : 0;
+    size_t off = 0;
+    int w = snprintf(out, cap, "  compute-stream async copies: %llu total, last %llu (oldest first):\n",
+                     (unsigned long long) total, (unsigned long long) (total - first));
+    if (w < 0 || (size_t) w >= cap) {
+        return 0;
+    }
+    off = (size_t) w;
+    for (uint64_t q = first; q < total && off < cap; ++q) {
+        const ggml_cuda_wp_xcopy_rec & r = g_wp_xcopy[q % k_wp_xcopy_n];
+        int done = -1;
+        if (r.marker_valid && r.done_ev != nullptr) {
+            const cudaError_t st = cudaEventQuery(r.done_ev);
+            done = st == cudaSuccess ? 1 : st == cudaErrorNotReady ? 0 : -2;
+            if (st != cudaSuccess && st != cudaErrorNotReady) {
+                (void) cudaGetLastError();
+            }
+        }
+        w = snprintf(out + off, cap - off, "    %s#%llu %s bytes=%zu owner=%p stream=%p tid=%u age_ms=%.1f marker_done=%d\n",
+                     done == 0 ? ">>" : "  ", (unsigned long long) r.seq, r.kind, r.bytes, r.owner, (void *) r.stream,
+                     r.tid, (double) (now - r.t_us) / 1000.0, done);
+        if (w < 0 || (size_t) w >= cap - off) {
+            break;
+        }
+        off += (size_t) w;
+    }
+    return off;
+}
+
+// WP_ASYNC_GATE_DIAG=1: stream registry. Which hipStream_t is which (compute stream of which backend context, WP copy
+// stream, D2H/reader streams, the stream the decode gate's host function parks, the self-test pair), with its priority.
+// Logged once per (role, stream) as it is first seen, and dumped (with a non-blocking busy/idle query) on
+// COPY_STREAM_STALL, so the production gate/copy pair can be compared with the self-test pair.
+struct ggml_cuda_wp_stream_rec {
+    const char * role;
+    const void * owner;
+    int          device;
+    int          idx;
+    cudaStream_t stream;
+    int          prio;
+    unsigned     tid;
+    uint64_t     t_us;
+    uint64_t     n_seen;
+};
+static constexpr int        k_wp_stream_reg_n = 128;
+static ggml_cuda_wp_stream_rec g_wp_stream_reg[k_wp_stream_reg_n];
+static int                  g_wp_stream_reg_cnt = 0;
+static std::mutex           g_wp_stream_reg_mu;
+
+void ggml_cuda_wp_stream_register(const char * role, const void * owner, int device, int idx, cudaStream_t stream) {
+    if (!ggml_cuda_wp_copy_diag() || stream == nullptr) {
+        return;
+    }
+    role = role != nullptr ? role : "?";
+    int prio = INT32_MIN;
+    {
+        std::lock_guard<std::mutex> lk(g_wp_stream_reg_mu);
+        for (int i = 0; i < g_wp_stream_reg_cnt; ++i) {
+            ggml_cuda_wp_stream_rec & r = g_wp_stream_reg[i];
+            if (r.stream == stream && std::strcmp(r.role, role) == 0) {
+                r.n_seen++;
+                return;   // already known in this role
+            }
+        }
+    }
+#if defined(GGML_USE_HIP)
+    if (hipStreamGetPriority(stream, &prio) != hipSuccess) {
+#else
+    if (cudaStreamGetPriority(stream, &prio) != cudaSuccess) {
+#endif
+        (void) cudaGetLastError();
+        prio = INT32_MIN;
+    }
+    int least = 0, greatest = 0;
+    if (cudaDeviceGetStreamPriorityRange(&least, &greatest) != cudaSuccess) {
+        (void) cudaGetLastError();
+    }
+    const unsigned tid = ggml_cuda_wp_tid();
+    int slot = -1;
+    {
+        std::lock_guard<std::mutex> lk(g_wp_stream_reg_mu);
+        if (g_wp_stream_reg_cnt < k_wp_stream_reg_n) {
+            slot = g_wp_stream_reg_cnt++;
+            g_wp_stream_reg[slot] = ggml_cuda_wp_stream_rec{ role, owner, device, idx, stream, prio, tid,
+                                                             ggml_cuda_wp_copy_now_us(), 1 };
+        }
+    }
+    fprintf(stderr, "WP_STREAM register #%d role=%s owner=%p dev=%d idx=%d stream=%p prio=%d (range least=%d greatest=%d) tid=%u\n",
+            slot, role, owner, device, idx, (void *) stream, prio, least, greatest, tid);
+}
+
+// Dump of the registry, one line per entry, with a non-blocking busy check (cudaStreamQuery: busy = work pending).
+size_t ggml_backend_cuda_wp_stream_dump(char * out, size_t cap) {
+    if (out == nullptr || cap == 0) {
+        return 0;
+    }
+    out[0] = 0;
+    if (!ggml_cuda_wp_copy_diag()) {
+        return 0;
+    }
+    std::lock_guard<std::mutex> lk(g_wp_stream_reg_mu);
+    const uint64_t now = ggml_cuda_wp_copy_now_us();
+    size_t off = 0;
+    for (int i = 0; i < g_wp_stream_reg_cnt && off < cap; ++i) {
+        const ggml_cuda_wp_stream_rec & r = g_wp_stream_reg[i];
+        // Never query a capturing stream (it would invalidate the capture).
+        cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
+        if (cudaStreamIsCapturing(r.stream, &cs) != cudaSuccess) {
+            (void) cudaGetLastError();
+            cs = cudaStreamCaptureStatusNone;
+        }
+        const char * st = "capturing";
+        if (cs == cudaStreamCaptureStatusNone) {
+            const cudaError_t q = cudaStreamQuery(r.stream);
+            st = q == cudaSuccess ? "idle" : q == cudaErrorNotReady ? "BUSY" : "err";
+            if (q != cudaSuccess && q != cudaErrorNotReady) {
+                (void) cudaGetLastError();
+            }
+        }
+        const int w = snprintf(out + off, cap - off,
+                               "  #%d role=%s owner=%p dev=%d idx=%d stream=%p prio=%d tid=%u seen=%llu age_s=%.1f %s\n",
+                               i, r.role, r.owner, r.device, r.idx, (void *) r.stream, r.prio, r.tid,
+                               (unsigned long long) r.n_seen, (double) (now - r.t_us) / 1e6, st);
+        if (w < 0 || (size_t) w >= cap - off) {
+            break;
+        }
+        off += (size_t) w;
+    }
+    if (off < cap) {
+        off += ggml_cuda_wp_xcopy_dump(out + off, cap - off);
+    }
+    return off;
+}
+
+// Register a backend's current compute stream and its WP copy stream under `role` (e.g. the self-test's backend, the
+// gate's backend). No-op for non-CUDA backends or with the diag off.
+void ggml_backend_cuda_wp_stream_note_backend(ggml_backend_t backend, const char * role) {
+    if (!ggml_cuda_wp_copy_diag() || !ggml_backend_is_cuda(backend)) {
+        return;
+    }
+    ggml_backend_cuda_context * ctx = (ggml_backend_cuda_context *) backend->context;
+    ggml_cuda_set_device(ctx->device);
+    char r1[64];
+    snprintf(r1, sizeof(r1), "%s.compute", role != nullptr ? role : "?");
+    // The registry keeps the role pointer: intern the composed names (few, process lifetime).
+    static std::mutex                 names_mu;
+    static std::vector<std::string *> names;
+    const char * role_compute = nullptr;
+    const char * role_copy    = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(names_mu);
+        for (const std::string * s : names) {
+            if (*s == r1) { role_compute = s->c_str(); }
+        }
+        if (role_compute == nullptr) { names.push_back(new std::string(r1)); role_compute = names.back()->c_str(); }
+        snprintf(r1, sizeof(r1), "%s.wp_copy", role != nullptr ? role : "?");
+        for (const std::string * s : names) {
+            if (*s == r1) { role_copy = s->c_str(); }
+        }
+        if (role_copy == nullptr) { names.push_back(new std::string(r1)); role_copy = names.back()->c_str(); }
+    }
+    ggml_cuda_wp_stream_register(role_compute, ctx, ctx->device, ctx->curr_stream_no, ctx->stream());
+    if (ctx->wp_copy_stream != nullptr) {
+        ggml_cuda_wp_stream_register(role_copy, ctx, ctx->device, -1, ctx->wp_copy_stream);
+    }
+}
+
+// Dump for COPY_STREAM_STALL (WP_ASYNC_GATE_DIAG=1): every ring entry from 2 before the OLDEST copy-stream entry whose
+// marker is still pending, to the newest, oldest first. That entry (or the op just before it) is what the copy stream
+// cannot get past. Falls back to the last `n` entries when no marker is pending. Returns bytes written.
+size_t ggml_backend_cuda_wp_copy_ring_dump(char * out, size_t cap, int n) {
+    if (out == nullptr || cap == 0) {
+        return 0;
+    }
+    out[0] = 0;
+    if (!ggml_cuda_wp_copy_diag()) {
+        return 0;
+    }
+    std::lock_guard<std::mutex> lk(g_wp_copy_ring_mu);
+    const uint64_t now   = ggml_cuda_wp_copy_now_us();
+    const uint64_t total = g_wp_copy_ring_n;
+    const uint64_t avail = total < (uint64_t) k_wp_copy_ring_n ? total : (uint64_t) k_wp_copy_ring_n;
+    const uint64_t first = total - avail;   // oldest seq still in the ring
+    // oldest copy-stream entry with a pending marker
+    int64_t pending_seq = -1;
+    for (uint64_t q = first; q < total; ++q) {
+        const ggml_cuda_wp_copy_rec & r = g_wp_copy_ring[q % k_wp_copy_ring_n];
+        if (r.on_copy && r.marker_valid && r.done_ev != nullptr) {
+            const cudaError_t st = cudaEventQuery(r.done_ev);
+            if (st == cudaErrorNotReady) {
+                pending_seq = (int64_t) q;
+                break;
+            }
+            if (st != cudaSuccess) {
+                (void) cudaGetLastError();
+            }
+        }
+    }
+    uint64_t start;
+    if (pending_seq >= 0) {
+        start = (uint64_t) pending_seq >= first + 2 ? (uint64_t) pending_seq - 2 : first;
+    } else {
+        start = total > (uint64_t) n ? total - (uint64_t) n : first;
+        if (start < first) {
+            start = first;
+        }
+    }
+    size_t off = 0;
+    {
+        const int w = snprintf(out + off, cap - off, "  ring: %llu entries total, showing seq %llu..%llu, %s\n",
+                               (unsigned long long) total, (unsigned long long) start, (unsigned long long) (total ? total - 1 : 0),
+                               pending_seq >= 0 ? "starting 2 before the OLDEST pending copy-stream marker (>>)" : "no copy-stream marker pending");
+        if (w > 0 && (size_t) w < cap - off) {
+            off += (size_t) w;
+        }
+    }
+    for (uint64_t q = start; q < total && off < cap; ++q) {
+        const ggml_cuda_wp_copy_rec & r = g_wp_copy_ring[q % k_wp_copy_ring_n];
+        int done = -1;
+        if (r.marker_valid && r.done_ev != nullptr) {
+            done = cudaEventQuery(r.done_ev) == cudaSuccess ? 1 : 0;
+            (void) cudaGetLastError();
+        }
+        char evtxt[192] = "";
+        if (r.ev != nullptr) {
+            // The tracked-state map doubles as a liveness check: an event the owner already freed is erased there
+            // by the event_free hook, so it is never queried after destruction.
+            const auto it = g_wp_ev_state.find((void *) r.ev);
+            const char * st = r.ev_state == 0 ? "never-recorded" : r.ev_state == 1 ? "copy-stream" : "OTHER-STREAM";
+            int now_pending = -1;
+            if (it != g_wp_ev_state.end()) {
+                now_pending = cudaEventQuery((cudaEvent_t) r.ev) == cudaErrorNotReady ? 1 : 0;
+                (void) cudaGetLastError();
+            }
+            snprintf(evtxt, sizeof(evtxt), " ev=%p state_at_enqueue=%s complete_at_enqueue=%d incomplete_now=%d", r.ev, st,
+                     r.complete_at_enqueue, now_pending);
+        }
+        const int w = snprintf(out + off, cap - off, "  %s#%llu tid=%u %s kind=%s bytes=%zu src_pinned=%d site=%s age_ms=%.1f marker_done=%d%s\n",
+                               (int64_t) q == pending_seq ? ">>" : "  ", (unsigned long long) q, r.tid,
+                               r.on_copy ? "copy" : "other", r.kind, r.bytes, r.src_pinned, r.site,
+                               (double) (now - r.t_us) / 1000.0, done, evtxt);
+        if (w < 0 || (size_t) w >= cap - off) {
+            break;
+        }
+        off += (size_t) w;
+    }
+    return off;
 }
 
 bool ggml_backend_cuda_wp_copy_stream_enabled(ggml_backend_t backend) {
@@ -1644,7 +2207,134 @@ bool ggml_backend_cuda_wp_copy_stream_enabled(ggml_backend_t backend) {
         return false;
     }
     ctx->wp_copy_enabled = true;
+    ggml_cuda_wp_stream_register("wp_copy", ctx, ctx->device, -1, ctx->wp_copy_stream);
     return true;
+}
+
+// ---- WP_COPY_SPLIT (default off) ----
+// WP_COPY_SPLIT=N (2..4): an H2D of at least WP_COPY_SPLIT_MIN bytes (default 1 MiB) on the wp copy stream is cut into N
+// 4 KiB-aligned pieces. Piece 0 goes on the copy stream, piece i on helper lane i (a separate stream, so a separate HW
+// queue / SDMA engine when the runtime has one). The lanes wait on an event recorded on the copy stream first (fork) and
+// the copy stream waits on each lane's event after (join): every later op on the copy stream, every event recorded
+// there and every hipStreamWriteValue64 is ordered after the whole copy, exactly as for the single copy. Bytes copied
+// are identical. WP_COPY_SPLIT_KERNEL=1: lanes 1.. copy with a kernel reading the mapped host memory (zero-copy read
+// over PCIe, does not need a second SDMA engine); pieces whose source is not device-mappable or 16-B aligned fall back
+// to hipMemcpyAsync.
+static int ggml_cuda_wp_copy_split_n() {
+    static const int n = [] {
+        const char * e = std::getenv("WP_COPY_SPLIT");
+        int v = e != nullptr ? std::atoi(e) : 0;
+        if (v < 2) {
+            return 0;
+        }
+        v = std::min(v, ggml_backend_cuda_context::wp_lane_max);
+        fprintf(stderr, "WP_COPY_SPLIT=%d: wp copy-stream H2Ds split over %d lanes\n", v, v);
+        return v;
+    }();
+    return n;
+}
+static size_t ggml_cuda_wp_copy_split_min() {
+    static const size_t n = [] {
+        const char * e = std::getenv("WP_COPY_SPLIT_MIN");
+        const long long v = e != nullptr ? std::atoll(e) : 0;
+        return v > 0 ? (size_t) v : (size_t) (1u << 20);
+    }();
+    return n;
+}
+static bool ggml_cuda_wp_copy_split_kernel() {
+    static const bool on = [] {
+        const char * e = std::getenv("WP_COPY_SPLIT_KERNEL");
+        return e != nullptr && e[0] == '1';
+    }();
+    return on;
+}
+
+static __global__ void wp_copy_split_kernel(uint4 * __restrict__ dst, const uint4 * __restrict__ src, size_t n16) {
+    for (size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x; i < n16; i += (size_t) gridDim.x * blockDim.x) {
+        dst[i] = src[i];
+    }
+}
+
+// Lazily creates the helper lanes and their event rings. false: split unavailable (the caller does the single copy).
+static bool ggml_cuda_wp_copy_lanes_ready(ggml_backend_cuda_context * ctx, int n) {
+    if (ctx->wp_lanes == n) {
+        return true;
+    }
+    if (ctx->wp_lanes < 0) {
+        return false;
+    }
+    ctx->wp_copy_lane[0] = ctx->wp_copy_stream;
+    for (int l = 0; l < n; ++l) {
+        if (l > 0 && ctx->wp_copy_lane[l] == nullptr &&
+            ggml_cuda_wp_copy_stream_create(&ctx->wp_copy_lane[l]) != cudaSuccess) {
+            ctx->wp_copy_lane[l] = nullptr;
+            ctx->wp_lanes = -1;
+            return false;
+        }
+        for (int e = 0; e < ggml_backend_cuda_context::wp_lane_ev_ring; ++e) {
+            if (ctx->wp_lane_ev[l][e] == nullptr &&
+                cudaEventCreateWithFlags(&ctx->wp_lane_ev[l][e], cudaEventDisableTiming) != cudaSuccess) {
+                ctx->wp_lane_ev[l][e] = nullptr;
+                ctx->wp_lanes = -1;
+                return false;
+            }
+        }
+    }
+    ctx->wp_lanes = n;
+    return true;
+}
+
+// Returns cudaErrorNotReady (sentinel) when the copy is not split: the caller issues the single copy.
+static cudaError_t ggml_cuda_wp_copy_split(ggml_backend_cuda_context * ctx, char * dst, const char * src, size_t size) {
+    const int n = ggml_cuda_wp_copy_split_n();
+    if (n < 2 || size < ggml_cuda_wp_copy_split_min() || !ggml_cuda_wp_copy_lanes_ready(ctx, n)) {
+        return cudaErrorNotReady /* sentinel: not split */;
+    }
+    const int slot = ctx->wp_lane_ev_next;
+    ctx->wp_lane_ev_next = (slot + 1) % ggml_backend_cuda_context::wp_lane_ev_ring;
+    cudaStream_t s0 = ctx->wp_copy_stream;
+    cudaEvent_t fork = ctx->wp_lane_ev[0][slot];
+    cudaError_t st = cudaEventRecord(fork, s0);
+    if (st != cudaSuccess) {
+        return st;
+    }
+    size_t piece = (size / (size_t) n + 4095) & ~(size_t) 4095;
+    size_t off = 0;
+    for (int l = 0; l < n && off < size && st == cudaSuccess; ++l) {
+        const size_t len = (l == n - 1) ? size - off : std::min(piece, size - off);
+        if (l == 0) {
+            st = ggml_cuda_wp_copy_async(dst + off, src + off, len, s0);
+        } else {
+            cudaStream_t sl = ctx->wp_copy_lane[l];
+            st = cudaStreamWaitEvent(sl, fork, 0);
+            bool done = false;
+            if (st == cudaSuccess && ggml_cuda_wp_copy_split_kernel() && ((uintptr_t) (dst + off) & 15) == 0 &&
+                ((uintptr_t) (src + off) & 15) == 0 && (len & 15) == 0) {
+                void * dsrc = nullptr;
+                if (cudaHostGetDevicePointer(&dsrc, const_cast<char *>(src + off), 0) == cudaSuccess && dsrc != nullptr &&
+                    ((uintptr_t) dsrc & 15) == 0) {
+                    const size_t n16 = len / 16;
+                    const int blocks = (int) std::min<size_t>((n16 + 255) / 256, 64);
+                    wp_copy_split_kernel<<<blocks, 256, 0, sl>>>((uint4 *) (dst + off), (const uint4 *) dsrc, n16);
+                    st = cudaGetLastError();
+                    done = true;
+                } else {
+                    (void) cudaGetLastError();
+                }
+            }
+            if (st == cudaSuccess && !done) {
+                st = ggml_cuda_wp_copy_async(dst + off, src + off, len, sl);
+            }
+            if (st == cudaSuccess) {
+                st = cudaEventRecord(ctx->wp_lane_ev[l][slot], sl);
+            }
+            if (st == cudaSuccess) {
+                st = cudaStreamWaitEvent(s0, ctx->wp_lane_ev[l][slot], 0);
+            }
+        }
+        off += len;
+    }
+    return st;
 }
 
 bool ggml_backend_cuda_wp_copy_tensor_async(ggml_backend_t backend, ggml_tensor * tensor,
@@ -1655,10 +2345,16 @@ bool ggml_backend_cuda_wp_copy_tensor_async(ggml_backend_t backend, ggml_tensor 
     }
     ggml_backend_cuda_context * ctx = (ggml_backend_cuda_context *) backend->context;
     ggml_cuda_set_device(ctx->device);
-    const cudaError_t copy_status = ggml_cuda_wp_copy_async(
-        (char *) tensor->data + offset, data, size, ctx->wp_copy_stream);
+    const uint64_t note = ggml_cuda_wp_copy_note(tensor->name, size, data, "copy_tensor_async", nullptr);
+    cudaError_t copy_status = ggml_cuda_wp_copy_split(ctx, (char *) tensor->data + offset, (const char *) data, size);
+    if (copy_status == cudaErrorNotReady /* sentinel: not split */) {
+        copy_status = ggml_cuda_wp_copy_async((char *) tensor->data + offset, data, size, ctx->wp_copy_stream);
+    }
+    ggml_cuda_wp_copy_note_done(note, ctx->wp_copy_stream, nullptr);
     if (copy_status != cudaSuccess ||
-        cudaEventRecord(ctx->wp_copy_latest_event, ctx->wp_copy_stream) != cudaSuccess) {
+        (ggml_cuda_wp_copy_note_done(ggml_cuda_wp_copy_note("LATEST_EVENT_RECORD", 0, nullptr, "copy_tensor_async", nullptr),
+                                     ctx->wp_copy_stream, nullptr),
+         cudaEventRecord(ctx->wp_copy_latest_event, ctx->wp_copy_stream)) != cudaSuccess) {
         GGML_LOG_WARN("wp copy stream: async H2D failed (%s), disabling\n", cudaGetErrorString(copy_status));
         ggml_cuda_wp_copy_disarm(ctx);
         return false;
@@ -1682,23 +2378,179 @@ bool ggml_backend_cuda_wp_d2h(ggml_backend_t backend, const ggml_tensor * tensor
         stream = nullptr;
         return false;
     }
+    ggml_cuda_wp_stream_register("wp_d2h_thread", ctx, ctx->device, -1, stream);
+    const uint64_t note = ggml_cuda_wp_copy_note("D2H_THREAD_STREAM", size, nullptr, "wp_d2h", nullptr, 0);
     if (cudaMemcpyAsync(dst, (const char *) tensor->data + offset, size, cudaMemcpyDeviceToHost, stream) != cudaSuccess) {
         return false;
     }
+    ggml_cuda_wp_copy_note_done(note, stream, nullptr);
     return cudaStreamSynchronize(stream) == cudaSuccess;
 }
 
-bool ggml_backend_cuda_wp_copy_stream_record_event(ggml_backend_t backend,
-                                                   ggml_backend_event_t event) {
+bool ggml_backend_cuda_wp_reader_copy(ggml_backend_t backend, ggml_tensor * tensor,
+                                      const void * data, size_t offset, size_t size) {
+    // Defined here (it was declared and called by the expert worker but never
+    // defined, so the weak reference stayed null and every page-in took the
+    // synchronous spine-thread ggml_backend_tensor_set path). Per-thread
+    // non-blocking stream: never the legacy stream, so it cannot collide with a
+    // concurrent graph capture. Host-synchronized, so the bytes are visible to
+    // any kernel launched after this returns.
+    // Opt-in (WP_WORKER_READER_H2D=1): on the TB3 9070 XT the reader-stream copy failed at worker startup
+    // ("wp reader H2D: reader-stream copy failed", 2026-11-15) and took the expert worker group down.
+    static const bool enabled = [] { const char * e = getenv("WP_WORKER_READER_H2D"); return e != nullptr && e[0] == '1'; }();
+    if (!enabled || !ggml_backend_is_cuda(backend)) {
+        return false;
+    }
+    ggml_backend_cuda_context * ctx = (ggml_backend_cuda_context *) backend->context;
+    // A small fixed pool of streams per device, NOT thread_local: the expert worker spawns fresh
+    // reader threads per batch, and a per-thread stream leaked one HIP stream per thread
+    // (thousands per prefill: host RAM grew into swap and page-in crawled, 2026-11-15).
+    constexpr int n_streams = 4;
+    static std::mutex      stream_mu[GGML_CUDA_MAX_DEVICES][n_streams];
+    static cudaStream_t    streams[GGML_CUDA_MAX_DEVICES][n_streams] = {};
+    static std::atomic<unsigned> next_stream{0};
+    const int si = (int) (next_stream.fetch_add(1, std::memory_order_relaxed) % n_streams);
+    std::lock_guard<std::mutex> lock(stream_mu[ctx->device][si]);
+    ggml_cuda_set_device(ctx->device);
+    cudaStream_t & stream = streams[ctx->device][si];
+    if (stream == nullptr && ggml_cuda_wp_copy_stream_create(&stream) != cudaSuccess) {
+        stream = nullptr;
+        return false;
+    }
+    ggml_cuda_wp_stream_register("wp_reader", ctx, ctx->device, si, stream);
+    const uint64_t note = ggml_cuda_wp_copy_note("H2D_READER_STREAM", size, data, "wp_reader_copy", nullptr, 0);
+    cudaError_t err = cudaMemcpyAsync((char *) tensor->data + offset, data, size, cudaMemcpyHostToDevice, stream);
+    if (err == cudaSuccess) {
+        ggml_cuda_wp_copy_note_done(note, stream, nullptr);
+        err = cudaStreamSynchronize(stream);
+    }
+    if (err != cudaSuccess) {
+        GGML_LOG_WARN("%s: device %d copy of %zu bytes failed: %s\n", __func__, ctx->device, size, cudaGetErrorString(err));
+        return false;
+    }
+    return true;
+}
+
+bool ggml_backend_cuda_wp_copy_stream_record_event_at(ggml_backend_t backend, ggml_backend_event_t event, const char * site) {
     // Check capability before reading backend->context; backend names are not type checks.
     if (!ggml_backend_is_cuda(backend) || !ggml_backend_cuda_wp_copy_stream_enabled(backend) || event == nullptr) {
         return false;
     }
     ggml_backend_cuda_context * ctx = (ggml_backend_cuda_context *) backend->context;
     ggml_cuda_set_device(ctx->device);
-    return cudaEventRecord((cudaEvent_t) event->context, ctx->wp_copy_stream) == cudaSuccess;
+    const uint64_t note = ggml_cuda_wp_copy_note("EVENT_RECORD", 0, nullptr, site, event->context);
+    const bool ok = cudaEventRecord((cudaEvent_t) event->context, ctx->wp_copy_stream) == cudaSuccess;
+    if (ok) {
+        ggml_cuda_wp_ev_mark(event->context, 1);
+    }
+    ggml_cuda_wp_copy_note_done(note, ctx->wp_copy_stream, nullptr);
+    return ok;
 }
 
+bool ggml_backend_cuda_wp_copy_stream_record_event(ggml_backend_t backend, ggml_backend_event_t event) {
+    return ggml_backend_cuda_wp_copy_stream_record_event_at(backend, event, "record_event");
+}
+
+bool ggml_backend_cuda_wp_copy_stream_wait_event_at(ggml_backend_t backend, ggml_backend_event_t event, const char * site) {
+    // Check capability before reading backend->context; backend names are not type checks.
+    if (!ggml_backend_is_cuda(backend) || event == nullptr || event->context == nullptr ||
+        !ggml_backend_cuda_wp_copy_stream_enabled(backend)) {
+        return false;
+    }
+    ggml_backend_cuda_context * ctx = (ggml_backend_cuda_context *) backend->context;
+    ggml_cuda_set_device(ctx->device);
+    // GPU-side dependency only: the copy stream waits, the host does not block.
+    const uint64_t note = ggml_cuda_wp_copy_note("WAIT_EVENT", 0, nullptr, site, event->context);
+    const bool ok = cudaStreamWaitEvent(ctx->wp_copy_stream, (cudaEvent_t) event->context, 0) == cudaSuccess;
+    ggml_cuda_wp_copy_note_done(note, ctx->wp_copy_stream, (cudaEvent_t) event->context);
+    return ok;
+}
+
+bool ggml_backend_cuda_wp_copy_stream_wait_event(ggml_backend_t backend, ggml_backend_event_t event) {
+    return ggml_backend_cuda_wp_copy_stream_wait_event_at(backend, event, "wait_event");
+}
+
+// Startup self-test (wp_local_provider): a host sleep on the compute stream only. Declared in ggml-wp-gate.h.
+static void wp_selftest_blocker_fn(void * ud) {
+    std::this_thread::sleep_for(std::chrono::milliseconds((intptr_t) ud));
+}
+
+bool ggml_wp_gate_compute_blocker(ggml_backend_t backend, int ms) {
+#if defined(GGML_USE_HIP)
+    if (ms <= 0 || !ggml_backend_is_cuda(backend)) {
+        return false;
+    }
+    ggml_backend_cuda_context * ctx = (ggml_backend_cuda_context *) backend->context;
+    ggml_cuda_set_device(ctx->device);
+    ggml_cuda_wp_stream_register("selftest_blocker", ctx, ctx->device, ctx->curr_stream_no, ctx->stream());
+    return cudaLaunchHostFunc(ctx->stream(), wp_selftest_blocker_fn, (void *) (intptr_t) ms) == cudaSuccess;
+#else
+    GGML_UNUSED(backend);
+    GGML_UNUSED(ms);
+    return false;
+#endif
+}
+
+bool ggml_backend_cuda_wp_copy_stream_write_value(ggml_backend_t backend, uint64_t * flag, uint64_t value) {
+#if defined(GGML_USE_HIP)
+    if (!ggml_backend_is_cuda(backend) || flag == nullptr || !ggml_backend_cuda_wp_copy_stream_enabled(backend)) {
+        return false;
+    }
+    ggml_backend_cuda_context * ctx = (ggml_backend_cuda_context *) backend->context;
+    ggml_cuda_set_device(ctx->device);
+    const uint64_t note = ggml_cuda_wp_copy_note("WRITE_VALUE", sizeof(uint64_t), nullptr, "copy_stream_write_value", nullptr);
+    const bool ok = hipStreamWriteValue64(ctx->wp_copy_stream, flag, value, 0) == hipSuccess;
+    ggml_cuda_wp_copy_note_done(note, ctx->wp_copy_stream, nullptr);
+    return ok;
+#else
+    GGML_UNUSED(backend);
+    GGML_UNUSED(flag);
+    GGML_UNUSED(value);
+    return false;
+#endif
+}
+
+// Non-blocking: true once all work recorded before `event` has completed.
+// Null or unrecorded event counts as done. Other errors are logged and
+// reported as done, same as a completed event.
+bool ggml_backend_cuda_wp_event_query(ggml_backend_event_t event) {
+    if (event == nullptr || event->context == nullptr) {
+        return true;
+    }
+    const cudaError_t st = cudaEventQuery((cudaEvent_t) event->context);
+    if (st == cudaSuccess) {
+        return true;
+    }
+    if (st == cudaErrorNotReady) {
+        return false;
+    }
+    GGML_LOG_ERROR("%s: cudaEventQuery failed: %s\n", __func__, cudaGetErrorString(st));
+    return true;
+}
+
+
+// WP_LOCAL_ZEROCOPY_MISS: device-visible address of a pinned host pointer (cudaMallocHost / hipHostMalloc memory),
+// so a kernel can read it directly over PCIe. Under unified addressing this is the same value as `host`.
+// False (and *dev untouched) if the runtime cannot map it; the caller must then not hand it to a kernel.
+// The device must be current for `backend` (the call is per-context on CUDA; on HIP a mapped pinned
+// allocation is visible to every device of the process).
+bool ggml_backend_cuda_wp_host_dev_ptr(const void * host, void ** dev) {
+    if (host == nullptr || dev == nullptr) {
+        return false;
+    }
+#if defined(GGML_USE_MUSA)
+    return false;
+#else
+    void * d = nullptr;
+    const cudaError_t err = cudaHostGetDevicePointer(&d, const_cast<void *>(host), 0);
+    if (err != cudaSuccess || d == nullptr) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    *dev = d;
+    return true;
+#endif
+}
 
 // cuda buffer
 
@@ -1784,6 +2636,42 @@ static void ggml_backend_cuda_buffer_memset_tensor(ggml_backend_buffer_t buffer,
     ggml_cuda_set_device(ctx->device);
     CUDA_CHECK(cudaMemsetAsync((char *) tensor->data + offset, value, size, cudaStreamPerThread));
     CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
+}
+
+// Opt-in (GGML_CUDA_NO_LEGACY_SYNC=1): synchronous copies run on a per-thread non-blocking stream
+// instead of the legacy stream. The legacy stream implicitly waits on every blocking stream, which
+// is illegal while another thread captures a blocking stream into a graph.
+static bool ggml_cuda_no_legacy_sync() {
+    static const bool enabled = [] { const char * e = getenv("GGML_CUDA_NO_LEGACY_SYNC"); return e != nullptr && e[0] == '1'; }();
+    return enabled;
+}
+
+// Caller must have set the device. Never destroyed (one stream per thread and device, like g_cuda_input_stream).
+static cudaStream_t ggml_cuda_sync_copy_stream(int device) {
+    thread_local cudaStream_t streams[GGML_CUDA_MAX_DEVICES] = {};
+    if (streams[device] == nullptr) {
+        CUDA_CHECK(cudaStreamCreateWithFlags(&streams[device], cudaStreamNonBlocking));
+    }
+    return streams[device];
+}
+
+static cudaError_t ggml_cuda_sync_memcpy(void * dst, const void * src, size_t n, cudaMemcpyKind kind, int device) {
+    if (!ggml_cuda_no_legacy_sync()) {
+        return cudaMemcpy(dst, src, n, kind);
+    }
+    cudaStream_t st = ggml_cuda_sync_copy_stream(device);
+    cudaError_t err = cudaMemcpyAsync(dst, src, n, kind, st);
+    return err == cudaSuccess ? cudaStreamSynchronize(st) : err;
+}
+
+static cudaError_t ggml_cuda_sync_memcpy2d(void * dst, size_t dpitch, const void * src, size_t spitch,
+        size_t width, size_t height, cudaMemcpyKind kind, int device) {
+    if (!ggml_cuda_no_legacy_sync()) {
+        return cudaMemcpy2D(dst, dpitch, src, spitch, width, height, kind);
+    }
+    cudaStream_t st = ggml_cuda_sync_copy_stream(device);
+    cudaError_t err = cudaMemcpy2DAsync(dst, dpitch, src, spitch, width, height, kind, st);
+    return err == cudaSuccess ? cudaStreamSynchronize(st) : err;
 }
 
 // Graph-input upload stream (thread-local; see ggml_backend_cuda_set_input_backend). While set,
@@ -1896,7 +2784,8 @@ static void ggml_backend_cuda_buffer_set_tensor(ggml_backend_buffer_t buffer, gg
         ggml_cuda_ml8_inplace_set(cudaStreamPerThread, tensor, data, offset, size, 1, size, size);
         return;
     }
-    CUDA_CHECK(cudaMemcpy((char *) tensor->data + offset, data, size, cudaMemcpyHostToDevice));
+    CUDA_CHECK(ggml_cuda_sync_memcpy((char *) tensor->data + offset, data, size, cudaMemcpyHostToDevice, ctx->device));
+    ggml_cuda_ml8_fp8_radiance_preconverted_note(tensor);
 }
 
 static void ggml_backend_cuda_buffer_get_tensor(ggml_backend_buffer_t buffer, const ggml_tensor * tensor, void * data, size_t offset, size_t size) {
@@ -1929,6 +2818,7 @@ static void ggml_backend_cuda_buffer_set_tensor_2d(ggml_backend_buffer_t buffer,
     CUDA_CHECK(cudaMemcpy2DAsync(
         (char *) tensor->data + offset, stride_tensor, data, stride_data, size, n_copies, cudaMemcpyHostToDevice, cudaStreamPerThread));
     CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
+    ggml_cuda_ml8_fp8_radiance_preconverted_note(tensor);
 }
 
 static void ggml_backend_cuda_buffer_get_tensor_2d(ggml_backend_buffer_t buffer, const struct ggml_tensor * tensor, void * data,
@@ -2469,7 +3359,9 @@ static void ggml_backend_cuda_comm_init_internal(ggml_backend_cuda_comm_context 
 
     // Clear sticky CUDA error from the failed init.
     (void) cudaGetLastError();
-    GGML_LOG_WARN("internal AllReduce init failed (n_devices != 2?); "
+    // The internal pipeline is a 2-party protocol (allreduce.cu: peer = 1 - i); it refuses any other device count,
+    // and also fails on capability/alloc errors, so the message names both causes.
+    GGML_LOG_WARN("internal AllReduce init failed (pipeline is 2-device only: n_devices != 2, or a peer/alloc failure); "
                   "falling back to meta-backend butterfly\n");
     ggml_backend_cuda_comm_init_none(ret);
 }
@@ -2813,6 +3705,131 @@ void ggml_backend_cuda_host_free_coherent(void * ptr) {
 #endif
 }
 
+// WP_DISPATCH_DEVICE_PLANE helpers (see ggml-cuda.h). Plain allocations only: the IPC export
+// requires hipMalloc memory, which the caller guarantees by refusing unified memory.
+bool ggml_backend_cuda_devplane_ipc_get_handle(void * ptr, void * handle64) {
+#if defined(GGML_USE_HIP)
+    static_assert(sizeof(hipIpcMemHandle_t) == 64, "devplane handle must be 64 bytes");
+    if (ptr == nullptr || handle64 == nullptr) {
+        return false;
+    }
+    if (hipIpcGetMemHandle(static_cast<hipIpcMemHandle_t *>(handle64), ptr) != hipSuccess) {
+        (void) hipGetLastError();
+        return false;
+    }
+    return true;
+#else
+    GGML_UNUSED(ptr);
+    GGML_UNUSED(handle64);
+    return false;
+#endif
+}
+
+bool ggml_backend_cuda_devplane_ipc_open(const void * handle64, int device, void ** ptr_out) {
+#if defined(GGML_USE_HIP)
+    if (handle64 == nullptr || ptr_out == nullptr) {
+        return false;
+    }
+    *ptr_out = nullptr;
+    if (hipSetDevice(device) != hipSuccess) {
+        (void) hipGetLastError();
+        return false;
+    }
+    hipIpcMemHandle_t handle;
+    std::memcpy(&handle, handle64, sizeof(handle));
+    void * ptr = nullptr;
+    if (hipIpcOpenMemHandle(&ptr, handle, hipIpcMemLazyEnablePeerAccess) != hipSuccess) {
+        (void) hipGetLastError();
+        return false;
+    }
+    *ptr_out = ptr;
+    return true;
+#else
+    GGML_UNUSED(handle64);
+    GGML_UNUSED(device);
+    GGML_UNUSED(ptr_out);
+    return false;
+#endif
+}
+
+bool ggml_backend_cuda_devplane_ipc_close(void * ptr) {
+#if defined(GGML_USE_HIP)
+    if (ptr == nullptr) {
+        return true;
+    }
+    if (hipIpcCloseMemHandle(ptr) != hipSuccess) {
+        (void) hipGetLastError();
+        return false;
+    }
+    return true;
+#else
+    GGML_UNUSED(ptr);
+    return false;
+#endif
+}
+
+bool ggml_backend_cuda_devplane_pci_bus_id(int device, char * out, size_t out_size) {
+#if defined(GGML_USE_HIP)
+    if (out == nullptr || out_size == 0) {
+        return false;
+    }
+    out[0] = '\0';
+    if (hipDeviceGetPCIBusId(out, (int) out_size, device) != hipSuccess) {
+        (void) hipGetLastError();
+        return false;
+    }
+    return out[0] != '\0';
+#else
+    GGML_UNUSED(device);
+    GGML_UNUSED(out);
+    GGML_UNUSED(out_size);
+    return false;
+#endif
+}
+
+bool ggml_backend_cuda_devplane_unified_memory(void) {
+    return ggml_cuda_unified_memory_enabled();
+}
+
+int ggml_backend_cuda_devplane_backend_device(ggml_backend_t backend) {
+    if (backend == nullptr || !ggml_backend_is_cuda(backend)) {
+        return -1;
+    }
+    return ((ggml_backend_cuda_context *) backend->context)->device;
+}
+
+bool ggml_backend_cuda_devplane_copy_async(ggml_backend_t backend, void * dst, const void * src, size_t bytes) {
+    if (backend == nullptr || !ggml_backend_is_cuda(backend) || dst == nullptr || src == nullptr) {
+        return false;
+    }
+    if (bytes == 0) {
+        return true;
+    }
+    ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
+    ggml_cuda_set_device(cuda_ctx->device);
+    if (cudaMemcpyAsync(dst, src, bytes, cudaMemcpyDeviceToDevice, cuda_ctx->stream()) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    return true;
+}
+
+bool ggml_backend_cuda_devplane_zero_async(ggml_backend_t backend, void * dst, size_t bytes) {
+    if (backend == nullptr || !ggml_backend_is_cuda(backend) || dst == nullptr) {
+        return false;
+    }
+    if (bytes == 0) {
+        return true;
+    }
+    ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
+    ggml_cuda_set_device(cuda_ctx->device);
+    if (cudaMemsetAsync(dst, 0, bytes, cuda_ctx->stream()) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    return true;
+}
+
 static size_t ggml_backend_cuda_host_buffer_type_get_max_size(ggml_backend_buffer_type_t buft) {
     GGML_UNUSED(buft);
     // very large pinned allocations can fail (e.g. on Windows) and fall back to pageable memory, smaller ones succeed
@@ -2886,12 +3903,11 @@ struct hip_xdev_copy_stats {
     std::atomic<uint64_t> n_b_le_1m{0};
     std::atomic<uint64_t> n_b_gt_1m{0};
     std::atomic<uint64_t> max_bytes{0};
-    // Direction counters (HIP ordinals): useful because TB3 stage is asymmetric.
-    std::atomic<uint64_t> n_dir_0_to_1{0};
-    std::atomic<uint64_t> n_dir_1_to_0{0};
+    // Direction counters keyed by (src_physical, dst_physical) ordinal pair: stage traffic can be asymmetric,
+    // and no device index is assumed to be a particular role. Out-of-range ids fall into n_dir_other.
+    std::atomic<uint64_t> n_pair[GGML_HIP_XDEV_MAX_DEVICES][GGML_HIP_XDEV_MAX_DEVICES]{};
+    std::atomic<uint64_t> ns_pair[GGML_HIP_XDEV_MAX_DEVICES][GGML_HIP_XDEV_MAX_DEVICES]{};
     std::atomic<uint64_t> n_dir_other{0};
-    std::atomic<uint64_t> ns_dir_0_to_1{0};
-    std::atomic<uint64_t> ns_dir_1_to_0{0};
     // Multi-input stage batch (sched split inputs amortized)
     std::atomic<uint64_t> n_batch_flushes{0};
     std::atomic<uint64_t> n_batch_items{0};
@@ -3008,24 +4024,28 @@ static void hip_xdev_stats_print(FILE * f) {
     const uint64_t nss = g_hip_xdev_stats.ns_sync.load(std::memory_order_relaxed);
     const uint64_t mb  = g_hip_xdev_stats.max_bytes.load(std::memory_order_relaxed);
     const uint64_t gr  = g_hip_xdev_stats.n_slab_grow.load(std::memory_order_relaxed);
-    const uint64_t d01 = g_hip_xdev_stats.n_dir_0_to_1.load(std::memory_order_relaxed);
-    const uint64_t d10 = g_hip_xdev_stats.n_dir_1_to_0.load(std::memory_order_relaxed);
-    const uint64_t ns01 = g_hip_xdev_stats.ns_dir_0_to_1.load(std::memory_order_relaxed);
-    const uint64_t ns10 = g_hip_xdev_stats.ns_dir_1_to_0.load(std::memory_order_relaxed);
     const uint64_t nbf = g_hip_xdev_stats.n_batch_flushes.load(std::memory_order_relaxed);
     const uint64_t nbi = g_hip_xdev_stats.n_batch_items.load(std::memory_order_relaxed);
     const uint64_t nbg = g_hip_xdev_stats.n_batch_groups.load(std::memory_order_relaxed);
     const double ms    = (double) ns / 1e6;
     const double sync_ms = (double) nss / 1e6;
     const double avg_us = n > 0 ? (double) ns / (double) n / 1e3 : 0.0;
-    const double avg01 = d01 > 0 ? (double) ns01 / (double) d01 / 1e3 : 0.0;
-    const double avg10 = d10 > 0 ? (double) ns10 / (double) d10 / 1e3 : 0.0;
+    for (int s = 0; s < GGML_HIP_XDEV_MAX_DEVICES; ++s) {
+        for (int d = 0; d < GGML_HIP_XDEV_MAX_DEVICES; ++d) {
+            const uint64_t np_sd = g_hip_xdev_stats.n_pair[s][d].load(std::memory_order_relaxed);
+            if (np_sd == 0) {
+                continue;
+            }
+            const uint64_t ns_sd = g_hip_xdev_stats.ns_pair[s][d].load(std::memory_order_relaxed);
+            fprintf(f, "ggml-hip xdev-copy dir %d->%d: n=%" PRIu64 " avg_us=%.1f\n",
+                    s, d, np_sd, (double) ns_sd / (double) np_sd / 1e3);
+        }
+    }
     fprintf(f,
             "ggml-hip xdev-copy: stage=%" PRIu64 " (2d=%" PRIu64 " 1d=%" PRIu64 " fast1d=%" PRIu64 ") peer=%" PRIu64
             " bytes=%" PRIu64 " max_b=%" PRIu64
             " wall_ms=%.3f avg_us=%.1f sync_ms=%.3f slab_grow=%" PRIu64
             " buckets(<=4k/64k/1M/>1M)=%" PRIu64 "/%" PRIu64 "/%" PRIu64 "/%" PRIu64
-            " dir0to1=%" PRIu64 " (avg_us=%.1f) dir1to0=%" PRIu64 " (avg_us=%.1f)"
             " batch_flush=%" PRIu64 " batch_items=%" PRIu64 " batch_groups=%" PRIu64
             " from(sched/mm/cpy2d/other)=%" PRIu64 "/%" PRIu64 "/%" PRIu64 "/%" PRIu64
             " bytes(sched/mm/cpy2d)=%" PRIu64 "/%" PRIu64 "/%" PRIu64 "\n",
@@ -3034,7 +4054,7 @@ static void hip_xdev_stats_print(FILE * f) {
             g_hip_xdev_stats.n_b_le_64k.load(std::memory_order_relaxed),
             g_hip_xdev_stats.n_b_le_1m.load(std::memory_order_relaxed),
             g_hip_xdev_stats.n_b_gt_1m.load(std::memory_order_relaxed),
-            d01, avg01, d10, avg10, nbf, nbi, nbg,
+            nbf, nbi, nbg,
             g_hip_xdev_stats.n_from_sched.load(std::memory_order_relaxed),
             g_hip_xdev_stats.n_from_mul_mat.load(std::memory_order_relaxed),
             g_hip_xdev_stats.n_from_cpy2d.load(std::memory_order_relaxed),
@@ -3116,12 +4136,10 @@ static void hip_xdev_stats_record(bool is_2d, bool fast1d, size_t bytes, uint64_
     g_hip_xdev_stats.ns_stage.fetch_add(ns_total, std::memory_order_relaxed);
     g_hip_xdev_stats.ns_sync.fetch_add(ns_sync, std::memory_order_relaxed);
 
-    if (src_dev == 0 && dst_dev == 1) {
-        g_hip_xdev_stats.n_dir_0_to_1.fetch_add(1, std::memory_order_relaxed);
-        g_hip_xdev_stats.ns_dir_0_to_1.fetch_add(ns_total, std::memory_order_relaxed);
-    } else if (src_dev == 1 && dst_dev == 0) {
-        g_hip_xdev_stats.n_dir_1_to_0.fetch_add(1, std::memory_order_relaxed);
-        g_hip_xdev_stats.ns_dir_1_to_0.fetch_add(ns_total, std::memory_order_relaxed);
+    if (src_dev >= 0 && dst_dev >= 0 &&
+        src_dev < GGML_HIP_XDEV_MAX_DEVICES && dst_dev < GGML_HIP_XDEV_MAX_DEVICES) {
+        g_hip_xdev_stats.n_pair[src_dev][dst_dev].fetch_add(1, std::memory_order_relaxed);
+        g_hip_xdev_stats.ns_pair[src_dev][dst_dev].fetch_add(ns_total, std::memory_order_relaxed);
     } else {
         g_hip_xdev_stats.n_dir_other.fetch_add(1, std::memory_order_relaxed);
     }
@@ -3313,16 +4331,16 @@ static hipError_t hip_xdev_stage_impl(
 
     hip_xdev_set_device(src_dev);
     if (use_1d) {
-        err = hipMemcpy(host_buf, src, staging_size, hipMemcpyDeviceToHost);
+        err = ggml_cuda_sync_memcpy(host_buf, src, staging_size, cudaMemcpyDeviceToHost, src_dev);
     } else {
-        err = hipMemcpy2D(host_buf, width, src, spitch, width, height, hipMemcpyDeviceToHost);
+        err = ggml_cuda_sync_memcpy2d(host_buf, width, src, spitch, width, height, cudaMemcpyDeviceToHost, src_dev);
     }
     if (err == hipSuccess) {
         hip_xdev_set_device(dst_dev);
         if (use_1d) {
-            err = hipMemcpy(dst, host_buf, staging_size, hipMemcpyHostToDevice);
+            err = ggml_cuda_sync_memcpy(dst, host_buf, staging_size, cudaMemcpyHostToDevice, dst_dev);
         } else {
-            err = hipMemcpy2D(dst, dpitch, host_buf, width, width, height, hipMemcpyHostToDevice);
+            err = ggml_cuda_sync_memcpy2d(dst, dpitch, host_buf, width, width, height, cudaMemcpyHostToDevice, dst_dev);
         }
     }
     hip_xdev_slab_unlock(slab);
@@ -3370,6 +4388,7 @@ struct hip_xdev_batch_state {
 static thread_local hip_xdev_batch_state g_hip_xdev_batch;
 
 static void hip_xdev_batch_flush() {
+    ggml_hip_p2p_batch_flush();   // GGML_HIP_P2P_BATCH queue (no-op when empty)
     hip_xdev_batch_state & b = g_hip_xdev_batch;
     if (b.n <= 0) {
         return;
@@ -3480,6 +4499,9 @@ static cudaError_t ggml_cuda_Memcpy2DPeerAsync(
     return cudaMemcpy3DPeerAsync(&p, stream);
 #else
     // HIP does not support cudaMemcpy3DPeerAsync or vmm pools.
+    // Callers pass ggml (possibly virtual, GGML_CUDA_DEVICES) ids; the HIP calls below take physical ordinals.
+    dstDevice = ggml_cuda_get_physical_device(dstDevice);
+    srcDevice = ggml_cuda_get_physical_device(srcDevice);
     if (dstDevice == srcDevice) {
         return hipMemcpy2DAsync(dst, dpitch, src, spitch, width, height, hipMemcpyDeviceToDevice, stream);
     }
@@ -3503,8 +4525,10 @@ static cudaError_t ggml_cuda_Memcpy2DPeerAsync(
         return COPY_AUTO;
     }();
 
-    // Cache P2P capability per (dst, src) pair — hipDeviceCanAccessPeer is a host call but
-    // not free, and ggml_cuda_op_mul_mat hits this every multi-GPU matmul.
+    // Cache P2P capability per (src, dst) pair: the copy is issued on the SRC stream, so the
+    // initiator is srcDevice and the invariant is hipDeviceCanAccessPeer(src, dst). The query
+    // direction must match the initiator (same convention as the enable loop in ggml_cuda_init).
+    // hipDeviceCanAccessPeer is a host call but not free, and ggml_cuda_op_mul_mat hits this every multi-GPU matmul.
     static int s_p2p_cache[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_DEVICES] = {{-1}};
     static std::once_flag s_p2p_cache_init;
     std::call_once(s_p2p_cache_init, []() {
@@ -3519,11 +4543,16 @@ static cudaError_t ggml_cuda_Memcpy2DPeerAsync(
     if (s_strategy != COPY_STAGE) {
         const bool p2p_env_set = (s_strategy == COPY_PEER) || (getenv("GGML_CUDA_P2P") != nullptr);
         if (p2p_env_set) {
-            int & cached = s_p2p_cache[dstDevice][srcDevice];
+            int & cached = s_p2p_cache[srcDevice][dstDevice];
             if (cached < 0) {
-                hipDeviceCanAccessPeer(&cached, dstDevice, srcDevice);
+                // failed query must mean "no peer" (cached stayed -1, which is truthy)
+                // initiator = srcDevice (copy issued on its stream): query (initiator, other)
+                if (hipDeviceCanAccessPeer(&cached, srcDevice, dstDevice) != hipSuccess) {
+                    (void) hipGetLastError();
+                    cached = 0;
+                }
             }
-            can_access_peer = cached;
+            can_access_peer = cached > 0;
         }
     }
 
@@ -4563,6 +5592,12 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
 
     const int warp_size = ggml_cuda_info().devices[ctx.device].warp_size;
 
+    // Router-like small-batch GEMV (ne11 in [1,32], 2D): weight read once for all columns (GGML_CUDA_F32_SMALLM_GEMV).
+    if (ggml_cuda_should_use_smallm_gemv(src0, src1, dst, warp_size)) {
+        ggml_cuda_mul_mat_smallm_gemv(ctx, src0, src1, dst);
+        return;
+    }
+
     if (ggml_cuda_should_use_mmvf(src0, cc, warp_size, ne11)) {
         // The custom vector kernel can be used over batched cuBLAS GEMM.
         // But this is only faster for GPUs without tensor cores or with a thin src0 matrix (particularly KQV in attention)
@@ -4900,6 +5935,150 @@ static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
         nb1, nb2, nb3, stream);
 }
 
+// GGML_OP_ML8_WIRE_PACK: the expert-dispatch ml8_4 wire pack on the compute stream (see ggml_ml8_wire_pack()).
+static void ggml_cuda_op_ml8_wire_pack(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    const ggml_tensor * src = dst->src[0];
+    const int32_t       mode = ((const int32_t *) dst->op_params)[0];
+    if (mode == GGML_ML8_WIRE_MODE_BF16) {
+        ggml_cuda_bf16_wire_pack_async((const float *) src->data, dst->data, src->ne[0] * src->ne[1], ctx.stream());
+    } else {
+        ggml_cuda_ml8_wire_pack_async((const float *) src->data, dst->data, src->ne[0] * src->ne[1], ctx.stream());
+    }
+}
+
+
+// ---- WP_GPU_NODE_HASH=<prefix>[|<prefix>...] (debug, default off): SYNC-FREE per-node output hash. After a node whose
+// name starts with a prefix is computed by the main graph walk (eager or captured), a 1-block kernel on the same stream
+// hashes its bytes (order-independent integer sum of mixed words: deterministic) and appends {dev, seq, name hash,
+// nbytes, hash} to that device's region of a host-mapped ring. A host thread writes records, in per-device seq order,
+// to WP_GPU_NODE_HASH_FILE.<pid>. No host synchronisation, so a timing-dependent bug is not hidden by the
+// instrumentation. Fused-away nodes are not seen. Devices 0..3.
+struct wp_gnh_rec { uint32_t valid, seq, name_h, dev; uint64_t nbytes, h; };
+static constexpr uint32_t k_wp_gnh_cap  = 1u << 20;   // records per device
+static constexpr int      k_wp_gnh_ndev = 4;
+static __device__ __forceinline__ uint64_t wp_gnh_mix(uint64_t x) {
+    x += 0x9E3779B97F4A7C15ull; x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ull; x = (x ^ (x >> 27)) * 0x94D049BB133111EBull;
+    return x ^ (x >> 31);
+}
+static __global__ void k_wp_gnh(const uint8_t * __restrict__ p, uint64_t nbytes, wp_gnh_rec * ring, uint32_t * ctr,
+                                uint32_t dev, uint32_t name_h) {
+    __shared__ unsigned long long acc;
+    if (threadIdx.x == 0) acc = 0;
+    __syncthreads();
+    unsigned long long a = 0;
+    const uint64_t nw = nbytes / 4;
+    const uint32_t * w = (const uint32_t *) p;
+    for (uint64_t i = threadIdx.x; i < nw; i += blockDim.x) a += wp_gnh_mix(((uint64_t) w[i] << 32) ^ i);
+    for (uint64_t i = nw * 4 + threadIdx.x; i < nbytes; i += blockDim.x) a += wp_gnh_mix(((uint64_t) p[i] << 40) ^ i);
+    atomicAdd(&acc, a);
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        const uint32_t idx = atomicAdd(ctr, 1u);
+        wp_gnh_rec * r = &ring[(size_t) (idx % k_wp_gnh_cap)];
+        r->seq = idx; r->name_h = name_h; r->dev = dev; r->nbytes = nbytes; r->h = acc;
+        __threadfence_system();
+        __hip_atomic_store(&r->valid, idx + 1, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+    }
+}
+struct wp_gnh_state {
+    std::vector<std::string> prefixes;
+    wp_gnh_rec * ring = nullptr;                 // host-mapped, portable: k_wp_gnh_ndev regions of k_wp_gnh_cap
+    uint32_t *   dctr[k_wp_gnh_ndev] = {};       // device counters
+    std::mutex   mtx;
+    std::unordered_map<uint32_t, std::string> names;
+    std::string  path;
+};
+static wp_gnh_state * wp_gnh() {
+    static wp_gnh_state * st = [] () -> wp_gnh_state * {
+        const char * e = std::getenv("WP_GPU_NODE_HASH");
+        if (e == nullptr || e[0] == '\0') return nullptr;
+        auto * s = new wp_gnh_state();
+        std::string v(e); size_t a = 0;
+        while (a <= v.size()) { size_t b = v.find('|', a); if (b == std::string::npos) b = v.size(); if (b > a) s->prefixes.push_back(v.substr(a, b - a)); a = b + 1; }
+        const char * f = std::getenv("WP_GPU_NODE_HASH_FILE");
+        s->path = std::string(f && f[0] ? f : "wp-gpu-node-hash") + "." + std::to_string((long long) getpid());
+        const size_t bytes = sizeof(wp_gnh_rec) * (size_t) k_wp_gnh_cap * k_wp_gnh_ndev;
+        if (hipHostMalloc((void **) &s->ring, bytes, hipHostMallocMapped | hipHostMallocPortable) != hipSuccess) {
+            fprintf(stderr, "WP_GPU_NODE_HASH: host alloc failed\n"); return nullptr;
+        }
+        memset(s->ring, 0, bytes);
+        // device counters now, outside any stream capture (hipMalloc/hipMemset are illegal while capturing)
+        int ndev = 0; (void) hipGetDeviceCount(&ndev);
+        int prev = 0; (void) hipGetDevice(&prev);
+        for (int d = 0; d < ndev && d < k_wp_gnh_ndev; ++d) {
+            (void) hipSetDevice(d);
+            if (hipMalloc((void **) &s->dctr[d], sizeof(uint32_t)) == hipSuccess) (void) hipMemset(s->dctr[d], 0, sizeof(uint32_t));
+        }
+        (void) hipSetDevice(prev);
+        std::thread([s] {
+            FILE * out = fopen(s->path.c_str(), "w");
+            uint64_t cur[k_wp_gnh_ndev] = {};
+            for (;;) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                for (int d = 0; d < k_wp_gnh_ndev; ++d) {
+                    for (;;) {
+                        wp_gnh_rec * r = &s->ring[(size_t) d * k_wp_gnh_cap + (cur[d] % k_wp_gnh_cap)];
+                        if (__atomic_load_n(&r->valid, __ATOMIC_ACQUIRE) != (uint32_t) (cur[d] + 1)) break;
+                        std::string nm;
+                        { std::lock_guard<std::mutex> lk(s->mtx); auto it = s->names.find(r->name_h); if (it != s->names.end()) nm = it->second; }
+                        if (out) fprintf(out, "GNH dev=%d seq=%llu %s n=%llu h=%016llx\n", d, (unsigned long long) cur[d], nm.c_str(),
+                                         (unsigned long long) r->nbytes, (unsigned long long) r->h);
+                        ++cur[d];
+                    }
+                }
+                if (out) fflush(out);
+            }
+        }).detach();
+        fprintf(stderr, "WP_GPU_NODE_HASH: %zu prefixes -> %s\n", s->prefixes.size(), s->path.c_str());
+        return s;
+    }();
+    return st;
+}
+static void wp_gnh_srcs(ggml_backend_cuda_context & ctx, const ggml_tensor * node, wp_gnh_state * s, wp_gnh_rec * ring, int dev, uint32_t h, const char * tag) {
+    for (int i = 0; i < GGML_MAX_SRC; ++i) {
+        const ggml_tensor * sr = node->src[i];
+        if (sr == nullptr || sr->data == nullptr || !ggml_is_contiguous(sr) || sr->buffer == nullptr) continue;
+        static const bool with_w = std::getenv("WP_GPU_NODE_HASH_WEIGHTS") && std::getenv("WP_GPU_NODE_HASH_WEIGHTS")[0] == '1';
+        if (!with_w && ggml_backend_buffer_get_usage(sr->buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS) continue;
+        if (ggml_backend_buffer_is_host(sr->buffer)) continue;
+        uint32_t hs = h ^ (0x9E3779B9u * (uint32_t) (i + 1)) ^ (tag[1] == 'r' ? 0x5bd1e995u : 0u);
+        { std::lock_guard<std::mutex> lk(s->mtx); s->names.emplace(hs, std::string(node->name) + "|" + ggml_op_name(node->op) + "|" + tag + "src" + std::to_string(i) + "=" + sr->name); }
+        k_wp_gnh<<<1, 1024, 0, ctx.stream()>>>((const uint8_t *) sr->data, ggml_nbytes(sr), ring + (size_t) dev * k_wp_gnh_cap,
+                                               s->dctr[dev], (uint32_t) dev, hs);
+    }
+}
+static void wp_gnh_after_node(ggml_backend_cuda_context & ctx, const ggml_tensor * node, bool pre = false) {
+    wp_gnh_state * s = wp_gnh();
+    if (s == nullptr || node->data == nullptr || !ggml_is_contiguous(node)) return;
+    bool hit = false;
+    const size_t nl = strlen(node->name);
+    for (const std::string & pf : s->prefixes) {
+        if (pf[0] == '*') {   // "*sfx": name ends with sfx
+            const size_t k = pf.size() - 1;
+            if (nl >= k && memcmp(node->name + nl - k, pf.c_str() + 1, k) == 0) { hit = true; break; }
+        } else if (strncmp(node->name, pf.c_str(), pf.size()) == 0) { hit = true; break; }
+    }
+    if (!hit) return;
+    const int dev = ctx.device;
+    if (dev < 0 || dev >= k_wp_gnh_ndev) return;
+    uint32_t h = 2166136261u; for (const char * c = node->name; *c; ++c) { h ^= (uint8_t) *c; h *= 16777619u; }
+    { std::lock_guard<std::mutex> lk(s->mtx); s->names.emplace(h, std::string(node->name) + "|" + ggml_op_name(node->op)); }
+    if (s->dctr[dev] == nullptr) return;   // allocated at init (ggml_backend_cuda_init)
+    wp_gnh_rec * ring = nullptr;
+    (void) hipHostGetDevicePointer((void **) &ring, s->ring, 0);
+    if (pre) {
+        wp_gnh_srcs(ctx, node, s, ring, dev, h, "pre");
+        const uint32_t hd = h ^ 0x27d4eb2fu;   // the output buffer's contents BEFORE the node writes it
+        { std::lock_guard<std::mutex> lk(s->mtx); s->names.emplace(hd, std::string(node->name) + "|" + ggml_op_name(node->op) + "|predst"); }
+        k_wp_gnh<<<1, 1024, 0, ctx.stream()>>>((const uint8_t *) node->data, ggml_nbytes(node), ring + (size_t) dev * k_wp_gnh_cap,
+                                               s->dctr[dev], (uint32_t) dev, hd);
+        return;
+    }
+    wp_gnh_srcs(ctx, node, s, ring, dev, h, "post");
+    k_wp_gnh<<<1, 1024, 0, ctx.stream()>>>((const uint8_t *) node->data, ggml_nbytes(node), ring + (size_t) dev * k_wp_gnh_cap,
+                                           s->dctr[dev], (uint32_t) dev, h);
+}
+
 static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct ggml_tensor * dst) {
     // MAD-230 DIAG: host-side log of every op being dispatched, including
     // src data pointers. Gated by env GGML_CUDA_OP_TRACE=1. Purely passive
@@ -5099,6 +6278,12 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
         case GGML_OP_WAIT_ADD:
             ggml_cuda_op_wait_add(ctx, dst);
             break;
+        case GGML_OP_WP_FLAG_GATE:
+            ggml_cuda_op_wp_flag_gate(ctx, dst);
+            break;
+        case GGML_OP_WP_ISSUE_PUBLISH:
+            ggml_cuda_op_wp_issue_publish(ctx, dst);
+            break;
         case GGML_OP_CONCAT:
             ggml_cuda_op_concat(ctx, dst);
             break;
@@ -5158,7 +6343,10 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
             break;
         case GGML_OP_ML8_MOE_FFN:
 #if defined(GGML_USE_HIP) && defined(GGML_HIP_ML8_MOE)
-            ggml_cuda_ml8_moe_ffn(ctx, dst);
+            // WP_LOCAL_PHASED: op_params[14] != 0 only when the knob is on (llama-graph build_local_experts_partial).
+            if (!ggml_cuda_wp_ml8_phased(ctx, dst)) {
+                ggml_cuda_ml8_moe_ffn(ctx, dst);
+            }
             break;
 #else
             return false;
@@ -5295,11 +6483,38 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
         case GGML_OP_GATED_DELTA_NET:
             ggml_cuda_op_gated_delta_net(ctx, dst);
             break;
+        case GGML_OP_GDN_MIX:
+            ggml_cuda_op_gdn_mix(ctx, dst);
+            break;
+        case GGML_OP_MOE_ROUTE_POST:
+            ggml_cuda_op_moe_route_post(ctx, dst);
+            break;
+        case GGML_OP_MOE_TAIL:
+            ggml_cuda_op_moe_tail(ctx, dst);
+            break;
+        case GGML_OP_QSA_POOL_QPREP:
+            ggml_cuda_op_qsa_pool_qprep(ctx, dst);
+            break;
+        case GGML_OP_QSA_SCORE:
+            ggml_cuda_op_qsa_score(ctx, dst);
+            break;
+        case GGML_OP_QSA_SELECT_MASK:
+            ggml_cuda_op_qsa_select_mask(ctx, dst);
+            break;
+        case GGML_OP_QSA_PROLOGUE:
+            ggml_cuda_op_qsa_prologue(ctx, dst);
+            break;
+        case GGML_OP_QSA_EPILOGUE:
+            ggml_cuda_op_qsa_epilogue(ctx, dst);
+            break;
         case GGML_OP_DFLASH_CONV:
             ggml_cuda_op_dflash_conv(ctx, dst);
             break;
         case GGML_OP_TP_ALLREDUCE:
             ggml_cuda_op_tp_allreduce(ctx, dst);
+            break;
+        case GGML_OP_ML8_WIRE_PACK:
+            ggml_cuda_op_ml8_wire_pack(ctx, dst);
             break;
         case GGML_OP_DSV4_HC_COMB:
             ggml_cuda_op_dsv4_hc_comb(ctx, dst);
@@ -5309,6 +6524,12 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
             break;
         case GGML_OP_DSV4_HC_POST:
             ggml_cuda_op_dsv4_hc_post(ctx, dst);
+            break;
+        case GGML_OP_HC_READ_DOWN:
+            ggml_cuda_op_hc_read_down(ctx, dst);
+            break;
+        case GGML_OP_HC_READ_MIX:
+            ggml_cuda_op_hc_read_mix(ctx, dst);
             break;
         case GGML_OP_RWKV_WKV7:
             ggml_cuda_op_rwkv_wkv7(ctx, dst);
@@ -5394,6 +6615,8 @@ static void ggml_backend_cuda_set_tensor_async(ggml_backend_t backend, ggml_tens
         return;
     }
     CUDA_CHECK(cudaMemcpyAsync((char *) tensor->data + offset, data, size, cudaMemcpyHostToDevice, cuda_ctx->stream()));
+    ggml_cuda_wp_xcopy_note("H2D", size, cuda_ctx, cuda_ctx->stream());
+    ggml_cuda_ml8_fp8_radiance_preconverted_note(tensor);
 }
 
 static void ggml_backend_cuda_get_tensor_async(ggml_backend_t backend, const ggml_tensor * tensor, void * data, size_t offset, size_t size) {
@@ -5403,6 +6626,7 @@ static void ggml_backend_cuda_get_tensor_async(ggml_backend_t backend, const ggm
     GGML_ASSERT(buf->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) && "unsupported buffer type");
 
     CUDA_CHECK(cudaMemcpyAsync(data, (const char *) tensor->data + offset, size, cudaMemcpyDeviceToHost, cuda_ctx->stream()));
+    ggml_cuda_wp_xcopy_note("D2H", size, cuda_ctx, cuda_ctx->stream());
 }
 
 static void ggml_backend_cuda_set_tensor_2d_async(ggml_backend_t backend, struct ggml_tensor * tensor, const void * data,
@@ -5478,7 +6702,52 @@ static bool ggml_backend_cuda_cpy_tensor_async(ggml_backend_t backend_src, ggml_
 #ifdef GGML_CUDA_NO_PEER_COPY
             return false;
 #elif defined(GGML_USE_HIP)
-            {
+            // BEGIN HIP-P2P-INITIATOR (GGML_HIP_P2P_INITIATOR=1, xdev-p2p.cu): one-directional peer copy, no host sync.
+            bool hip_p2p_pushed = false;
+            if (ggml_is_contiguous(src) && ggml_is_contiguous(dst) && ggml_nbytes(src) == ggml_nbytes(dst)) {
+                const ggml_hip_xdev_dir dir = ggml_hip_p2p_initiator_dir(src_physical, dst_physical);
+                // xdev-p2p.cu takes PHYSICAL ordinals (hipSetDevice / event tables); cuda_ctx->device may be virtual.
+                if (dir != GGML_HIP_XDEV_NONE && ggml_hip_p2p_batch_enabled()) {
+                    // queued: one multi-segment kernel + one event pair per group, flushed before the next
+                    // graph compute / synchronize (ggml_hip_p2p_batch_flush via hip_xdev_batch_flush)
+                    ggml_hip_p2p_batch_queue(src_physical, dst_physical,
+                                             cuda_ctx_src->stream(), cuda_ctx_dst->stream(),
+                                             src->data, dst->data, ggml_nbytes(dst), dir == GGML_HIP_XDEV_PUSH);
+                    return true;
+                }
+                if (dir == GGML_HIP_XDEV_PUSH) {
+                    // Source device writes the destination on the source stream; the event below orders the consumer.
+                    // First make the source stream wait (on the GPU) for the destination stream's queued work, so the
+                    // copy cannot overwrite an input buffer the destination is still reading (this replaces the
+                    // scheduler's host drain under WP_SCHED_XGPU_NO_DRAIN).
+                    {
+                        static thread_local cudaEvent_t dst_done[GGML_HIP_XDEV_MAX_DEVICES] = {};
+                        const int dd = cuda_ctx_dst->device;
+                        if (dst_done[dd] == nullptr) {
+                            ggml_cuda_set_device(dd);
+                            CUDA_CHECK(cudaEventCreateWithFlags(&dst_done[dd], cudaEventDisableTiming));
+                        }
+                        ggml_cuda_set_device(dd);
+                        CUDA_CHECK(cudaEventRecord(dst_done[dd], cuda_ctx_dst->stream()));
+                        ggml_cuda_set_device(cuda_ctx_src->device);
+                        CUDA_CHECK(cudaStreamWaitEvent(cuda_ctx_src->stream(), dst_done[dd], 0));
+                    }
+                    ggml_hip_p2p_copy_launch(src_physical, cuda_ctx_src->stream(), src->data, dst->data, ggml_nbytes(dst), true);
+                } else if (dir == GGML_HIP_XDEV_PULL) {
+                    // Destination device reads the source: wait (on the GPU) for the producer, then copy on the consumer stream.
+                    if (!cuda_ctx_src->copy_event) {
+                        ggml_cuda_set_device(cuda_ctx_src->device);
+                        CUDA_CHECK(cudaEventCreateWithFlags(&cuda_ctx_src->copy_event, cudaEventDisableTiming));
+                    }
+                    CUDA_CHECK(cudaEventRecord(cuda_ctx_src->copy_event, cuda_ctx_src->stream()));
+                    CUDA_CHECK(cudaStreamWaitEvent(cuda_ctx_dst->stream(), cuda_ctx_src->copy_event, 0));
+                    ggml_hip_p2p_copy_launch(dst_physical, cuda_ctx_dst->stream(), src->data, dst->data, ggml_nbytes(dst), false);
+                    return true;
+                }
+                hip_p2p_pushed = dir == GGML_HIP_XDEV_PUSH;
+            }
+            // END HIP-P2P-INITIATOR
+            if (!hip_p2p_pushed) {
                 const size_t nb = ggml_nbytes(dst);
                 // For anonymous graph nodes, key by op+shape so we can fix sources.
                 if (src->name[0] && strncmp(src->name, "node_", 5) == 0) {
@@ -5502,8 +6771,9 @@ static bool ggml_backend_cuda_cpy_tensor_async(ggml_backend_t backend_src, ggml_
                 g_hip_xdev_src_tag = hip_xdev_src_tag::sched;
                 // Queue for multi-input batch flush before graph_compute.
                 // Falls back to immediate stage if batching disabled.
-                if (hip_xdev_batch_queue(dst->data, cuda_ctx_dst->device,
-                                         src->data, cuda_ctx_src->device,
+                // hip_xdev_stage_impl issues raw hipSetDevice on these ids: pass physical ordinals.
+                if (hip_xdev_batch_queue(dst->data, dst_physical,
+                                         src->data, src_physical,
                                          nb, cuda_ctx_src->stream())) {
                     // Defer host-stage until graph_compute/synchronize flush.
                     // Do NOT skip events when batch is empty after a forced
@@ -5554,6 +6824,7 @@ static void ggml_backend_cuda_synchronize(ggml_backend_t backend) {
 
     CUDA_CHECK(cudaStreamSynchronize(cuda_ctx->stream()));
     if (cuda_ctx->wp_copy_enabled && cuda_ctx->wp_copy_stream != nullptr) {
+        ggml_cuda_wp_copy_note("HOST_SYNC_COPYSTREAM", 0, nullptr, "backend_synchronize", nullptr, 0);
         CUDA_CHECK(cudaStreamSynchronize(cuda_ctx->wp_copy_stream));
     }
 
@@ -5568,6 +6839,30 @@ bool ggml_backend_cuda_synchronize_compute(ggml_backend_t backend) {
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
     CUDA_CHECK(cudaStreamSynchronize(cuda_ctx->stream()));
     return true;
+}
+
+bool ggml_backend_cuda_moe_fused_set(ggml_backend_t backend, const ggml_backend_cuda_moe_fused_sink * sink) {
+#if defined(GGML_USE_HIP) && defined(GGML_HIP_ML8_MOE)
+    if (!ggml_backend_is_cuda(backend) || sink == nullptr) {
+        return false;
+    }
+    ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
+    cuda_ctx->moe_fused_sink  = *sink;
+    cuda_ctx->moe_fused_armed = true;
+    return true;
+#else
+    GGML_UNUSED(backend); GGML_UNUSED(sink);
+    return false;
+#endif
+}
+
+bool ggml_backend_cuda_moe_fused_ok(ggml_backend_t backend, int T, int top_k, int n_as) {
+#if defined(GGML_USE_HIP) && defined(GGML_HIP_ML8_MOE)
+    return ggml_backend_is_cuda(backend) && ggml_cuda_ml8_moe_fused_decode_ok(T, top_k, n_as);
+#else
+    GGML_UNUSED(backend); GGML_UNUSED(T); GGML_UNUSED(top_k); GGML_UNUSED(n_as);
+    return false;
+#endif
 }
 
 static bool ggml_cuda_is_view_or_noop(const ggml_tensor * t) {
@@ -5587,6 +6882,7 @@ static bool ggml_cuda_wp_persistent_graphs_enabled() {
     return enabled;
 }
 
+bool ggml_cuda_ml8_fp8_radiance_capture_ok(const ggml_tensor * node);
 static bool ggml_cuda_wp_hip_graphs_enabled() {
     // Cached: this is called ~6x per backend graph_compute, and the split
     // decode forward makes ~86 of those per token, so a raw getenv() here was
@@ -5596,6 +6892,45 @@ static bool ggml_cuda_wp_hip_graphs_enabled() {
         return env != nullptr && strcmp(env, "1") == 0;
     }();
     return enabled || ggml_cuda_wp_persistent_graphs_enabled();
+}
+
+// WP_DECODE_LAUNCH_OPT=1 (default off): host-side per-split work elision for decode-width splits, keyed on the
+// scheduler's cgraph->uid (a reused split graph keeps its uid and with it its nodes, shapes and tensor addresses;
+// a rebuilt one gets a fresh uid -- the same invariant ggml_cuda_graph_update_required's uid shortcut uses).
+//   1. graph_compute: the O(n_nodes) capture-compatibility walk + prefill-shape walk run once per uid, not per step.
+//      Only a "compatible" verdict is cached (an incompatible one can flip, e.g. HC read weights converting).
+//   2. node loop: ggml_cuda_try_fuse() declines (return 0, no side effect) are remembered per (uid, node index) so
+//      the ~30 can_fuse probes per node are skipped on the eager / capture pass of an unchanged split.
+// Only active while the published ubatch width is 1..ggml_cuda_graph_max_decode_width() (prefill and radiance
+// plan state always take the stock path).
+static bool ggml_cuda_wp_decode_launch_opt() {
+    static const bool enabled = [] {
+        const char * e = getenv("WP_DECODE_LAUNCH_OPT");
+        return e != nullptr && e[0] == '1';
+    }();
+    return enabled;
+}
+
+struct ggml_cuda_wp_split_cache {
+    uint64_t             uid        = 0;
+    int32_t              width_hint = 0;
+    bool                 compat_ok  = false;   // check_compability + prefill-shape walk both passed
+    std::vector<uint8_t> fuse_none;            // per node: try_fuse declined with no side effect
+    uint32_t             fuse_seen  = 0;       // passes that populated fuse_none (cache is used from the 2nd)
+};
+
+static ggml_cuda_wp_split_cache * ggml_cuda_wp_split_cache_get(const ggml_cgraph * cgraph) {
+    thread_local std::unordered_map<const ggml_cgraph *, ggml_cuda_wp_split_cache> cache;
+    if (cgraph->uid == 0) {
+        return nullptr;
+    }
+    ggml_cuda_wp_split_cache & c = cache[cgraph];
+    if (c.uid != cgraph->uid || (int) c.fuse_none.size() != cgraph->n_nodes) {
+        c = ggml_cuda_wp_split_cache();
+        c.uid = cgraph->uid;
+        c.fuse_none.assign(cgraph->n_nodes, 0);
+    }
+    return &c;
 }
 
 struct ggml_cuda_wp_graph_counters {
@@ -5643,6 +6978,11 @@ struct ggml_cuda_wp_graph_counters {
     // evictions already tracked above.
     std::atomic<size_t>   exec_bytes_live{0};
     std::atomic<uint64_t> budget_evicted{0};
+    // WP_SKIP_REPLAY_DRAIN: forced pre-WAIT_ADD drains skipped (split will replay) vs taken (kept).
+    std::atomic<uint64_t> drain_skipped{0};
+    std::atomic<uint64_t> drain_taken{0};
+    // WP_HIP_GRAPH_EAGER_FIRST_ALL: first visits of a new graph key run eagerly (no capture).
+    std::atomic<uint64_t> eager_first{0};
 };
 
 static ggml_cuda_wp_graph_counters ggml_cuda_wp_graph_counts[GGML_CUDA_MAX_DEVICES];
@@ -5674,6 +7014,21 @@ void ggml_cuda_graph_wp_exec_bytes_sub(int device, size_t bytes) {
     ggml_cuda_wp_graph_counts[device].exec_bytes_live.fetch_sub(bytes, std::memory_order_relaxed);
 }
 #endif // USE_CUDA_GRAPH
+// WP_HIP_GRAPH_EAGER_FIRST_ALL=1 (default off): the first visit of EVERY new graph key runs eagerly
+// (use_cuda_graph=false, the same per-node path as GGML_CUDA_DISABLE_GRAPHS=1); the next visit of that
+// key captures. Independent of op types, unlike WP_HIP_GRAPH_RADIANCE_EAGER_FIRST.
+static bool ggml_cuda_wp_eager_first_all_enabled() {
+    static const bool on = [] {
+        const char * e = std::getenv("WP_HIP_GRAPH_EAGER_FIRST_ALL");
+        const bool v = e != nullptr && e[0] == '1';
+        if (v) {
+            fprintf(stderr, "wp hip-graphs: WP_HIP_GRAPH_EAGER_FIRST_ALL=1: first visit of each new graph key runs eager, captures on the next visit\n");
+        }
+        return v;
+    }();
+    return on;
+}
+
 static std::once_flag ggml_cuda_wp_graph_atexit_once;
 
 static void ggml_cuda_wp_graph_print_counts() {
@@ -5683,6 +7038,8 @@ static void ggml_cuda_wp_graph_print_counts() {
     uint64_t budget_evicted = 0;
     uint64_t recap_total = 0, recap_flip = 0, recap_topo = 0, recap_addr = 0;
     uint64_t variant_hit = 0;
+    uint64_t drain_skipped = 0, drain_taken = 0;
+    uint64_t eager_first = 0;
     size_t   exec_bytes_live_total = 0;
     // vram-budget: per-device exec_mb, appended to the line below so a
     // per-device VRAM skew (e.g. two contexts sharing device 0) is visible
@@ -5708,6 +7065,9 @@ static void ggml_cuda_wp_graph_print_counts() {
         recap_topo += ggml_cuda_wp_graph_counts[i].recap_topo.load(std::memory_order_relaxed);
         recap_addr += ggml_cuda_wp_graph_counts[i].recap_addr.load(std::memory_order_relaxed);
         variant_hit += ggml_cuda_wp_graph_counts[i].variant_hit.load(std::memory_order_relaxed);
+        drain_skipped += ggml_cuda_wp_graph_counts[i].drain_skipped.load(std::memory_order_relaxed);
+        drain_taken += ggml_cuda_wp_graph_counts[i].drain_taken.load(std::memory_order_relaxed);
+        eager_first += ggml_cuda_wp_graph_counts[i].eager_first.load(std::memory_order_relaxed);
         const size_t dev_exec_bytes = ggml_cuda_wp_graph_counts[i].exec_bytes_live.load(std::memory_order_relaxed);
         exec_bytes_live_total += dev_exec_bytes;
         if (dev_exec_bytes != 0 && exec_mb_per_dev_len < sizeof(exec_mb_per_dev) - 32) {
@@ -5725,7 +7085,7 @@ static void ggml_cuda_wp_graph_print_counts() {
     const uint64_t interval_replays  = replays  - last_replays.exchange(replays, std::memory_order_relaxed);
     const uint64_t interval_fallbacks = fallbacks - last_fallbacks.exchange(fallbacks, std::memory_order_relaxed);
     // WP_HIP_GRAPHS_LOG=1 to print; counters above are still maintained either way.
-    if (!ggml_cuda_wp_hip_graphs_log_enabled()) {
+    if (!ggml_cuda_wp_hip_graphs_log_enabled() && !ggml_cuda_wp_eager_first_all_enabled()) {
         return;
     }
     fprintf(stderr, "wp hip-graphs: hits=%llu captures=%llu fallbacks=%llu "
@@ -5733,7 +7093,8 @@ static void ggml_cuda_wp_graph_print_counts() {
             "(newkey=%llu lru_evicted=%llu ttl_evicted=%llu recapture=%llu live=%llu "
             "retired=%llu retired_freed=%llu retired_synced=%llu budget_evicted=%llu "
             "recap_total=%llu recap_flip=%llu recap_topo=%llu recap_addr=%llu "
-            "variant_hit=%llu exec_mb=%.1f exec_mb_per_dev=[%s])\n",
+            "variant_hit=%llu drain_skipped=%llu drain_taken=%llu eager_first=%llu "
+            "exec_mb=%.1f exec_mb_per_dev=[%s])\n",
             (unsigned long long) replays, (unsigned long long) captures,
             (unsigned long long) fallbacks,
             (unsigned long long) interval_replays, (unsigned long long) interval_captures,
@@ -5746,6 +7107,8 @@ static void ggml_cuda_wp_graph_print_counts() {
             (unsigned long long) recap_total, (unsigned long long) recap_flip,
             (unsigned long long) recap_topo, (unsigned long long) recap_addr,
             (unsigned long long) variant_hit,
+            (unsigned long long) drain_skipped, (unsigned long long) drain_taken,
+            (unsigned long long) eager_first,
             exec_bytes_live_total / 1048576.0, exec_mb_per_dev);
     // MAD-LAB 2026-09-13: VRAM trace in the same periodic line -- free/total per
     // device from the driver (includes every other process on the card), so the
@@ -5956,6 +7319,37 @@ static bool ggml_cuda_graph_check_compability(ggml_cgraph * cgraph,
         // (see ggml_cuda_op_ml8_mul_mat_id in ml8.cu) — incompatible with
         // graph capture, which forbids hipStreamSynchronize. Always disable
         // capture when an ml8 MoE op is present.
+        // hc-fuse: the adapter runs without host syncs once its radiance weight is converted. An
+        // unconverted weight converts on the next eager call, so the graph stays eager until then.
+        if (node->op == GGML_OP_FP8_MUL_MAT && !ggml_cuda_ml8_fp8_radiance_capture_ok(node)) {
+            use_cuda_graph = false;
+            if (blocker) { *blocker = node; }
+            if (why)     { *why = "FP8_MUL_MAT weight not yet radiance-converted (eager first)"; }
+        }
+        if ((node->op == GGML_OP_HC_READ_DOWN || node->op == GGML_OP_HC_READ_MIX) &&
+            !ggml_cuda_hc_read_capture_ok(node)) {
+            use_cuda_graph = false;
+            if (blocker) { *blocker = node; }
+            if (why)     { *why = "HC read weight not yet radiance-converted (eager first)"; }
+        }
+        // WP_WORKER_FUSED_DECODE: the node reads a per-request side-channel sink (op_params[13] == 1) whose device
+        // pointers are baked into kernel arguments; a replayed graph would reuse stale ones. Keep it eager.
+        if (node->op == GGML_OP_ML8_MOE_FFN && node->op_params[13] != 0) {
+            use_cuda_graph = false;
+            if (blocker) { *blocker = node; }
+            if (why)     { *why = "ML8_MOE_FFN fused-decode sink (eager-only)"; }
+        }
+        // WP_LOCAL_PHASED: the phased node reads its per-execution state on the device (bound host-coherent words), so it
+        // is capturable. WP_LOCAL_PHASED_EAGER=1 (debug) keeps its split eager, as the first version did.
+        static const bool wp_phased_eager = [] {
+            const char * e = getenv("WP_LOCAL_PHASED_EAGER");
+            return e != nullptr && e[0] == '1';
+        }();
+        if (wp_phased_eager && node->op == GGML_OP_ML8_MOE_FFN && node->op_params[14] != 0) {
+            use_cuda_graph = false;
+            if (blocker) { *blocker = node; }
+            if (why)     { *why = "ML8_MOE_FFN phased local node (WP_LOCAL_PHASED_EAGER)"; }
+        }
         if (node->op == GGML_OP_ML8_MUL_MAT_ID) {
             use_cuda_graph = false;
             if (blocker) { *blocker = node; }
@@ -5970,6 +7364,32 @@ static bool ggml_cuda_graph_check_compability(ggml_cgraph * cgraph,
             use_cuda_graph = false;
             if (blocker) { *blocker = node; }
             if (why)     { *why = "TP_ALLREDUCE copy-engine path is eager-only"; }
+        }
+
+        // WP_FLAG_GATE bakes its epoch into op_params and spins on device flags the copy stream writes;
+        // a replayed graph would wait for the wrong epoch. Keep graphs holding it eager.
+        // WP_FLAG_GATE_GRAPHS=1 (default off, read once): the device poll modes (sleep/spin) are replay-safe -- k_wp_flag_gate
+        // reads expect = *gen_done + 1 at run time and its only arguments are persistent pointers (flag, gen_done, fail) and
+        // the timeout; SIGNAL is pointer-only too. So they may be captured. host mode (heap state freed by the callback) and
+        // semaphore mode (expect baked at enqueue) stay eager. Without this the whole async-decode step (one split of
+        // thousands of nodes) is launched eagerly every step and the spine becomes host-launch bound.
+        static const bool wp_gate_graphs = [] {
+            const char * e = std::getenv("WP_FLAG_GATE_GRAPHS");
+            return e != nullptr && e[0] == '1';
+        }();
+        bool wp_gate_capturable = false;
+#if defined(GGML_USE_HIP)
+        {
+            const ggml_cuda_flag_gate_mode gm = ggml_cuda_flag_gate_mode_get();
+            wp_gate_capturable = wp_gate_graphs &&
+                (gm == GGML_CUDA_FLAG_GATE_SLEEP || gm == GGML_CUDA_FLAG_GATE_SPIN || gm == GGML_CUDA_FLAG_GATE_CP);
+        }
+#endif
+        (void) wp_gate_graphs;
+        if (node->op == GGML_OP_WP_FLAG_GATE && !wp_gate_capturable) {
+            use_cuda_graph = false;
+            if (blocker) { *blocker = node; }
+            if (why)     { *why = "WP_FLAG_GATE epoch is baked at build time (eager-only)"; }
         }
 
         // MAD-288 (2026-09-13): capture is disabled for any graph holding a
@@ -7628,6 +9048,31 @@ static bool ggml_cuda_can_fuse(const struct ggml_cgraph *                cgraph,
         return false;
     }
 
+    // sigmoid(logits) -> scale_out as the hc_post weights, no leading SCALE (qwen4exp hc_combine);
+    // logits may be a non-contiguous view, read with its own strides by dsv4_hc_post_sigmoid_f32
+    std::initializer_list<enum ggml_op> hc_post_sigmoid_ops = { GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST };
+
+    if (is_equal(hc_post_sigmoid_ops, ops) && ggml_can_fuse_subgraph(cgraph, node_idx, ops, { node_idx + 2 })) {
+        const ggml_tensor * sigmoid   = cgraph->nodes[node_idx];
+        const ggml_tensor * scale_out = cgraph->nodes[node_idx + 1];
+        const ggml_tensor * hc_post   = cgraph->nodes[node_idx + 2];
+
+        // the chain must feed hc_post->src[2] with no comb, bias on the scale must be 0, all F32
+        if (ggml_check_edges(cgraph, node_idx, {{1, 0, 0}, {2, 2, 1}}) &&
+            hc_post->src[3] == nullptr &&
+            ggml_get_unary_op(sigmoid) == GGML_UNARY_OP_SIGMOID &&
+            ggml_get_op_params_f32(scale_out, 1) == 0.0f &&
+            sigmoid->src[0]->type == GGML_TYPE_F32 && sigmoid->type == GGML_TYPE_F32 &&
+            scale_out->type == GGML_TYPE_F32 &&
+            ggml_are_same_shape(sigmoid->src[0], scale_out) &&
+            scale_out->ne[0] == hc_post->src[1]->ne[1] && scale_out->ne[1] == hc_post->src[0]->ne[1] &&
+            scale_out->ne[2] == 1 && scale_out->ne[3] == 1) {
+            int out_nodes[] = { node_idx + 2 };
+            return ggml_cuda_check_fusion_memory_ranges(cgraph, node_idx, (int)ops.size(), out_nodes, 1);
+        }
+        return false;
+    }
+
     if (!ggml_can_fuse(cgraph, node_idx, ops)) {
         return false;
     }
@@ -8037,6 +9482,64 @@ static ggml_tensor * ggml_cuda_find_qrot_consumer(const ggml_cgraph * cgraph, in
         }
     }
     return nullptr;
+}
+
+// MT_ML8_QROT_PROLOGUE_EXT: a folded producer runs at its own position, so the quant's dst is written early. Safe only
+// if no node strictly between nodes[from] and nodes[qrot_idx] reads or writes memory overlapping dst (dst's allocation
+// may otherwise alias a tensor still live in that window).
+static bool ggml_cuda_qrot_ext_window_clear(const ggml_cgraph * cgraph, int from, int qrot_idx, const ggml_tensor * dst) {
+    auto hits = [&](const ggml_tensor * t) {
+        if (t == nullptr || t->data == nullptr) {
+            return false;
+        }
+        const char * t0 = (const char *) t->data;
+        const char * d0 = (const char *) dst->data;
+        return t0 < d0 + ggml_nbytes(dst) && d0 < t0 + ggml_nbytes(t);
+    };
+    for (int j = from + 1; j < qrot_idx; ++j) {
+        const ggml_tensor * n = cgraph->nodes[j];
+        if (hits(n)) {
+            return false;
+        }
+        for (int s = 0; s < GGML_MAX_SRC; ++s) {
+            if (hits(n->src[s])) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+// MT_ML8_QROT_PROLOGUE_EXT: nodes[i..last] (a single-reader elementwise producer chain, last = the node whose output the
+// quant reads) are folded into the quant launch. Returns the ggml_cuda_try_fuse skip count, 0 if declined.
+static int ggml_cuda_try_qrot_ext(ggml_backend_cuda_context & ctx, ggml_cgraph * cgraph, int i, int last,
+                                  int mode, const ggml_tensor * a, const ggml_tensor * b) {
+    ggml_tensor * qrot = ggml_cuda_find_qrot_consumer(cgraph, last);  // requires last's single reader
+    if (qrot == nullptr) {
+        return 0;
+    }
+    int q = -1;
+    for (int j = last + 1; j < cgraph->n_nodes; ++j) {
+        if (cgraph->nodes[j] == qrot) {
+            q = j;
+            break;
+        }
+    }
+    if (q < 0 || !ggml_cuda_qrot_ext_window_clear(cgraph, last, q, qrot)) {
+        return 0;
+    }
+    if (!ggml_cuda_op_fp8_quant_rot_fused_ext(ctx, mode, a, b, qrot)) {
+        return 0;
+    }
+    if (q == last + 1) {
+        return q - i;  // nodes i..q are all consumed; the loop resumes after the quant
+    }
+    // quant runs now, at the producer's position; the producers and the quant are skipped when the loop reaches them
+    g_fused_qrot_skip.insert(qrot);
+    for (int j = i; j <= last; ++j) {
+        g_fused_qrot_skip.insert(cgraph->nodes[j]);
+    }
+    return 0;
 }
 
 // ───────────────────────────────────────────────────────────────────────
@@ -11003,6 +12506,113 @@ static int ggml_cuda_try_gdn_gate_fuse(ggml_backend_cuda_context * cuda_ctx, ggm
 }
 
 
+// Direct-view form of the gate/beta prologue (qwen4exp build_layer_attn_linear): no CONT between ba and the
+// ops, so alpha = VIEW(ba) feeds ADD(dt) and beta = VIEW(ba) feeds SIGMOID. Same chain, same kernel and same
+// skip as ggml_cuda_try_gdn_gate_fuse, matched at the first non-view node of the chain. Opt-in only:
+// GGML_CUDA_GDN_GATE_FUSE=1 enables this form (the CONT form above is on unless set to 0).
+static int ggml_cuda_try_gdn_gate_fuse_view(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+    static const bool on = [] { const char * e = getenv("GGML_CUDA_GDN_GATE_FUSE"); return e && e[0] == '1'; }();
+    if (!on) {
+        return 0;
+    }
+    const ggml_tensor * first = cgraph->nodes[i];
+    auto is_unary = [](const ggml_tensor * n, ggml_unary_op u) { return n->op == GGML_OP_UNARY && ggml_get_unary_op(n) == u; };
+    if (!(first->op == GGML_OP_ADD || is_unary(first, GGML_UNARY_OP_SIGMOID)) || first->src[0] == nullptr ||
+        first->src[0]->op != GGML_OP_VIEW) {
+        return 0;
+    }
+    const ggml_tensor * ba = first->src[0]->view_src;
+    if (ba == nullptr || ba->type != GGML_TYPE_F32 || ba->nb[0] != sizeof(float)) {
+        return 0;
+    }
+
+    const ggml_tensor * alpha = nullptr, * beta = nullptr, * add = nullptr, * sp = nullptr, * mul = nullptr, * sig = nullptr;
+    int last = -1;
+    const int W = std::min(cgraph->n_nodes, i + 24);
+    for (int j = i; j < W && last < 0; ++j) {
+        const ggml_tensor * n = cgraph->nodes[j];
+        if (ggml_cuda_is_view_or_noop(n)) {
+            continue;
+        }
+        const bool src0_view_of_ba = n->src[0] != nullptr && n->src[0]->op == GGML_OP_VIEW && n->src[0]->view_src == ba;
+        if (n->op == GGML_OP_ADD && add == nullptr && src0_view_of_ba) {
+            add   = n;
+            alpha = n->src[0];
+        } else if (is_unary(n, GGML_UNARY_OP_SIGMOID) && sig == nullptr && src0_view_of_ba) {
+            sig  = n;
+            beta = n->src[0];
+        } else if (is_unary(n, GGML_UNARY_OP_SOFTPLUS) && sp == nullptr) {
+            sp = n;
+        } else if (n->op == GGML_OP_MUL && mul == nullptr) {
+            mul = n;
+        } else {
+            return 0;
+        }
+        if (add && sp && mul && sig) {
+            last = j;
+        }
+    }
+    if (last < 0) {
+        return 0;
+    }
+
+    // alpha: [H, T, S] rows of ba (row r = t + s*T); beta: [1, H, T, S] with h at 4-byte stride
+    const ggml_tensor * dt = add->src[1];
+    const ggml_tensor * A  = mul->src[1];
+    const int64_t       H  = alpha->ne[0];
+    const int64_t       T  = alpha->ne[1];
+    const int64_t       S  = alpha->ne[2];
+    if (alpha->ne[3] != 1 || alpha->type != GGML_TYPE_F32 || alpha->nb[0] != sizeof(float) ||
+        alpha->nb[1] != ba->nb[1] || alpha->nb[2] != ba->nb[1] * T ||
+        beta->type != GGML_TYPE_F32 || beta->ne[0] != 1 || beta->ne[1] != H || beta->ne[2] != T || beta->ne[3] != S ||
+        beta->nb[0] != sizeof(float) || beta->nb[1] != sizeof(float) || beta->nb[2] != ba->nb[1] ||
+        beta->nb[3] != ba->nb[1] * T ||
+        sp->src[0] != add || mul->src[0] != sp || add->src[0] != alpha || sig->src[0] != beta ||
+        dt->type != GGML_TYPE_F32 || A->type != GGML_TYPE_F32 || ggml_nelements(dt) != H || ggml_nelements(A) != H ||
+        !ggml_is_contiguous(dt) || !ggml_is_contiguous(A) ||
+        mul->type != GGML_TYPE_F32 || sig->type != GGML_TYPE_F32 || add->type != GGML_TYPE_F32 ||
+        sp->type != GGML_TYPE_F32 || !ggml_is_contiguous(mul) || !ggml_is_contiguous(sig) ||
+        ggml_nelements(mul) != H * T * S || ggml_nelements(sig) != H * T * S ||
+        (mul->flags | sig->flags | add->flags | sp->flags) & GGML_TENSOR_FLAG_OUTPUT) {
+        return 0;
+    }
+    // intermediates (ADD, SOFTPLUS) are read only inside the chain
+    for (int j = i; j < cgraph->n_nodes; ++j) {
+        const ggml_tensor * n = cgraph->nodes[j];
+        for (int k = 0; k < GGML_MAX_SRC && n->src[k]; ++k) {
+            const ggml_tensor * src = n->src[k];
+            for (const ggml_tensor * mid : { (const ggml_tensor *) add, sp }) {
+                if ((src == mid || src->view_src == mid) && n != add && n != sp && n != mul && n != sig &&
+                    !ggml_cuda_is_view_or_noop(n)) {
+                    return 0;
+                }
+            }
+        }
+    }
+    auto overlap = [](const ggml_tensor * a, const ggml_tensor * b) {
+        const char * a0 = (const char *) a->data;
+        const char * b0 = (const char *) b->data;
+        return a0 < b0 + ggml_nbytes(b) && b0 < a0 + ggml_nbytes(a);
+    };
+    bool alias_ba = false;
+    for (const ggml_tensor * out : { mul, sig }) {
+        if (overlap(out, dt) || overlap(out, A)) {
+            return 0;
+        }
+        alias_ba = alias_ba || overlap(out, ba);
+    }
+    if (overlap(mul, sig)) {
+        return 0;
+    }
+    if (!ggml_cuda_gdn_gate_beta(cuda_ctx->stream(), ba->data, (int64_t) ba->nb[1],
+                                 (int64_t) alpha->view_offs, (int64_t) beta->view_offs,
+                                 (const float *) dt->data, (const float *) A->data, (float *) mul->data, (float *) sig->data,
+                                 (int) H, T * S, alias_ba)) {
+        return 0;
+    }
+    return last - i;
+}
+
 // GDN conv prologue: SSM_CONV -> SILU -> {RMS_NORM -> SCALE} on the q and k head views of the SiLU
 // output (models.h build_gdn_l2_norm) in one kernel (ggml_cuda_op_ssm_conv_silu_l2). Runs at the
 // SSM_CONV's turn and skips the four norm nodes by identity, so it requires that nothing but views
@@ -11279,6 +12889,218 @@ static int ggml_cuda_try_cpy_batch(ggml_backend_cuda_context * cuda_ctx, ggml_cg
     return last - i;
 }
 
+void ggml_cuda_op_dsv4_hc_post_sigmoid(ggml_backend_cuda_context & ctx, ggml_tensor * dst,
+        const ggml_tensor * sigmoid, const ggml_tensor * scale_op);
+
+void ggml_cuda_op_dsv4_hc_post_sigmoid_rms(ggml_backend_cuda_context & ctx, ggml_tensor * hc_post,
+        const ggml_tensor * sigmoid, const ggml_tensor * scale_op, const ggml_tensor * rms, ggml_tensor * mul);
+
+// GGML_CUDA_HC_DECODE_FUSE=1 turns on the SIGMOID -> SCALE -> DSV4_HC_POST -> RMS_NORM -> MUL fusion (default off)
+static bool ggml_cuda_hc_decode_fuse_enabled() {
+    static const bool enabled = [] {
+        const char * e = getenv("GGML_CUDA_HC_DECODE_FUSE");
+        return e != nullptr && strcmp(e, "1") == 0;
+    }();
+    return enabled;
+}
+
+// hc_combine that closes one sublayer (qwen4exp build_hc_combine, comb == nullptr) followed by the
+// rms_norm + mul that opens the next build_hc_mix, on F32 streams. Only hc_post and mul may have
+// consumers outside the chain; the rms output and the sigmoid/scale intermediates must not.
+static bool ggml_cuda_can_fuse_hc_post_rms(const ggml_cgraph * cgraph, int node_idx) {
+    const std::initializer_list<enum ggml_op> ops = {
+        GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST, GGML_OP_RMS_NORM, GGML_OP_MUL };
+
+    if (node_idx + 5 > cgraph->n_nodes || cgraph->nodes[node_idx]->op != GGML_OP_UNARY) {
+        return false;
+    }
+    if (!ggml_can_fuse_subgraph(cgraph, node_idx, ops, { node_idx + 2, node_idx + 4 })) {
+        return false;
+    }
+    if (!ggml_check_edges(cgraph, node_idx, {{1, 0, 0}, {2, 2, 1}, {3, 0, 2}})) {
+        return false;
+    }
+
+    const ggml_tensor * sigmoid = cgraph->nodes[node_idx];
+    const ggml_tensor * scale   = cgraph->nodes[node_idx + 1];
+    const ggml_tensor * hc_post = cgraph->nodes[node_idx + 2];
+    const ggml_tensor * rms     = cgraph->nodes[node_idx + 3];
+    const ggml_tensor * mul     = cgraph->nodes[node_idx + 4];
+
+    if (mul->src[0] != rms && mul->src[1] != rms) {
+        return false;
+    }
+    const ggml_tensor * norm_w = mul->src[0] == rms ? mul->src[1] : mul->src[0];
+
+    const ggml_tensor * x        = hc_post->src[0];
+    const ggml_tensor * residual = hc_post->src[1];
+
+    if (ggml_get_unary_op(sigmoid) != GGML_UNARY_OP_SIGMOID || ggml_get_op_params_f32(scale, 1) != 0.0f ||
+        hc_post->src[3] != nullptr) {
+        return false;
+    }
+    if (sigmoid->src[0]->type != GGML_TYPE_F32 || sigmoid->type != GGML_TYPE_F32 || scale->type != GGML_TYPE_F32 ||
+        !ggml_are_same_shape(sigmoid->src[0], scale)) {
+        return false;
+    }
+    // weights are [hc, nt] and must match the residual's hc and x's token count
+    if (scale->ne[0] != residual->ne[1] || scale->ne[1] != x->ne[1] || scale->ne[2] != 1 || scale->ne[3] != 1) {
+        return false;
+    }
+    if (x->type != GGML_TYPE_F32 || residual->type != GGML_TYPE_F32 || hc_post->type != GGML_TYPE_F32 ||
+        x->nb[0] != sizeof(float) || residual->nb[0] != sizeof(float)) {
+        return false;
+    }
+    // rms over [n_embd, hc, nt] with the [n_embd, hc] norm weight broadcast over tokens
+    if (!ggml_is_contiguous(hc_post) || rms->type != GGML_TYPE_F32 || !ggml_are_same_shape(rms, hc_post)) {
+        return false;
+    }
+    if (mul->type != GGML_TYPE_F32 || !ggml_is_contiguous(mul) || !ggml_are_same_shape(mul, rms) ||
+        mul->nb[0] != sizeof(float)) {
+        return false;
+    }
+    if (norm_w->type != GGML_TYPE_F32 || norm_w->nb[0] != sizeof(float) || norm_w->ne[0] != hc_post->ne[0] ||
+        norm_w->ne[1] != hc_post->ne[1] || norm_w->ne[2] != 1 || norm_w->ne[3] != 1) {
+        return false;
+    }
+
+    int out_nodes[] = { node_idx + 2, node_idx + 4 };
+    return ggml_cuda_check_fusion_memory_ranges(cgraph, node_idx, 5, out_nodes, 2);
+}
+
+// index of the first FP8_QUANT_ROT after nodes[src_idx] that reads nodes[src_idx] directly or through one
+// RESHAPE/VIEW of it at byte offset 0; -1 if none
+static int ggml_cuda_find_qrot_through_view(const ggml_cgraph * cgraph, int src_idx) {
+    const ggml_tensor * src = cgraph->nodes[src_idx];
+    for (int j = src_idx + 1; j < cgraph->n_nodes; ++j) {
+        const ggml_tensor * n = cgraph->nodes[j];
+        if (n->op != GGML_OP_FP8_QUANT_ROT || n->src[0] == nullptr) {
+            continue;
+        }
+        const ggml_tensor * s = n->src[0];
+        if (s == src) {
+            return j;
+        }
+        if ((s->op == GGML_OP_RESHAPE || s->op == GGML_OP_VIEW) && s->src[0] == src && s->view_src == src &&
+            s->view_offs == 0) {
+            return j;
+        }
+    }
+    return -1;
+}
+
+// GGML_CUDA_HC_NORM_QROT_FUSE=1 (default off): qwen4exp's hc_combine closing a sublayer, the grouped rms_norm*w opening
+// the next build_hc_mix and that mix's hc_down/hc_inject quant (G=32, kind NONE) in one launch:
+//   [SCALE(1/hc) ->] SIGMOID -> SCALE(2) -> DSV4_HC_POST -> RMS_NORM -> MUL(norm_w)  ...  [RESHAPE ->] FP8_QUANT_ROT
+// The first six (five) nodes are consecutive; the quant may sit later (behind the reshapes) and is written early, so it
+// is skipped by identity and no node between the MUL and the quant may touch its memory. Checked ahead of the
+// SCALE -> SIGMOID -> SCALE -> HC_POST and the GGML_CUDA_HC_DECODE_FUSE matchers, which would otherwise take the head.
+static int ggml_cuda_try_hc_norm_qrot(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+    const ggml_tensor * node = cgraph->nodes[i];
+    bool pre;
+    if (node->op == GGML_OP_SCALE) {
+        pre = true;
+    } else if (node->op == GGML_OP_UNARY && ggml_get_unary_op(node) == GGML_UNARY_OP_SIGMOID) {
+        pre = false;
+    } else {
+        return 0;
+    }
+    const int n_ops = pre ? 6 : 5;
+    if (i + n_ops > cgraph->n_nodes) {
+        return 0;
+    }
+    const int s0      = pre ? i + 1 : i;   // SIGMOID
+    const int hc_idx  = s0 + 2;
+    const int mul_idx = s0 + 4;
+    const ggml_tensor * sig = cgraph->nodes[s0];
+    if (sig->op != GGML_OP_UNARY || ggml_get_unary_op(sig) != GGML_UNARY_OP_SIGMOID) {
+        return 0;
+    }
+    if (pre) {
+        if (!ggml_can_fuse_subgraph(cgraph, i,
+                { GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST, GGML_OP_RMS_NORM, GGML_OP_MUL },
+                { hc_idx, mul_idx }) ||
+            !ggml_check_edges(cgraph, i, {{1, 0, 0}, {2, 0, 1}, {3, 2, 2}, {4, 0, 3}})) {
+            return 0;
+        }
+    } else {
+        if (!ggml_can_fuse_subgraph(cgraph, i,
+                { GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST, GGML_OP_RMS_NORM, GGML_OP_MUL },
+                { hc_idx, mul_idx }) ||
+            !ggml_check_edges(cgraph, i, {{1, 0, 0}, {2, 2, 1}, {3, 0, 2}})) {
+            return 0;
+        }
+    }
+    const int q = ggml_cuda_find_qrot_through_view(cgraph, mul_idx);
+    if (q < 0) {
+        return 0;
+    }
+    ggml_tensor * qrot = cgraph->nodes[q];
+    if (!ggml_cuda_qrot_ext_window_clear(cgraph, mul_idx, q, qrot)) {
+        return 0;
+    }
+    const int out_nodes[] = { hc_idx, mul_idx };
+    if (!ggml_cuda_check_fusion_memory_ranges(cgraph, i, n_ops, out_nodes, 2)) {
+        return 0;
+    }
+    if (!ggml_cuda_op_hc_post_norm_qrot(*cuda_ctx, pre ? cgraph->nodes[i] : nullptr, sig, cgraph->nodes[s0 + 1],
+                                        cgraph->nodes[hc_idx], cgraph->nodes[s0 + 3], cgraph->nodes[mul_idx], qrot)) {
+        return 0;
+    }
+    g_fused_qrot_skip.insert(qrot);
+    return n_ops - 1;
+}
+
+// GGML_CUDA_QROT_SILU_FUSE=1 (default off): [SCALE ->] SILU -> FP8_QUANT_ROT(G=32, kind NONE) in one launch (qwen4exp
+// hc_up input). The SILU must be the quant's only reader and the SCALE the SILU's only reader. The quant may sit later
+// than the SILU; it is then written early and skipped by identity (same window rule as MT_ML8_QROT_PROLOGUE_EXT).
+static int ggml_cuda_try_qrot_silu(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+    ggml_tensor * node = cgraph->nodes[i];
+    const ggml_tensor * scale = nullptr;
+    int silu_idx = i;
+    if (node->op == GGML_OP_SCALE) {
+        if (i + 1 >= cgraph->n_nodes) {
+            return 0;
+        }
+        const ggml_tensor * nx = cgraph->nodes[i + 1];
+        if (nx->op != GGML_OP_UNARY || ggml_get_unary_op(nx) != GGML_UNARY_OP_SILU || nx->src[0] != node ||
+            !ggml_can_fuse(cgraph, i, { GGML_OP_SCALE, GGML_OP_UNARY })) {
+            return 0;
+        }
+        scale    = node;
+        silu_idx = i + 1;
+    } else if (!(node->op == GGML_OP_UNARY && ggml_get_unary_op(node) == GGML_UNARY_OP_SILU)) {
+        return 0;
+    }
+    ggml_tensor * silu = cgraph->nodes[silu_idx];
+    ggml_tensor * qrot = ggml_cuda_find_qrot_consumer(cgraph, silu_idx);  // requires the SILU's single reader
+    if (qrot == nullptr) {
+        return 0;
+    }
+    int q = -1;
+    for (int j = silu_idx + 1; j < cgraph->n_nodes; ++j) {
+        if (cgraph->nodes[j] == qrot) {
+            q = j;
+            break;
+        }
+    }
+    if (q < 0 || !ggml_cuda_qrot_ext_window_clear(cgraph, silu_idx, q, qrot)) {
+        return 0;
+    }
+    if (!ggml_cuda_op_qrot_g32_scale_silu(*cuda_ctx, scale, silu, qrot)) {
+        return 0;
+    }
+    if (q == silu_idx + 1) {
+        return q - i;
+    }
+    g_fused_qrot_skip.insert(qrot);
+    if (silu_idx == i) {
+        g_fused_qrot_skip.insert(silu);
+        return 0;
+    }
+    return silu_idx - i;
+}
+
 static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
 
     if (ggml_cuda_fusion_disabled()) {
@@ -11287,6 +13109,578 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
 
     if (const int n_skip = ggml_cuda_try_cpy_batch(cuda_ctx, cgraph, i)) {
         return n_skip;
+    }
+
+    // BEGIN GDN-GLUE-FUSE
+    // heterogeneous F32 copies (GDN post-scan state write-back), WP_GDN_GLUE_FUSE=1; see gdn-glue.cu
+#if defined(GGML_USE_HIP) && defined(GGML_HIP_ML8_MOE)
+    const bool gdn_glue_stream_busy = !cuda_ctx->stream_context().concurrent_events.empty() || !wp_phase::pending().empty();
+#else
+    const bool gdn_glue_stream_busy = !cuda_ctx->stream_context().concurrent_events.empty();
+#endif
+    if (const int n_skip = ggml_cuda_try_gdn_glue_cpy_group(cuda_ctx, cgraph, i, gdn_glue_stream_busy)) {
+        return n_skip;
+    }
+    // END GDN-GLUE-FUSE
+
+    // delta-net gate/beta, direct-view layout (GGML_CUDA_GDN_GATE_FUSE=1; see ggml_cuda_try_gdn_gate_fuse_view)
+    if (const int n_skip = ggml_cuda_try_gdn_gate_fuse_view(cuda_ctx, cgraph, i)) {
+        return n_skip;
+    }
+
+    // BEGIN HC-GLUE-FUSE
+    // WP_HC_GLUE_FUSE=1 (default off): decode HC glue in fewer launches, bit-identical to the chain it replaces.
+    //   (a) [SCALE(gate_in) ->] SIGMOID -> SCALE(gate_out) -> DSV4_HC_POST -> RMS_NORM -> MUL [-> FP8_QUANT_ROT G=32 NONE]
+    //   (b) SCALE -> UNARY(SILU|SIGMOID|TANH) -> SCALE -> FP8_QUANT_ROT G=32 NONE
+    // Runs before the SCALE-led {SCALE,UNARY,SCALE,HC_POST} and scale/unary matchers, which otherwise claim the chain at
+    // its first node. Kernels: dsv4-hc.cu (ggml_cuda_op_hc_glue_post_rms, ggml_cuda_op_hcg_scale_unary_qrot).
+    {
+        // WP_HC_GLUE_FUSE bitmask, read once. 1 = HC post + rms_norm (+ quant) glue; 2 = [SCALE ->] UNARY -> [SCALE ->]
+        // FP8_QUANT_ROT; 4 = MoE shared-expert issue gate (MOE-GLUE-FUSE block below). "1" alone = glue only.
+        static const int wp_hc_glue_mask = [] {
+            const char * e = getenv("WP_HC_GLUE_FUSE");
+            return e == nullptr ? 0 : (int) strtol(e, nullptr, 0);
+        }();
+        void ggml_cuda_op_hc_glue_post_rms(ggml_backend_cuda_context & ctx, const ggml_tensor * scale_in,
+                const ggml_tensor * sigmoid, const ggml_tensor * scale_out, ggml_tensor * hc_post,
+                const ggml_tensor * rms, ggml_tensor * mul, ggml_tensor * q_out, int dep_shift);
+        void ggml_cuda_op_hcg_scale_unary_qrot(ggml_backend_cuda_context & ctx, const ggml_tensor * scale_pre,
+                const ggml_tensor * unary, const ggml_tensor * scale_post, ggml_tensor * qrot);
+
+        auto overlaps = [](const ggml_tensor * a, const ggml_tensor * b) {
+            if (a->data == nullptr || b->data == nullptr) {
+                return false;
+            }
+            const char * a0 = (const char *) a->data;
+            const char * b0 = (const char *) b->data;
+            return a0 < b0 + ggml_nbytes(b) && b0 < a0 + ggml_nbytes(a);
+        };
+        // FP8_QUANT_ROT G=32 kind NONE reading the K-wide [K, nt] f32 row set `src` (src = the producer's output or
+        // a view at offset 0 of it); returns its node index, or -1
+        auto find_quant = [&](int prod_idx, const ggml_tensor * src_expect, int64_t K, int64_t nt) -> int {
+            // the first FP8_QUANT_ROT that reads the producer through any chain of offset-0 RESHAPE/VIEW nodes
+            // (the real HC site is MUL -> RESHAPE -> RESHAPE -> FP8_QUANT_ROT)
+            int q = -1;
+            {
+                const ggml_tensor * alias[16];
+                int na = 0;
+                alias[na++] = cgraph->nodes[prod_idx];
+                for (int j = prod_idx + 1; j < cgraph->n_nodes && q < 0; ++j) {
+                    const ggml_tensor * t = cgraph->nodes[j];
+                    if (t->src[0] == nullptr) {
+                        continue;
+                    }
+                    bool from_alias = false;
+                    for (int a = 0; a < na; ++a) {
+                        if (t->src[0] == alias[a]) {
+                            from_alias = true;
+                            break;
+                        }
+                    }
+                    if (!from_alias) {
+                        continue;
+                    }
+                    if (t->op == GGML_OP_FP8_QUANT_ROT) {
+                        q = j;
+                    } else if ((t->op == GGML_OP_RESHAPE || t->op == GGML_OP_VIEW) && t->view_offs == 0 && na < 16) {
+                        alias[na++] = t;
+                    }
+                }
+            }
+            if (q < 0) {
+                return -1;
+            }
+            const ggml_tensor * qr = cgraph->nodes[q];
+            const int32_t *     pp = (const int32_t *) qr->op_params;
+            if (qr->type != GGML_TYPE_I8 || !ggml_is_contiguous(qr) || pp[2] != GGML_FP8_QUANT_ROT_KIND_NONE ||
+                pp[3] != 32 || qr->src[1] != nullptr || qr->src[2] != nullptr) {
+                return -1;
+            }
+            const ggml_tensor * qx = qr->src[0];
+            if (qx == nullptr || qx->type != GGML_TYPE_F32 || !ggml_is_contiguous(qx) || qx->ne[0] != K ||
+                ggml_nrows(qx) != nt || qx->data != cgraph->nodes[prod_idx]->data ||
+                (src_expect != nullptr && qx != src_expect && qx->view_src != src_expect)) {
+                return -1;
+            }
+            if (K % 32 != 0 || qr->ne[0] != K + (K / 32) * (int64_t) sizeof(float) || ggml_nrows(qr) != nt) {
+                return -1;
+            }
+            // the fused launch writes the quant output at node i, so no node in (i, q) may touch its bytes
+            // the consumers read the quant's flags (ML8_QROT_FLAG_TILED layout); the fused launch does not write them,
+            // so only a plain (flags == 0) quant is folded
+            if (ggml_get_op_params_i32(qr, ML8_QROT_OP_PARAM_FLAGS) != 0) {
+                return -1;   // the caller logs the quant-fold decline
+            }
+            if (!ggml_cuda_qrot_ext_window_clear(cgraph, i, q, qr)) {
+                return -1;
+            }
+            return q;
+        };
+
+        // WP_HC_GLUE_LOG=1: one line per declined glue candidate (first 400 only), naming the failed check
+        static const bool wp_hc_glue_log = [] {
+            const char * e = getenv("WP_HC_GLUE_LOG");
+            return e != nullptr && e[0] != '\0' && e[0] != '0';
+        }();
+        static int wp_hc_glue_log_count = 0;
+        auto hc_dec = [&](int idx, const char * why) {
+            if (wp_hc_glue_log && wp_hc_glue_log_count < 400) {
+                ++wp_hc_glue_log_count;
+                fprintf(stderr, "[hc-glue] node %d: %s\n", idx, why);
+            }
+        };
+        // WP_HC_GLUE_LOG: each matched site once (node index + kind), with the names, data pointers and op params of
+        // the tensors it consumes (SCALE scale/bias, UNARY op, quant flags)
+        static std::set<std::string> wp_hc_logged;
+        auto hc_match = [&](int idx, const char * what, std::initializer_list<const ggml_tensor *> ts) {
+            if (!wp_hc_glue_log || !wp_hc_logged.insert(std::to_string(idx) + what).second) {
+                return;
+            }
+            fprintf(stderr, "[hc-glue] MATCH node %d %s:", idx, what);
+            for (const ggml_tensor * t : ts) {
+                if (t == nullptr) {
+                    continue;
+                }
+                fprintf(stderr, " | %s '%s' data=%p bytes=%zu", ggml_op_name(t->op), ggml_get_name(t), t->data, ggml_nbytes(t));
+                if (t->op == GGML_OP_SCALE) {
+                    fprintf(stderr, " s=%g b=%g", (double) ggml_get_op_params_f32(t, 0), (double) ggml_get_op_params_f32(t, 1));
+                }
+                if (t->op == GGML_OP_UNARY) {
+                    fprintf(stderr, " unary=%d", (int) ggml_get_unary_op(t));
+                }
+                if (t->op == GGML_OP_FP8_QUANT_ROT) {
+                    fprintf(stderr, " flags=%d", (int) ggml_get_op_params_i32(t, ML8_QROT_OP_PARAM_FLAGS));
+                }
+            }
+            fprintf(stderr, "\n");
+        };
+
+        // SIGMOID -> SCALE -> HC_POST -> RMS_NORM -> MUL window validator: the checks of ggml_cuda_can_fuse_hc_post_rms with
+        // the failing one named (nullptr = ok). The post SCALE's bias is applied by the kernel, so it is not a reason here.
+        auto hc_glue_why = [&](int node_idx) -> const char * {
+            const std::initializer_list<enum ggml_op> ops = {
+                GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST, GGML_OP_RMS_NORM, GGML_OP_MUL };
+            if (node_idx + 5 > cgraph->n_nodes) {
+                return "window runs past the end of the graph";
+            }
+            if (cgraph->nodes[node_idx]->op != GGML_OP_UNARY) {
+                return "head is not UNARY";
+            }
+            if (!ggml_can_fuse_subgraph(cgraph, node_idx, ops, { node_idx + 2, node_idx + 4 })) {
+                if (wp_hc_glue_log) {
+                    // per window node: op, name, readers counted by pointer over the whole graph, graph-output flag
+                    fprintf(stderr, "[hc-glue] node %d window:", node_idx);
+                    for (int k = 0; k < 5; ++k) {
+                        const ggml_tensor * t = cgraph->nodes[node_idx + k];
+                        int uses = 0;
+                        for (int m = 0; m < cgraph->n_nodes; ++m) {
+                            for (int s = 0; s < GGML_MAX_SRC; ++s) {
+                                uses += cgraph->nodes[m]->src[s] == t;
+                            }
+                        }
+                        fprintf(stderr, " [%s '%s' uses=%d out=%d]", ggml_op_name(t->op), ggml_get_name(t), uses,
+                                (int) ((t->flags & GGML_TENSOR_FLAG_OUTPUT) != 0));
+                    }
+                    fprintf(stderr, "\n");
+                }
+                return "ggml_can_fuse_subgraph failed (op order, an intermediate read outside the window, or a graph output)";
+            }
+            if (!ggml_check_edges(cgraph, node_idx, {{1, 0, 0}, {2, 2, 1}, {3, 0, 2}})) {
+                return "edges: SCALE must read SIGMOID, HC_POST src[2] the SCALE, RMS src[0] the HC_POST";
+            }
+            const ggml_tensor * sigmoid = cgraph->nodes[node_idx];
+            const ggml_tensor * scale   = cgraph->nodes[node_idx + 1];
+            const ggml_tensor * hc_post = cgraph->nodes[node_idx + 2];
+            const ggml_tensor * rms     = cgraph->nodes[node_idx + 3];
+            const ggml_tensor * mul     = cgraph->nodes[node_idx + 4];
+            if (mul->src[0] != rms && mul->src[1] != rms) {
+                return "MUL does not read the RMS output";
+            }
+            const ggml_tensor * norm_w   = mul->src[0] == rms ? mul->src[1] : mul->src[0];
+            const ggml_tensor * x        = hc_post->src[0];
+            const ggml_tensor * residual = hc_post->src[1];
+            if (ggml_get_unary_op(sigmoid) != GGML_UNARY_OP_SIGMOID) {
+                return "UNARY is not SIGMOID";
+            }
+            if (hc_post->src[3] != nullptr) {
+                return "HC_POST has a comb operand (src[3])";
+            }
+            if (sigmoid->src[0]->type != GGML_TYPE_F32 || sigmoid->type != GGML_TYPE_F32 || scale->type != GGML_TYPE_F32 ||
+                !ggml_are_same_shape(sigmoid->src[0], scale)) {
+                return "SIGMOID/SCALE type or shape";
+            }
+            if (scale->ne[0] != residual->ne[1] || scale->ne[1] != x->ne[1] || scale->ne[2] != 1 || scale->ne[3] != 1) {
+                return "gate weights are not [hc, nt] (hc from the residual, nt from x)";
+            }
+            if (x->type != GGML_TYPE_F32 || residual->type != GGML_TYPE_F32 || hc_post->type != GGML_TYPE_F32 ||
+                x->nb[0] != sizeof(float) || residual->nb[0] != sizeof(float)) {
+                return "x/residual/HC_POST type or element stride";
+            }
+            if (!ggml_is_contiguous(hc_post)) {
+                return "HC_POST output not contiguous";
+            }
+            if (rms->type != GGML_TYPE_F32 || !ggml_are_same_shape(rms, hc_post)) {
+                return "RMS output type or shape";
+            }
+            if (mul->type != GGML_TYPE_F32 || !ggml_is_contiguous(mul) || !ggml_are_same_shape(mul, rms) ||
+                mul->nb[0] != sizeof(float)) {
+                return "MUL output type, contiguity or shape";
+            }
+            if (norm_w->type != GGML_TYPE_F32 || norm_w->nb[0] != sizeof(float) || norm_w->ne[0] != hc_post->ne[0] ||
+                norm_w->ne[1] != hc_post->ne[1] || norm_w->ne[2] != 1 || norm_w->ne[3] != 1) {
+                return "norm weight is not [n_embd, hc] F32";
+            }
+            // output/input overlaps are checked by the clobber rule of the matcher below (it also admits the residual alias)
+            return nullptr;
+        };
+
+        auto hc_glue_try = [&]() -> int {
+            const int           n  = cgraph->n_nodes;
+            ggml_tensor *       t0 = cgraph->nodes[i];
+
+            // (a) HC glue: SCALE-led (pre) or SIGMOID-led
+            if ((wp_hc_glue_mask & 1) &&
+                (t0->op == GGML_OP_SCALE || (t0->op == GGML_OP_UNARY && ggml_get_unary_op(t0) == GGML_UNARY_OP_SIGMOID)) &&
+                i + 1 < n) {
+                const bool pre   = t0->op == GGML_OP_SCALE;
+                const int  sig   = pre ? i + 1 : i;
+                const int  n_ops = pre ? 6 : 5;
+                if (sig + 4 < n) {
+                    const int hc_idx  = sig + 2;
+                    const int mul_idx = sig + 4;
+                    const ggml_tensor * sig_n = cgraph->nodes[sig];
+                    bool ok = sig_n->op == GGML_OP_UNARY && ggml_get_unary_op(sig_n) == GGML_UNARY_OP_SIGMOID &&
+                              sig_n->src[0] != nullptr && sig_n->src[0]->nb[0] == sizeof(float);
+                    if (ok && pre) {
+                        // the pre SCALE's bias is applied by the kernel (scale_f32's expression); only the types/edges matter
+                        ok = t0->type == GGML_TYPE_F32 && sig_n->src[0] == t0 &&
+                             t0->src[0] != nullptr && t0->src[0]->type == GGML_TYPE_F32 && t0->src[0]->nb[0] == sizeof(float) &&
+                             ggml_can_fuse_subgraph(cgraph, i, { GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST, GGML_OP_RMS_NORM, GGML_OP_MUL },
+                                     { hc_idx, mul_idx }) &&
+                             ggml_check_edges(cgraph, i, {{1, 0, 0}, {2, 0, 1}, {3, 2, 2}, {4, 0, 3}});
+                    }
+                    if (ok) {
+                        // shapes, types and the memory window: the same validator the DECODE_FUSE matcher uses
+                        if (!ok) {
+                            hc_dec(i, pre ? "pre chain (SCALE,SIGMOID,SCALE,HC_POST,RMS,MUL) subgraph/edges/types declined"
+                                          : "SIGMOID chain subgraph/edges/types declined");
+                        }
+                        if (ok) {
+                            if (const char * why = hc_glue_why(sig)) {
+                                ok = false;
+                                hc_dec(i, why);
+                            }
+                        }
+                    }
+                    // the glue kernel's band: whole 32-groups per stream and one float4 slot per thread (n_embd <= 4096)
+                    if (ok) {
+                        const int64_t n_embd = cgraph->nodes[hc_idx]->src[0]->ne[0];
+                        // the blocks (hc * nt) must fit the residual-alias flag array (dsv4-hc.cu hcg_done, 4096)
+                        const int64_t n_tok_hc = hc_idx >= 0 ? cgraph->nodes[hc_idx]->src[1]->ne[1] * cgraph->nodes[hc_idx]->src[0]->ne[1] : 0;
+                        ok = n_embd % 32 == 0 && n_embd <= 4096 && n_tok_hc <= 4096;
+                        if (!ok) {
+                            hc_dec(i, "outside the glue band (n_embd %32 and <= 4096, hc*nt <= 4096)");
+                        }
+                    }
+                    if (ok && pre) {
+                        // the pre-scale's logits must cover the [hc, nt] weights the kernel reads
+                        const ggml_tensor * hp   = cgraph->nodes[hc_idx];
+                        const int64_t       hc   = hp->src[1]->ne[1];
+                        const int64_t       nt   = hp->src[0]->ne[1];
+                        ok = t0->src[0]->ne[0] >= hc && t0->src[0]->ne[1] >= nt;
+                    }
+                    // the fused launch writes hp and mul while other blocks still read the window's inputs. Those inputs
+                    // are checked here, leaves included: ggml_cuda_check_fusion_memory_ranges skips GGML_OP_NONE srcs, and
+                    // a freed leaf (e.g. the residual) can be reused by the allocator for an output.
+                    if (ok) {
+                        const ggml_tensor * whp  = cgraph->nodes[hc_idx];
+                        const ggml_tensor * wmul = cgraph->nodes[mul_idx];
+                        // mul may alias the residual (real layout: mul(it) == residual(it - k), residual - mul = k whole
+                        // token slabs, or identical). The kernel orders that case with dep_shift (dsv4-hc.cu).
+                        const ggml_tensor * rsd  = whp->src[1];
+                        const int64_t       rdel = (int64_t) ((const char *) rsd->data - (const char *) wmul->data);
+                        const bool res_alias_ok = rsd != nullptr && ggml_is_contiguous(rsd) && ggml_is_contiguous(wmul) &&
+                                                  rsd->nb[1] == wmul->nb[1] && rsd->nb[2] == wmul->nb[2] && rsd->nb[2] > 0 &&
+                                                  (rdel == 0 || (rdel > 0 && rdel % (int64_t) rsd->nb[2] == 0));
+                        for (int j = i; j <= mul_idx && ok; ++j) {
+                            const ggml_tensor * wn = cgraph->nodes[j];
+                            for (int s = 0; s < GGML_MAX_SRC && ok; ++s) {
+                                const ggml_tensor * src = wn->src[s];
+                                if (src == nullptr) {
+                                    continue;
+                                }
+                                bool elided = false;   // an intermediate of this window: read in-block, never stored
+                                for (int k2 = i; k2 <= mul_idx; ++k2) {
+                                    if (cgraph->nodes[k2] == src) {
+                                        elided = true;
+                                        break;
+                                    }
+                                }
+                                const bool mul_res_alias = res_alias_ok && src == rsd && !overlaps(whp, src);
+                                if (!elided && (overlaps(whp, src) || (overlaps(wmul, src) && !mul_res_alias))) {
+                                    ok = false;
+                                    if (wp_hc_glue_log && wp_hc_glue_log_count < 400) {
+                                        ++wp_hc_glue_log_count;
+                                        fprintf(stderr, "[hc-glue] node %d: clobber: '%s' reads '%s' (%s, delta from mul %lld B) "
+                                                        "which overlaps %s\n", i, ggml_get_name(wn), ggml_get_name(src),
+                                                ggml_op_name(src->op), (long long) ((const char *) src->data - (const char *) wmul->data),
+                                                overlaps(whp, src) ? "hp" : "mul");
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if (ok) {
+                        ggml_tensor *       hp   = cgraph->nodes[hc_idx];
+                        ggml_tensor *       mul  = cgraph->nodes[mul_idx];
+                        const ggml_tensor * rms  = cgraph->nodes[sig + 3];
+                        // residual-alias ordering: the clobber rule above admits an overlap only as the whole-slab alias
+                        // (residual - mul = k slabs), so the shift is k * hc blocks; 0 when the ranges do not overlap
+                        int dep_shift = 0;
+                        {
+                            const ggml_tensor * rs = hp->src[1];
+                            const int64_t       rd = (int64_t) ((const char *) rs->data - (const char *) mul->data);
+                            if (rd > 0 && overlaps(mul, rs) && rs->nb[2] > 0) {
+                                dep_shift = (int) ((rd / (int64_t) rs->nb[2]) * rs->ne[1]);
+                            }
+                        }
+                        const ggml_tensor * x    = hp->src[0];
+                        const ggml_tensor * res  = hp->src[1];
+                        const ggml_tensor * nw   = mul->src[0] == rms ? mul->src[1] : mul->src[0];
+                        const ggml_tensor * lg   = pre ? t0->src[0] : sig_n->src[0];
+                        const int64_t       K    = x->ne[0] * res->ne[1];
+                        const int64_t       nt   = x->ne[1];
+                        // quant consumer of the MUL output (possibly behind a view at offset 0)
+                        int q = find_quant(mul_idx, mul, K, nt);
+                        if (q < 0) {
+                            int qn = -1;
+                            for (int m = mul_idx + 1; m < n && qn < 0; ++m) {
+                                if (cgraph->nodes[m]->op == GGML_OP_FP8_QUANT_ROT) {
+                                    qn = m;
+                                }
+                            }
+                            if (wp_hc_glue_log && qn >= 0 && wp_hc_glue_log_count < 400) {
+                                ++wp_hc_glue_log_count;
+                                const ggml_tensor * qs = cgraph->nodes[qn]->src[0];
+                                fprintf(stderr, "[hc-glue] node %d: quant fold declined: first FP8_QUANT_ROT after the MUL is node %d "
+                                                "reading '%s' (%s); alias chain or shape/window/overlap check failed\n", i, qn,
+                                        qs ? ggml_get_name(qs) : "?", qs ? ggml_op_name(qs->op) : "?");
+                            } else {
+                                hc_dec(i, "quant fold declined: no FP8_QUANT_ROT after the MUL");
+                            }
+                        }
+                        if (q >= 0) {
+                            ggml_tensor * qr = cgraph->nodes[q];
+                            const ggml_tensor * ins[] = { x, res, lg, nw, hp, mul };
+                            for (const ggml_tensor * t : ins) {
+                                if (overlaps(qr, t)) {
+                                    q = -1;
+                                    break;
+                                }
+                            }
+                            if (q >= 0) {
+                                ggml_cuda_op_hc_glue_post_rms(*cuda_ctx, pre ? t0 : nullptr, sig_n, cgraph->nodes[sig + 1],
+                                        hp, rms, mul, qr, dep_shift);
+                                hc_match(i, "glue+quant", { pre ? t0 : nullptr, sig_n, cgraph->nodes[sig + 1], hp, rms, mul, qr });
+                                g_fused_qrot_skip.insert(qr);
+                                return n_ops - 1;
+                            }
+                        }
+                        ggml_cuda_op_hc_glue_post_rms(*cuda_ctx, pre ? t0 : nullptr, sig_n, cgraph->nodes[sig + 1],
+                                hp, rms, mul, nullptr, dep_shift);
+                        hc_match(i, "glue", { pre ? t0 : nullptr, sig_n, cgraph->nodes[sig + 1], hp, rms, mul });
+                        return n_ops - 1;
+                    }
+                }
+            }
+
+            // (b2) SCALE -> UNARY(SILU|SIGMOID|TANH) -> FP8_QUANT_ROT G=32 (the real site: 97 per graph, e.g. the
+            // hc_ffn_up / shared-expert input). The UNARY output is read only by the quant.
+            if ((wp_hc_glue_mask & 2) && t0->op == GGML_OP_SCALE && i + 2 < n) {
+                const ggml_tensor * u = cgraph->nodes[i + 1];
+                const bool uop_ok = u->op == GGML_OP_UNARY && (ggml_get_unary_op(u) == GGML_UNARY_OP_SILU ||
+                                    ggml_get_unary_op(u) == GGML_UNARY_OP_SIGMOID || ggml_get_unary_op(u) == GGML_UNARY_OP_TANH);
+                if (uop_ok && t0->type == GGML_TYPE_F32 && u->type == GGML_TYPE_F32 && t0->src[0] != nullptr &&
+                    t0->src[0]->type == GGML_TYPE_F32 && t0->src[0]->nb[0] == sizeof(float) && u->ne[0] % 32 == 0 &&
+                    ggml_can_fuse_subgraph(cgraph, i, { GGML_OP_SCALE, GGML_OP_UNARY }, { i + 1 }) &&
+                    ggml_check_edges(cgraph, i, {{1, 0, 0}}) && ggml_is_contiguous(u)) {
+                    const int64_t K  = u->ne[0];
+                    const int64_t nt = ggml_nrows(u);
+                    const ggml_tensor * qc = ggml_cuda_find_qrot_consumer(cgraph, i + 1);
+                    int q = -1;
+                    for (int j = i + 2; qc != nullptr && j < n; ++j) {
+                        if (cgraph->nodes[j] == qc) {
+                            q = j;
+                            break;
+                        }
+                    }
+                    if (q >= 0) {
+                        ggml_tensor * qr = cgraph->nodes[q];
+                        const int32_t * pp = (const int32_t *) qr->op_params;
+                        if (qr->type == GGML_TYPE_I8 && ggml_is_contiguous(qr) && pp[2] == GGML_FP8_QUANT_ROT_KIND_NONE &&
+                            pp[3] == 32 && qr->src[1] == nullptr && qr->src[2] == nullptr && qr->src[0] == u &&
+                            qr->ne[0] == K + (K / 32) * (int64_t) sizeof(float) && ggml_nrows(qr) == nt &&
+                            ggml_cuda_qrot_ext_window_clear(cgraph, i + 1, q, qr) && !overlaps(qr, t0->src[0]) &&
+                            ggml_get_op_params_i32(qr, ML8_QROT_OP_PARAM_FLAGS) == 0) {
+                            ggml_cuda_op_hcg_scale_unary_qrot(*cuda_ctx, t0, u, nullptr, qr);
+                            hc_match(i, "scale-unary-qrot", { t0, u, qr });
+                            g_fused_qrot_skip.insert(qr);
+                            return 1;
+                        }
+                    }
+                }
+            }
+
+            // (b) SCALE -> UNARY(SILU|SIGMOID|TANH) -> SCALE -> FP8_QUANT_ROT G=32
+            if ((wp_hc_glue_mask & 2) && t0->op == GGML_OP_SCALE && i + 3 < n) {
+                const ggml_tensor * u  = cgraph->nodes[i + 1];
+                const ggml_tensor * s2 = cgraph->nodes[i + 2];
+                const bool uop_ok = u->op == GGML_OP_UNARY && (ggml_get_unary_op(u) == GGML_UNARY_OP_SILU ||
+                                    ggml_get_unary_op(u) == GGML_UNARY_OP_SIGMOID || ggml_get_unary_op(u) == GGML_UNARY_OP_TANH);
+                if (uop_ok && s2->op == GGML_OP_SCALE && t0->type == GGML_TYPE_F32 && u->type == GGML_TYPE_F32 &&
+                    s2->type == GGML_TYPE_F32 && t0->src[0] != nullptr && t0->src[0]->type == GGML_TYPE_F32 &&
+                    t0->src[0]->nb[0] == sizeof(float) && s2->ne[0] % 32 == 0 &&
+                    ggml_can_fuse_subgraph(cgraph, i, { GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE }, { i + 2 }) &&
+                    ggml_check_edges(cgraph, i, {{1, 0, 0}, {2, 0, 1}}) && ggml_is_contiguous(s2)) {
+                    const int64_t K  = s2->ne[0];
+                    const int64_t nt = ggml_nrows(s2);
+                    // the quant reads exactly the scale2 output (single reader)
+                    const ggml_tensor * qc = ggml_cuda_find_qrot_consumer(cgraph, i + 2);
+                    int q = -1;
+                    for (int j = i + 3; qc != nullptr && j < n; ++j) {
+                        if (cgraph->nodes[j] == qc) {
+                            q = j;
+                            break;
+                        }
+                    }
+                    if (q >= 0) {
+                        ggml_tensor * qr = cgraph->nodes[q];
+                        const int32_t * pp = (const int32_t *) qr->op_params;
+                        if (qr->type == GGML_TYPE_I8 && ggml_is_contiguous(qr) && pp[2] == GGML_FP8_QUANT_ROT_KIND_NONE &&
+                            pp[3] == 32 && qr->src[1] == nullptr && qr->src[2] == nullptr && qr->src[0] == s2 &&
+                            qr->ne[0] == K + (K / 32) * (int64_t) sizeof(float) && ggml_nrows(qr) == nt &&
+                            ggml_cuda_qrot_ext_window_clear(cgraph, i + 2, q, qr) && ggml_get_op_params_i32(qr, ML8_QROT_OP_PARAM_FLAGS) == 0 &&
+                            !overlaps(qr, t0->src[0])) {
+                            ggml_cuda_op_hcg_scale_unary_qrot(*cuda_ctx, t0, u, s2, qr);
+                            hc_match(i, "scale-unary-scale-qrot", { t0, u, s2, qr });
+                            g_fused_qrot_skip.insert(qr);
+                            return 2;
+                        }
+                    }
+                }
+            }
+            return 0;
+        };
+
+        if (wp_hc_glue_mask & 3) {
+            if (const int n_skip = hc_glue_try()) {
+                return n_skip;
+            }
+        }
+    }
+    // END HC-GLUE-FUSE
+
+    // BEGIN MOE-GLUE-FUSE
+    // WP_HC_GLUE_FUSE=1 (default off): the MoE shared-expert issue gate (shexp_after_issue / graph_dispatcher::after_issue):
+    //   gated = SCALE(cur, 1) -> [VIEW] -> zero = SCALE(VIEW_1d(issued), 0) -> ACC_inplace(gated, zero, offset 0)
+    // is one launch instead of scale_f32_vec16 + scale_f32 + acc_f32_inplace_one. Kernel: dsv4-hc.cu moe_shexp_scale_acc_f32.
+    {
+        // WP_HC_GLUE_FUSE bit 4 (same env as the HC block above)
+        static const int wp_moe_glue_mask = [] {
+            const char * e = getenv("WP_HC_GLUE_FUSE");
+            return e == nullptr ? 0 : (int) strtol(e, nullptr, 0);
+        }();
+        void ggml_cuda_op_moe_shexp_scale_acc(ggml_backend_cuda_context & ctx, const ggml_tensor * gated,
+                const ggml_tensor * gate_scale, ggml_tensor * acc);
+        auto moe_try = [&]() -> int {
+            const int           n = cgraph->n_nodes;
+            const ggml_tensor * g = cgraph->nodes[i];
+            if (g->op != GGML_OP_SCALE || g->type != GGML_TYPE_F32 || g->src[0] == nullptr || g->src[0]->type != GGML_TYPE_F32 ||
+                !ggml_is_contiguous(g) || !ggml_is_contiguous(g->src[0]) || !ggml_are_same_shape(g, g->src[0])) {
+                return 0;
+            }
+            int j = i + 1;
+            while (j < n && cgraph->nodes[j]->op == GGML_OP_VIEW) {
+                ++j;
+            }
+            if (j >= n) {
+                return 0;
+            }
+            const ggml_tensor * z = cgraph->nodes[j];
+            if (z->op != GGML_OP_SCALE || z->type != GGML_TYPE_F32 || z->src[0] == nullptr || z->src[0]->op != GGML_OP_VIEW ||
+                z->src[0]->type != GGML_TYPE_F32 || ggml_nelements(z->src[0]) != 1 || ggml_nelements(z) != 1) {
+                return 0;
+            }
+            int k = j + 1;
+            while (k < n && cgraph->nodes[k]->op == GGML_OP_VIEW) {
+                ++k;
+            }
+            if (k >= n) {
+                return 0;
+            }
+            ggml_tensor * acc = cgraph->nodes[k];
+            if (acc->op != GGML_OP_ACC || acc->type != GGML_TYPE_F32 || acc->src[0] != g || acc->src[1] != z ||
+                acc->data != g->data || !ggml_are_same_shape(acc, g) || ggml_get_op_params_i32(acc, 3) != 0) {
+                return 0;
+            }
+            // g and z have no readers outside the window; the skipped views are read only inside it
+            for (int m = 0; m < n; ++m) {
+                if (m == i || m == j || m == k) {
+                    continue;
+                }
+                const ggml_tensor * t = cgraph->nodes[m];
+                for (int s = 0; s < GGML_MAX_SRC; ++s) {
+                    const ggml_tensor * src = t->src[s];
+                    if (src == nullptr) {
+                        continue;
+                    }
+                    if (src == g || src == z) {
+                        return 0;
+                    }
+                    // skipped views (between i and k) may only be read inside the window
+                    if (m < i || m > k) {
+                        for (int q = i + 1; q < k; ++q) {
+                            if (src == cgraph->nodes[q] && cgraph->nodes[q]->op == GGML_OP_VIEW) {
+                                return 0;
+                            }
+                        }
+                    }
+                }
+            }
+            // the gate element must not live inside the output
+            if (ggml_nbytes(z->src[0]) > 0 && acc->data != nullptr) {
+                const char * a0 = (const char *) acc->data;
+                const char * b0 = (const char *) z->src[0]->data;
+                if (b0 < a0 + ggml_nbytes(acc) && a0 < b0 + ggml_nbytes(z->src[0])) {
+                    return 0;
+                }
+            }
+            ggml_cuda_op_moe_shexp_scale_acc(*cuda_ctx, g, z, acc);
+            return k - i;
+        };
+        if (wp_moe_glue_mask & 4) {
+            if (const int n_skip = moe_try()) {
+                return n_skip;
+            }
+        }
+    }
+    // END MOE-GLUE-FUSE
+
+    // HC combine + next mix's norm + its G=32 quant (GGML_CUDA_HC_NORM_QROT_FUSE=1), and [SCALE ->] SILU + G=32
+
+    // HC combine + next mix's norm + its G=32 quant (GGML_CUDA_HC_NORM_QROT_FUSE=1), and [SCALE ->] SILU + G=32
+    // quant (GGML_CUDA_QROT_SILU_FUSE=1); both default off, checked before the scale/unary/hc_post matchers below
+    if (ggml_cuda_hc_norm_qrot_fuse_enabled()) {
+        if (const int n_skip = ggml_cuda_try_hc_norm_qrot(cuda_ctx, cgraph, i)) {
+            return n_skip;
+        }
+    }
+    if (ggml_cuda_qrot_silu_fuse_enabled()) {
+        const size_t skip_before = g_fused_qrot_skip.size();
+        const int    n_skip      = ggml_cuda_try_qrot_silu(cuda_ctx, cgraph, i);
+        if (n_skip != 0 || g_fused_qrot_skip.size() != skip_before) {
+            return n_skip;
+        }
     }
 
     // escape hatch for the scale + unary [+ scale] fusion only, for A/B without a rebuild
@@ -12321,6 +14715,36 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
         }
     }
 
+    // MT_ML8_QROT_PROLOGUE_EXT (default off): elementwise producers of a G=32 FP8_QUANT_ROT folded into its LDS prologue
+    if (ggml_cuda_ml8_qrot_prologue_ext_enabled()) {
+        // SILU -> FP8_QUANT_ROT (hc gate: silu(w_down) feeding the hc_up FP8 matmul)
+        if (node->op == GGML_OP_UNARY && ggml_get_unary_op(node) == GGML_UNARY_OP_SILU) {
+            if (const int n_skip = ggml_cuda_try_qrot_ext(*cuda_ctx, cgraph, i, i, ML8_QROT_EXT_SILU, node->src[0], nullptr)) {
+                return n_skip;
+            }
+        }
+        // MUL -> FP8_QUANT_ROT (attention output gate operand product feeding wo)
+        if (node->op == GGML_OP_MUL) {
+            if (const int n_skip = ggml_cuda_try_qrot_ext(*cuda_ctx, cgraph, i, i, ML8_QROT_EXT_MUL, node->src[0], node->src[1])) {
+                return n_skip;
+            }
+        }
+        // SIGMOID -> MUL -> FP8_QUANT_ROT (attn gate: attn * sigmoid(gate)); the sigmoid must have the MUL as its only reader
+        if (node->op == GGML_OP_UNARY && ggml_get_unary_op(node) == GGML_UNARY_OP_SIGMOID && i + 1 < cgraph->n_nodes &&
+            cgraph->nodes[i + 1]->op == GGML_OP_MUL && ggml_node_has_n_uses(cgraph, i, 1)) {
+            const ggml_tensor * mul = cgraph->nodes[i + 1];
+            const bool sig_is_src0 = mul->src[0] == node;
+            const bool sig_is_src1 = mul->src[1] == node;
+            if (sig_is_src0 != sig_is_src1) {
+                const ggml_tensor * other = sig_is_src0 ? mul->src[1] : mul->src[0];
+                if (const int n_skip = ggml_cuda_try_qrot_ext(*cuda_ctx, cgraph, i, i + 1, ML8_QROT_EXT_MUL_SIGMOID,
+                                                              other, node->src[0])) {
+                    return n_skip;
+                }
+            }
+        }
+    }
+
     // SwiGLU split -> FP8_QUANT_ROT (FFN down input, GDN output gate): the GLU folded into the quant
     if (node->op == GGML_OP_GLU) {
         ggml_tensor * qrot = ggml_cuda_find_qrot_consumer(cgraph, i);  // requires the GLU's single reader
@@ -12407,6 +14831,25 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
     if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_UNARY, GGML_OP_SQR }, { GGML_UNARY_OP_RELU })) {
         ggml_cuda_op_relu_sqr(*cuda_ctx, node, cgraph->nodes[i + 1]);
         return 1;
+    }
+
+    // GGML_CUDA_HC_DECODE_FUSE=1: hc_combine + the next rms_norm/mul in one launch (default off).
+    // Checked before the SIGMOID -> SCALE -> HC_POST match below, which would otherwise take the sigmoid node.
+    if (ggml_cuda_hc_decode_fuse_enabled() && ggml_cuda_can_fuse_hc_post_rms(cgraph, i)) {
+        ggml_cuda_op_dsv4_hc_post_sigmoid_rms(*cuda_ctx, cgraph->nodes[i + 2], node, cgraph->nodes[i + 1],
+                cgraph->nodes[i + 3], cgraph->nodes[i + 4]);
+        return 4;
+    }
+
+    // GGML_CUDA_HC_POST_GATE_FUSE=0 turns off the SIGMOID -> SCALE -> HC_POST fusion (default on)
+    static const bool hc_post_gate_fuse = [] {
+        const char * e = getenv("GGML_CUDA_HC_POST_GATE_FUSE");
+        return e == nullptr || strcmp(e, "0") != 0;
+    }();
+
+    if (hc_post_gate_fuse && ggml_cuda_can_fuse(cgraph, i, { GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST }, { GGML_UNARY_OP_SIGMOID })) {
+        ggml_cuda_op_dsv4_hc_post_sigmoid(*cuda_ctx, cgraph->nodes[i + 2], node, cgraph->nodes[i + 1]);
+        return 2;
     }
 
     if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST }, { GGML_UNARY_OP_SIGMOID })) {
@@ -12856,6 +15299,18 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
             }
 
             const ggml_cuda_qrot_index_scope qrot_index_scope(cgraph);
+            // WP_DECODE_LAUNCH_OPT: per-(uid,node) memo of try_fuse declines, decode widths only.
+            ggml_cuda_wp_split_cache * wp_fuse_cache = nullptr;
+            if (ggml_cuda_wp_decode_launch_opt() && g_wp_prefix_start == 0 && g_wp_prefix_k < 0) {
+                const int32_t hint = g_ggml_cuda_wp_ubatch_width_hint.load(std::memory_order_relaxed);
+                if (hint > 0 && hint <= ggml_cuda_graph_max_decode_width()) {
+                    wp_fuse_cache = ggml_cuda_wp_split_cache_get(cgraph);
+                }
+            }
+            struct wp_fuse_pass_done {
+                ggml_cuda_wp_split_cache * c;
+                ~wp_fuse_pass_done() { if (c != nullptr && c->fuse_seen < 2) { ++c->fuse_seen; } }
+            } wp_fuse_pass_done_guard{wp_fuse_cache};
             for (int i = g_wp_prefix_start; i < cgraph->n_nodes; i++) {
                 // WP_HIP_GRAPH_CAPTURE_PREFIX: stop capturing at a fusion-group
                 // boundary (top of iteration) at or after k; the tail runs eager.
@@ -12887,6 +15342,9 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 // fused nodes are skipped together, so a cut never splits a fusion
                 // a concurrent region must join before its capture can end
                 if (use_cuda_graph && chunk_size > 0 && i >= chunk_end && !is_concurrent_event_active) {
+#if defined(GGML_USE_HIP) && defined(GGML_HIP_ML8_MOE)
+                    ggml_cuda_wp_phase_join_all(cuda_ctx);   // a capture chunk must not end with a side stream open
+#endif
                     ggml_cuda_graph_launch_chunk(cuda_ctx, graph, n_chunks++);
                     CUDA_CHECK(cudaStreamBeginCapture(cuda_ctx->stream(), cudaStreamCaptureModeRelaxed));
                     chunk_end = i + chunk_size;
@@ -12932,6 +15390,10 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     continue;
                 }
 
+#if defined(GGML_USE_HIP) && defined(GGML_HIP_ML8_MOE)
+                // WP_LOCAL_PHASED_FORK: join a phased node's side stream right before its first reader.
+                ggml_cuda_wp_phase_join_for(cuda_ctx, cgraph, i);
+#endif
                 const bool wp_prof_capture = use_cuda_graph && cuda_graph_update_required;
                 wp_op_profile_begin_node(cuda_ctx->device, cuda_ctx->stream(), wp_prof_capture);
 
@@ -12947,7 +15409,18 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 int nodes_to_skip = 0;
                 {
                     const ggml_host_phase_scope fuse_phase(GGML_HOST_PHASE_CUDA_FUSE);
-                    nodes_to_skip = ggml_cuda_try_fuse(cuda_ctx, cgraph, i);
+                    if (wp_fuse_cache != nullptr && wp_fuse_cache->fuse_seen >= 1 && wp_fuse_cache->fuse_none[i]) {
+                        nodes_to_skip = 0;   // WP_DECODE_LAUNCH_OPT: declined last pass, no side effect
+                    } else {
+                        const size_t skip_before = g_fused_qrot_skip.size();
+                        nodes_to_skip = ggml_cuda_try_fuse(cuda_ctx, cgraph, i);
+                        if (wp_fuse_cache != nullptr && nodes_to_skip == 0 &&
+                            g_fused_qrot_skip.size() == skip_before &&
+                            g_ml8_radiance_plans.empty() && g_ml8_radiance_verify_plans.empty() &&
+                            g_ml8_radiance_redirects.empty()) {
+                            wp_fuse_cache->fuse_none[i] = 1;
+                        }
+                    }
                 }
 
                 if (nodes_to_skip != 0) {
@@ -13023,11 +15496,13 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                         "deferred plan -- exec_copy/exec_verify did not consume it this turn; this node is about "
                         "to be computed a second time (double-dispatch)");
                 }
+                wp_gnh_after_node(*cuda_ctx, node, /*pre=*/true);
                 bool ok = ggml_cuda_compute_forward(*cuda_ctx, node);
                 if (!ok) {
                     GGML_LOG_ERROR("%s: op not supported %s (%s)\n", __func__, node->name, ggml_op_name(node->op));
                 }
                 GGML_ASSERT(ok);
+                wp_gnh_after_node(*cuda_ctx, node);
                 if (!g_ml8_radiance_redirects.empty()) {
                     ml8_radiance_redirect_note_consumer(node);
                 }
@@ -13062,6 +15537,9 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
             }
         }
 
+#if defined(GGML_USE_HIP) && defined(GGML_HIP_ML8_MOE)
+        ggml_cuda_wp_phase_join_all(cuda_ctx);   // WP_LOCAL_PHASED_FORK: nothing stays forked past the graph
+#endif
         ml8_radiance_redirect_restore_all();
 
 #ifdef USE_CUDA_GRAPH
@@ -13617,6 +16095,9 @@ static enum ggml_status ggml_backend_cuda_graph_compute_impl(ggml_backend_t back
         ggml_cuda_wp_graph_count_tick();
     }
 
+    if (cuda_ctx->wp_copy_enabled && cuda_ctx->wp_copy_pending) {
+        ggml_cuda_wp_copy_note("COMPUTE_WAIT_LATEST", 0, nullptr, "graph_compute", cuda_ctx->wp_copy_latest_event, 0);
+    }
     if (cuda_ctx->wp_copy_enabled && cuda_ctx->wp_copy_pending &&
         cudaStreamWaitEvent(cuda_ctx->stream(), cuda_ctx->wp_copy_latest_event, 0) != cudaSuccess) {
         ggml_cuda_wp_copy_disarm(cuda_ctx);
@@ -13649,8 +16130,24 @@ static enum ggml_status ggml_backend_cuda_graph_compute_impl(ggml_backend_t back
         // it eager instead of replaying it from a different thread.
         const ggml_tensor * fb_node   = nullptr;
         const char        * fb_reason = nullptr;
-        const bool node_compatible = ggml_cuda_graph_check_compability(cgraph, &fb_node, &fb_reason);
-        if (node_compatible) {
+        // WP_DECODE_LAUNCH_OPT: a reused split (same uid, same published width) already passed both walks.
+        ggml_cuda_wp_split_cache * wp_sc = nullptr;
+        bool wp_compat_cached = false;
+        if (ggml_cuda_wp_decode_launch_opt() && ggml_cuda_wp_hip_graphs_enabled()) {
+            const int32_t hint = g_ggml_cuda_wp_ubatch_width_hint.load(std::memory_order_relaxed);
+            if (hint > 0 && hint <= ggml_cuda_graph_max_decode_width()) {
+                wp_sc = ggml_cuda_wp_split_cache_get(cgraph);
+                if (wp_sc != nullptr) {
+                    if (wp_sc->width_hint != hint) {
+                        wp_sc->width_hint = hint;
+                        wp_sc->compat_ok  = false;
+                    }
+                    wp_compat_cached = wp_sc->compat_ok;
+                }
+            }
+        }
+        const bool node_compatible = wp_compat_cached ? true : ggml_cuda_graph_check_compability(cgraph, &fb_node, &fb_reason);
+        if (node_compatible && !wp_compat_cached) {
             if (const ggml_tensor * pf = ggml_cuda_graph_prefill_shaped_node(cgraph)) {
                 fb_node   = pf;
                 fb_reason = "prefill-shaped node (token width > 32)";
@@ -13660,6 +16157,9 @@ static enum ggml_status ggml_backend_cuda_graph_compute_impl(ggml_backend_t back
             }
         }
         const bool graph_compatible = node_compatible && fb_reason == nullptr;
+        if (wp_sc != nullptr && graph_compatible) {
+            wp_sc->compat_ok = true;
+        }
         if (graph_compatible) {
             bool properties_src_data_ptrs_only = false;
             const bool properties_changed = ggml_cuda_graph_update_required(
@@ -13679,7 +16179,18 @@ static enum ggml_status ggml_backend_cuda_graph_compute_impl(ggml_backend_t back
                 // ggml_cuda_graph_has_paged_attn_mt above). Scoped to graphs
                 // carrying that op so every other op keeps the first-visit
                 // capture fast path.
-                if (!graph->warmup_complete && ggml_cuda_graph_has_paged_attn_mt(cgraph)) {
+                if (ggml_cuda_wp_eager_first_all_enabled() &&
+                        cuda_ctx->wp_eager_first_seen.insert(graph_key).second) {
+                    // WP_HIP_GRAPH_EAGER_FIRST_ALL: first visit of this key runs eager (use_cuda_graph
+                    // stays false, same per-node path as GGML_CUDA_DISABLE_GRAPHS=1). The seen set is
+                    // per context and outlives TTL/LRU eviction of the graph object, so only a truly
+                    // new key gets an eager visit; the next visit captures.
+                    graph->warmup_complete = true;
+                    use_cuda_graph = false;
+                    fb_reason      = "WP_HIP_GRAPH_EAGER_FIRST_ALL first visit (eager, captures next visit)";
+                    ggml_cuda_wp_graph_count_init();
+                    ggml_cuda_wp_graph_counts[cuda_ctx->device].eager_first.fetch_add(1, std::memory_order_relaxed);
+                } else if (!graph->warmup_complete && ggml_cuda_graph_has_paged_attn_mt(cgraph)) {
                     graph->warmup_complete = true; // next visit captures
                     use_cuda_graph = false;
                     fb_reason      = "PAGED_ATTN_MT warm-up (one eager visit, then captures)";
@@ -13759,7 +16270,13 @@ static enum ggml_status ggml_backend_cuda_graph_compute_impl(ggml_backend_t back
     if (use_cuda_graph && cuda_graph_update_required) {
         // Start CUDA graph capture
         {
-            std::lock_guard<std::mutex> lock(ggml_cuda_lock);
+            std::unique_lock<std::mutex> lock(ggml_cuda_lock);
+            // In-process expert engine gate: a spine capture must not open while
+            // an external job is in flight. Exempt contexts (the engine's own
+            // worker backends) never wait here -- their capture is the job.
+            if (!cuda_ctx->capture_exempt) {
+                ggml_cuda_lock_cv.wait(lock, []{ return ggml_cuda_external_work == 0; });
+            }
             ggml_cuda_lock_counter.fetch_add(1, std::memory_order_relaxed);
         }
 
@@ -13855,10 +16372,60 @@ static enum ggml_status ggml_backend_cuda_graph_compute_impl(ggml_backend_t back
     return GGML_STATUS_SUCCESS;
 }
 
+#ifdef USE_CUDA_GRAPH
+// WP_SKIP_REPLAY_DRAIN: side-effect-free prediction used by the scheduler before it drains the stream ahead of a
+// WAIT_ADD-led split. True only when ggml_backend_cuda_graph_compute() on this cgraph would REPLAY an already
+// captured exec without capturing: same uid as a cached variant (the uid shortcut in update_required => no property
+// change), exec present, warmup complete, graphs enabled, capture-compatible, and no capture-prefix mode active.
+// Any doubt returns false (the caller then keeps the drain). Does not touch the LRU/TTL clock, create cache
+// entries, retire variants, or enqueue anything.
+static bool ggml_backend_cuda_wp_split_will_replay(ggml_backend_t backend, ggml_cgraph * cgraph) {
+    if (backend == nullptr || cgraph == nullptr || !ggml_backend_is_cuda(backend) || backend->context == nullptr ||
+            !ggml_cuda_wp_hip_graphs_enabled() || cgraph->uid == 0 || cgraph->n_nodes < 2 ||
+            ggml_cuda_wp_capture_prefix() >= 0) {
+        return false;
+    }
+    ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
+    if (cuda_ctx->device < 0 || cuda_ctx->device >= GGML_CUDA_MAX_DEVICES) {
+        return false;
+    }
+    bool replay = false;
+    {
+        const void * base_key = ggml_cuda_graph_get_key(cgraph);
+        const int    n_var    = ggml_cuda_graph_variants();
+        for (int v = 0; v < n_var; ++v) {
+            const auto it = cuda_ctx->cuda_graphs.find(ggml_cuda_graph_variant_key(base_key, v));
+            if (it == cuda_ctx->cuda_graphs.end()) {
+                continue;
+            }
+            const ggml_cuda_graph * g = it->second.get();
+            if (g->uid == cgraph->uid && g->node_props.size() == (size_t) cgraph->n_nodes &&
+                    !g->instances.empty() && g->warmup_complete && g->is_enabled()) {
+                replay = true;
+            }
+            if (replay) {
+                break;
+            }
+        }
+    }
+    if (replay) {
+        // same compatibility verdict graph_compute would reach (cheap O(n) walk, host only)
+        const ggml_tensor * fb_node = nullptr; const char * fb_reason = nullptr;
+        replay = ggml_cuda_graph_check_compability(cgraph, &fb_node, &fb_reason) && fb_reason == nullptr &&
+                 ggml_cuda_graph_prefill_shaped_node(cgraph) == nullptr;
+    }
+    ggml_cuda_wp_graph_count_init();
+    auto & c = ggml_cuda_wp_graph_counts[cuda_ctx->device];
+    (replay ? c.drain_skipped : c.drain_taken).fetch_add(1, std::memory_order_relaxed);
+    return replay;
+}
+#endif // USE_CUDA_GRAPH
+
 static void ggml_backend_cuda_event_record(ggml_backend_t backend, ggml_backend_event_t event) {
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *)backend->context;
 
     CUDA_CHECK(cudaEventRecord((cudaEvent_t)event->context, cuda_ctx->stream()));
+    ggml_cuda_wp_ev_mark(event->context, 2);   // diag: recorded on a ggml context stream (not the WP copy stream)
 }
 
 static void ggml_backend_cuda_event_wait(ggml_backend_t backend, ggml_backend_event_t event) {
@@ -14992,17 +17559,34 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
 #ifdef GGML_HIP_AITER
                 const ggml_tensor * w = op->src[0];
                 const ggml_tensor * a = op->src[1];
-                if (!w || !a) return false;
-                if (a->type   != GGML_TYPE_I8)       return false;
-                if (w->ne[2] != 1 || w->ne[3] != 1)  return false;
+                // a refused FP8 matmul runs on the CPU (fp8 dequant per element), which is orders of magnitude
+                // slower: name each refused weight once, with the failing condition
+                auto refuse = [&](int line) {
+                    static std::mutex mu;
+                    static std::set<std::string> seen;
+                    std::lock_guard<std::mutex> lock(mu);
+                    const std::string key = std::string(w ? w->name : "?") + "#" + std::to_string(line);
+                    if (seen.insert(key).second) {
+                        GGML_LOG_WARN("%s: FP8_MUL_MAT refused on ROCm (line %d): w=%s type=%s ne=[%lld,%lld] a=%s type=%s ne=[%lld,%lld,%lld] dst=%s\n",
+                            __func__, line, w ? w->name : "?", w ? ggml_type_name(w->type) : "?",
+                            w ? (long long) w->ne[0] : 0LL, w ? (long long) w->ne[1] : 0LL,
+                            a ? a->name : "?", a ? ggml_type_name(a->type) : "?",
+                            a ? (long long) a->ne[0] : 0LL, a ? (long long) a->ne[1] : 0LL, a ? (long long) a->ne[2] : 0LL,
+                            ggml_type_name(op->type));
+                    }
+                    return false;
+                };
+                if (!w || !a) return refuse(__LINE__);
+                if (a->type   != GGML_TYPE_I8)       return refuse(__LINE__);
+                if (w->ne[2] != 1 || w->ne[3] != 1)  return refuse(__LINE__);
                 const int cc = ggml_cuda_info().devices[dev_ctx->device].cc;
                 if (w->type == GGML_TYPE_FP8_B128) {
                     // K%32==0 covers both activation contracts below; the
                     // block-packing one additionally self-asserts K%128==0
                     // in ggml_cuda_op_fp8_mul_mat (needed for its n_groups=
                     // K/128 to be exact) -- true for every production shape.
-                    if (w->ne[0] % 32 != 0)              return false;
-                    if (w->ne[1] % 128 != 0)             return false;
+                    if (w->ne[0] % 32 != 0)              return refuse(__LINE__);
+                    if (w->ne[1] % 128 != 0)             return refuse(__LINE__);
                     // MAD-305 Phase 5 (round 3, default): src1->ne[0] ==
                     // K + 4 is the per-row (G=0) contract, dispatched to the
                     // frozen rdna4 trfeed kernel. K + K/32 is the legacy
@@ -15010,14 +17594,14 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                     // the Triton generic/preshuffle/rdna4-tile layouts serve.
                     const bool per_row = (a->ne[0] == w->ne[0] + 4);
                     const bool block   = (a->ne[0] == w->ne[0] + w->ne[0] / 32);
-                    if (!per_row && !block)              return false;
+                    if (!per_row && !block)              return refuse(__LINE__);
                     // LLAMA_ACT_BF16 (2026-09-18 phase 2): bf16 dst is only
                     // wired for the per-row trfeed epilogue, and only for
                     // M>32 (prefill) — see rdna4_gemm_fp8_trfeed_bf16's
                     // caller in ggml_cuda_op_fp8_mul_mat.
                     if (op->type != GGML_TYPE_F32 &&
                         !(op->type == GGML_TYPE_BF16 && per_row && a->ne[1] * a->ne[2] * a->ne[3] > 32)) {
-                        return false;
+                        return refuse(__LINE__);
                     }
                     // The packed weight layout is fixed at load (MT_FP8_B128_LAYOUT):
                     // the trfeed layout carries one scale per row and serves only
@@ -15028,10 +17612,10 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                     // <= 130*N*K/128) -- the cache-copy path covers smaller K, but
                     // keep it out of the kernel path entirely.
                     if (ggml_cuda_fp8_b128_layout_is_per_row()) {
-                        if (!per_row)                    return false;
-                        if (w->ne[0] < 256)              return false;
+                        if (!per_row)                    return refuse(__LINE__);
+                        if (w->ne[0] < 256)              return refuse(__LINE__);
                     } else {
-                        if (!block)                      return false;
+                        if (!block)                      return refuse(__LINE__);
                     }
                     return GGML_CUDA_CC_IS_RDNA4(cc);
                 }
@@ -15043,13 +17627,14 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                 // Phase 5 production-integration contract).
                 if (w->type == GGML_TYPE_ML8_FP8) {
                     // LLAMA_ACT_BF16 does not extend to this weight type.
-                    if (op->type != GGML_TYPE_F32)       return false;
-                    if (w->ne[0] % 32 != 0)              return false;
-                    if (w->ne[1] % 16 != 0)              return false;
-                    if (a->ne[0] != w->ne[0] + w->ne[0] / 8) return false;
+                    if (op->type != GGML_TYPE_F32)       return refuse(__LINE__);
+                    if (w->ne[0] % 32 != 0)              return refuse(__LINE__);
+                    // N % 16 != 0 runs the small-N kernel (ml8_fp8_mul_mat_small_n_kernel), up to 16 rows
+                    if (w->ne[1] % 16 != 0 && w->ne[1] > 16) return refuse(__LINE__);
+                    if (a->ne[0] != w->ne[0] + w->ne[0] / 8) return refuse(__LINE__);
                     return GGML_CUDA_CC_IS_RDNA4(cc);
                 }
-                return false;
+                return refuse(__LINE__);
 #else
                 return false;
 #endif
@@ -15277,10 +17862,46 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
             return ggml_is_contiguous_rows(op->src[0]);
         case GGML_OP_TP_ALLREDUCE:
             return ggml_cuda_tp_allreduce_supported(op);
+        case GGML_OP_ML8_WIRE_PACK:
+            {
+                // GPU-only ml8_4 wire pack (WP_ISSUE_GPU_PACK): contiguous f32 source on this device, whole
+                // 32-value blocks per row, and the 18-byte-per-block I8 carrier that ggml_ml8_wire_pack() makes.
+                const ggml_tensor * src = op->src[0];
+                // No src->buffer test: the scheduler assigns backends before compute tensors are allocated
+                // (buffer == nullptr then), and a host-resident src is copied in by the scheduler.
+                // op_params[0] selects the wire: ml8_4 (18 bytes per 32 values) or bf16 (2 bytes per value).
+                const int32_t mode = ((const int32_t *) op->op_params)[0];
+                const int64_t row_bytes =
+                    mode == GGML_ML8_WIRE_MODE_BF16  ? src->ne[0] * 2 :
+                    mode == GGML_ML8_WIRE_MODE_ML8_4 ? src->ne[0] / 32 * 18 : -1;
+                return src != nullptr &&
+                       src->type == GGML_TYPE_F32 && ggml_is_contiguous(src) && src->ne[0] % 32 == 0 &&
+                       src->ne[2] == 1 && src->ne[3] == 1 && row_bytes > 0 &&
+                       op->type == GGML_TYPE_I8 && ggml_is_contiguous(op) &&
+                       op->ne[0] == row_bytes && op->ne[1] == src->ne[1];
+            }
         case GGML_OP_WAIT_ADD:
 #if defined(GGML_USE_HIP)
             return op->type == GGML_TYPE_F32 && op->src[0]->type == GGML_TYPE_F32 &&
                    ggml_is_contiguous(op->src[0]) && ggml_is_contiguous(op);
+#else
+            return false;
+#endif
+        case GGML_OP_WP_ISSUE_PUBLISH:
+#if defined(GGML_USE_HIP)
+            return op->type == GGML_TYPE_F32 && op->src[0] != nullptr && op->src[0]->type == GGML_TYPE_I8 &&
+                   ggml_is_contiguous(op->src[0]);
+#else
+            return false;
+#endif
+        case GGML_OP_WP_FLAG_GATE:
+#if defined(GGML_USE_HIP)
+            // mode SIGNAL: src is any tensor (ordering only), dst is I32 [1]. mode GATE: contiguous 4-byte copy.
+            if (ggml_get_op_params_i32(op, 0) == 1) {
+                return op->type == GGML_TYPE_I32;
+            }
+            return op->src[0] != nullptr && op->type == op->src[0]->type && ggml_is_contiguous(op) &&
+                   ggml_nbytes(op) % 4 == 0 && ggml_nbytes(op) > 0;
 #else
             return false;
 #endif
@@ -15427,6 +18048,18 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
             return true;
         case GGML_OP_GATED_DELTA_NET:
             return true;
+        case GGML_OP_GDN_MIX:
+            return ggml_cuda_gdn_mix_supported(op);
+        case GGML_OP_MOE_ROUTE_POST:
+            return ggml_cuda_moe_route_post_supported(op);
+        case GGML_OP_MOE_TAIL:
+            return ggml_cuda_moe_tail_supported(op);
+        case GGML_OP_QSA_POOL_QPREP:
+        case GGML_OP_QSA_SCORE:
+        case GGML_OP_QSA_SELECT_MASK:
+        case GGML_OP_QSA_PROLOGUE:
+        case GGML_OP_QSA_EPILOGUE:
+            return ggml_cuda_qsa_supported(op);
         case GGML_OP_DFLASH_CONV:
             return op->src[0]->type == GGML_TYPE_F32 && op->src[1]->type == GGML_TYPE_F32 &&
                    op->src[2]->type == GGML_TYPE_F32 && ggml_is_contiguous(op->src[0]) &&
@@ -15441,6 +18074,9 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
             return op->src[0]->type == GGML_TYPE_F32 && op->src[1]->type == GGML_TYPE_F32 &&
                 op->src[2]->type == GGML_TYPE_F32 && (op->src[3] == nullptr || op->src[3]->type == GGML_TYPE_F32) &&
                 op->type == GGML_TYPE_F32;
+        case GGML_OP_HC_READ_DOWN:
+        case GGML_OP_HC_READ_MIX:
+            return ggml_cuda_hc_read_supported(op);
         case GGML_OP_FLASH_ATTN_EXT:
             return ggml_cuda_flash_attn_ext_supported(dev_ctx->device, op);
         case GGML_OP_PAGED_ATTN_MT:
@@ -15546,6 +18182,7 @@ static ggml_backend_event_t ggml_backend_cuda_device_event_new(ggml_backend_dev_
 static void ggml_backend_cuda_device_event_free(ggml_backend_dev_t dev, ggml_backend_event_t event) {
     GGML_UNUSED(dev);
 
+    ggml_cuda_wp_ev_forget(event->context);
     CUDA_CHECK(cudaEventDestroy((cudaEvent_t)event->context));
     delete event;
 }
@@ -15698,6 +18335,11 @@ static void ggml_backend_cuda_set_input_backend(ggml_backend_t backend) {
 
 static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     GGML_UNUSED(reg);
+#ifdef USE_CUDA_GRAPH
+    if (strcmp(name, "ggml_backend_cuda_wp_split_will_replay") == 0) {
+        return (void *)ggml_backend_cuda_wp_split_will_replay;
+    }
+#endif
     if (strcmp(name, "ggml_backend_cuda_set_input_backend") == 0) {
         return (void *)ggml_backend_cuda_set_input_backend;
     }
@@ -15842,6 +18484,8 @@ ggml_backend_reg_t ggml_backend_cuda_reg() {
 }
 
 ggml_backend_t ggml_backend_cuda_init(int device) {
+    (void) wp_gnh();   // WP_GPU_NODE_HASH: allocate before any graph capture can start
+    wp_wait_ts_init(); // WP_WAIT_TS_FILE: same, for the k_wait_add timestamp ring
     if (device < 0 || device >= ggml_backend_cuda_get_device_count()) {
         GGML_LOG_ERROR("%s: invalid device %d\n", __func__, device);
         return nullptr;

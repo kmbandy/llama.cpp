@@ -1261,6 +1261,16 @@ static bool wp_sched_copy_debug_enabled(void) {
     return on != 0;
 }
 
+// GGML_SCHED_CPU_SPLIT_EVENT_SYNC=1: a CPU split whose input was produced on a GPU waits on that
+// producing split's completion event instead of a full synchronize of the source backend. Default OFF.
+static bool wp_sched_cpu_split_event_sync_enabled(void) {
+    static const bool on = []() {
+        const char * e = getenv("GGML_SCHED_CPU_SPLIT_EVENT_SYNC");
+        return e != nullptr && e[0] != '\0' && strcmp(e, "0") != 0;
+    }();
+    return on;
+}
+
 // WP_SCHED_MERGE_WEIGHT_CUT=1 suppresses the "a weight src lives on another,
 // incompatible backend -> start a new split" heuristic in pass 5. That rule
 // exists only so ggml-alloc can reuse the memory of previously offloaded
@@ -1283,6 +1293,18 @@ static bool wp_sched_merge_weight_cut_enabled(void) {
 // backend-transition pattern (GPU -> CPU issue -> GPU shexp -> CPU wait -> GPU)
 // off a live decode instead of inferring it. Default OFF, and split_graph only
 // runs on a graph rebuild, so this is not a per-token cost even when on.
+// WP_SCHED_EARLY_START=1 (default off): pass 5 cuts a GPU split right before the first node that needs an input
+// copied from ANOTHER GPU, when >= 3 input-free nodes precede it. The leading part then has no cross-GPU input to
+// wait for, so it runs on its stream while the other GPU is still producing (e.g. the 9070's shared expert while the
+// R9700 computes the routed experts); only the trailing part waits for the copy. Same nodes, same order: no math change.
+static bool wp_sched_early_start_enabled(void) {
+    static const int on = []() {
+        const char * e = getenv("WP_SCHED_EARLY_START");
+        return (e != nullptr && e[0] == '1') ? 1 : 0;
+    }();
+    return on != 0;
+}
+
 static bool wp_sched_split_dump_enabled(void) {
     static const int on = []() {
         const char * e = getenv("WP_SCHED_SPLIT_DUMP");
@@ -1313,17 +1335,43 @@ static bool wp_sched_pinned_d2h_enabled(void) {
     return on != 0;
 }
 
+// WP_DECODE_FEWER_SYNCS=1 (default OFF): remove redundant per-layer GPU<->host synchronizations in the decode
+// split loop. Implies WP_SCHED_ASYNC_H2D=1 and WP_SKIP_REPLAY_DRAIN=1 (each still overridable by setting it
+// explicitly), and defers the full-backend "input_cpy is free" sync of a GPU split until an input needs it
+// (inputs taking the stream-ordered async H2D are enqueued behind everything already on the compute stream).
+static bool wp_sched_fewer_syncs(void) {
+    static const bool on = [] {
+        const char * e = getenv("WP_DECODE_FEWER_SYNCS");
+        return e != NULL && e[0] != '\0' && strcmp(e, "0") != 0;
+    }();
+    return on;
+}
+
 // WP_SCHED_ASYNC_H2D (default OFF, 1 enables): host-resident split outputs
 // (CPU split -> next GPU split) go H2D with cudaMemcpyAsync on the consumer's
 // stream from a pinned staging arena instead of the blocking set_tensor path.
 static bool wp_sched_async_h2d_enabled(void) {
     static const int on = []() {
         const char * e = getenv("WP_SCHED_ASYNC_H2D");
+        if (wp_sched_fewer_syncs() && (e == nullptr || e[0] == '\0')) {
+            return 1;
+        }
         return (e != nullptr && e[0] != '\0' && strcmp(e, "0") != 0) ? 1 : 0;
     }();
     return on != 0;
 }
 
+// WP_SCHED_XGPU_NO_DRAIN=1 (default OFF): a GPU split whose input comes from ANOTHER GPU skips the full host
+// drain of its backend before the input copy. Only valid when the cross-device copy orders itself on the GPUs
+// (GGML_HIP_P2P_INITIATOR=1: a push makes the source stream wait for the destination stream first; a pull runs on
+// the destination stream after an event on the source stream). Host-resident and same-device inputs still drain.
+static bool wp_sched_xgpu_no_drain(void) {
+    static const bool on = [] {
+        const char * e = getenv("WP_SCHED_XGPU_NO_DRAIN");
+        return e != NULL && e[0] == '1' && e[1] == '\0';
+    }();
+    return on;
+}
 static uint64_t wp_sched_split_stats_every(void) {
     static const uint64_t every = []() {
         const char * e = getenv("WP_SPLIT_STATS_EVERY");
@@ -1581,6 +1629,37 @@ static bool wp_sched_split_starts_with_wait_add(const struct ggml_backend_sched_
     return false;
 }
 
+// WP_SKIP_REPLAY_DRAIN=1 (default off): with WP_HIP_GRAPHS the drain before a WAIT_ADD-led split exists only so a
+// graph CAPTURE sees an idle stream. When the backend reports it will replay a cached graph for this split (no
+// capture, no property update, warmup done) the drain is skipped; stream order + the run-time WAIT_ADD flag poll
+// already order everything, exactly as in the non-HIP-graphs path above. Conservative: any doubt => drain.
+static bool wp_sched_split_will_replay(ggml_backend_t backend, struct ggml_backend_sched_split * split) {
+    static const bool enabled = [] {
+        const char * e = getenv("WP_SKIP_REPLAY_DRAIN");
+        if (wp_sched_fewer_syncs() && e == NULL) {
+            return true;
+        }
+        return e != NULL && e[0] == '1';
+    }();
+    if (!enabled) {
+        return false;
+    }
+    ggml_backend_dev_t dev = ggml_backend_get_device(backend);
+    ggml_backend_reg_t reg = dev != nullptr ? ggml_backend_dev_backend_reg(dev) : nullptr;
+    if (reg == nullptr) {
+        return false;
+    }
+    typedef bool (*will_replay_t)(ggml_backend_t, struct ggml_cgraph *);
+    // resolved once per reg; sched backends of one reg share the same symbol
+    static thread_local ggml_backend_reg_t cached_reg = nullptr;
+    static thread_local will_replay_t      cached_fn  = nullptr;
+    if (cached_reg != reg) {
+        cached_reg = reg;
+        cached_fn  = (will_replay_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_wp_split_will_replay");
+    }
+    return cached_fn != nullptr && cached_fn(backend, &split->graph);
+}
+
 struct ggml_backend_sched {
     bool is_reset; // true if the scheduler has been reset since the last graph split
     bool is_alloc;
@@ -1616,6 +1695,10 @@ struct ggml_backend_sched {
     int cur_copy;
     int next_copy;
     ggml_backend_event_t events[GGML_SCHED_MAX_BACKENDS][GGML_SCHED_MAX_COPIES];
+
+    // GGML_SCHED_CPU_SPLIT_EVENT_SYNC: completion event of each split, indexed by split id (lazily created)
+    ggml_backend_event_t * split_done_events;
+    int                    split_done_events_cap;
 
     // Pinned host staging for user-input copies, one per copy index (see
     // ggml_backend_sched_compute_runner::stage_user_input). n_copies > 1 only.
@@ -2185,6 +2268,24 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
                 }
             }
 
+            // WP_SCHED_EARLY_START: see wp_sched_early_start_enabled()
+            if (!need_new_split && wp_sched_early_start_enabled() && node_backend_id == cur_backend_id &&
+                split->n_inputs == 0 && i - split->i_start >= 3 &&
+                ggml_backend_dev_type(ggml_backend_get_device(sched->backends[cur_backend_id])) == GGML_BACKEND_DEVICE_TYPE_GPU) {
+                for (int j = 0; j < GGML_MAX_SRC; j++) {
+                    struct ggml_tensor * src = node->src[j];
+                    if (src == NULL || (node->op == GGML_OP_WAIT_ADD && j == 1)) {
+                        continue;
+                    }
+                    const int sb = sched->hv_tensor_backend_ids[hash_id(src)];
+                    if (sb >= 0 && sb != cur_backend_id && !ggml_backend_sched_buffer_supported(sched, src, cur_backend_id) &&
+                        ggml_backend_dev_type(ggml_backend_get_device(sched->backends[sb])) == GGML_BACKEND_DEVICE_TYPE_GPU) {
+                        need_new_split = true;
+                        break;
+                    }
+                }
+            }
+
             if (node_backend_id != cur_backend_id || need_new_split) {
                 split->i_end = i;
                 i_split++;
@@ -2343,19 +2444,24 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
 
     // WP_SCHED_SPLIT_DUMP=1: emit the split table -- see wp_sched_split_dump_enabled().
     if (wp_sched_split_dump_enabled()) {
-        GGML_LOG_INFO("[wp_splits] n_nodes=%d n_splits=%d\n", graph->n_nodes, sched->n_splits);
+        fprintf(stderr, "[wp_splits] n_nodes=%d n_splits=%d\n", graph->n_nodes, sched->n_splits);   // stderr: router-node drops ggml INFO
         for (int s = 0; s < sched->n_splits; s++) {
             const struct ggml_backend_sched_split * sp = &sched->splits[s];
             const struct ggml_tensor * first =
                 (sp->i_start >= 0 && sp->i_start < graph->n_nodes) ? graph->nodes[sp->i_start] : NULL;
             const struct ggml_tensor * last =
                 (sp->i_end   >  0 && sp->i_end   <= graph->n_nodes) ? graph->nodes[sp->i_end - 1] : NULL;
-            GGML_LOG_INFO("[wp_splits] %4d %-8s nodes[%5d,%5d) n=%4d inputs=%2d first=%-18s %-28s last=%-18s %s\n",
+            fprintf(stderr, "[wp_splits] %4d %-8s nodes[%5d,%5d) n=%4d inputs=%2d first=%-18s %-28s last=%-18s %s\n",
                           s,
                           ggml_backend_name(sched->backends[sp->backend_id]),
                           sp->i_start, sp->i_end, sp->i_end - sp->i_start, sp->n_inputs,
                           first ? ggml_op_name(first->op) : "-", first ? first->name : "-",
                           last  ? ggml_op_name(last->op)  : "-", last  ? last->name  : "-");
+            for (int j = 0; j < sp->n_inputs; j++) {   // input tensors (copied at split start) and where they were produced
+                const struct ggml_tensor * in = sp->inputs[j];
+                ggml_backend_t ib = ggml_backend_sched_get_tensor_backend(sched, (struct ggml_tensor *) in);
+                fprintf(stderr, "[wp_splits]        in %-6s %-30s from %s\n", ggml_op_name(in->op), in->name, ib ? ggml_backend_name(ib) : "?");
+            }
         }
     }
 
@@ -2701,6 +2807,22 @@ static bool ggml_backend_sched_is_host_weight(const struct ggml_tensor * t) {
         ggml_backend_buffer_is_host(t->buffer);
 }
 
+// WP_DECODE_FEWER_SYNCS: true when the input copy of a GPU split will (very likely) take the stream-ordered async
+// H2D path of the compute-splits loop: same preconditions as wp_sched_async_h2d (a failure there falls back to a path
+// that settles the deferred sync first), restricted to non-weight host inputs (weights go through callback_copy).
+static bool wp_sched_async_h2d_likely(ggml_backend_sched_t sched, int split_backend_id,
+        struct ggml_tensor * input, const struct ggml_tensor * input_cpy) {
+    if (!wp_sched_async_h2d_enabled() || sched->n_copies > 1 || (sched->callback_copy != NULL && ggml_backend_sched_is_host_weight(input))) {
+        return false;
+    }
+    ggml_backend_t split_backend = sched->backends[split_backend_id];
+    return split_backend->iface.set_tensor_async != NULL &&
+        ggml_backend_dev_type(ggml_backend_get_device(split_backend)) == GGML_BACKEND_DEVICE_TYPE_GPU &&
+        input->data != NULL && input->buffer != NULL && ggml_backend_buffer_is_host(input->buffer) &&
+        !ggml_backend_sched_is_host_weight(input) && ggml_is_contiguous(input) && input_cpy->buffer != NULL &&
+        ggml_backend_sched_get_tensor_backend(sched, input) != split_backend;
+}
+
 // the inputs of the next split that are computed on the backend of this split before it, and copied to host memory,
 // are copied before this split computes, so that the next split waits for these copies instead of this split
 // e.g. a CPU split runs while a GPU split computes, if it reads only the results of the earlier splits
@@ -2777,6 +2899,49 @@ static bool ggml_backend_sched_input_prefetched(ggml_backend_sched_t sched, cons
     return false;
 }
 
+
+// true if a source of the split's nodes is placed on backend_id, i.e. the split may read that backend's outputs
+// in place (no input copy, hence no event wait) and therefore depends on its async work
+static bool wp_sched_split_reads_backend(ggml_backend_sched_t sched, const struct ggml_backend_sched_split * split, int backend_id) {
+    for (int i = 0; i < split->graph.n_nodes; ++i) {
+        const struct ggml_tensor * node = split->graph.nodes[i];
+        if (node == NULL || ggml_is_view_op(node->op)) {   // view ops run no kernel and read nothing
+            continue;
+        }
+        for (int j = 0; j < GGML_MAX_SRC; ++j) {
+            struct ggml_tensor * src = node->src[j];
+            if (src != NULL && sched->hv_tensor_backend_ids[hash_id(src)] == backend_id) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+// true if a node of the split reads, in place, a non-weight tensor whose memory is of buffer type buft -- the only way a
+// split on another backend can still be using memory that the allocator may hand to a split allocating from buft
+static const struct ggml_tensor * wp_dbg_hit_node = nullptr, * wp_dbg_hit_src = nullptr;   // debug: last offending pair
+static bool wp_sched_split_reads_buft(const struct ggml_backend_sched_split * split, ggml_backend_buffer_type_t buft) {
+    for (int i = 0; i < split->graph.n_nodes; ++i) {
+        const struct ggml_tensor * node = split->graph.nodes[i];
+        if (node == NULL || ggml_is_view_op(node->op)) {   // view ops run no kernel and read nothing
+            continue;
+        }
+        for (int j = 0; j < GGML_MAX_SRC; ++j) {
+            const struct ggml_tensor * src = node->src[j];
+            if (src == NULL) {
+                continue;
+            }
+            const struct ggml_tensor * base = src->view_src ? src->view_src : src;
+            if (base->buffer != NULL && ggml_backend_buffer_get_usage(base->buffer) != GGML_BACKEND_BUFFER_USAGE_WEIGHTS &&
+                ggml_backend_buffer_get_type(base->buffer) == buft) {
+                wp_dbg_hit_node = node; wp_dbg_hit_src = src;
+                return true;
+            }
+        }
+    }
+    return false;
+}
 
 template<bool collect_split_stats>
 struct ggml_backend_sched_compute_runner {
@@ -2917,7 +3082,9 @@ struct ggml_backend_sched_compute_runner {
         // host-folded partial straight from pinned memory (stream-ordered after the
         // in-flight shexp), so the drain is only needed for HIP graph capture.
         if (unsynced_backend_id >= 0 && split_backend_id == unsynced_backend_id) {
-            if (!(wp_sched_split_starts_with_wait_add(split) && !wp_sched_hip_graphs_env())) {
+            // the deferred drain exists only so a HIP graph CAPTURE sees an idle stream: drain iff HIP graphs are on and
+            // this split will capture (not replay). Previously gated on "split starts with WAIT_ADD" (old-layout proxy).
+            if (wp_sched_hip_graphs_env() && !wp_sched_split_will_replay(sched->backends[split_backend_id], split)) {
                 sync_backend(unsynced_backend_id);
             }
             unsynced_backend_id = -1;
@@ -2925,21 +3092,27 @@ struct ggml_backend_sched_compute_runner {
 
         // ensure the previous split's async work has completed before we start
         // this split, the allocator may have reused buffer regions across splits
-        // (#26040). Exception: expert-dispatch wait is MAP_CUSTOM2 on CPU with
-        // only CPU srcs — a different buffer type from the GPU shexp FFN, so
-        // gallocr cannot reuse VRAM for the wait output. Syncing here is what
-        // left the GPU idle for the whole worker RPC (48 layers).
+        // (#26040). That reuse needs both splits to allocate from the same buffer
+        // type (sched->bufts) and this split to read the previous backend's data.
+        // Otherwise skip the blocking sync and defer the drain to the next split
+        // on prev_backend_id (HIP graph capture needs an idle stream there).
         if (split->n_inputs == 0 && prev_backend_id >= 0 && prev_backend_id != split_backend_id) {
-            bool dispatch_wait = split->graph.n_nodes > 0;
-            for (int ni = 0; dispatch_wait && ni < split->graph.n_nodes; ++ni) {
-                const struct ggml_tensor * node = split->graph.nodes[ni];
-                if (node == NULL || node->op != GGML_OP_MAP_CUSTOM2) {
-                    dispatch_wait = false;
-                }
-            }
-            if (dispatch_wait) {
+            if (sched->bufts[prev_backend_id] != sched->bufts[split_backend_id] &&
+                !wp_sched_split_reads_backend(sched, split, prev_backend_id) &&
+                !(split > sched->splits && wp_sched_split_reads_buft(split - 1, sched->bufts[split_backend_id])) &&   // nor prev reading ours in place
+                (unsynced_backend_id < 0 || unsynced_backend_id == prev_backend_id)) {
                 unsynced_backend_id = prev_backend_id;
             } else {
+                if (wp_sched_split_dump_enabled()) {   // debug: why the 0-input cross-backend split syncs (runner path)
+                    static int n_dbg = 0;
+                    if (n_dbg++ < 12) {
+                        fprintf(stderr, "[wp_sync_why/runner] split=%d same_buft=%d reads_prev=%d prev_reads_cur=%d pending=%d\n",
+                            (int) (split - sched->splits), sched->bufts[prev_backend_id] == sched->bufts[split_backend_id],
+                            wp_sched_split_reads_backend(sched, split, prev_backend_id),
+                            split > sched->splits && wp_sched_split_reads_buft(split - 1, sched->bufts[split_backend_id]),
+                            unsynced_backend_id >= 0 && unsynced_backend_id != prev_backend_id);
+                    }
+                }
                 sync_backend(prev_backend_id);
                 if (unsynced_backend_id == prev_backend_id) {
                     unsynced_backend_id = -1;
@@ -3001,7 +3174,10 @@ struct ggml_backend_sched_compute_runner {
                         ++split_stats.n_event_waits;
                         split_stats.ns_event_wait_total += wp_sched_time_ns() - event_wait_start;
                     }
-                } else if (!split_backend_ready_for_input_copies) {
+                } else if (!split_backend_ready_for_input_copies &&
+                           !(wp_sched_xgpu_no_drain() && input_backend != split_backend &&
+                             ggml_backend_dev_type(ggml_backend_get_device(input_backend)) == GGML_BACKEND_DEVICE_TYPE_GPU &&
+                             ggml_backend_dev_type(ggml_backend_get_device(split_backend)) == GGML_BACKEND_DEVICE_TYPE_GPU)) {
                     synchronize_backend(split_backend);
                     split_backend_ready_for_input_copies = true;
                 } else if constexpr (collect_split_stats) {
@@ -3517,6 +3693,21 @@ static void wp_st_split_rec(const wp_st_cur & c, const struct ggml_backend_sched
     }
 }
 
+// WP_SPINE_SPAN_TRACE hook (ggml_backend_sched_set_span_hook). Set once before compute starts.
+static ggml_backend_sched_span_hook_t g_sched_span_hook = nullptr;
+
+void ggml_backend_sched_set_span_hook(ggml_backend_sched_span_hook_t hook) {
+    g_sched_span_hook = hook;
+}
+
+static inline void ggml_sched_span(int ev, int split_id, int n_splits, ggml_backend_t backend) {
+    if (g_sched_span_hook != nullptr) {
+        const int is_gpu = backend != nullptr &&
+                           ggml_backend_dev_type(ggml_backend_get_device(backend)) != GGML_BACKEND_DEVICE_TYPE_CPU;
+        g_sched_span_hook(ev, split_id, n_splits, is_gpu ? 1 : 0);
+    }
+}
+
 template<bool collect_split_stats>
 static enum ggml_status ggml_backend_sched_compute_splits_impl(ggml_backend_sched_t sched) {
     GGML_ASSERT(sched);
@@ -3529,7 +3720,21 @@ static enum ggml_status ggml_backend_sched_compute_splits_impl(ggml_backend_sche
 
     int prev_backend_id = -1;
     int unsynced_backend_id = -1;
+    int span_split = -1; // split id for the WP_SPINE_SPAN_TRACE sync events
     size_t h2d_off = 0; // wp_sched_async_h2d arena cursor, restarts per compute
+
+    // GGML_SCHED_CPU_SPLIT_EVENT_SYNC: tensor -> id of the non-CPU split that computed it, this call only
+    const bool split_event_sync = wp_sched_cpu_split_event_sync_enabled();
+    std::unordered_map<const struct ggml_tensor *, int> split_producer;
+    if (split_event_sync && sched->split_done_events_cap < sched->n_splits) {
+        ggml_backend_event_t * evs = (ggml_backend_event_t *) realloc(sched->split_done_events, sched->n_splits * sizeof(ggml_backend_event_t));
+        GGML_ASSERT(evs != NULL);
+        for (int i = sched->split_done_events_cap; i < sched->n_splits; i++) {
+            evs[i] = NULL;
+        }
+        sched->split_done_events = evs;
+        sched->split_done_events_cap = sched->n_splits;
+    }
 
     // WP_SPLIT_TRACE: one cached branch per call; every trace action below is
     // under `if (trace)`, so the default path is unchanged.
@@ -3553,11 +3758,13 @@ static enum ggml_status ggml_backend_sched_compute_splits_impl(ggml_backend_sche
             sync_start = wp_sched_time_ns();
         }
         const uint64_t tr_start = trace ? wp_st_now() : 0;
+        ggml_sched_span(GGML_SCHED_SPAN_SYNC_BEGIN, span_split, sched->n_splits, sched->backends[backend_id]);
         if (sched->events[backend_id][sched->cur_copy] != NULL) {
             ggml_backend_event_synchronize(sched->events[backend_id][sched->cur_copy]);
         } else {
             ggml_backend_synchronize(sched->backends[backend_id]);
         }
+        ggml_sched_span(GGML_SCHED_SPAN_SYNC_END, span_split, sched->n_splits, sched->backends[backend_id]);
         if (trace) {
             trace_ev(ev, tr_start, backend_id);
         }
@@ -3627,7 +3834,9 @@ static enum ggml_status ggml_backend_sched_compute_splits_impl(ggml_backend_sche
             sync_start = wp_sched_time_ns();
         }
         const uint64_t tr_start = trace ? wp_st_now() : 0;
+        ggml_sched_span(GGML_SCHED_SPAN_SYNC_BEGIN, span_split, sched->n_splits, backend);
         ggml_backend_synchronize(backend);
+        ggml_sched_span(GGML_SCHED_SPAN_SYNC_END, span_split, sched->n_splits, backend);
         if (trace) {
             trace_ev(ev, tr_start, -1);
         }
@@ -3644,9 +3853,11 @@ static enum ggml_status ggml_backend_sched_compute_splits_impl(ggml_backend_sche
             sync_start = wp_sched_time_ns();
         }
         const uint64_t tr_start = trace ? wp_st_now() : 0;
+        ggml_sched_span(GGML_SCHED_SPAN_SYNC_BEGIN, span_split, sched->n_splits, backend);
         if (!ggml_backend_cuda_synchronize_compute || !ggml_backend_cuda_synchronize_compute(backend)) {
             ggml_backend_synchronize(backend);
         }
+        ggml_sched_span(GGML_SCHED_SPAN_SYNC_END, span_split, sched->n_splits, backend);
         if (trace) {
             trace_ev(ev, tr_start, -1);
         }
@@ -3662,11 +3873,23 @@ static enum ggml_status ggml_backend_sched_compute_splits_impl(ggml_backend_sche
         ggml_backend_t split_backend = sched->backends[split_backend_id];
         bool split_backend_ready_for_input_copies = false;
         std::vector<ggml_backend_t> pending_d2h_sync;
+        // WP_DECODE_FEWER_SYNCS: the "input_cpy is free" sync was skipped for stream-ordered inputs; settle it before
+        // any input that is NOT stream-ordered (callback copy, peer copy, blocking copy).
+        bool ready_deferred = false;
+        auto settle_ready = [&]() {
+            if (ready_deferred) {
+                ready_deferred = false;
+                synchronize_backend(split_backend);
+                split_backend_ready_for_input_copies = true;
+            }
+        };
 
         // WP_SPLIT_TRACE per-split timestamps (see wp_st_split_rec)
         uint64_t tr_begin = 0, tr_sync = 0, tr_inputs = 0, tr_launch = 0;
         uint8_t  tr_top_sync = WP_STE_NONE;
         st.split = split_id;
+        span_split = split_id;
+        ggml_sched_span(GGML_SCHED_SPAN_SPLIT_BEGIN, split_id, sched->n_splits, split_backend);
         if (trace) {
             tr_begin = wp_st_now();
         }
@@ -3683,7 +3906,8 @@ static enum ggml_status ggml_backend_sched_compute_splits_impl(ggml_backend_sche
         // host-folded partial straight from pinned memory (stream-ordered after the
         // in-flight shexp), so the drain is only needed for HIP graph capture.
         if (unsynced_backend_id >= 0 && split_backend_id == unsynced_backend_id) {
-            if (!(wp_sched_split_starts_with_wait_add(split) && !wp_sched_hip_graphs_env())) {
+            // drain iff HIP graphs are on and this split will capture (see the runner path above)
+            if (wp_sched_hip_graphs_env() && !wp_sched_split_will_replay(split_backend, split)) {
                 sync_backend(unsynced_backend_id, WP_STE_SYNC_UNSYNCED);
                 tr_top_sync = WP_STE_SYNC_UNSYNCED;
             } else {
@@ -3694,22 +3918,31 @@ static enum ggml_status ggml_backend_sched_compute_splits_impl(ggml_backend_sche
 
         // ensure the previous split's async work has completed before we start
         // this split, the allocator may have reused buffer regions across splits
-        // (#26040). Exception: expert-dispatch wait is MAP_CUSTOM2 on CPU with
-        // only CPU srcs — a different buffer type from the GPU shexp FFN, so
-        // gallocr cannot reuse VRAM for the wait output. Syncing here is what
-        // left the GPU idle for the whole worker RPC (48 layers).
+        // (#26040). That reuse needs both splits to allocate from the same buffer
+        // type (sched->bufts) and this split to read the previous backend's data.
+        // Otherwise skip the blocking sync and defer the drain to the next split
+        // on prev_backend_id (HIP graph capture needs an idle stream there).
         if (split->n_inputs == 0 && prev_backend_id >= 0 && prev_backend_id != split_backend_id) {
-            bool dispatch_wait = split->graph.n_nodes > 0;
-            for (int ni = 0; dispatch_wait && ni < split->graph.n_nodes; ++ni) {
-                const struct ggml_tensor * node = split->graph.nodes[ni];
-                if (node == NULL || node->op != GGML_OP_MAP_CUSTOM2) {
-                    dispatch_wait = false;
-                }
-            }
-            if (dispatch_wait) {
+            if (sched->bufts[prev_backend_id] != sched->bufts[split_backend_id] &&
+                !wp_sched_split_reads_backend(sched, split, prev_backend_id) &&
+                !(split > sched->splits && wp_sched_split_reads_buft(split - 1, sched->bufts[split_backend_id])) &&   // nor prev reading ours in place
+                (unsynced_backend_id < 0 || unsynced_backend_id == prev_backend_id)) {
                 unsynced_backend_id = prev_backend_id;
                 tr_top_sync = WP_STE_DEFER_UNSYNCED;
             } else {
+            if (wp_sched_split_dump_enabled()) {   // debug: why the 0-input cross-backend split syncs
+                static int n_dbg = 0;
+                if (n_dbg++ < 12) {
+                    if (wp_dbg_hit_node) fprintf(stderr, "[wp_sync_why]   prev node %s (%s) reads %s (%s, view_src=%s)\n", wp_dbg_hit_node->name, ggml_op_name(wp_dbg_hit_node->op), wp_dbg_hit_src->name, ggml_op_name(wp_dbg_hit_src->op), wp_dbg_hit_src->view_src ? wp_dbg_hit_src->view_src->name : "-");
+                    fprintf(stderr, "[wp_sync_why] split=%d prev=%s cur=%s same_buft=%d reads_prev=%d prev_reads_cur=%d pending=%d\n",
+                        (int) (split - sched->splits), ggml_backend_name(sched->backends[prev_backend_id]), ggml_backend_name(split_backend),
+                        sched->bufts[prev_backend_id] == sched->bufts[split_backend_id],
+                        wp_sched_split_reads_backend(sched, split, prev_backend_id),
+                        split > sched->splits && wp_sched_split_reads_buft(split - 1, sched->bufts[split_backend_id]),
+                        unsynced_backend_id >= 0 && unsynced_backend_id != prev_backend_id);
+                }
+            }
+
                 sync_backend(prev_backend_id, WP_STE_SYNC_PREV);
                 tr_top_sync = WP_STE_SYNC_PREV;
                 if (unsynced_backend_id == prev_backend_id) {
@@ -3751,6 +3984,7 @@ static enum ggml_status ggml_backend_sched_compute_splits_impl(ggml_backend_sche
             struct ggml_tensor * input_cpy = tensor_copy(input, split_backend_id, sched->cur_copy);
             // WP_SPLIT_TRACE: time the async-copy submit; same predicate as before
             auto try_cpy_async = [&]() -> bool {
+                settle_ready();
                 if (!split_backend->iface.cpy_tensor_async) {
                     return false;
                 }
@@ -3788,16 +4022,53 @@ static enum ggml_status ggml_backend_sched_compute_splits_impl(ggml_backend_sche
                         ++split_stats.n_event_waits;
                         split_stats.ns_event_wait_total += wp_sched_time_ns() - event_wait_start;
                     }
-                } else if (!split_backend_ready_for_input_copies) {
-                    synchronize_backend(split_backend);
-                    split_backend_ready_for_input_copies = true;
+                } else if (!split_backend_ready_for_input_copies &&
+                           !(wp_sched_xgpu_no_drain() && input_backend != split_backend &&
+                             ggml_backend_dev_type(ggml_backend_get_device(input_backend)) == GGML_BACKEND_DEVICE_TYPE_GPU &&
+                             ggml_backend_dev_type(ggml_backend_get_device(split_backend)) == GGML_BACKEND_DEVICE_TYPE_GPU)) {
+                    if (wp_sched_fewer_syncs() && wp_sched_async_h2d_likely(sched, split_backend_id, input, input_cpy)) {
+                        ready_deferred = true;   // settled lazily by the first non-stream-ordered input
+                        if constexpr (collect_split_stats) {
+                            ++split_stats.n_syncs_elided;
+                        }
+                    } else {
+                        ready_deferred = false;
+                        synchronize_backend(split_backend);
+                        split_backend_ready_for_input_copies = true;
+                    }
                 } else if constexpr (collect_split_stats) {
                     ++split_stats.n_syncs_elided;
                 }
 
                 // the copy callback (set by the user) may copy only part of a host weight, e.g. the used MoE experts
                 // (selective expert copying moved out of the scheduler upstream, #29943)
-                if (sched->callback_copy != NULL && ggml_backend_sched_is_host_weight(input) &&
+                // GGML_SCHED_CPU_SPLIT_EVENT_SYNC: CPU split reading a GPU-produced input waits on the producing split only
+                ggml_backend_event_t producer_ev = NULL;
+                if (split_event_sync && input_backend != split_backend &&
+                        ggml_backend_dev_type(ggml_backend_get_device(split_backend)) == GGML_BACKEND_DEVICE_TYPE_CPU &&
+                        ggml_backend_dev_type(ggml_backend_get_device(input_backend)) != GGML_BACKEND_DEVICE_TYPE_CPU) {
+                    auto it = split_producer.find(input);
+                    if (it != split_producer.end()) {
+                        producer_ev = sched->split_done_events[it->second];
+                    }
+                }
+
+                if (producer_ev != NULL) {
+                    const uint64_t tr_copy = trace ? wp_st_now() : 0;
+                    ggml_sched_span(GGML_SCHED_SPAN_SYNC_BEGIN, span_split, sched->n_splits, input_backend);
+                    ggml_backend_event_synchronize(producer_ev);
+                    ggml_sched_span(GGML_SCHED_SPAN_SYNC_END, span_split, sched->n_splits, input_backend);
+                    // plain tensor copy: CUDA/HIP get_tensor copies on cudaStreamPerThread and waits only for that copy,
+                    // whereas get_tensor_async would queue on the compute stream behind every later split
+                    ggml_backend_tensor_copy(input, input_cpy);
+                    if (trace) {
+                        trace_ev(WP_STE_COPY_BLOCK, tr_copy, input_id);
+                    }
+                    copy_pageable_d2h =
+                        ggml_backend_dev_type(ggml_backend_get_device(input_backend)) == GGML_BACKEND_DEVICE_TYPE_GPU &&
+                        !wp_sched_copy_uses_pinned_host(input_backend, input, input_cpy);
+                } else if (sched->callback_copy != NULL && ggml_backend_sched_is_host_weight(input) &&
+                    (settle_ready(), true) &&
                     sched->callback_copy(split_backend, input, input_cpy, &split->graph, sched->callback_copy_user_data)) {
                     // copied by the callback
                 } else {
@@ -3919,6 +4190,7 @@ static enum ggml_status ggml_backend_sched_compute_splits_impl(ggml_backend_sche
                                   sched->callback_split_user_data);
         }
 
+        ggml_sched_span(GGML_SCHED_SPAN_LAUNCH_BEGIN, split_id, sched->n_splits, split_backend);
         if (!sched->callback_eval) {
             bool measure_graph_entry = false;
             uint64_t graph_entry_start;
@@ -3972,6 +4244,7 @@ static enum ggml_status ggml_backend_sched_compute_splits_impl(ggml_backend_sche
             }
         }
 
+        ggml_sched_span(GGML_SCHED_SPAN_LAUNCHED, split_id, sched->n_splits, split_backend);
         if (trace) {
             tr_launch = wp_st_now();
         }
@@ -3985,6 +4258,20 @@ static enum ggml_status ggml_backend_sched_compute_splits_impl(ggml_backend_sche
         // record the event of this split
         if (sched->events[split_backend_id][sched->cur_copy] != NULL) {
             ggml_backend_event_record(sched->events[split_backend_id][sched->cur_copy], split_backend);
+        }
+
+        // GGML_SCHED_CPU_SPLIT_EVENT_SYNC: completion event of a GPU split and the tensors it computes
+        if (split_event_sync && ggml_backend_dev_type(ggml_backend_get_device(split_backend)) != GGML_BACKEND_DEVICE_TYPE_CPU) {
+            ggml_backend_event_t & done_ev = sched->split_done_events[split_id];
+            if (done_ev == NULL) {
+                done_ev = ggml_backend_event_new(split_backend->device);
+            }
+            if (done_ev != NULL) {
+                ggml_backend_event_record(done_ev, split_backend);
+                for (int j = 0; j < split->graph.n_nodes; j++) {
+                    split_producer[split->graph.nodes[j]] = split_id;
+                }
+            }
         }
 
         if (trace) {
@@ -4125,6 +4412,10 @@ void ggml_backend_sched_free(ggml_backend_sched_t sched) {
         }
         ggml_backend_event_free(sched->prefetch_events[b]);
     }
+    for (int i = 0; i < sched->split_done_events_cap; i++) {
+        ggml_backend_event_free(sched->split_done_events[i]);
+    }
+    free(sched->split_done_events);
     for (int c = 0; c < GGML_SCHED_MAX_COPIES; c++) {
         if (sched->input_staging[c] != NULL) {
             ggml_backend_buffer_free(sched->input_staging[c]);
@@ -4618,7 +4909,9 @@ void ggml_backend_sched_synchronize(ggml_backend_sched_t sched) {
     GGML_ASSERT(sched);
     const ggml_host_phase_scope phase(GGML_HOST_PHASE_SYNC);
     for (int i = 0; i < sched->n_backends; i++) {
+        ggml_sched_span(GGML_SCHED_SPAN_SYNC_BEGIN, -1, sched->n_splits, sched->backends[i]);
         ggml_backend_synchronize(sched->backends[i]);
+        ggml_sched_span(GGML_SCHED_SPAN_SYNC_END, -1, sched->n_splits, sched->backends[i]);
     }
     if (!sched->is_alloc) {
         // if the graph is not already allocated, always use copy 0 after a synchronization

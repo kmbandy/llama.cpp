@@ -2921,6 +2921,7 @@ struct llama_model_qwen4exp : public llama_model_base {
         struct hc_mix {
             ggml_tensor * cur;     // the mixed [n_embd, T] stream
             ggml_tensor * inject;  // [hc, T] scatter weights, null when the inject weights are null
+            bool          inject_activated = false;  // inject is already 2*sigmoid (fused, WP_HC_FUSE_IMPL=radiance)
         };
 
         hc_mix build_hc_mix(
@@ -2936,6 +2937,7 @@ struct llama_model_qwen4exp : public llama_model_base {
                     ggml_tensor * residual,
                     ggml_tensor * block_out,
                     ggml_tensor * inject,
+                           bool   inject_activated,
                             int   il);
 
         ggml_tensor * build_layer_attn(
@@ -2947,26 +2949,43 @@ struct llama_model_qwen4exp : public llama_model_base {
                             int   il);
 
         // dense self-attention over the cells the QSA mask keeps
+        // QSA per-ubatch state: the pooled block keys and the indexer queries, scored per query tile
+        struct qsa_keys {
+            ggml_tensor * pooled = nullptr; // [idx_dim, 1, n_pool]
+            ggml_tensor * q      = nullptr; // [idx_dim, n_idx_h, n_tokens]
+        };
+
         ggml_tensor * build_attn_qsa(
         llm_graph_input_attn_kv * inp,
                     ggml_tensor * q_cur,
                     ggml_tensor * k_cur,
                     ggml_tensor * v_cur,
-                    ggml_tensor * sel,
-                        int64_t   n_sel,
+          llm_graph_input_kpool * inp_kpool,
+                 const qsa_keys & keys,
                           float   kq_scale,
                             int   il);
 
         // the QSA layers share one set of k-pool inputs, see llama_memory_hybrid_idx
         llm_graph_input_kpool * build_inp_kpool(const llama_memory_hybrid_idx_context * mctx_hyb);
 
-        // QSA: the additive mask [n_kv, n_tokens] of the top blocks and the tail
-        ggml_tensor * build_qsa_sel(
+        // QSA: write the indexer keys, pool the blocks this ubatch completes, project the indexer queries
+        qsa_keys build_qsa_keys(
   const llama_memory_hybrid_idx_context * mctx_hyb,
           llm_graph_input_kpool * inp_kpool,
                     ggml_tensor * cur,
                     ggml_tensor * inp_pos,
                             int   il);
+
+        // QSA: the additive mask [n_kv, nt] of the top blocks and the tail for tokens [t0, t0 + nt), or with
+        // as_idx the selected cells themselves, I32 [n_sel, nt] with dead slots (invisible pools) as -1 and
+        // missing cells as the n_kv sentinel, for ggml_flash_attn_ext_sel
+        ggml_tensor * build_qsa_sel_tile(
+          llm_graph_input_kpool * inp_kpool,
+                 const qsa_keys & keys,
+                        int64_t   t0,
+                        int64_t   nt,
+                            int   il,
+                           bool   as_idx = false);
 
         ggml_tensor * build_layer_attn_linear(
              llm_graph_input_rs * inp,
@@ -3040,6 +3059,60 @@ struct llama_model_qwen4exp : public llama_model_base {
         // llama_context::process_ubatch_staged) -- see the "not rebound per
         // stage" deviation noted in the Stage 3 summary.
         void build_trunk_staged(int64_t hc, int32_t stage_il);
+
+        // WP_SPINE_ROW_GROUPS=2 on a prefill ubatch: the trunk as two row lanes A = [0, k) and B = [k, R), built
+        // on the DS4.1 row-group schedule (dsv41-row-group-schedule.h), so lane B's attention runs on the GPU while
+        // lane A's experts are out on the workers and the other way round. Returns false (nothing built) when the
+        // ubatch is not eligible; res_hc is then untouched and the plain loop runs.
+        bool build_trunk_row_groups(
+        const llm_graph_params & params,
+              llm_graph_input_mem_hybrid * inp,
+  const llama_memory_hybrid_idx_context * mctx_hyb,
+           llm_graph_input_kpool * inp_kpool,
+                        int64_t   hc,
+                    ggml_tensor *& res_hc);
+
+        // WP_DECODE_SEQ_LANES=G (alias WP_SPINE_SEQ_LANES; decode): the trunk as G lanes of whole sequences (the
+        // ubatch's consecutive seq-major sequences), each with its own recurrent window and stream slice. Same contract
+        // as build_trunk_row_groups.
+        bool build_trunk_seq_lanes(
+        const llm_graph_params & params,
+              llm_graph_input_mem_hybrid * inp,
+  const llama_memory_hybrid_idx_context * mctx_hyb,
+           llm_graph_input_kpool * inp_kpool,
+                        int64_t   hc,
+                    ggml_tensor *& res_hc);
+
+        // one lane's layer up to the expert issue, and from the wait on
+        struct rg_pre {
+            ggml_tensor * res_hc  = nullptr;  // after the attention combine
+            ggml_tensor * inject  = nullptr;  // the FFN mix's scatter weights
+            ggml_tensor * moe_out = nullptr;  // the issued dispatch
+            ggml_tensor * shexp   = nullptr;  // the gated shared expert, pinned after the issue
+            bool          inject_activated = false;  // see hc_mix::inject_activated
+        };
+
+        // the routed-expert issue and the gated shared expert of build_layer_ffn, without the wait
+        std::pair<ggml_tensor *, ggml_tensor *> build_layer_ffn_issue(ggml_tensor * cur, int il);
+
+        // WP_QWEN4EXP_FFN_MERGE: merged shared gate|up (one FP8 matmul) and merged router|shared-gate (one f32 matmul).
+        // Both need the merged layer fields; the caller also checks the field is non-null.
+        static bool ffn_merge_on();
+        ggml_tensor * build_shexp_merged(ggml_tensor * cur, int il);
+        std::pair<ggml_tensor *, ggml_tensor *> build_router_merged(ggml_tensor * cur, int il);
+
+        // set on a lane builder: its rows [r0, r0 + n_tokens) of the R-row ubatch, and the full-width PLE rows
+        // inputs both lanes view (one host hash per PLE layer, as without lanes)
+        struct rg_lane_ctx {
+            int64_t r0 = 0;
+            int64_t R  = 0;
+            std::map<int, ggml_tensor *> * ple_rows = nullptr;
+            // QSA attention over a stream slice: the lane's first stream (relative to the ubatch's first stream) and
+            // its stream count. nstrm == 0 keeps K/V as the full ubatch's streams.
+            int64_t strm0 = 0;
+            int64_t nstrm = 0;
+        };
+        const rg_lane_ctx * rg_lane = nullptr;
 
     };
 

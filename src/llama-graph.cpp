@@ -21,6 +21,7 @@
 #include "llama-memory-hybrid-iswa.h"
 #include "llama-memory-recurrent.h"
 #include "pipeline/pipe-expert-dispatch-graph.h"
+#include "pipeline/pipe-local-experts.h"
 
 #include <atomic>
 #include <cassert>
@@ -1868,7 +1869,7 @@ llm_graph_input_dsv4_rowgroup * llm_graph_context::build_inp_dsv4_rowgroup(
     auto inp = std::make_unique<llm_graph_input_dsv4_rowgroup>(cparams, mctx_cur, group, k, R);
     auto & f = *inp->facade;
     const uint32_t width = inp->get_width();
-    const std::string tag = group == 0 ? "_gA" : "_gB";
+    const std::string tag = group == 0 ? "_gA" : group == 1 ? "_gB" : group == 2 ? "_gC" : "_gD";
 
     inp->inp_pos = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, width);
     ggml_set_input(inp->inp_pos);
@@ -2379,7 +2380,8 @@ void llm_graph_context::cb(ggml_tensor * cur, const char * name, int il) const {
     if (cb_func) {
         if (row_group_idx >= 0) {
             // WP_SPINE_ROW_GROUPS: tag group-emitted names, e.g. ffn_moe_issued_gA-12
-            const std::string tagged = std::string(name) + (row_group_idx == 0 ? "_gA" : "_gB");
+            const char * rg_tag = row_group_idx == 0 ? "_gA" : row_group_idx == 1 ? "_gB" : row_group_idx == 2 ? "_gC" : "_gD";
+            const std::string tagged = std::string(name) + rg_tag;
             cb_func(ubatch, cur, tagged.c_str(), il);
             return;
         }
@@ -2387,9 +2389,48 @@ void llm_graph_context::cb(ggml_tensor * cur, const char * name, int il) const {
     }
 }
 
-ggml_tensor * llm_graph_context::shexp_after_issue(ggml_tensor * cur, int il) {
+ggml_tensor * llm_graph_context::shexp_after_issue(ggml_tensor * cur, int il, const ggml_tensor * w_hint) {
     if (!moe_dispatch_split_shexp || expert_dispatch == nullptr || il < 0 || cur == nullptr) {
         return cur;
+    }
+    // WP_SHEXP_SPINE_PIN=1 (default off), in-process local experts only: build the shared-expert input from the spine's
+    // own data and pin it to the GPU that holds the shared-expert weights. Unpinned, graph-order expansion placed these
+    // nodes (and the shexp FP8_QUANT_ROT) on the local-expert GPU, so the spine's shexp split waited for the routed
+    // experts. The default issue edge is kept as a dead end on the local GPU so the dispatch structure is unchanged.
+    // Bit-identical to the gated form: elem0 += +0 (same +0 construction as WP_SHEXP_NO_GATE).
+    static const bool spine_pin = [] {
+        const char * e = std::getenv("WP_SHEXP_SPINE_PIN");
+        return e != nullptr && e[0] == '1';
+    }();
+    ggml_backend_t local_be = expert_dispatch->local_compute_backend();
+    if (spine_pin && w_hint != nullptr && w_hint->buffer != nullptr && local_be != nullptr && sched != nullptr) {
+        ggml_backend_t spine_be = nullptr;
+        ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(w_hint->buffer);
+        for (int i = 0; i < ggml_backend_sched_get_n_backends(sched); ++i) {
+            ggml_backend_t b = ggml_backend_sched_get_backend(sched, i);
+            if (b != local_be && ggml_backend_dev_type(ggml_backend_get_device(b)) == GGML_BACKEND_DEVICE_TYPE_GPU &&
+                ggml_backend_supports_buft(b, buft)) {
+                spine_be = b;
+                break;
+            }
+        }
+        if (spine_be != nullptr) {
+            ggml_tensor * keep = ggml_scale(ctx0, ggml_view_1d(ctx0, cur, 1, 0), 1.0f);   // 1 element: a graph output, never freed
+            ggml_backend_sched_set_tensor_backend(sched, keep, local_be);
+            keep = expert_dispatch->after_issue(ctx0, keep, il, row_group_idx);
+            ggml_backend_sched_set_tensor_backend(sched, keep, local_be);
+            ggml_build_forward_expand(gf, keep);
+            ggml_tensor * g    = ggml_scale(ctx0, cur, 1.0f);
+            ggml_tensor * e0   = ggml_view_1d(ctx0, cur, 1, 0);
+            ggml_tensor * sq   = ggml_sqr(ctx0, e0);
+            ggml_tensor * zero = ggml_scale_bias(ctx0, sq, 0.0f, 0.0f);
+            g = ggml_acc_inplace(ctx0, g, zero, g->nb[1], g->nb[2], g->nb[3], 0);
+            for (ggml_tensor * t : { g->src[0], sq, zero, g }) {
+                ggml_backend_sched_set_tensor_backend(sched, t, spine_be);
+            }
+            cb(g, "ffn_shexp_in", il);
+            return g;
+        }
     }
     // Distinct tensor so acc_inplace cannot alias the activations issue reads.
     // scale(1) is a real op (new storage); after_issue then pins that storage
@@ -2417,10 +2458,203 @@ ggml_tensor * llm_graph_context::shexp_after_issue(ggml_tensor * cur, int il) {
     return gated;
 }
 
+ggml_tensor * llm_graph_context::build_local_experts_partial(ggml_tensor * x,
+                                                             ggml_tensor * selected,
+                                                             ggml_tensor * weights,
+                                                             int           il,
+                                                             float         swiglu_clamp,
+                                                             int32_t       group,
+                                                             int32_t       chunk_index,
+                                                             bool          last_chunk) const {
+    pipe_local_experts::provider * local = pipe_local_experts::get_provider();
+    GGML_ASSERT(local != nullptr && local->has_layer(il));
+    GGML_ASSERT(expert_dispatch != nullptr);
+
+    const int64_t n_embd = x->ne[0];
+    const int64_t n_tok  = selected->ne[1];
+    const int64_t n_used = selected->ne[0];
+    GGML_ASSERT(x->ne[1] == n_tok && weights->ne[1] == n_used && weights->ne[2] == n_tok);
+
+    ggml_tensor * mask = local->mask(il);
+    GGML_ASSERT(mask != nullptr && mask->type == GGML_TYPE_I32);
+    const pipe_local_experts::layer_consts cl = local->consts(il);
+    const int slot = expert_dispatch->local_offset_slot(group, chunk_index);
+
+    // The GPU backend that owns the arena. Pinned on every node this function creates, so the local node
+    // and its input chain never land on CPU (the paired wait stays on CPU).
+    ggml_backend_t local_backend = expert_dispatch->local_compute_backend();
+    GGML_ASSERT(local_backend != nullptr);
+
+    // Input: a fresh copy of x, pinned after the issue op (same pattern as shexp_after_issue), so the
+    // page-ins prepare() enqueued for this chunk are issued before the node runs.
+    ggml_tensor * x_cp = ggml_scale(ctx0, x, 1.0f);
+    ggml_backend_sched_set_tensor_backend(sched, x_cp, local_backend);
+    ggml_tensor * x_in = expert_dispatch->after_issue(ctx0, x_cp, il, row_group_idx);
+    ggml_backend_sched_set_tensor_backend(sched, x_in, local_backend);
+    x_in = ggml_reshape_2d(ctx0, x_in, n_embd, n_tok);
+    ggml_tensor * rw2 = ggml_reshape_2d(ctx0, weights, n_used, n_tok);
+    // The spine's top-k ids are an argsort view (row stride n_expert), but the op needs dense [top_k, T] I32.
+    ggml_tensor * ids_in = ggml_cont(ctx0, selected);
+    ggml_backend_sched_set_tensor_backend(sched, ids_in, local_backend);
+
+    // Ring mode (WP_LOCAL_EXPERT_RING, prefill): the pager's copy stream fills this layer's ring slot. The GATE
+    // spins on the device until that copy is done and passes the ids through, so the masked node reads the ring
+    // without any host wait. The SIGNAL after the node releases the slot for the pager. Default: no ring.
+    // Ring mode also switches the arena and the offset tables to the static ring tensors; decode-sized nodes keep
+    // the pool arena and the per-chunk tables written by prepare().
+    // Last consumer of the layer in this graph: the last chunk, and with row groups the last lane (lane G-1). Only
+    // the last consumer's SIGNAL advances gen_done; every arm's GATE reads it (expect = gen_done + 1 at run time).
+    const bool ring_last = last_chunk && (row_group_idx < 0 || row_group_idx == row_group_count - 1);
+    // WP_LOCAL_DEVTABLE: decode-sized nodes (and every decode publish) read the provider's static per-layer device
+    // tables (pinned VRAM slot or in-place pinned host blob per expert): no ring, no decode gate, no phase tag.
+    ggml_tensor * dt_g = nullptr;
+    ggml_tensor * dt_u = nullptr;
+    ggml_tensor * dt_d = nullptr;
+    const bool devtable = pipe_local_experts::devtable_knob() &&
+                          (n_tok <= pipe_local_experts::devtable_max_tokens() ||
+                           expert_dispatch->decode_gate_active(il, slot)) &&
+                          local->devtable(il, &dt_g, &dt_u, &dt_d);
+    const pipe_local_experts::ring_bind ring =
+        devtable ? pipe_local_experts::ring_bind{} : local->ring_arm(il, n_tok, ring_last, expert_dispatch->ring_granted());
+    ggml_tensor * arena_in = local->arena(il);
+    ggml_tensor * off_g_in = devtable ? dt_g : local->off_gate(il, slot);
+    ggml_tensor * off_u_in = devtable ? dt_u : local->off_up(il, slot);
+    ggml_tensor * off_d_in = devtable ? dt_d : local->off_down(il, slot);
+    if (ring.flag != nullptr) {
+        ids_in = ggml_wp_flag_gate(ctx0, ids_in, ring.flag, ring.gen_done, ring.timeout_ms, ring.fail);
+        ggml_backend_sched_set_tensor_backend(sched, ids_in, local_backend);
+        arena_in = ring.arena;
+        off_g_in = ring.off_gate;
+        off_u_in = ring.off_up;
+        off_d_in = ring.off_down;
+    }
+    // WP_ASYNC_ISSUE_DECODE: this (layer, slot) was built as a decode publish (dispatcher, build time). Its ids wait on the
+    // device gate that prepare_signal() writes on the compute stream; the SIGNAL after the node advances gen_done. The
+    // pool arena and the slot's offset tables are used, as without the gate.
+    pipe_local_experts::decode_gate dgate{};
+    const bool decode_gated = !devtable && ring.flag == nullptr && expert_dispatch->decode_gate_active(il, slot) &&
+                              local->decode_gate_bind(il, slot, dgate);
+    if (decode_gated && !dgate.internal_gate) {
+        ids_in = ggml_wp_flag_gate(ctx0, ids_in, dgate.flag, dgate.gen_done, dgate.timeout_ms, dgate.fail);
+        ggml_backend_sched_set_tensor_backend(sched, ids_in, local_backend);
+    }
+
+    ggml_tensor * h_a_gu = local->h_a_gu(il);
+    ggml_tensor * h_a_dn = local->h_a_dn(il);
+    // A null h_a makes the op skip the rotation silently, so a Kronecker role must have its factor.
+    GGML_ASSERT((cl.rot_kind_gu != GGML_ML8_ROTATION_KIND_KRONECKER_ORTH_SYLVESTER || h_a_gu != nullptr) &&
+                (cl.rot_kind_dn != GGML_ML8_ROTATION_KIND_KRONECKER_ORTH_SYLVESTER || h_a_dn != nullptr));
+
+    ggml_tensor * fy = ggml_ml8_moe_ffn_masked(ctx0, x_in, ids_in, rw2,
+            arena_in, off_g_in, off_u_in, off_d_in,
+            mask, h_a_gu, h_a_dn,
+            (int) n_embd, cl.n_ff, (int) mask->ne[0], (int) n_used, swiglu_clamp,
+            cl.rot_a_gu, cl.rot_b_gu, cl.rot_a_dn, cl.rot_b_dn);
+    // WP_LOCAL_EXPERT_ACT_MODE: unset -> leave the op default (act_mode 0 = auto). "1" forces fp8
+    // activations, "2" forces bf16 (op_params[12], same index the CUDA op reads).
+    {
+        static const int32_t s_act_mode_override = []() {
+            const char * e = std::getenv("WP_LOCAL_EXPERT_ACT_MODE");
+            if (e == nullptr || e[0] == '\0') {
+                return -1;
+            }
+            if (e[0] == '1' && e[1] == '\0') {
+                LLAMA_LOG_INFO("local experts: act_mode override=%d\n", 1);
+                return 1;
+            }
+            if (e[0] == '2' && e[1] == '\0') {
+                LLAMA_LOG_INFO("local experts: act_mode override=%d\n", 2);
+                return 2;
+            }
+            LLAMA_LOG_WARN("WP_LOCAL_EXPERT_ACT_MODE=%s not recognized (expected 1 or 2), ignoring\n", e);
+            return -1;
+        }();
+        if (s_act_mode_override >= 0) {
+            ggml_ml8_moe_ffn_set_act_mode(fy, s_act_mode_override);
+        }
+    }
+    // Rotation kind as the worker's moe_v1 node: the op only selects kind 1 (h_a set) or none by default.
+    if (cl.rot_kind_gu == GGML_ML8_ROTATION_KIND_BLOCK_HADAMARD) {
+        fy->op_params[10] = GGML_ML8_ROTATION_KIND_BLOCK_HADAMARD;
+    }
+    if (cl.rot_kind_dn == GGML_ML8_ROTATION_KIND_BLOCK_HADAMARD) {
+        fy->op_params[11] = GGML_ML8_ROTATION_KIND_BLOCK_HADAMARD;
+    }
+    // WP_LOCAL_PHASED: tag the node with its (layer, slot) key. The CUDA op then takes the page-in waits the prepare
+    // armed for that key mid-op (resident experts first). No armed entry: the op runs exactly as untagged.
+    if (pipe_local_experts::phased_knob() && !devtable) {
+        fy->op_params[14] = pipe_local_experts::phase_key(il, slot);
+        // WP_LOCAL_PHASED_RESIDENT: no GATE op above; the node waits on the bound gate words itself.
+        fy->op_params[15] = (decode_gated && dgate.internal_gate) ? 1 : 0;
+    }
+    ggml_backend_sched_set_tensor_backend(sched, fy, local_backend);
+    cb(fy, "ffn_moe_local_ml8", il);
+    // WP_LOCAL_PHASED_FORK=1 (with WP_LOCAL_PHASED=1): the node's late pass runs on a side stream; everything that reads
+    // fy (the SIGNAL and the cast) is placed where the partial is consumed (complete_moe_dispatch, i.e. the lane's POST),
+    // so the other lanes' work in between is not queued behind the late wait. fy itself is expanded here.
+    static const bool fork_defer = [] {
+        const char * e = std::getenv("WP_LOCAL_PHASED_FORK");
+        return e != nullptr && e[0] == '1' && e[1] == '\0';
+    }();
+    const bool defer = fork_defer && pipe_local_experts::phased_knob() && !devtable && moe_dispatch_split_shexp;
+    const int64_t defer_key = (int64_t) il * 8 + (row_group_idx + 1);
+    if (defer) {
+        ggml_build_forward_expand(gf, fy);
+    }
+    if (ring.flag != nullptr) {
+        // Consumer done with the ring slot once fy has run on this stream. Dead end, so it is forward-expanded.
+        ggml_tensor * sig = ggml_wp_flag_signal(ctx0, fy, ring.consumed, ring_last ? ring.gen_done : nullptr);
+        ggml_backend_sched_set_tensor_backend(sched, sig, local_backend);
+        if (defer) {
+            local_expert_deferred.emplace_back(defer_key, sig);
+        } else {
+            ggml_build_forward_expand(gf, sig);
+        }
+    } else if (decode_gated) {
+        ggml_tensor * sig = ggml_wp_flag_signal(ctx0, fy, dgate.consumed, dgate.gen_done);
+        ggml_backend_sched_set_tensor_backend(sched, sig, local_backend);
+        if (defer) {
+            local_expert_deferred.emplace_back(defer_key, sig);
+        } else {
+            ggml_build_forward_expand(gf, sig);
+        }
+    }
+    ggml_tensor * out = ggml_cast(ctx0, fy, GGML_TYPE_F32);
+    ggml_backend_sched_set_tensor_backend(sched, out, local_backend);
+    cb(out, "ffn_moe_local", il);
+    if (!defer) {
+        ggml_build_forward_expand(gf, out);
+    }
+    return out;
+}
+
 ggml_tensor * llm_graph_context::complete_moe_dispatch(ggml_tensor * moe_or_issued,
                                                        ggml_tensor * shexp,
                                                        int           il) {
     if (moe_dispatch_split_shexp && expert_dispatch != nullptr && il >= 0) {
+        // WP_LOCAL_EXPERT_OWNER: fold the local partial into the same sum as the remote wait. It is added to the
+        // already-gated shared expert, so the shared-expert gate does not scale it.
+        const int64_t local_key = (int64_t) il * 8 + (row_group_idx + 1);
+        for (auto it = local_expert_partials.begin(); it != local_expert_partials.end(); ++it) {
+            if (it->first == local_key) {
+                shexp = ggml_add(ctx0, shexp, it->second);
+                cb(shexp, "ffn_shexp_local", il);
+                local_expert_partials.erase(it);
+                break;
+            }
+        }
+        // WP_LOCAL_PHASED_FORK: the deferred SIGNALs of this layer/lane go right after the partial's consumer.
+        if (!local_expert_deferred.empty()) {
+            ggml_build_forward_expand(gf, shexp);
+            for (auto it = local_expert_deferred.begin(); it != local_expert_deferred.end();) {
+                if (it->first == local_key) {
+                    ggml_build_forward_expand(gf, it->second);
+                    it = local_expert_deferred.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+        }
         // WP_WAIT_ZEROCOPY / WP_WAIT_GPU_FLAG (default off -> mode 0 -> unchanged
         // path below). GGML_OP_WAIT_ADD computes shexp + partial in ONE fp32 add,
         // the same arithmetic and operand order as the ggml_add(shexp, wait) below.
@@ -3095,7 +3329,8 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
          ggml_tensor * down_exps_s,
          ggml_tensor * selected_experts_in,
          ggml_tensor * post_exp_norm,
-               float   post_exp_norm_eps) const {
+               float   post_exp_norm_eps,
+        llm_moe_shexp_fuse * shf) const {
     return build_moe_ffn(
         cur,
         gate_inp,  /* gate_inp_b  */ nullptr,
@@ -3118,7 +3353,8 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         down_exps_s,
         selected_experts_in,
         post_exp_norm,
-        post_exp_norm_eps
+        post_exp_norm_eps,
+        shf
     );
 }
 
@@ -3148,7 +3384,8 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
          ggml_tensor * down_exps_s,
          ggml_tensor * selected_experts_in,
          ggml_tensor * post_exp_norm,
-               float   post_exp_norm_eps) const {
+               float   post_exp_norm_eps,
+        llm_moe_shexp_fuse * shf) const {
     const llm_arch arch = model.arch;
     const int64_t n_embd   = cur->ne[0];
     const int64_t n_tokens = cur->ne[1];
@@ -3239,64 +3476,94 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         cb(selection_probs, "ffn_moe_probs_masked", il);
     }
 
-    // select experts
-    ggml_tensor * selected_experts = selected_experts_in;
-    if (selected_experts == nullptr) {
-        selected_experts = ggml_argsort_top_k(ctx0, selection_probs, n_expert_used); // [n_expert_used, n_tokens]
-        cb(selected_experts->src[0], "ffn_moe_argsort", il);
-    }
-    cb(selected_experts, "ffn_moe_topk", il);
-
-    // [n_expert, n_tokens] router probs, kept before the reshape below (which
-    // makes ne[0] == 1). WP_SCORE_SUMMARY indexes experts along ne[0].
-    ggml_tensor * probs_2d = probs;
-    if (arch == LLM_ARCH_GROVEMOE && n_expert != hparams.n_expert) {
-        // TODO: Use scalar div instead when/if implemented
-        ggml_tensor * f_sel = ggml_cast(ctx0, selected_experts, GGML_TYPE_F32);
-        selected_experts = ggml_cast(ctx0, ggml_scale(ctx0, f_sel, 1.0f / float(hparams.n_group_experts)), GGML_TYPE_I32);
-        probs = ggml_reshape_3d(ctx0, probs, 1, hparams.n_expert, n_tokens);
+    // LLAMA_MOE_ROUTE_FUSED, qwen4exp dispatch (shf in dispatch mode, shexp == nullptr): one GGML_OP_MOE_ROUTE_POST
+    // replaces soft_max .. div after the router logits, and the shared gate sigmoid (shf->sg). The ids and weights keep
+    // the chain's shapes: I32 [K, T] and [1, K, T] f32. Every other config keeps the op chain below.
+    ggml_tensor * selected_experts = nullptr;   // I32 [K, T] (fused) or top_k view [K, T] (chain)
+    ggml_tensor * weights          = nullptr;   // [1, K, T] f32
+    ggml_tensor * probs_2d         = nullptr;   // chain only, WP_SCORE_SUMMARY
+    const bool route_fused = shf != nullptr && shf->shexp == nullptr && shf->shexp_logits != nullptr &&
+        expert_dispatch != nullptr && arch == LLM_ARCH_QWEN4EXP && llm_moe_route_fused_enabled() &&
+        !expert_dispatch->score_summary_enabled() &&
+        probs_in == nullptr && gate_inp_b == nullptr && exp_probs_b == nullptr && selected_experts_in == nullptr &&
+        post_exp_norm == nullptr && !weight_before_ffn && hparams.n_expert_groups <= 1 &&
+        gating_op == LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX && norm_w && (w_scale == 0.0f || w_scale == 1.0f) &&
+        n_expert == 512 && n_expert_used == 10 &&
+        logits->type == GGML_TYPE_F32 && logits->ne[0] == n_expert && logits->ne[1] == n_tokens &&
+        logits->ne[2] == 1 && logits->ne[3] == 1 &&
+        logits->nb[0] == sizeof(float) && logits->nb[1] == n_expert * sizeof(float) &&
+        shf->shexp_logits->type == GGML_TYPE_F32 && shf->shexp_logits->ne[0] == 1 &&
+        shf->shexp_logits->ne[1] == n_tokens && shf->shexp_logits->nb[0] == sizeof(float);
+    if (route_fused) {
+        ggml_tensor * rt = ggml_moe_route_post(ctx0, logits, shf->shexp_logits, (int32_t) n_expert_used);
+        cb(rt, "ffn_moe_route_post", il);
+        selected_experts = ggml_moe_route_post_ids(ctx0, rt);
+        weights = ggml_reshape_3d(ctx0, ggml_moe_route_post_weights(ctx0, rt), 1, n_expert_used, n_tokens);
+        shf->sg = ggml_moe_route_post_shgate(ctx0, rt);
+        cb(selected_experts, "ffn_moe_topk", il);
+        cb(weights, "ffn_moe_weights", il);
+        cb(shf->sg, "shared_expert_gate_sigmoid", il);
+        ggml_build_forward_expand(gf, weights);
     } else {
-        probs = ggml_reshape_3d(ctx0, probs, 1, n_expert, n_tokens);
-    }
-
-    ggml_tensor * weights = ggml_get_rows(ctx0, probs, selected_experts); // [1, n_expert_used, n_tokens]
-    cb(weights, "ffn_moe_weights", il);
-
-
-    if (gating_op == LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX_WEIGHT) {
-        weights = ggml_reshape_2d(ctx0, weights, n_expert_used, n_tokens);
-        weights = ggml_soft_max(ctx0, weights); // [n_expert_used, n_tokens]
-        weights = ggml_reshape_3d(ctx0, weights, 1, n_expert_used, n_tokens);
-        cb(weights, "ffn_moe_weights_softmax", il);
-    }
-
-    if (norm_w) {
-        weights = ggml_reshape_2d(ctx0, weights, n_expert_used, n_tokens);
-
-        ggml_tensor * weights_sum = ggml_sum_rows(ctx0, weights); // [1, n_tokens]
-        cb(weights_sum, "ffn_moe_weights_sum", il);
-
-        if (arch == LLM_ARCH_DEEPSEEK41) {
-            // model.py Gate.forward: weights / (sum + 1e-20); the sum can fall below the F16 clamp below
-            weights_sum = ggml_scale_bias(ctx0, weights_sum, 1.0f, 1e-20f);
-        } else {
-            // Avoid division by zero, clamp to smallest number representable by F16
-            weights_sum = ggml_clamp(ctx0, weights_sum, 6.103515625e-5, INFINITY);
+        // select experts
+        selected_experts = selected_experts_in;
+        if (selected_experts == nullptr) {
+            selected_experts = ggml_argsort_top_k(ctx0, selection_probs, n_expert_used); // [n_expert_used, n_tokens]
+            cb(selected_experts->src[0], "ffn_moe_argsort", il);
         }
-        cb(weights_sum, "ffn_moe_weights_sum_clamped", il);
+        cb(selected_experts, "ffn_moe_topk", il);
 
-        weights = ggml_div(ctx0, weights, weights_sum); // [n_expert_used, n_tokens]
-        cb(weights, "ffn_moe_weights_norm", il);
+        // [n_expert, n_tokens] router probs, kept before the reshape below (which
+        // makes ne[0] == 1). WP_SCORE_SUMMARY indexes experts along ne[0].
+        probs_2d = probs;
+        if (arch == LLM_ARCH_GROVEMOE && n_expert != hparams.n_expert) {
+            // TODO: Use scalar div instead when/if implemented
+            ggml_tensor * f_sel = ggml_cast(ctx0, selected_experts, GGML_TYPE_F32);
+            selected_experts = ggml_cast(ctx0, ggml_scale(ctx0, f_sel, 1.0f / float(hparams.n_group_experts)), GGML_TYPE_I32);
+            probs = ggml_reshape_3d(ctx0, probs, 1, hparams.n_expert, n_tokens);
+        } else {
+            probs = ggml_reshape_3d(ctx0, probs, 1, n_expert, n_tokens);
+        }
 
-        weights = ggml_reshape_3d(ctx0, weights, 1, n_expert_used, n_tokens);
+        weights = ggml_get_rows(ctx0, probs, selected_experts); // [1, n_expert_used, n_tokens]
+        cb(weights, "ffn_moe_weights", il);
+
+
+        if (gating_op == LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX_WEIGHT) {
+            weights = ggml_reshape_2d(ctx0, weights, n_expert_used, n_tokens);
+            weights = ggml_soft_max(ctx0, weights); // [n_expert_used, n_tokens]
+            weights = ggml_reshape_3d(ctx0, weights, 1, n_expert_used, n_tokens);
+            cb(weights, "ffn_moe_weights_softmax", il);
+        }
+
+        if (norm_w) {
+            weights = ggml_reshape_2d(ctx0, weights, n_expert_used, n_tokens);
+
+            ggml_tensor * weights_sum = ggml_sum_rows(ctx0, weights); // [1, n_tokens]
+            cb(weights_sum, "ffn_moe_weights_sum", il);
+
+            if (arch == LLM_ARCH_DEEPSEEK41) {
+                // model.py Gate.forward: weights / (sum + 1e-20); the sum can fall below the F16 clamp below
+                weights_sum = ggml_scale_bias(ctx0, weights_sum, 1.0f, 1e-20f);
+            } else {
+                // Avoid division by zero, clamp to smallest number representable by F16
+                weights_sum = ggml_clamp(ctx0, weights_sum, 6.103515625e-5, INFINITY);
+            }
+            cb(weights_sum, "ffn_moe_weights_sum_clamped", il);
+
+            weights = ggml_div(ctx0, weights, weights_sum); // [n_expert_used, n_tokens]
+            cb(weights, "ffn_moe_weights_norm", il);
+
+            weights = ggml_reshape_3d(ctx0, weights, 1, n_expert_used, n_tokens);
+        }
+        if (w_scale != 0.0f && w_scale != 1.0f) {
+            weights = ggml_scale(ctx0, weights, w_scale);
+            cb(weights, "ffn_moe_weights_scaled", il);
+        }
+
+        //call early so that topk-moe can be used
+        ggml_build_forward_expand(gf, weights);
     }
-    if (w_scale != 0.0f && w_scale != 1.0f) {
-        weights = ggml_scale(ctx0, weights, w_scale);
-        cb(weights, "ffn_moe_weights_scaled", il);
-    }
-
-    //call early so that topk-moe can be used
-    ggml_build_forward_expand(gf, weights);
 
     if (expert_dispatch != nullptr) {
         if (type_op != LLM_FFN_SILU || weight_before_ffn || up_exps_b != nullptr ||
@@ -3311,6 +3578,13 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         const float dispatch_swiglu_clamp = il >= 0 ? hparams.swiglu_clamp_exp[il] : 0.0f;
         const bool chunked = expert_dispatch->dispatch_chunks() == 2 && n_tokens >= 64;
         const bool split_shexp = moe_dispatch_split_shexp && il >= 0;
+        // WP_LOCAL_EXPERT_OWNER: qwen4exp only. With a provider that owns this layer, the local experts run as a
+        // masked ML8 node after the issue (split path only); the remote dispatch keeps the other owners' experts.
+        pipe_local_experts::provider * local_prov = arch == LLM_ARCH_QWEN4EXP ? pipe_local_experts::get_provider() : nullptr;
+        const bool local_on = local_prov != nullptr && il >= 0 && local_prov->has_layer(il);
+        if (local_on && !split_shexp) {
+            GGML_ABORT("WP_LOCAL_EXPERT_OWNER: local experts need the split shexp dispatch path");
+        }
         static std::atomic<int> dispatch_gate_logged{ 0 };
         if (il == 0 && n_tokens >= 64 &&
             dispatch_gate_logged.fetch_add(1, std::memory_order_relaxed) < 6) {
@@ -3325,6 +3599,9 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
                 GGML_ASSERT(expert_dispatch->begin_issue_build(ctx0, il));
             }
             if (chunked) {
+                // WP_LOCAL_GPU_PREDICT: the chunked issue does not carry the predict op; drop a pending prediction
+                // so it cannot attach to a later layer.
+                expert_dispatch->clear_pred_next();
                 const int64_t n_first = n_tokens / 2;
                 const int64_t n_second = n_tokens - n_first;
                 const int64_t n_expert_used_i = selected_experts->ne[0];
@@ -3345,22 +3622,61 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
                     ctx0, cur_b, selected_b, weights_b, il, dispatch_swiglu_clamp, 1, 2, issue_a,
                     cur, selected_experts, weights, n_first);
                 moe_out = ggml_concat(ctx0, issue_a, issue_b, 1);
+                if (local_on) {
+                    // Same group / chunk as the issue_a / issue_b build_issue() calls above (group -1).
+                    ggml_tensor * local_a = build_local_experts_partial(cur_a, selected_a, weights_a, il, dispatch_swiglu_clamp, -1, 0, false);
+                    ggml_tensor * local_b = build_local_experts_partial(cur_b, selected_b, weights_b, il, dispatch_swiglu_clamp, -1, 1, true);
+                    local_expert_partials.emplace_back((int64_t) il * 8 + (row_group_idx + 1),
+                                                       ggml_concat(ctx0, local_a, local_b, 1));
+                }
             } else {
                 // WP_SCORE_SUMMARY=1 only (decode, unchunked): hand the unbiased router
                 // probs to the issue op as an extra read-only source.
                 if (n_tokens <= 16 && expert_dispatch->score_summary_enabled()) {
                     expert_dispatch->set_score_probs(il, probs_2d);
                 }
-                // row_group_idx >= 0 (WP_SPINE_ROW_GROUPS): keyed layer*2+group, chunk 0 of 1.
+                // row_group_idx >= 0 (WP_SPINE_ROW_GROUPS): keyed by the dispatcher's op_context key, chunk 0 of 1.
                 moe_out = expert_dispatch->build_issue(ctx0, cur, selected_experts, weights, il,
                                                        dispatch_swiglu_clamp, 0, 1, nullptr, nullptr, nullptr,
                                                        nullptr, 0, row_group_idx);
+                if (local_on) {
+                    local_expert_partials.emplace_back((int64_t) il * 8 + (row_group_idx + 1),
+                        build_local_experts_partial(cur, selected_experts, weights, il, dispatch_swiglu_clamp,
+                                                    row_group_idx, 0, true));
+                }
+                // WP_LOCAL_GPU_PREDICT: the predict op runs after the issue (`after` = moe_out) on the CPU backend,
+                // with the issue op, so it never gets ahead of the send.
+                if (ggml_tensor * pred = expert_dispatch->build_pred_next_op(ctx0, il, moe_out)) {
+                    ggml_backend_sched_set_tensor_backend(sched, pred, backend_cpu);
+                    ggml_build_forward_expand(gf, pred);
+                }
             }
         } else {
+            // WP_LOCAL_GPU_PREDICT: this path does not carry the predict op; drop a pending prediction.
+            expert_dispatch->clear_pred_next();
             moe_out = expert_dispatch->build(ctx0, cur, selected_experts, weights, il, dispatch_swiglu_clamp,
                                              chunked);
         }
-        ggml_backend_sched_set_tensor_backend(sched, moe_out, backend_cpu);
+        if (moe_out->op == GGML_OP_WP_ISSUE_PUBLISH) {
+            // WP_ASYNC_ISSUE_GPU: the publish op is a GPU op (copies the request to host-mapped memory and signals
+            // the poller); it must run on the spine's GPU backend, never on the CPU backend like the CPU issue op.
+            ggml_backend_t gpu_backend = expert_dispatch->local_compute_backend();
+            if (gpu_backend == nullptr) {
+                // invariant: a GPU backend, not a fixed index (index 0 is only a last resort)
+                for (int i = 0; i < ggml_backend_sched_get_n_backends(sched) && gpu_backend == nullptr; ++i) {
+                    ggml_backend_t b = ggml_backend_sched_get_backend(sched, i);
+                    if (ggml_backend_dev_type(ggml_backend_get_device(b)) == GGML_BACKEND_DEVICE_TYPE_GPU) {
+                        gpu_backend = b;
+                    }
+                }
+                if (gpu_backend == nullptr) {
+                    gpu_backend = ggml_backend_sched_get_backend(sched, 0);
+                }
+            }
+            ggml_backend_sched_set_tensor_backend(sched, moe_out, gpu_backend);
+        } else {
+            ggml_backend_sched_set_tensor_backend(sched, moe_out, backend_cpu);
+        }
         cb(moe_out, split_shexp ? "ffn_moe_issued" : "ffn_moe_out", il);
         if (moe_out->op == GGML_OP_MAP_CUSTOM3 || expert_dispatch->is_score_issue_tensor(moe_out)) {
             expert_dispatch->mark_issue_tensor(moe_out, il, 0, row_group_idx);
@@ -3614,6 +3930,14 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
 // expert matmul is the ml8 path: apply input transform (AWQ * Kronecker
 // rotation) then ggml_ml8_mul_mat_id with per-expert centroid LUT sidecar.
 // Only the SILU/SWIGLU op-type is implemented (covers Qwen3.5/3.6 MoE).
+bool llm_moe_route_fused_enabled() {
+    static const bool on = [] {
+        const char * e = std::getenv("LLAMA_MOE_ROUTE_FUSED");
+        return e != nullptr && e[0] == '1';
+    }();
+    return on;
+}
+
 ggml_tensor * llm_graph_context::build_moe_ffn_ml8(
          ggml_tensor * cur,
          ggml_tensor * gate_inp,
@@ -3634,7 +3958,9 @@ ggml_tensor * llm_graph_context::build_moe_ffn_ml8(
                 bool   norm_w,
                float   w_scale,
         llama_expert_gating_func_type gating_op,
-                 int   il) const {
+                 int   il,
+         ggml_tensor * logits_pre,
+        llm_moe_shexp_fuse * shf) const {
     auto is_ml8 = [](const ggml_tensor * t) {
         return t && (t->type == GGML_TYPE_ML8_4 || t->type == GGML_TYPE_ML8_4_SOA);
     };
@@ -3651,47 +3977,81 @@ ggml_tensor * llm_graph_context::build_moe_ffn_ml8(
     const int64_t n_tokens = cur->ne[1];
 
     // ── Routing: identical to build_moe_ffn (softmax / sigmoid gate → top-k).
-    ggml_tensor * logits = build_lora_mm(gate_inp, cur);
+    // logits_pre: router logits already computed by the caller (merged router weight, view taken upstream)
+    ggml_tensor * logits = logits_pre ? logits_pre : build_lora_mm(gate_inp, cur);
     cb(logits, "ffn_moe_logits", il);
 
-    ggml_tensor * probs = nullptr;
-    switch (gating_op) {
-        case LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX:
-            probs = ggml_soft_max(ctx0, logits); break;
-        case LLAMA_EXPERT_GATING_FUNC_TYPE_SIGMOID:
-            probs = ggml_sigmoid(ctx0, logits); break;
-        case LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX_WEIGHT:
-            probs = logits; break;
-        default:
-            GGML_ABORT("ml8 moe: unsupported gating_op");
+    // ── LLAMA_MOE_ROUTE_FUSED: one GGML_OP_MOE_ROUTE_POST replaces soft_max .. div and the shared gate sigmoid.
+    // Only on the arena path below (it reads the ids and route weights directly); every other config keeps the op chain.
+    const llama_ml8_moe_v1 * arena = nullptr;
+    if (il >= 0 && il < (int) model.layers.size()) {
+        const llama_ml8_moe_v1 & v1 = model.layers[il].ml8_moe_v1;
+        const bool no_awq_r = !up_exps_awq_scale && !gate_exps_awq_scale && !down_exps_awq_scale;
+        if (v1.active() && no_awq_r && v1.n_expert == n_expert && v1.n_embd == n_embd) {
+            arena = &v1;
+        }
     }
-    cb(probs, "ffn_moe_probs", il);
+    const bool route_fused = shf != nullptr && shf->shexp != nullptr && shf->shexp_logits != nullptr && arena != nullptr &&
+        llm_moe_route_fused_enabled() &&
+        gating_op == LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX && norm_w && (w_scale == 0.0f || w_scale == 1.0f) &&
+        n_expert == 512 && n_expert_used == 10 &&
+        logits->type == GGML_TYPE_F32 && logits->ne[0] == n_expert && logits->ne[2] == 1 && logits->ne[3] == 1 &&
+        logits->nb[0] == sizeof(float) && logits->nb[1] == n_expert * sizeof(float) &&
+        shf->shexp_logits->type == GGML_TYPE_F32 && shf->shexp_logits->ne[0] == 1 &&
+        shf->shexp_logits->ne[1] == n_tokens && shf->shexp_logits->nb[0] == sizeof(float) &&
+        shf->shexp->type == GGML_TYPE_F32 && shf->shexp->ne[0] == n_embd && shf->shexp->ne[1] == n_tokens;
 
-    ggml_tensor * selected_experts = ggml_top_k(ctx0, probs, n_expert_used);
-    cb(selected_experts, "ffn_moe_topk", il);
+    ggml_tensor * selected_experts = nullptr;   // I32 [K, T]
+    ggml_tensor * weights          = nullptr;   // [1, K, T] f32 (chain) or [K, T] f32 (fused)
+    ggml_tensor * sg_route         = nullptr;   // [1, T] f32 sigmoid of the shared gate (fused only)
+    if (route_fused) {
+        ggml_tensor * rt = ggml_moe_route_post(ctx0, logits, shf->shexp_logits, (int32_t) n_expert_used);
+        cb(rt, "ffn_moe_route_post", il);
+        selected_experts = ggml_moe_route_post_ids(ctx0, rt);
+        weights          = ggml_moe_route_post_weights(ctx0, rt);
+        sg_route         = ggml_moe_route_post_shgate(ctx0, rt);
+        cb(selected_experts, "ffn_moe_topk", il);
+        cb(weights, "ffn_moe_weights", il);
+    } else {
+        ggml_tensor * probs = nullptr;
+        switch (gating_op) {
+            case LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX:
+                probs = ggml_soft_max(ctx0, logits); break;
+            case LLAMA_EXPERT_GATING_FUNC_TYPE_SIGMOID:
+                probs = ggml_sigmoid(ctx0, logits); break;
+            case LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX_WEIGHT:
+                probs = logits; break;
+            default:
+                GGML_ABORT("ml8 moe: unsupported gating_op");
+        }
+        cb(probs, "ffn_moe_probs", il);
 
-    probs = ggml_reshape_3d(ctx0, probs, 1, n_expert, n_tokens);
-    ggml_tensor * weights = ggml_get_rows(ctx0, probs, selected_experts);
-    cb(weights, "ffn_moe_weights", il);
+        selected_experts = ggml_top_k(ctx0, probs, n_expert_used);
+        cb(selected_experts, "ffn_moe_topk", il);
 
-    if (gating_op == LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX_WEIGHT) {
-        weights = ggml_reshape_2d(ctx0, weights, n_expert_used, n_tokens);
-        weights = ggml_soft_max(ctx0, weights);
-        weights = ggml_reshape_3d(ctx0, weights, 1, n_expert_used, n_tokens);
+        probs = ggml_reshape_3d(ctx0, probs, 1, n_expert, n_tokens);
+        weights = ggml_get_rows(ctx0, probs, selected_experts);
+        cb(weights, "ffn_moe_weights", il);
+
+        if (gating_op == LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX_WEIGHT) {
+            weights = ggml_reshape_2d(ctx0, weights, n_expert_used, n_tokens);
+            weights = ggml_soft_max(ctx0, weights);
+            weights = ggml_reshape_3d(ctx0, weights, 1, n_expert_used, n_tokens);
+        }
+
+        if (norm_w) {
+            weights = ggml_reshape_2d(ctx0, weights, n_expert_used, n_tokens);
+            ggml_tensor * weights_sum = ggml_sum_rows(ctx0, weights);
+            weights_sum = ggml_clamp(ctx0, weights_sum, 6.103515625e-5, INFINITY);
+            weights = ggml_div(ctx0, weights, weights_sum);
+            weights = ggml_reshape_3d(ctx0, weights, 1, n_expert_used, n_tokens);
+        }
+        if (w_scale != 0.0f && w_scale != 1.0f) {
+            weights = ggml_scale(ctx0, weights, w_scale);
+        }
+
+        ggml_build_forward_expand(gf, weights);
     }
-
-    if (norm_w) {
-        weights = ggml_reshape_2d(ctx0, weights, n_expert_used, n_tokens);
-        ggml_tensor * weights_sum = ggml_sum_rows(ctx0, weights);
-        weights_sum = ggml_clamp(ctx0, weights_sum, 6.103515625e-5, INFINITY);
-        weights = ggml_div(ctx0, weights, weights_sum);
-        weights = ggml_reshape_3d(ctx0, weights, 1, n_expert_used, n_tokens);
-    }
-    if (w_scale != 0.0f && w_scale != 1.0f) {
-        weights = ggml_scale(ctx0, weights, w_scale);
-    }
-
-    ggml_build_forward_expand(gf, weights);
 
     cur = ggml_reshape_3d(ctx0, cur, n_embd, 1, n_tokens);
 
@@ -3730,6 +4090,14 @@ ggml_tensor * llm_graph_context::build_moe_ffn_ml8(
                     /* swiglu_clamp */ 0.0f,
                     v1.rot_a_gu, v1.rot_b_gu, v1.rot_a_dn, v1.rot_b_dn);
             cb(fy, "ffn_moe_ml8_fused", il);
+            if (route_fused) {
+                // fused tail: out = shexp * sg + float(fy), one op (replaces cast, mul and add of the caller)
+                ggml_tensor * out = ggml_moe_tail(ctx0, fy, shf->shexp, sg_route);
+                cb(out, "ffn_out", il);
+                ggml_build_forward_expand(gf, out);
+                shf->out = out;
+                return out;
+            }
             ggml_tensor * fout = ggml_cast(ctx0, fy, GGML_TYPE_F32);
             cb(fout, "ffn_moe_out", il);
             ggml_build_forward_expand(gf, fout);
@@ -5507,6 +5875,39 @@ llm_graph_input_dsv4 * llm_graph_context::build_inp_dsv4() const {
     return (llm_graph_input_dsv4 *) res->add_input(std::move(inp));
 }
 
+uint32_t llm_graph_input_rs::lane_head() const {
+    return mctx->get_head() + seq0;
+}
+
+// decode sequence lanes: head row, sequence count and zero row of the lane window (identity when unset)
+static uint32_t rs_lane_head(const llm_graph_input_rs * inp) {
+    return inp->lane_active() ? inp->lane_head() : inp->mctx->get_head();
+}
+
+static void rs_lane_check_seqs(const llm_graph_input_rs * inp, int64_t n_seqs) {
+    GGML_ASSERT(!inp->lane_active() || n_seqs == (int64_t) inp->nseq);
+}
+
+// the lane's rows are the whole of its window: an extra copy row (n_rs > nseq) belongs to no lane
+static uint32_t rs_lane_n_rs(const llm_graph_input_rs * inp, uint32_t n_rs) {
+    if (!inp->lane_active()) {
+        return n_rs;
+    }
+    // n_rs is the whole ubatch's count; the seq-lane gate (lane_safe) guarantees it equals the ubatch's sequence
+    // count, so the lane's window [seq0, seq0+nseq) lies inside it and the lane owns exactly nseq rows.
+    GGML_ASSERT(inp->seq0 + inp->nseq <= n_rs && "decode sequence lanes: lane window outside the ubatch rows");
+    return inp->nseq;
+}
+
+// rs_z only when it is a row of the lane window, otherwise another lane clears it
+static int32_t rs_lane_zero(const llm_graph_input_rs * inp, int32_t rs_z) {
+    if (!inp->lane_active() || rs_z < 0) {
+        return rs_z;
+    }
+    const uint32_t h = inp->lane_head();
+    return ((uint32_t) rs_z >= h && (uint32_t) rs_z < h + inp->nseq) ? rs_z : -1;
+}
+
 ggml_tensor * llm_graph_context::build_rs(
         ggml_tensor * s,
         ggml_tensor * state_copy,
@@ -5615,16 +6016,25 @@ ggml_tensor * llm_graph_context::build_rs(
         const llm_graph_get_rows_fn & get_state_rows) const {
     const auto * kv_state = inp->mctx;
 
+    rs_lane_check_seqs(inp, n_seqs);
+
+    // under LLAMA_GDN_REPLAY this is group 0 (the newest state) at the head row, which lane A wrote
+    if (rs_read_head && !get_state_rows) {
+        GGML_ASSERT(n_seqs == 1 && (inp->lane_active() ? inp->nseq : kv_state->get_n_rs()) == 1 && "WP_SPINE_ROW_GROUPS: lane B needs a single sequence");
+        ggml_tensor * states = ggml_reshape_2d(ctx0, s, state_size, s->ne[1]);
+        return ggml_view_2d(ctx0, states, state_size, n_seqs, states->nb[1], rs_lane_head(inp)*states->nb[1]);
+    }
+
     // LLAMA_GDN_REPLAY: the delta-net state cache (cache_s_l*) is gathered through its own rows
     if (inp->s_copy_s != nullptr && !get_state_rows && strncmp(s->name, "cache_s_l", 9) == 0) {
         if (inp->s_gdn_in_place) {
             // the delta-net op reads row s_copy_s[i] of the cache itself (see build_recurrent_attn_replay);
             // this view only carries the shape. The zero row is still cleared first, in graph order.
             ggml_tensor * states = ggml_reshape_2d(ctx0, s, state_size, s->ne[1]);
-            const int32_t rs_zero = kv_state->get_rs_z();
+            const int32_t rs_zero = rs_lane_zero(inp, kv_state->get_rs_z());
             ggml_tensor * state_zero = ggml_view_1d(ctx0, states, state_size*(rs_zero >= 0), rs_zero*states->nb[1]*(rs_zero >= 0));
             ggml_build_forward_expand(gf, ggml_scale_inplace(ctx0, state_zero, 0));
-            return ggml_view_2d(ctx0, states, state_size, n_seqs, states->nb[1], kv_state->get_head()*states->nb[1]);
+            return ggml_view_2d(ctx0, states, state_size, n_seqs, states->nb[1], rs_lane_head(inp)*states->nb[1]);
         }
         return build_rs_gdn_state(inp, s, state_size, n_seqs);
     }
@@ -5637,18 +6047,21 @@ ggml_tensor * llm_graph_context::build_rs(
     if (inp->s_in_place && !get_state_rows &&
         (strncmp(s->name, "cache_s_l", 9) == 0 || (strncmp(s->name, "cache_r_l", 9) == 0 && in_place_conv_enabled()))) {
         ggml_tensor * states = ggml_reshape_2d(ctx0, s, state_size, s->ne[1]);
-        const int32_t rs_zero = kv_state->get_rs_z();
+        const int32_t rs_zero = rs_lane_zero(inp, kv_state->get_rs_z());
         ggml_tensor * state_zero = ggml_view_1d(ctx0, states, state_size*(rs_zero >= 0), rs_zero*states->nb[1]*(rs_zero >= 0));
         ggml_build_forward_expand(gf, ggml_scale_inplace(ctx0, state_zero, 0));
-        return ggml_view_2d(ctx0, states, state_size, n_seqs, states->nb[1], kv_state->get_head()*states->nb[1]);
+        return ggml_view_2d(ctx0, states, state_size, n_seqs, states->nb[1], rs_lane_head(inp)*states->nb[1]);
     }
 
     // a custom getter reads the states of the ubatch straight from the cache, so the gather skips the first
     // state: it still holds the n_rs - n_seqs extra states and copies no state of a single sequence ubatch
+    // (s_copy_tail is sized for the whole ubatch, so the custom getter is not lane-correct)
+    GGML_ASSERT(!(inp->lane_active() && get_state_rows) && "decode sequence lanes: custom state getter not supported");
     ggml_tensor * state_copy = get_state_rows ? inp->s_copy_tail : inp->s_copy;
 
     return build_rs(s, state_copy, inp->s_copy_main, state_size, n_seqs,
-                    kv_state->get_n_rs(), kv_state->get_head(), kv_state->get_size(), kv_state->get_rs_z(),
+                    rs_lane_n_rs(inp, kv_state->get_n_rs()), rs_lane_head(inp), kv_state->get_size(),
+                    rs_lane_zero(inp, kv_state->get_rs_z()),
                     get_state_rows);
 }
 
@@ -5660,8 +6073,11 @@ ggml_tensor * llm_graph_context::build_rs_gdn_state(
     GGML_ASSERT(inp->s_copy_s != nullptr);
     const auto * kv_state = inp->mctx;
 
+    rs_lane_check_seqs(inp, n_seqs);
+
     return build_rs(s, inp->s_copy_s, inp->s_copy_s_main, state_size, n_seqs,
-                    kv_state->get_n_rs(), kv_state->get_head(), kv_state->get_size(), kv_state->get_rs_z(),
+                    rs_lane_n_rs(inp, kv_state->get_n_rs()), rs_lane_head(inp), kv_state->get_size(),
+                    rs_lane_zero(inp, kv_state->get_rs_z()),
                     nullptr);
 }
 
@@ -5677,8 +6093,10 @@ void llm_graph_context::build_conv_state_store(
     const int64_t channels = conv_x->ne[1];
     const int64_t n_seqs   = conv_x->ne[2];
 
+    rs_lane_check_seqs(inp, n_seqs);
+
     const size_t row_size  = s->nb[1];
-    const size_t cell_offs = mctx_cur->get_head()*row_size + offs;
+    const size_t cell_offs = rs_lane_head(inp)*row_size + offs;
 
     if (cparams.n_rs_seq == 0) {
         ggml_tensor * last = ggml_view_3d(ctx0, conv_x,

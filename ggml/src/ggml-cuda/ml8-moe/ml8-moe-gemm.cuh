@@ -53,6 +53,27 @@ struct gemm_args {
     int             top_k;   // gate_up only
     int             S;       // T * top_k (sizes the tile grid only)
     float           clamp;   // gate_up only; <= 0 disables the clamp
+    // Optional tile list from the small-path route (kRouteTileRows = 16 rows per tile). Used by the
+    // MT=1 kernels only: block b < *n_tiles runs tile (tile_e[b], tile_lt[b]); larger b exit. Null
+    // means every MT uses the find_tile search over off[].
+    const int32_t * tile_e  = nullptr;
+    const int32_t * tile_lt = nullptr;
+    const int32_t * n_tiles = nullptr;   // int32 [1]
+    // ML8_MOE_DECODE_V2: MT=1 kernels keep 3 weight groups in flight (4 buffers) instead of 1.
+    // Same compute order, so results are bit-identical. false keeps the old 2-buffer loop.
+    bool            deep = false;
+    // WP_LOCAL_DEVTABLE_WRITETHROUGH (MT=1 kernels only; null = off, the kernels are the stock ones): per-expert
+    // arena-relative fill base (< 0 = none). The first row tile of an expert with a fill base stores every weight
+    // byte it loads (codes, scales, LUT) to fill_arena + base + fill_off0 (gate or down role) and, for gate_up,
+    // + fill_off1 (up role) as well. Extra stores only: the math is unchanged.
+    const int64_t * fill       = nullptr;
+    uint8_t *       fill_arena = nullptr;
+    int64_t         fill_off0  = 0;
+    int64_t         fill_off1  = 0;
+    // ML8_MOE_HOST_STREAM (MT=1 kernels only; 0 = off): bytes of the arena. A block whose blob lies outside
+    // [arena, arena + host_arena_bytes) reads a host-resident expert over PCIe; it loads the blob's whole LUT into LDS
+    // once (one round trip) instead of one scalar load per 64-K group. Same values, same math.
+    uint64_t        host_arena_bytes = 0;
 };
 
 constexpr size_t blob_bytes(int K, int N) {
@@ -72,9 +93,22 @@ template <int K, int N, bool BF16 = false, int MT = 1> void down(const gemm_args
 //   MT=1 when S <= 3*n_as/2 (decode band); MT=2 when the average rows per expert is < 48; else MT=4.
 inline int select_mt(int S, int n_as) {
     if (2 * S <= 3 * n_as) return 1;
+    // ML8_MOE_MT=2|4 (debug/tuning, default unset = auto): force the prefill tile. Results are bit-identical
+    // across MT; only the decode band above keeps MT=1.
+    static const int forced = [] {
+        const char * e = getenv("ML8_MOE_MT");
+        const int v = e != nullptr ? atoi(e) : 0;
+        return (v == 2 || v == 4) ? v : 0;
+    }();
+    if (forced != 0) return forced;
     if (S < 48 * n_as) return 2;
     return 4;
 }
+// ML8_MOE_DECODE_V3: split-K decode kernels (bf16 activations, route tile list required, a.tile_e != null).
+// Same blobs/outputs as gate_up<K,N,true>/down<K,N,true>; K is split across waves and re-summed in f32.
+template <int K, int N> void gate_up_sk(const gemm_args & a, hipStream_t stream);
+template <int K, int N> void down_sk(const gemm_args & a, hipStream_t stream);
+
 // fp8 prefill/decode dispatch on select_mt(a.S, a.n_as).
 template <int K, int N> void gate_up_fp8_auto(const gemm_args & a, hipStream_t stream);
 template <int K, int N> void down_fp8_auto(const gemm_args & a, hipStream_t stream);

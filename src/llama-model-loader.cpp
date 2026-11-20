@@ -1,9 +1,13 @@
 #include "llama-model-loader.h"
 
 #include "ggml-alloc.h"
+#include "ggml-cpp.h"
 #include "ggml.h"
 #include "ggml-ml8.h"
 #include "gguf.h"
+#if defined(GGML_USE_CUDA) || defined(GGML_USE_HIP)
+#include "ggml-cuda.h"
+#endif
 #include "llama-hparams.h"
 #include "llama-ml8-registry.h"
 #include "llama.h"
@@ -12,10 +16,23 @@
 #include <array>
 #include <cinttypes>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <future>
 #include <regex>
 #include <unordered_set>
+
+#if !defined(_WIN32)
+#include <sys/mman.h>
+#include <unistd.h>
+
+#include <atomic>
+#include <cerrno>
+#include <condition_variable>
+#include <mutex>
+#include <thread>
+#include <vector>
+#endif
 
 static const size_t kiB = 1024;
 static const size_t MiB = 1024*kiB;
@@ -890,6 +907,53 @@ llama_model_loader::llama_model_loader(
     }
 
     n_kv      = gguf_get_n_kv(metadata);
+
+    // Pre-converted radiance ML8_FP8 weights (tools/ml8-radiance-convert). "ml8_fp8_radiance.tensors"
+    // names them (flagged in create_tensor; the runtime registers them at upload, never converts).
+    // "ml8_fp8_radiance.aux" names the padded ones, whose radiance bytes live in the GGUF tensor
+    // "<name>.ml8_radiance". That tensor is not a model tensor: it is read here and handed to ggml-cuda.
+    {
+        const int64_t kid = gguf_find_key(metadata, "ml8_fp8_radiance.tensors");
+        if (kid >= 0) {
+            const char * e = getenv("MT_ML8_FP8_RADIANCE");
+            if (e == nullptr || atoi(e) == 0) {
+                throw std::runtime_error("model holds pre-converted ML8_FP8 radiance weights "
+                                         "(ml8_fp8_radiance.tensors): set MT_ML8_FP8_RADIANCE=1");
+            }
+            const size_t n_pre = gguf_get_arr_n(metadata, kid);
+            for (size_t i = 0; i < n_pre; ++i) {
+                ml8_radiance_pre.insert(gguf_get_arr_str(metadata, kid, i));
+            }
+            const int64_t aid = gguf_find_key(metadata, "ml8_fp8_radiance.aux");
+            const size_t  n_aux = aid >= 0 ? gguf_get_arr_n(metadata, aid) : 0;
+            if (n_aux > 0 && n_main_files > 1) {
+                throw std::runtime_error("ml8 radiance aux weights are not supported with split GGUF files");
+            }
+            ml8_radiance_aux.reserve(n_aux);
+            for (size_t i = 0; i < n_aux; ++i) {
+                const std::string wname   = gguf_get_arr_str(metadata, aid, i);
+                const std::string aux_key = wname + ".ml8_radiance";
+                const int64_t tid = gguf_find_tensor(metadata, aux_key.c_str());
+                if (tid < 0) {
+                    throw std::runtime_error("ml8 radiance aux tensor missing: " + aux_key);
+                }
+                const size_t sz  = gguf_get_tensor_size(metadata, tid);
+                const size_t off = gguf_get_data_offset(metadata) + gguf_get_tensor_offset(metadata, tid);
+                weights_map.erase(aux_key);
+                ml8_radiance_aux.emplace_back(sz);
+                files.at(0)->seek(off, SEEK_SET);
+                files.at(0)->read_raw(ml8_radiance_aux.back().data(), sz);
+#if defined(GGML_USE_CUDA) || defined(GGML_USE_HIP)
+                ggml_cuda_ml8_fp8_radiance_aux_provide(wname.c_str(), ml8_radiance_aux.back().data(), sz);
+#else
+                throw std::runtime_error("ml8 radiance aux weights require the CUDA/HIP backend");
+#endif
+            }
+            LLAMA_LOG_INFO("%s: %zu pre-converted ML8_FP8 radiance weights (%zu in place, %zu aux padded)\n",
+                           __func__, n_pre, n_pre - n_aux, n_aux);
+        }
+    }
+
     n_tensors = weights_map.size();
 
     fver = (enum llama_fver) gguf_get_version(metadata);
@@ -1360,7 +1424,8 @@ bool llama_model_loader::lazy_read::add(const std::string & name, const ggml_ten
 
 struct ggml_tensor * llama_model_loader::create_tensor(
         const llama_hparams & hparams, const buft_list_t * buft_list_cpu, const buft_list_t * buft_list_input, const buft_list_t * buft_list_output,
-        const buft_list_t * buft_list_layer, const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne, int flags) {
+        const buft_list_t * buft_list_layer, const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne, int flags,
+        const std::vector<std::string> * concat_parts) {
     // set below, before buft_for_tensor() runs
     bool is_lazy = false;
 
@@ -1581,6 +1646,67 @@ struct ggml_tensor * llama_model_loader::create_tensor(
         return ret;
     }
 
+    if (concat_parts != nullptr) {
+        GGML_ASSERT(!concat_parts->empty());
+        GGML_ASSERT(!(flags & TENSOR_READ_LAZY));
+
+        // the parts must be 2-D, share one type and row length; they are read as rows, so no reshape
+        std::vector<llama_tensor_weight> srcs;
+        ggml_type type = GGML_TYPE_COUNT;
+        int64_t n_in = 0;
+        int64_t n_rows_src = 0;
+        for (const auto & name : *concat_parts) {
+            const llama_tensor_weight & w = require_weight(name.c_str());
+            const ggml_tensor * p = w.tensor;
+            if (p->ne[2] != 1 || p->ne[3] != 1) {
+                throw std::runtime_error(format("%s: concat part '%s' is not 2-D", __func__, name.c_str()));
+            }
+            if (srcs.empty()) {
+                type = p->type;
+                n_in = p->ne[0];
+            } else if (p->type != type || p->ne[0] != n_in) {
+                throw std::runtime_error(format("%s: concat part '%s' does not match the first part", __func__, name.c_str()));
+            }
+            n_rows_src += p->ne[1];
+            srcs.push_back(w);
+        }
+        if (ne.size() != 2 || ne.begin()[0] != n_in || ne.begin()[1] < n_rows_src) {
+            throw std::runtime_error(format("%s: concat tensor '%s' shape does not hold its %lld source rows",
+                __func__, tn.str().c_str(), (long long) n_rows_src));
+        }
+
+        ggml_tensor t_cat;
+        memset(&t_cat, 0, sizeof(ggml_tensor));
+        t_cat.type = type;
+        t_cat.ne[0] = n_in;
+        t_cat.ne[1] = ne.begin()[1];
+        t_cat.ne[2] = 1;
+        t_cat.ne[3] = 1;
+        t_cat.nb[0] = ggml_type_size(type);
+        t_cat.nb[1] = ggml_row_size(type, n_in);
+        t_cat.nb[2] = t_cat.nb[1] * t_cat.ne[1];
+        t_cat.nb[3] = t_cat.nb[2];
+        ggml_set_name(&t_cat, tn.str().c_str());
+
+        ggml_backend_buffer_type_t buft = buft_for_tensor(&t_cat);
+        if (buft == nullptr) {
+            return nullptr;
+        }
+        ggml_context * ctx = ctx_for_buft(buft);
+        ggml_tensor * ret = ggml_dup_tensor(ctx, &t_cat);
+        ggml_set_name(ret, tn.str().c_str());
+
+        // the merged weight replaces its parts: they are never allocated, so VRAM holds one copy
+        llama_tensor_weight synth(ret);
+        synth.concat = std::move(srcs);
+        weights_map.emplace(tn.str(), std::move(synth));
+        for (const auto & name : *concat_parts) {
+            weights_map.erase(name);
+        }
+        n_created += (int) concat_parts->size();
+        return ret;
+    }
+
     LLAMA_LOG_DEBUG("%s: loading tensor %s\n", __func__, tn.str().c_str());
     const struct ggml_tensor * cur = check_tensor_dims(tn.str(), ne, !(flags & TENSOR_NOT_REQUIRED), flags & TENSOR_ALLOW_RESHAPE);
     if (cur == NULL) {
@@ -1627,6 +1753,9 @@ struct ggml_tensor * llama_model_loader::create_tensor(
 
     struct ggml_tensor * tensor = ggml_dup_tensor(ctx, &t_meta);
     ggml_set_name(tensor, ggml_get_name(&t_meta));
+    if (t_meta.type == GGML_TYPE_ML8_FP8 && ml8_radiance_pre.count(ggml_get_name(&t_meta)) != 0) {
+        tensor->flags |= GGML_TENSOR_FLAG_ML8_RADIANCE_PRE;
+    }
 
     if (duplicated) {
         size_data += ggml_nbytes(&t_meta);
@@ -1656,6 +1785,202 @@ void llama_model_loader::done_getting_tensors(bool partial, bool pipeline_band) 
             ggml_backend_buft_name(first_moved_from_buft), ggml_backend_buft_name(first_moved_to_buft));
     }
 }
+
+// MAD-LAB: parallel read path for load_all_data() ---------------------------
+//
+// Upstream copies every GPU-bound tensor with ggml_backend_tensor_set() straight
+// from a pointer into the mmap, so the copy page-faults the file from one thread
+// in readahead-sized pieces (queue depth ~1 on a cold cache), and init_mappings()
+// additionally MAP_POPULATEs the whole file up front with the same single-thread
+// fault-in. With LLAMA_LOAD_PARALLEL_READ (default on) the tensors whose bytes are
+// copied (not aliased into the mapping) are read with pread() by a small thread
+// pool in fixed-size chunks, in exactly the order load_all_data() consumes them,
+// into a ring of pinned staging buffers. The consumer uploads each chunk as soon
+// as it is ready, so the disk reads overlap the uploads. The bytes are identical:
+// same file offsets, same lengths, same destination offsets. Mapped tensors that
+// stay on the CPU (aliased into the mapping) get MADV_WILLNEED instead of faulting
+// page by page. LLAMA_LOAD_PARALLEL_READ=0 restores the previous behaviour.
+// LLAMA_LOAD_READ_THREADS (default clamp(hw_threads/2, 2, 8)) and
+// LLAMA_LOAD_READ_CHUNK_MB (default 8) tune the reader; nothing here is device-specific.
+static size_t load_env_size(const char * name, size_t def, size_t lo, size_t hi) {
+    const char * s = getenv(name);
+    if (s == nullptr || s[0] == '\0') {
+        return def;
+    }
+    char * end = nullptr;
+    const unsigned long long v = strtoull(s, &end, 10);
+    if (end == s) {
+        return def;
+    }
+    return std::min<size_t>(hi, std::max<size_t>(lo, (size_t) v));
+}
+
+static bool load_parallel_read_enabled() {
+#if defined(_WIN32)
+    return false;
+#else
+    static const bool enabled = [] {
+        const char * s = getenv("LLAMA_LOAD_PARALLEL_READ");
+        return !(s != nullptr && s[0] == '0' && s[1] == '\0');
+    }();
+    return enabled;
+#endif
+}
+
+// POSIX_MADV_WILLNEED on the page-aligned part of [first, first+len) of a mapping.
+// Advisory only: errors are ignored.
+static void load_mapping_willneed(const void * addr, size_t map_size, size_t first, size_t len) {
+#if !defined(_WIN32)
+    if (addr == nullptr || len == 0 || first >= map_size) {
+        return;
+    }
+    const size_t page = (size_t) sysconf(_SC_PAGESIZE);
+    const size_t beg  = first & ~(page - 1);
+    const size_t end  = std::min((first + len + page - 1) & ~(page - 1), map_size);
+    if (beg < end) {
+        (void) posix_madvise((void *) ((const uint8_t *) addr + beg), end - beg, POSIX_MADV_WILLNEED);
+    }
+#else
+    GGML_UNUSED(addr); GGML_UNUSED(map_size); GGML_UNUSED(first); GGML_UNUSED(len);
+#endif
+}
+
+#if !defined(_WIN32)
+namespace {
+
+struct load_read_job {
+    ggml_tensor * t;        // destination tensor
+    size_t        t_off;    // byte offset inside the tensor
+    size_t        len;      // bytes to read
+    int           fd;       // file to read from
+    off_t         file_off; // absolute file offset of this chunk
+    bool          direct;   // true: pread straight into t->data (host tensor), no staging
+};
+
+// pread() the whole range; returns an empty string on success
+static std::string load_pread_full(int fd, uint8_t * dst, size_t len, off_t off) {
+    while (len > 0) {
+        const ssize_t n = pread(fd, dst, len, off);
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            return std::string("read error: ") + strerror(errno);
+        }
+        if (n == 0) {
+            return "unexpected end of file while loading tensor data";
+        }
+        dst += n;
+        off += n;
+        len -= (size_t) n;
+    }
+    return {};
+}
+
+// Reads jobs[] with a thread pool. Jobs are claimed in index order, and each staged
+// job writes into staging slot (j % n_slots). A worker may only start job j once the
+// consumer has released job j - n_slots, so the slot is free. The consumer calls
+// wait(j) (blocks until job j is in its slot) and then release(j), in index order.
+class load_parallel_reader {
+public:
+    load_parallel_reader(std::vector<load_read_job> jobs, uint8_t * staging, size_t chunk,
+                         size_t n_slots, size_t n_threads)
+        : jobs_(std::move(jobs)), staging_(staging), chunk_(chunk), n_slots_(n_slots), ready_(jobs_.size(), 0) {
+        const size_t n = std::min(n_threads, jobs_.size());
+        threads_.reserve(n);
+        for (size_t i = 0; i < n; ++i) {
+            threads_.emplace_back([this] { run(); });
+        }
+    }
+
+    ~load_parallel_reader() {
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            stop_ = true;
+        }
+        cv_.notify_all();
+        for (auto & t : threads_) {
+            t.join();
+        }
+    }
+
+    load_parallel_reader(const load_parallel_reader &) = delete;
+    load_parallel_reader & operator=(const load_parallel_reader &) = delete;
+
+    // staging pointer for job j (nullptr for direct jobs); blocks until the data is there
+    uint8_t * wait(size_t j) {
+        std::unique_lock<std::mutex> lk(mu_);
+        cv_.wait(lk, [&] { return ready_[j] != 0 || !error_.empty(); });
+        if (ready_[j] == 0) {
+            throw std::runtime_error(error_);
+        }
+        return jobs_[j].direct ? nullptr : staging_ + (j % n_slots_) * chunk_;
+    }
+
+    void release(size_t j) {
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            consumed_ = j + 1;
+        }
+        cv_.notify_all();
+    }
+
+    const load_read_job & job(size_t j) const { return jobs_[j]; }
+    size_t size() const { return jobs_.size(); }
+
+private:
+    void run() {
+        for (;;) {
+            const size_t j = next_.fetch_add(1);
+            if (j >= jobs_.size()) {
+                return;
+            }
+            const load_read_job & job = jobs_[j];
+            uint8_t * dst = nullptr;
+            if (job.direct) {
+                dst = (uint8_t *) job.t->data + job.t_off;
+            } else {
+                std::unique_lock<std::mutex> lk(mu_);
+                cv_.wait(lk, [&] { return stop_ || j < consumed_ + n_slots_; });
+                if (stop_) {
+                    return;
+                }
+                dst = staging_ + (j % n_slots_) * chunk_;
+            }
+
+            const std::string err = load_pread_full(job.fd, dst, job.len, job.file_off);
+
+            std::lock_guard<std::mutex> lk(mu_);
+            if (!err.empty()) {
+                if (error_.empty()) {
+                    error_ = err;
+                }
+                cv_.notify_all();
+                return;
+            }
+            ready_[j] = 1;
+            cv_.notify_all();
+        }
+    }
+
+    std::vector<load_read_job> jobs_;
+    uint8_t * staging_;
+    size_t chunk_;
+    size_t n_slots_;
+
+    std::atomic<size_t> next_{0};
+    std::mutex mu_;
+    std::condition_variable cv_;
+    std::vector<uint8_t> ready_;  // guarded by mu_
+    size_t consumed_ = 0;         // guarded by mu_
+    bool stop_ = false;           // guarded by mu_
+    std::string error_;           // guarded by mu_
+
+    std::vector<std::thread> threads_;
+};
+
+} // namespace
+#endif // !_WIN32
 
 bool llama_model_loader::mmap_enabled_for_file(uint32_t idx) const {
     if (!use_mmap) {
@@ -1704,7 +2029,12 @@ void llama_model_loader::init_mappings(bool prefetch, llama_mlocks * mlock_mmaps
                 }
             }
 
-            const size_t prefetch_size = prefetch && use_mmap ? -1 : 0;
+            // MAD-LAB: with the parallel reader the GPU-bound bytes are read with pread() in
+            // load_all_data(), so don't MAP_POPULATE the whole file here (that is a single-thread
+            // fault-in of every byte, including ones that are never copied). Mapped tensors that
+            // stay on the CPU get MADV_WILLNEED in load_all_data() instead.
+            const bool parallel_read = load_parallel_read_enabled() && !check_tensors && !use_direct_io;
+            const size_t prefetch_size = prefetch && use_mmap && !parallel_read ? -1 : 0;
 
             std::unique_ptr<llama_mmap> mapping = std::make_unique<llama_mmap>(file.get(), prefetch_size, is_numa,
                     lazy.for_file(idx));
@@ -1987,6 +2317,91 @@ bool llama_model_loader::load_all_data(
         });
     }
 
+#if !defined(_WIN32)
+    // MAD-LAB: parallel reader. Queue every tensor whose bytes are copied (not aliased into a
+    // mapping) in the exact order the loop below visits them; the loop consumes the chunks in
+    // the same order. Staged chunks (device destinations) go through pinned staging slots.
+    // Failures to set up anything here fall back to the legacy path below.
+    // declared staging first: the reader (and its worker threads) must be destroyed before the staging memory
+    ggml_backend_buffer_ptr staging_buf;
+    std::unique_ptr<load_parallel_reader> reader;
+    std::unordered_set<const ggml_tensor *> reader_tensors;
+    size_t reader_chunk = 0;
+    if (load_parallel_read_enabled() && !check_tensors && !use_direct_io && !files.empty()) {
+        const unsigned hw = std::thread::hardware_concurrency();
+        const size_t n_threads = load_env_size("LLAMA_LOAD_READ_THREADS",
+                std::min<size_t>(8, std::max<size_t>(2, (hw ? hw : 8) / 2)), 1, 64);
+        reader_chunk = load_env_size("LLAMA_LOAD_READ_CHUNK_MB", 8, 1, 256) * 1024 * 1024;
+        const size_t n_slots = 2 * n_threads;
+
+        std::vector<load_read_job> jobs;
+        bool any_staged = false;
+        for (ggml_tensor * cur : tensors) {
+            const auto * weight = get_weight(ggml_get_name(cur));
+            // same skips as the main loop: no weight, concat (assembled on the host), no data yet
+            // (aliased / paged), or lazily read (keeps its own mapping path)
+            if (weight == nullptr || !weight->concat.empty() || cur->data == nullptr || lazy.has(cur)) {
+                continue;
+            }
+            const size_t n_size = ggml_nbytes(cur);
+            const bool staged = cur->buffer != nullptr && !ggml_backend_buffer_is_host(cur->buffer);
+            any_staged = any_staged || staged;
+            const int fd = files.at(weight->idx)->file_id();
+            for (size_t toff = 0; toff < n_size; toff += reader_chunk) {
+                const size_t len = std::min(reader_chunk, n_size - toff);
+                jobs.push_back(load_read_job{ cur, toff, len, fd, (off_t) (weight->offs + toff), !staged });
+            }
+            reader_tensors.insert(cur);
+        }
+
+        if (!jobs.empty()) {
+            uint8_t * staging = nullptr;
+            if (any_staged) {
+                // pinned host memory from the first device that offers it, else plain host memory
+                ggml_backend_buffer_type_t host_buft = nullptr;
+                for (auto * b : bufs) {
+                    auto * dev = b ? ggml_backend_buft_get_device(ggml_backend_buffer_get_type(b)) : nullptr;
+                    if (!dev) {
+                        continue;
+                    }
+                    ggml_backend_dev_props props;
+                    ggml_backend_dev_get_props(dev, &props);
+                    if (props.caps.host_buffer && ggml_backend_dev_host_buffer_type(dev)) {
+                        host_buft = ggml_backend_dev_host_buffer_type(dev);
+                        break;
+                    }
+                }
+                if (!host_buft) {
+                    host_buft = ggml_backend_cpu_buffer_type();
+                }
+                staging_buf.reset(ggml_backend_buft_alloc_buffer(host_buft, n_slots * reader_chunk));
+                if (staging_buf) {
+                    staging = (uint8_t *) ggml_backend_buffer_get_base(staging_buf.get());
+                }
+            }
+            if (any_staged && !staging) {
+                // could not get staging memory: legacy path for everything
+                LLAMA_LOG_WARN("%s: parallel read disabled, could not allocate %zu MiB of staging memory\n",
+                        __func__, n_slots * reader_chunk / (1024 * 1024));
+                reader_tensors.clear();
+            } else {
+                size_t n_staged = 0;
+                for (const auto & j : jobs) {
+                    n_staged += j.direct ? 0 : 1;
+                }
+                LLAMA_LOG_INFO("%s: parallel read: %zu threads, %zu MiB chunks, %zu chunks (%zu staged)\n",
+                        __func__, n_threads, reader_chunk / (1024 * 1024), jobs.size(), n_staged);
+                reader = std::make_unique<load_parallel_reader>(std::move(jobs), staging, reader_chunk, n_slots, n_threads);
+            }
+        }
+    }
+    size_t reader_cursor = 0; // next job to consume
+#else
+    std::unique_ptr<int> reader; // parallel reader is POSIX-only (fallback declaration)
+    std::unordered_set<const ggml_tensor *> reader_tensors;
+    size_t reader_cursor = 0;
+#endif
+
     // staging buffer for non-host buffers without async uploads, reused because a fresh allocation per tensor page faults on every load
     std::vector<no_init<uint8_t>> read_buf;
     for (struct ggml_tensor * cur : tensors) {
@@ -2011,6 +2426,42 @@ bool llama_model_loader::load_all_data(
                            ggml_get_name(cur), (void*)cur->buffer);
             continue;
         }
+        if (!weight->concat.empty()) {
+            // synthetic concat weight: assemble the rows on the host, then one upload
+            if (progress_callback && !progress_callback((float) size_done / size_data, progress_callback_user_data)) {
+                return false;
+            }
+            const size_t n_size = ggml_nbytes(cur);
+            const size_t rb     = ggml_row_size(cur->type, cur->ne[0]);
+            std::vector<uint8_t> staged(n_size);
+            size_t n_real = 0;
+            for (const auto & src : weight->concat) {
+                const size_t n = ggml_nbytes(src.tensor);
+                uint8_t * dst = staged.data() + n_real;
+                const void * p = load_data_range(src, 0, n, dst);
+                if (p != dst) {
+                    memcpy(dst, p, n);
+                }
+                n_real += n;
+            }
+            GGML_ASSERT(n_real >= rb && n_real <= n_size && n_real % rb == 0);
+            // pad rows: ML8_FP8 gets the last real row's block scales with zero e4m3 weights, others zeros
+            for (size_t r = n_real; r < n_size; r += rb) {
+                if (cur->type == GGML_TYPE_ML8_FP8) {
+                    uint8_t * row = staged.data() + r;
+                    memcpy(row, staged.data() + n_real - rb, rb);
+                    const size_t bs = ggml_type_size(GGML_TYPE_ML8_FP8);
+                    for (size_t b = 0; b < rb; b += bs) {
+                        memset(row + b + sizeof(uint16_t), 0, bs - sizeof(uint16_t));
+                    }
+                } else {
+                    memset(staged.data() + r, 0, rb);
+                }
+            }
+            ggml_backend_tensor_set(cur, staged.data(), 0, n_size);
+            size_done += n_size;
+            continue;
+        }
         // Diagnostic: log EVERY visit of token_embd or output tensor to surface
         // any duplicates and verify all instances get loaded.
         {
@@ -2030,6 +2481,23 @@ bool llama_model_loader::load_all_data(
         }
 
         size_t n_size = ggml_nbytes(cur);
+
+#if !defined(_WIN32)
+        // MAD-LAB: chunks of this tensor were queued in load order by the parallel reader above
+        if (reader && reader_tensors.count(cur)) {
+            for (size_t toff = 0; toff < n_size; toff += reader_chunk) {
+                const size_t j = reader_cursor++;
+                GGML_ASSERT(j < reader->size() && reader->job(j).t == cur && reader->job(j).t_off == toff);
+                uint8_t * staged = reader->wait(j);
+                if (staged) {
+                    ggml_backend_tensor_set(cur, staged, toff, reader->job(j).len);
+                }
+                reader->release(j);
+            }
+            size_done += n_size;
+            continue;
+        }
+#endif
 
         const bool from_mapping = mmap_enabled_for_file(weight->idx) || lazy.has(cur);
 
@@ -2056,6 +2524,13 @@ bool llama_model_loader::load_all_data(
             GGML_ASSERT(buf_mmap || cur->data); // either we have a buffer to allocate the tensor in, or it is already allocated
             if (buf_mmap && cur->data == nullptr) {
                 ggml_backend_tensor_alloc(buf_mmap, cur, data);
+
+                // MAD-LAB: this tensor stays on the CPU, aliased into the mapping. Start the read-in
+                // now, in the background, rather than faulting it in page by page at first use.
+                if (load_parallel_read_enabled() && !check_tensors) {
+                    const auto & mapping_ref = mappings.at(weight->idx);
+                    load_mapping_willneed(mapping_ref->addr(), mapping_ref->size(), weight->offs, n_size);
+                }
 
                 // locking a lazy tensor would fault all of it in, which is what lazy avoids
                 if (lmlocks && !lazy.has(cur)) {

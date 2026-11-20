@@ -48,6 +48,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <type_traits>
 
 namespace ml8moe {
 
@@ -80,6 +81,10 @@ __host__ __device__ inline float bf16_bits_to_f32(uint16_t b) {
     __builtin_memcpy(&f, &u, sizeof(f));
     return f;
 }
+
+// Tag type: x is a packed ml8_4 wire buffer (18 B per 32 values), not an array of wire4_x. Only the
+// *_w4 launchers below use it; the rotation body dequantizes each element in place.
+struct wire4_x { uint8_t b; };
 
 __host__ __device__ inline float to_f32(float v) { return v; }
 __host__ __device__ inline float to_f32(uint16_t v) { return bf16_bits_to_f32(v); }
@@ -178,5 +183,13 @@ hipError_t rot_quant_x_route(const float * x, const float * h_a, uint8_t * aq, f
                              ml8q_rot_kind kind, const ml8_moe::route_small_args & r, hipStream_t stream);
 hipError_t rot_quant_x_route(const uint16_t * x, const float * h_a, uint8_t * aq, float * scales, int T,
                              ml8q_rot_kind kind, const ml8_moe::route_small_args & r, hipStream_t stream);
+
+// Same as rot_bf16_x_route / rot_quant_x_route, but x is the packed ml8_4 wire buffer of the [T][2560] input
+// (WP_WORKER_FUSED_DECODE): the dequant (identical to ml8_4_dequantize) happens in the rotation load, so the
+// separate unpack kernel and the f32 x tensor are not needed.
+hipError_t rot_bf16_x_route_w4(const wire4_x * x, const float * h_a, uint16_t * out_bf16, int T,
+                               ml8q_rot_kind kind, const ml8_moe::route_small_args & r, hipStream_t stream);
+hipError_t rot_quant_x_route_w4(const wire4_x * x, const float * h_a, uint8_t * aq, float * scales, int T,
+                                ml8q_rot_kind kind, const ml8_moe::route_small_args & r, hipStream_t stream);
 
 }  // namespace ml8moe

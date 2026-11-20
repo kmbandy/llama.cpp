@@ -26,9 +26,11 @@
 // intrinsics and compile for every arch.
 
 #include <hip/hip_runtime.h>
+#include "../../xgate.cuh"
 #include <hip/hip_fp16.h>
 #include <cstdint>
 #include <cstddef>
+#include <cstdlib>
 #include "gemm_capi.h"
 
 typedef int   v2i32 __attribute__((ext_vector_type(2)));
@@ -139,6 +141,16 @@ constexpr int BS_WAVES_N = 2;
 constexpr int BS_WAVE_SIZE = 32;
 constexpr int BS_KSTEPS = BS_BK / 16;           // 2 WMMA-K steps per K-tile
 
+// WP_BS_FUSED_KSPLIT: per-output-tile arrival counters for the fused split-K
+// epilogue. Zero-initialised at module load and self-resetting (the last
+// arriving z-workgroup of a tile sets its counter back to 0), so the state is
+// clean for every subsequent launch, including HIP graph replays.
+constexpr int BS_FUSED_MAX_TILES = 4096;
+// fused finisher pipelining: float4 groups per thread (GB) x z-partials in flight per group (ZB)
+constexpr int BS_FIN_GB = 4;
+constexpr int BS_FIN_ZB = 8;
+__device__ unsigned int bs_fused_counters[BS_FUSED_MAX_TILES];
+
 #if defined(__gfx1201__)
 __device__ static inline v2i32 bs_tr_load8(const uint8_t* p) {
     auto g = reinterpret_cast<__attribute__((address_space(1))) v2i32*>(
@@ -189,12 +201,18 @@ __device__ inline void bs_fill_a(
 
 // TBM/TWAVES_M select the M-tile: (128,2) for prefill, (32,1) for decode/verify.
 // BN=128/WAVES_N=2 fixed (N tile geometry mirrors the Phase-1 trfeed winner).
+// Split-K: when gridDim.z > 1, blockIdx.z selects the K range
+// [blockIdx.z*k_per_split, min(K, (blockIdx.z+1)*k_per_split)); k_per_split is a
+// multiple of BS_BK. gridDim.z == 1 (or k_per_split >= K) is the full-K path.
+// If `partial` is non-null, the fp32 tile is stored to partial[z][M][N] (for the
+// ksplit_reduce_kernel below) instead of c.
 template <int TBM, int TWAVES_M>
 __global__ void __launch_bounds__(TWAVES_M * BS_WAVES_N * BS_WAVE_SIZE)
 gemm_ml8fp8_blockscale_kernel(
     const uint8_t * __restrict__ a_packed, int stride_am_bytes,
     const uint8_t * __restrict__ b_shuf, const __half * __restrict__ b_scale_f16,
-    float * __restrict__ c, int M, int N, int K) {
+    float * __restrict__ c, int M, int N, int K,
+    int k_per_split, float * __restrict__ partial, bool fused) { XGATE_SCOPE();  // GGML_HIP_XGATE
 
     constexpr int TWAVES   = TWAVES_M * BS_WAVES_N;
     constexpr int TBLOCK   = TWAVES * BS_WAVE_SIZE;
@@ -204,6 +222,9 @@ gemm_ml8fp8_blockscale_kernel(
     const int tm = blockIdx.y * TBM;
     const int tn = blockIdx.x * BS_BN;
     [[maybe_unused]] const int NT = N / 16;   // only read on the gfx1201 WMMA-compute path below
+
+    const int k_begin = (gridDim.z > 1) ? (int) blockIdx.z * k_per_split : 0;
+    const int k_end   = (gridDim.z > 1) ? ((k_begin + k_per_split < K) ? (k_begin + k_per_split) : K) : K;
 
     __shared__ uint8_t As[TBM * BS_BK];   // row-major [TBM][BK] raw e4m3, K-inner (wide A read)
 
@@ -230,7 +251,7 @@ gemm_ml8fp8_blockscale_kernel(
     // hot loop itself, just picks which fill loop runs.
     const bool a_row_16b_aligned = (stride_am_bytes % 16) == 0;
 
-    for (int k0 = 0; k0 < K; k0 += BS_BK) {
+    for (int k0 = k_begin; k0 < k_end; k0 += BS_BK) {
         const int g = k0 / BS_BK;   // scale-group index (BK == group width == 32)
 
         // ---- A fill: wide, K-inner (mirrors gemm_trfeed_bench.hip's int4
@@ -330,6 +351,9 @@ gemm_ml8fp8_blockscale_kernel(
     }
 
     // ---- epilogue: direct fp32 store, no LDS scratch needed (register accumulator).
+    // Split-K partial path writes this z-slice's [M][N] tile into partial[z].
+    float * out = c;
+    if (partial != nullptr) out = partial + (size_t) blockIdx.z * (size_t) M * (size_t) N;
     #pragma unroll
     for (int mi = 0; mi < TFRAGS_M; ++mi) {
         const int row0 = tm + (wave_m * TFRAGS_M + mi) * 16;
@@ -342,31 +366,357 @@ gemm_ml8fp8_blockscale_kernel(
             for (int s = 0; s < 8; ++s) {
                 const int gr = row0 + e_rowbase + s;
                 if (gr < M) {
-                    c[(size_t) gr * (size_t) N + gc] = regacc[mi][ni][s];
+                    out[(size_t) gr * (size_t) N + gc] = regacc[mi][ni][s];
+                }
+            }
+        }
+    }
+
+    // ---- fused split-K reduction (fused == WP_BS_FUSED_KSPLIT). Every z-WG has
+    // stored its partial tile above. The last WG to arrive for this (x,y) output
+    // tile reduces that tile over z in ascending order with exactly the
+    // arithmetic of ksplit_reduce_kernel (sum = 0.0f; sum += partial[z][i]),
+    // so the result is bit-identical to the two-launch path.
+    if (fused) {
+        __shared__ unsigned int bs_last;
+        const unsigned int tile = (unsigned int) blockIdx.y * gridDim.x + blockIdx.x;
+        __threadfence();                       // publish this thread's partial stores
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            bs_last = (atomicAdd(&bs_fused_counters[tile], 1u) == gridDim.z - 1u) ? 1u : 0u;
+        }
+        __syncthreads();
+        if (bs_last) {
+            __threadfence();                   // acquire the other z-WGs' partials
+            if (threadIdx.x == 0) bs_fused_counters[tile] = 0u;   // self-reset for next launch
+            const int rows = (M - tm < TBM) ? (M - tm) : TBM;
+            const int cols = (N - tn < BS_BN) ? (N - tn) : BS_BN;
+            const size_t total = (size_t) M * (size_t) N;
+            const int nz = (int) gridDim.z;
+            // Every element still sums z = 0..nz-1 in ascending order from 0.0f (bit-identical to
+            // ksplit_reduce_kernel); only the element-level parallelism and the load pipelining change.
+            // The finisher was latency-bound (one dependent 4-byte load per z per element).
+            const bool vec4 = (((uintptr_t) c | (uintptr_t) partial) & 15u) == 0 && (N % 4) == 0;
+            if (vec4) {
+                const int cols4 = cols / 4;                 // N % 16 == 0 => cols % 4 == 0
+                const int ng4   = rows * cols4;             // float4 groups in this tile
+                for (int qb = threadIdx.x; qb < ng4; qb += TBLOCK * BS_FIN_GB) {
+                    size_t off[BS_FIN_GB];
+                    bool   ok[BS_FIN_GB];
+                    float4 acc[BS_FIN_GB];
+                    #pragma unroll
+                    for (int j = 0; j < BS_FIN_GB; ++j) {
+                        const int q  = qb + j * TBLOCK;
+                        ok[j]        = q < ng4;
+                        const int r  = ok[j] ? q / cols4 : 0;
+                        const int c4 = ok[j] ? q % cols4 : 0;
+                        off[j]       = (size_t) (tm + r) * (size_t) N + (size_t) (tn + 4 * c4);
+                        acc[j]       = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                    }
+                    for (int z0 = 0; z0 < nz; z0 += BS_FIN_ZB) {
+                        float4 v[BS_FIN_ZB][BS_FIN_GB];
+                        #pragma unroll
+                        for (int zz = 0; zz < BS_FIN_ZB; ++zz) {
+                            const int z = z0 + zz;
+                            #pragma unroll
+                            for (int j = 0; j < BS_FIN_GB; ++j) {
+                                v[zz][j] = (z < nz && ok[j])
+                                    ? *reinterpret_cast<const float4 *>(partial + (size_t) z * total + off[j])
+                                    : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                            }
+                        }
+                        #pragma unroll
+                        for (int zz = 0; zz < BS_FIN_ZB; ++zz) {
+                            if (z0 + zz < nz) {
+                                #pragma unroll
+                                for (int j = 0; j < BS_FIN_GB; ++j) {
+                                    acc[j].x += v[zz][j].x;
+                                    acc[j].y += v[zz][j].y;
+                                    acc[j].z += v[zz][j].z;
+                                    acc[j].w += v[zz][j].w;
+                                }
+                            }
+                        }
+                    }
+                    #pragma unroll
+                    for (int j = 0; j < BS_FIN_GB; ++j) {
+                        if (ok[j]) *reinterpret_cast<float4 *>(c + off[j]) = acc[j];
+                    }
+                }
+            } else {
+                for (int idx = threadIdx.x; idx < rows * cols; idx += TBLOCK) {
+                    const size_t i = (size_t) (tm + idx / cols) * (size_t) N + (size_t) (tn + idx % cols);
+                    float sum = 0.0f;
+                    for (int z = 0; z < nz; ++z) sum += partial[(size_t) z * total + i];
+                    c[i] = sum;
                 }
             }
         }
     }
 }
 
+// Split-K reduction: one thread per (row, col); fixed ascending-z summation order
+// so the result is deterministic. partial is [ksplit][M][N], c is [M][N].
+__global__ void ksplit_reduce_kernel(
+    const float * __restrict__ partial, float * __restrict__ c, int M, int N, int ksplit) { XGATE_SCOPE();  // GGML_HIP_XGATE
+    const size_t total = (size_t) M * (size_t) N;
+    for (size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x; i < total;
+         i += (size_t) gridDim.x * blockDim.x) {
+        float sum = 0.0f;
+        for (int z = 0; z < ksplit; ++z) sum += partial[(size_t) z * total + i];
+        c[i] = sum;
+    }
+}
+
 template <int TBM, int TWAVES_M>
 static hipError_t launch_blockscale(
     const void* a_packed, int stride_am_bytes, const void* b_shuf, const void* b_scale_f16,
-    float* c, int M, int N, int K, hipStream_t stream) {
+    float* c, int M, int N, int K, int ksplit, int k_per_split, float* partial, hipStream_t stream,
+    bool fused = false) {
     constexpr int TWAVES = TWAVES_M * BS_WAVES_N;
     constexpr int TBLOCK = TWAVES * BS_WAVE_SIZE;
-    const dim3 grid((N + BS_BN - 1) / BS_BN, (M + TBM - 1) / TBM);
+    const dim3 grid((N + BS_BN - 1) / BS_BN, (M + TBM - 1) / TBM, ksplit);
+    // Caller guarantees fused => partial != nullptr, ksplit > 1, tiles <= BS_FUSED_MAX_TILES.
     gemm_ml8fp8_blockscale_kernel<TBM, TWAVES_M><<<grid, TBLOCK, 0, stream>>>(
         (const uint8_t*) a_packed, stride_am_bytes,
         (const uint8_t*) b_shuf, (const __half*) b_scale_f16,
-        c, M, N, K);
+        c, M, N, K, k_per_split, partial, fused && partial != nullptr && ksplit > 1);
+    hipError_t rc = hipGetLastError();
+    if (rc != hipSuccess || partial == nullptr || fused) return rc;
+    const size_t total = (size_t) M * (size_t) N;
+    constexpr int RTPB = 256;
+    const size_t rblocks = (total + RTPB - 1) / RTPB;
+    const int rgrid = (int) (rblocks > 65535u ? 65535u : rblocks);
+    ksplit_reduce_kernel<<<rgrid, RTPB, 0, stream>>>(partial, c, M, N, ksplit);
     return hipGetLastError();
 }
 
-extern "C" hipError_t rdna4_gemm_ml8fp8_blockscale(
+
+// ─────────────────────────────────────────────────────────────────────────
+// Small-M (M <= 16) decode kernel. Env gate MT_ML8FP8_SMALLM (default off).
+//
+// One 16-row WMMA fragment covers all of M (rows >= M read as zero). A WG owns
+// a 16*NF-wide N strip; its W waves split K in-WG (interleaved chunks of
+// SM_U 32-wide K tiles, fixed assignment), each wave keeping NF fp32 C
+// fragments. There is NO __syncthreads in the K loop: A (16 rows x 32 bytes
+// per tile) and the per-group scales are read straight from global/L2 by each
+// wave, and a whole chunk of loads (B via global_load_tr_b64, A, scales) is
+// issued before any WMMA so SM_U tiles of bytes are in flight per wave.
+// Per-group fold is identical to the TBM=32 kernel: acc += wmma * asc * bsc.
+// Epilogue: waves dump accumulators to LDS, then threads sum waves 0..W-1 in
+// ascending order (deterministic) and store -- no separate reduce launch.
+// ─────────────────────────────────────────────────────────────────────────
+constexpr int SM_U = 4;   // K tiles (of 32) issued per wave before compute
+
+template <int W, int NF>
+__global__ void __launch_bounds__(W * BS_WAVE_SIZE)
+gemm_ml8fp8_smallm_kernel(
+    const uint8_t * __restrict__ a_packed, int stride_am_bytes,
+    const uint8_t * __restrict__ b_shuf, const __half * __restrict__ b_scale_f16,
+    float * __restrict__ c, int M, int N, int K) {
+
+    const int tn   = blockIdx.x * (16 * NF);
+    const int tid  = threadIdx.x, wid = tid / BS_WAVE_SIZE, lane = tid % BS_WAVE_SIZE;
+    const int e_col = lane & 0xF, e_rowbase = ((lane >> 4) & 1) * 8;
+    [[maybe_unused]] const int NT = N / 16;
+    [[maybe_unused]] const int KT = K / BS_BK;
+
+    __shared__ float red[W * NF * 8 * BS_WAVE_SIZE];
+
+    float acc[NF][8];
+    #pragma unroll
+    for (int ni = 0; ni < NF; ++ni)
+        #pragma unroll
+        for (int s = 0; s < 8; ++s) acc[ni][s] = 0.0f;
+
+#if defined(__gfx1201__)
+    const int row_a = lane & 0xF, colhi = (lane >> 4) & 1;
+    for (int t0 = wid * SM_U; t0 < KT; t0 += W * SM_U) {
+        v2i32 fa[SM_U][BS_KSTEPS], fb[SM_U][NF][BS_KSTEPS];
+        float bsc[SM_U][NF], asc[SM_U][8];
+        #pragma unroll
+        for (int u = 0; u < SM_U; ++u) {
+            const int t = t0 + u;
+            const bool valid = t < KT;
+            #pragma unroll
+            for (int kk = 0; kk < BS_KSTEPS; ++kk) {
+                v2i32 a = v2i32{0, 0};
+                if (valid && row_a < M) {
+                    const uint32_t * p = reinterpret_cast<const uint32_t *>(
+                        a_packed + (size_t) row_a * (size_t) stride_am_bytes + t * BS_BK + kk * 16 + colhi * 8);
+                    a = v2i32{(int) p[0], (int) p[1]};
+                }
+                fa[u][kk] = a;
+                #pragma unroll
+                for (int ni = 0; ni < NF; ++ni) {
+                    const int nt = tn / 16 + ni;
+                    fb[u][ni][kk] = (valid && nt < NT)
+                        ? bs_tr_load8(b_shuf + bs_tile_offset(t * BS_KSTEPS + kk, nt, NT) + lane * 8)
+                        : v2i32{0, 0};
+                }
+            }
+            #pragma unroll
+            for (int ni = 0; ni < NF; ++ni) {
+                const int gc = tn + ni * 16 + e_col;
+                bsc[u][ni] = (valid && gc < N) ? __half2float(b_scale_f16[(size_t) t * (size_t) N + gc]) : 0.0f;
+            }
+            #pragma unroll
+            for (int s = 0; s < 8; ++s) {
+                const int gr = e_rowbase + s;
+                asc[u][s] = (valid && gr < M)
+                    ? *reinterpret_cast<const float *>(
+                          a_packed + (size_t) gr * (size_t) stride_am_bytes + K + t * 4)
+                    : 0.0f;
+            }
+        }
+        #pragma unroll
+        for (int u = 0; u < SM_U; ++u) {
+            #pragma unroll
+            for (int ni = 0; ni < NF; ++ni) {
+                v8f32 tmp = v8f32{0, 0, 0, 0, 0, 0, 0, 0};
+                #pragma unroll
+                for (int kk = 0; kk < BS_KSTEPS; ++kk) {
+                    tmp = __builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12(fa[u][kk], fb[u][ni][kk], tmp);
+                }
+                #pragma unroll
+                for (int s = 0; s < 8; ++s) acc[ni][s] += tmp[s] * asc[u][s] * bsc[u][ni];
+            }
+        }
+    }
+#else
+    (void) wid;
+#endif
+
+    #pragma unroll
+    for (int ni = 0; ni < NF; ++ni)
+        #pragma unroll
+        for (int s = 0; s < 8; ++s)
+            red[((wid * NF + ni) * 8 + s) * BS_WAVE_SIZE + lane] = acc[ni][s];
+    __syncthreads();
+
+    for (int i = tid; i < NF * 8 * BS_WAVE_SIZE; i += W * BS_WAVE_SIZE) {
+        float sum = 0.0f;
+        #pragma unroll
+        for (int w = 0; w < W; ++w) sum += red[w * NF * 8 * BS_WAVE_SIZE + i];
+        const int l = i & 31, s = (i >> 5) & 7, ni = i >> 8;
+        const int row = ((l >> 4) & 1) * 8 + s;
+        const int col = tn + ni * 16 + (l & 0xF);
+        if (row < M && col < N) c[(size_t) row * (size_t) N + col] = sum;
+    }
+}
+
+template <int W, int NF>
+static hipError_t launch_smallm(
+    const void* a_packed, int stride_am_bytes, const void* b_shuf, const void* b_scale_f16,
+    float* c, int M, int N, int K, hipStream_t stream) {
+    const dim3 grid((N + 16 * NF - 1) / (16 * NF));
+    gemm_ml8fp8_smallm_kernel<W, NF><<<grid, W * BS_WAVE_SIZE, 0, stream>>>(
+        (const uint8_t*) a_packed, stride_am_bytes,
+        (const uint8_t*) b_shuf, (const __half*) b_scale_f16, c, M, N, K);
+    return hipGetLastError();
+}
+
+// Env MT_ML8FP8_SMALLM: "1" routes M<=16 to the kernel above; read once; default off.
+static bool ml8fp8_smallm_enabled() {
+    static const bool enabled = [] {
+        const char * e = std::getenv("MT_ML8FP8_SMALLM");
+        return e != nullptr && e[0] == '1' && e[1] == '\0';
+    }();
+    return enabled;
+}
+
+// Always runs the small-M kernel (M <= 16), ignoring the env gate (harness entry).
+extern "C" hipError_t rdna4_gemm_ml8fp8_blockscale_smallm(
     const void* a_packed, int stride_am_bytes,
     const void* b_shuf, const void* b_scale_f16,
     float* c, int M, int N, int K, hipStream_t stream) {
+    if (M <= 0 || M > 16 || N <= 0 || K <= 0 || (K % 32) != 0 || (N % 16) != 0) {
+        return hipErrorInvalidValue;
+    }
+    // Pick N strip / waves so the grid has >= ~128 WGs where N allows it.
+    if (N >= 4096) return launch_smallm<8, 2>(a_packed, stride_am_bytes, b_shuf, b_scale_f16, c, M, N, K, stream);
+    if (N > 1024)  return launch_smallm<8, 1>(a_packed, stride_am_bytes, b_shuf, b_scale_f16, c, M, N, K, stream);
+    return launch_smallm<16, 1>(a_packed, stride_am_bytes, b_shuf, b_scale_f16, c, M, N, K, stream);
+}
+
+// Decode split-K (M<=32 only). Env MT_ML8FP8_DECODE_SPLITK: "0" disables; read once.
+static bool ml8fp8_decode_splitk_enabled() {
+    static const bool enabled = [] {
+        const char * e = std::getenv("MT_ML8FP8_DECODE_SPLITK");
+        return !(e != nullptr && e[0] == '0' && e[1] == '\0');
+    }();
+    return enabled;
+}
+
+// Positive integer env knob, read once; falls back to def on unset/invalid.
+static int ml8fp8_env_pos_int(const char * name, int def) {
+    const char * e = std::getenv(name);
+    if (e == nullptr || e[0] == '\0') return def;
+    char * end = nullptr;
+    const long v = std::strtol(e, &end, 10);
+    if (end == e || *end != '\0' || v < 1 || v > (1L << 20)) return def;
+    return (int) v;
+}
+// MT_ML8FP8_DECODE_SPLITK_TARGET: target workgroup count for the decode split (default 128).
+static int ml8fp8_decode_splitk_target() {
+    static const int v = ml8fp8_env_pos_int("MT_ML8FP8_DECODE_SPLITK_TARGET", 128);
+    return v;
+}
+// MT_ML8FP8_DECODE_SPLITK_MINKT: minimum k-tiles per split (default 4).
+static int ml8fp8_decode_splitk_minkt() {
+    static const int v = ml8fp8_env_pos_int("MT_ML8FP8_DECODE_SPLITK_MINKT", 4);
+    return v;
+}
+
+struct MlSplitPlan { int ksplit; int k_per_split; };
+
+// Split rule (M<=32 only, N-blocks < 128): aim for ~target workgroups on the
+// 64-CU R9700. ks = min(ceil(target / blocks_n), floor(n_ktiles / minkt)), so
+// every split gets >= minkt k-tiles (the last one may be shorter when n_ktiles
+// is not a multiple of the per-split tile count). ksplit==1 (k_per_split==K)
+// when no split applies. The scratch size below is derived from this same plan.
+static MlSplitPlan ml8fp8_decode_split_plan(int M, int N, int K) {
+    MlSplitPlan p{1, K};
+    if (M <= 0 || M > 32 || !ml8fp8_decode_splitk_enabled()) return p;
+    const int blocks_n = (N + BS_BN - 1) / BS_BN;
+    const int n_ktiles = K / BS_BK;
+    if (blocks_n >= 128 || n_ktiles <= 0) return p;
+    const int target = ml8fp8_decode_splitk_target();
+    const int minkt  = ml8fp8_decode_splitk_minkt();
+    int ks = (target + blocks_n - 1) / blocks_n;
+    const int ks_cap = n_ktiles / minkt;
+    if (ks > ks_cap) ks = ks_cap;
+    if (ks <= 1) return p;
+    const int kps = ((n_ktiles + ks - 1) / ks) * BS_BK;
+    const int ksplit = (K + kps - 1) / kps;
+    if (ksplit <= 1) return p;
+    p.ksplit = ksplit;
+    p.k_per_split = kps;
+    return p;
+}
+
+extern "C" size_t rdna4_gemm_ml8fp8_blockscale_scratch_bytes(int M, int N, int K) {
+    if (M <= 0 || N <= 0 || K <= 0 || (K % 32) != 0 || (N % 16) != 0) return 0;
+    if (M <= 16 && ml8fp8_smallm_enabled()) return 0;   // small-M kernel needs no scratch
+    const MlSplitPlan p = ml8fp8_decode_split_plan(M, N, K);
+    if (p.ksplit <= 1) return 0;
+    return (size_t) p.ksplit * (size_t) M * (size_t) N * sizeof(float);
+}
+
+// WP_BS_FUSED_KSPLIT=1 folds the decode split-K reduce into the GEMM launch
+// (one launch instead of two). Default off; read once.
+static bool ml8fp8_fused_ksplit_enabled() {
+    static const bool enabled = [] {
+        const char * e = std::getenv("WP_BS_FUSED_KSPLIT");
+        return e != nullptr && e[0] == '1' && e[1] == '\0';
+    }();
+    return enabled;
+}
+
+extern "C" hipError_t rdna4_gemm_ml8fp8_blockscale_ex(
+    const void* a_packed, int stride_am_bytes,
+    const void* b_shuf, const void* b_scale_f16,
+    float* c, int M, int N, int K, void* scratch, size_t scratch_bytes, hipStream_t stream) {
     if (M <= 0 || N <= 0 || K <= 0 || (K % 32) != 0 || (N % 16) != 0) {
         return hipErrorInvalidValue;
     }
@@ -374,10 +724,32 @@ extern "C" hipError_t rdna4_gemm_ml8fp8_blockscale(
     // TWAVES_M=2 (the Phase-1 trfeed winner's tile) otherwise. Both are exact
     // for every M via the A-load/C-store masking above -- this is a throughput
     // choice (small-M occupancy), not a correctness one.
-    if (M <= 32) {
-        return launch_blockscale<32, 1>(a_packed, stride_am_bytes, b_shuf, b_scale_f16, c, M, N, K, stream);
+    if (M <= 16 && ml8fp8_smallm_enabled()) {
+        return rdna4_gemm_ml8fp8_blockscale_smallm(a_packed, stride_am_bytes, b_shuf, b_scale_f16,
+                                                   c, M, N, K, stream);
     }
-    return launch_blockscale<128, 2>(a_packed, stride_am_bytes, b_shuf, b_scale_f16, c, M, N, K, stream);
+    if (M <= 32) {
+        const MlSplitPlan p = ml8fp8_decode_split_plan(M, N, K);
+        if (p.ksplit > 1 && scratch != nullptr &&
+            scratch_bytes >= (size_t) p.ksplit * (size_t) M * (size_t) N * sizeof(float)) {
+            const int tiles = ((N + BS_BN - 1) / BS_BN) * ((M + 32 - 1) / 32);
+            const bool fused = ml8fp8_fused_ksplit_enabled() && tiles <= BS_FUSED_MAX_TILES;
+            return launch_blockscale<32, 1>(a_packed, stride_am_bytes, b_shuf, b_scale_f16, c, M, N, K,
+                                            p.ksplit, p.k_per_split, (float*) scratch, stream, fused);
+        }
+        return launch_blockscale<32, 1>(a_packed, stride_am_bytes, b_shuf, b_scale_f16, c, M, N, K,
+                                        1, K, nullptr, stream);
+    }
+    return launch_blockscale<128, 2>(a_packed, stride_am_bytes, b_shuf, b_scale_f16, c, M, N, K,
+                                     1, K, nullptr, stream);
+}
+
+extern "C" hipError_t rdna4_gemm_ml8fp8_blockscale(
+    const void* a_packed, int stride_am_bytes,
+    const void* b_shuf, const void* b_scale_f16,
+    float* c, int M, int N, int K, hipStream_t stream) {
+    return rdna4_gemm_ml8fp8_blockscale_ex(a_packed, stride_am_bytes, b_shuf, b_scale_f16,
+                                           c, M, N, K, nullptr, 0, stream);
 }
 
 // ─────────────────────────────────────────────────────────────────────────

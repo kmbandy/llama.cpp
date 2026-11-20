@@ -15,10 +15,19 @@ extern "C" {
 // fork patch version 8: 114 + GGML_OP_TP_ALLREDUCE = 115
 // fork patch version 9: 115 - ADD1/DIAG_MASK_INF/DIAG_MASK_ZERO (removed upstream) + TOP_K_MASK = 113
 // fork patch version 10: 113 + GGML_OP_ML8_MOE_FFN = 114
-#define RPC_PROTO_PATCH_VERSION    10
+// fork patch version 11: 114 + GGML_OP_ML8_WIRE_PACK = 115
+// fork patch version 12: GGML_OP_ML8_MOE_FFN may carry an expert mask in src[9] (ggml_ml8_moe_ffn_masked);
+//                        an older peer would silently ignore it and compute all experts. Op count unchanged.
+// fork patch version 13: 115 + GGML_OP_WP_FLAG_GATE (ring pager flag gate/signal, device-side) = 116
+// fork patch version 14: 116 + GGML_OP_WP_ISSUE_PUBLISH (remote-issue publish to host ring, device epoch) = 117
+// fork patch version 15: 117 + GGML_OP_HC_READ_DOWN + GGML_OP_HC_READ_MIX (qwen4exp HC fuse) = 119
+// fork patch version 16: 119 + GGML_OP_GDN_MIX (fused qwen4exp GatedDeltaNet token mixer) = 120
+// fork patch version 17: 120 + GGML_OP_MOE_ROUTE_POST + GGML_OP_MOE_TAIL (fused qwen4exp MoE routing and tail) = 122
+// fork patch version 18: 122 + GGML_OP_QSA_POOL_QPREP/SCORE/SELECT_MASK/PROLOGUE/EPILOGUE (fused qwen4exp QSA) = 127
+#define RPC_PROTO_PATCH_VERSION    18
 
 #ifdef  __cplusplus
-static_assert(GGML_OP_COUNT == 114, "GGML_OP_COUNT has changed - update RPC_PROTO_PATCH_VERSION");
+static_assert(GGML_OP_COUNT == 127, "GGML_OP_COUNT has changed - update RPC_PROTO_PATCH_VERSION");
 #endif
 
 #define GGML_RPC_MAX_SERVERS       16

@@ -52,6 +52,13 @@ struct router2_scratch {
     std::vector<double>  scores;
     std::vector<int32_t> order;
     std::vector<int32_t> kept;
+    std::vector<float>   block;   // [n_tokens][n_expert] raw router logits (router2_logits_block)
+    // PSCORE per-job buffers (pscore_process_job): one [n_tokens][top_n] slab per lookahead distance,
+    // plus the list of pages touched this job. Owned by one predictor thread; never shared.
+    std::vector<uint16_t> trace_ids;
+    std::vector<float>    trace_score;
+    std::vector<float>    trace_prob;
+    std::vector<int32_t>  trace_touched;
 };
 
 // Same scoring as above, but writing through `scratch` instead of allocating

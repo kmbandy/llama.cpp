@@ -802,9 +802,15 @@ std::vector<uint8_t> pipe_encode_expert_hello(const pipe_expert_hello & p) {
         fail(PIPE_ERR_BAD_FRAME, "pipe: expert HELLO identity is too long");
     }
     const bool explicit_coverage = !p.coverage.empty();
+    // WP_DISPATCH_DEVICE_PLANE tail: present only when there is something to say, so a default HELLO is unchanged.
+    const bool devplane_tail = p.devplane_flags != 0 || !p.pci_bus_id.empty();
+    if (p.pci_bus_id.size() > std::numeric_limits<uint32_t>::max()) {
+        fail(PIPE_ERR_BAD_FRAME, "pipe: expert HELLO pci bus id is too long");
+    }
     const uint64_t total = 15 * 4ull + (uint64_t) p.layers.size() * 4ull +
                            (explicit_coverage ? 4ull + (uint64_t) p.coverage.size() * 8ull : 0ull) +
-                           p.model_identity.size() + p.shard_identity.size() + p.shm_name.size();
+                           p.model_identity.size() + p.shard_identity.size() + p.shm_name.size() +
+                           (devplane_tail ? 8ull + p.pci_bus_id.size() : 0ull);
     if (total > PIPE_MAX_PAYLOAD) {
         fail(PIPE_ERR_BAD_FRAME, "pipe: expert HELLO encode size %llu exceeds max payload",
              (unsigned long long) total);
@@ -847,6 +853,14 @@ std::vector<uint8_t> pipe_encode_expert_hello(const pipe_expert_hello & p) {
     wr_u32(w, (uint32_t) p.shm_name.size());
     if (!p.shm_name.empty()) {
         std::memcpy(w, p.shm_name.data(), p.shm_name.size());
+        w += p.shm_name.size();
+    }
+    if (devplane_tail) {
+        wr_u32(w, p.devplane_flags);
+        wr_u32(w, (uint32_t) p.pci_bus_id.size());
+        if (!p.pci_bus_id.empty()) {
+            std::memcpy(w, p.pci_bus_id.data(), p.pci_bus_id.size());
+        }
     }
     return out;
 }
@@ -932,11 +946,25 @@ pipe_expert_hello pipe_decode_expert_hello(const uint8_t * buf, size_t len) {
     }
     h.shm_tokens = rd_u32(p);
     const uint32_t shm_name_len = rd_u32(p);
-    if ((uint64_t) (end - p) != shm_name_len) {
+    if ((uint64_t) (end - p) < shm_name_len) {
         fail(PIPE_ERR_BAD_FRAME, "pipe: expert HELLO shared-memory name bytes %lld, want %u",
              (long long) (end - p), shm_name_len);
     }
     h.shm_name.assign((const char *) p, shm_name_len);
+    p += shm_name_len;
+    // WP_DISPATCH_DEVICE_PLANE tail (optional): a HELLO from an encoder without it ends exactly here.
+    if (p != end) {
+        if ((uint64_t) (end - p) < 8ull) {
+            fail(PIPE_ERR_BAD_FRAME, "pipe: expert HELLO devplane tail is truncated");
+        }
+        h.devplane_flags = rd_u32(p);
+        const uint32_t pci_len = rd_u32(p);
+        if ((uint64_t) (end - p) != pci_len) {
+            fail(PIPE_ERR_BAD_FRAME, "pipe: expert HELLO pci bus id bytes %lld, want %u",
+                 (long long) (end - p), pci_len);
+        }
+        h.pci_bus_id.assign((const char *) p, pci_len);
+    }
     if (h.model_identity.empty()) {
         fail(PIPE_ERR_HELLO, "pipe: expert HELLO model identity is empty");
     }
@@ -1413,7 +1441,7 @@ int pipe_expert_encode_threads() {
 }
 
 // WP_SPINE_WIRE_CPU_PACK=1 (default OFF): the spine's per-layer activation pack
-// for small row counts (decode/verify/draft, n_tokens <= 16) runs the bit-exact
+// for small row counts (decode/verify/draft, n_tokens <= WP_SPINE_WIRE_CPU_PACK_MAX, default 16) runs the bit-exact
 // CPU ml8_4 pack (pipe-ml8-pack-cpu.h) instead of the CUDA pack, whose global
 // mutex, pageable H2D/D2H and stream sync cost ~264 us/call for ~6 rows. Output
 // bytes are identical (tests/test-ml8-4-pack-cpu-vs-gpu.cpp). Prefill keeps the
@@ -1426,13 +1454,24 @@ static bool spine_wire_cpu_pack_enabled() {
     return on;
 }
 
+// Row cap for the CPU pack path, from WP_SPINE_WIRE_CPU_PACK_MAX. Unset, empty,
+// unparsable or 0 falls back to 16.
+static uint32_t spine_wire_cpu_pack_max_rows() {
+    static const uint32_t max_rows = [] {
+        const char * e = std::getenv("WP_SPINE_WIRE_CPU_PACK_MAX");
+        const unsigned long v = e != nullptr ? std::strtoul(e, nullptr, 10) : 0;
+        return (v > 0 && v <= 0xFFFFFFFFul) ? (uint32_t) v : 16u;
+    }();
+    return max_rows;
+}
+
 void pipe_expert_wire_pack_matrix(uint8_t * dst, const float * src, uint32_t n_tokens, int32_t n_embd) {
     if (n_embd <= 0) {
         fail(PIPE_ERR_BAD_FRAME, "pipe: expert wire pack requires positive n_embd");
     }
     const int32_t  dtype     = expert_wire_dtype();
     const size_t   row_bytes = (size_t) expert_wire_bytes((size_t) n_embd, dtype);
-    if (dtype == PIPE_HIDDEN_ML8_4 && n_tokens <= 16 && (n_embd % 32) == 0 &&
+    if (dtype == PIPE_HIDDEN_ML8_4 && n_tokens <= spine_wire_cpu_pack_max_rows() && (n_embd % 32) == 0 &&
         spine_wire_cpu_pack_enabled()) {
         // ml8_4 blocks are independent 32-value groups, so one call over the
         // whole [n_tokens x n_embd] matrix gives the same bytes as the GPU pack.
@@ -1498,6 +1537,25 @@ pipe_expert_shm_ref pipe_decode_expert_shm_ref(const uint8_t * buf, size_t len) 
         fail(PIPE_ERR_BAD_FRAME, "pipe: shared-memory reference has zero length");
     }
     return result;
+}
+
+// WP_WORKER_WIRE_GPU_UNPACK=1: keep the packed ml8_4 request activation for the worker's device dequant
+// (pipe_expert_dispatch_req::activation_ml8_4). Default off.
+static bool worker_wire_gpu_unpack_enabled() {
+    static const bool on = [] {
+        const char * e = std::getenv("WP_WORKER_WIRE_GPU_UNPACK");
+        return e != nullptr && e[0] == '1';
+    }();
+    return on;
+}
+
+void pipe_expert_dispatch_req::materialize_activations() const {
+    const uint8_t * packed = activation_ml8_4();
+    if (packed == nullptr) {
+        fail(PIPE_ERR_BAD_FRAME, "pipe: deferred activation decode has no packed bytes");
+    }
+    activations.resize(activations_lazy_n);
+    expert_wire_unpack(activations.data(), packed, activations_lazy_n, PIPE_HIDDEN_ML8_4);
 }
 
 static pipe_expert_dispatch_req pipe_decode_expert_dispatch_req_impl(
@@ -1575,6 +1633,21 @@ static pipe_expert_dispatch_req pipe_decode_expert_dispatch_req_impl(
     if (reuse_activations != nullptr) {
         r.activations = std::move(*reuse_activations);
     }
+    if (wire_dtype == PIPE_HIDDEN_ML8_4 && worker_wire_gpu_unpack_enabled()) {
+        if (borrow_activations) {
+            r.activations_ml8_4_view = p;
+        } else {
+            r.activations_ml8_4.assign(p, p + activation_bytes);
+        }
+        // the f32 copy only feeds CPU-side consumers; decode it when one asks (activation_data()).
+        // WP_WORKER_LAZY_ACT=0 decodes eagerly (A/B).
+        static const bool s_lazy = [] { const char * e = std::getenv("WP_WORKER_LAZY_ACT"); return e == nullptr || e[0] != '0'; }();
+        if (s_lazy) {
+            r.activations.clear();
+            r.activations_lazy_n = n_activations;
+            return r;
+        }
+    }
     r.activations.resize(n_activations);
     expert_wire_unpack(r.activations.data(), p, n_activations, wire_dtype);
     return r;
@@ -1589,6 +1662,304 @@ pipe_expert_dispatch_req pipe_decode_expert_dispatch_req(
 pipe_expert_dispatch_req pipe_decode_expert_dispatch_req_view(
         const uint8_t * buf, size_t len, int32_t n_embd) {
     return pipe_decode_expert_dispatch_req_impl(buf, len, n_embd, true, nullptr);
+}
+
+// ---------------------------------------------------------------------------
+// WP_DISPATCH_DEVICE_PLANE frames (types 29-32). See pipe-protocol.h.
+
+static constexpr uint32_t PIPE_DEVPLANE_ATTACH_TAG     = 0x31415044u; // "DPA1"
+static constexpr uint32_t PIPE_DEVPLANE_ATTACH_ACK_TAG = 0x32415044u; // "DPA2"
+
+std::vector<uint8_t> pipe_encode_expert_devplane_attach(const pipe_expert_devplane_attach & p) {
+    const size_t n_slots = p.handles.size();
+    if (n_slots == 0 || n_slots > PIPE_DEVPLANE_MAX_SLOTS || p.max_tokens == 0 || p.n_embd == 0) {
+        fail(PIPE_ERR_BAD_FRAME, "pipe: devplane attach has invalid dimensions");
+    }
+    const uint64_t total = 20ull + (uint64_t) n_slots * PIPE_DEVPLANE_HANDLE_BYTES;
+    std::vector<uint8_t> out((size_t) total);
+    uint8_t * w = out.data();
+    wr_u32(w, PIPE_DEVPLANE_ATTACH_TAG);
+    wr_u32(w, (uint32_t) n_slots);
+    wr_u32(w, p.max_tokens);
+    wr_u32(w, p.n_embd);
+    wr_u32(w, PIPE_DEVPLANE_HANDLE_BYTES);
+    for (const std::array<uint8_t, 64> & handle : p.handles) {
+        std::memcpy(w, handle.data(), handle.size());
+        w += handle.size();
+    }
+    return out;
+}
+
+pipe_expert_devplane_attach pipe_decode_expert_devplane_attach(const uint8_t * buf, size_t len) {
+    if (len < 20) {
+        fail(PIPE_ERR_BAD_FRAME, "pipe: devplane attach payload %zu bytes too small", len);
+    }
+    const uint8_t * p   = buf;
+    const uint8_t * end = buf + len;
+    if (rd_u32(p) != PIPE_DEVPLANE_ATTACH_TAG) {
+        fail(PIPE_ERR_BAD_FRAME, "pipe: devplane attach has the wrong payload tag");
+    }
+    const uint32_t n_slots = rd_u32(p);
+    pipe_expert_devplane_attach a;
+    a.max_tokens = rd_u32(p);
+    a.n_embd     = rd_u32(p);
+    const uint32_t handle_bytes = rd_u32(p);
+    if (n_slots == 0 || n_slots > PIPE_DEVPLANE_MAX_SLOTS || a.max_tokens == 0 || a.n_embd == 0 ||
+        handle_bytes != PIPE_DEVPLANE_HANDLE_BYTES) {
+        fail(PIPE_ERR_BAD_FRAME, "pipe: devplane attach has invalid dimensions");
+    }
+    if ((uint64_t) (end - p) != (uint64_t) n_slots * PIPE_DEVPLANE_HANDLE_BYTES) {
+        fail(PIPE_ERR_BAD_FRAME, "pipe: devplane attach handle bytes %lld do not match %u slots",
+             (long long) (end - p), n_slots);
+    }
+    a.handles.resize(n_slots);
+    for (uint32_t i = 0; i < n_slots; ++i) {
+        std::memcpy(a.handles[i].data(), p, PIPE_DEVPLANE_HANDLE_BYTES);
+        p += PIPE_DEVPLANE_HANDLE_BYTES;
+    }
+    return a;
+}
+
+std::vector<uint8_t> pipe_encode_expert_devplane_attach_ack(const pipe_expert_devplane_attach_ack & p) {
+    if (p.reason.size() > std::numeric_limits<uint32_t>::max()) {
+        fail(PIPE_ERR_BAD_FRAME, "pipe: devplane attach ack reason is too long");
+    }
+    std::vector<uint8_t> out(12 + p.reason.size());
+    uint8_t * w = out.data();
+    wr_u32(w, PIPE_DEVPLANE_ATTACH_ACK_TAG);
+    wr_u32(w, p.accepted ? 1u : 0u);
+    wr_u32(w, (uint32_t) p.reason.size());
+    if (!p.reason.empty()) {
+        std::memcpy(w, p.reason.data(), p.reason.size());
+    }
+    return out;
+}
+
+pipe_expert_devplane_attach_ack pipe_decode_expert_devplane_attach_ack(const uint8_t * buf, size_t len) {
+    if (len < 12) {
+        fail(PIPE_ERR_BAD_FRAME, "pipe: devplane attach ack payload %zu bytes too small", len);
+    }
+    const uint8_t * p   = buf;
+    const uint8_t * end = buf + len;
+    if (rd_u32(p) != PIPE_DEVPLANE_ATTACH_ACK_TAG) {
+        fail(PIPE_ERR_BAD_FRAME, "pipe: devplane attach ack has the wrong payload tag");
+    }
+    const uint32_t accepted = rd_u32(p);
+    const uint32_t reason_len = rd_u32(p);
+    if (accepted > 1u) {
+        fail(PIPE_ERR_BAD_FRAME, "pipe: devplane attach ack has an invalid accepted flag");
+    }
+    if ((uint64_t) (end - p) != reason_len) {
+        fail(PIPE_ERR_BAD_FRAME, "pipe: devplane attach ack reason bytes %lld, want %u",
+             (long long) (end - p), reason_len);
+    }
+    pipe_expert_devplane_attach_ack ack;
+    ack.accepted = accepted == 1u;
+    ack.reason.assign((const char *) p, reason_len);
+    return ack;
+}
+
+// WP_DOORBELL frames (types 33, 34). See pipe-protocol.h.
+
+static constexpr uint32_t PIPE_DOORBELL_ATTACH_TAG     = 0x31414244u; // "DBA1"
+static constexpr uint32_t PIPE_DOORBELL_ATTACH_ACK_TAG = 0x32414244u; // "DBA2"
+
+std::vector<uint8_t> pipe_encode_expert_doorbell_attach(const pipe_expert_doorbell_attach & p) {
+    if (p.shm_name.empty() || p.shm_name.size() > PIPE_DOORBELL_MAX_NAME || p.shm_name[0] != '/' ||
+        p.shm_name.find('/', 1) != std::string::npos || p.shm_size == 0 ||
+        p.shm_size % PIPE_DOORBELL_PAGE != 0) {
+        fail(PIPE_ERR_BAD_FRAME, "pipe: doorbell attach has an invalid name or size");
+    }
+    const std::vector<uint8_t> table = pipe_doorbell_encode_table(p.slots);
+    std::vector<uint8_t> out(4 + 4 + p.shm_name.size() + 8 + 4 + 4 + table.size());
+    uint8_t * w = out.data();
+    wr_u32(w, PIPE_DOORBELL_ATTACH_TAG);
+    wr_u32(w, (uint32_t) p.shm_name.size());
+    std::memcpy(w, p.shm_name.data(), p.shm_name.size());
+    w += p.shm_name.size();
+    wr_u64(w, p.shm_size);
+    wr_f32(w, p.swiglu_clamp);
+    wr_u32(w, (uint32_t) table.size());
+    std::memcpy(w, table.data(), table.size());
+    return out;
+}
+
+pipe_expert_doorbell_attach pipe_decode_expert_doorbell_attach(const uint8_t * buf, size_t len) {
+    if (len < 24) {
+        fail(PIPE_ERR_BAD_FRAME, "pipe: doorbell attach payload %zu bytes too small", len);
+    }
+    const uint8_t * p   = buf;
+    const uint8_t * end = buf + len;
+    if (rd_u32(p) != PIPE_DOORBELL_ATTACH_TAG) {
+        fail(PIPE_ERR_BAD_FRAME, "pipe: doorbell attach has the wrong payload tag");
+    }
+    const uint32_t name_len = rd_u32(p);
+    if (name_len == 0 || name_len > PIPE_DOORBELL_MAX_NAME || (uint64_t) (end - p) < (uint64_t) name_len + 16) {
+        fail(PIPE_ERR_BAD_FRAME, "pipe: doorbell attach name length %u is invalid", name_len);
+    }
+    pipe_expert_doorbell_attach a;
+    a.shm_name.assign((const char *) p, name_len);
+    p += name_len;
+    a.shm_size = rd_u64(p);
+    a.swiglu_clamp = rd_f32(p);
+    const uint32_t table_len = rd_u32(p);
+    if ((uint64_t) (end - p) != table_len) {
+        fail(PIPE_ERR_BAD_FRAME, "pipe: doorbell attach table bytes %lld, want %u", (long long) (end - p), table_len);
+    }
+    std::string err;
+    if (a.shm_name[0] != '/' || a.shm_name.find('/', 1) != std::string::npos || a.shm_size == 0 ||
+        a.shm_size % PIPE_DOORBELL_PAGE != 0) {
+        fail(PIPE_ERR_BAD_FRAME, "pipe: doorbell attach has an invalid name or size");
+    }
+    if (!pipe_doorbell_decode_table(p, table_len, &a.slots, &err) ||
+        !pipe_doorbell_validate_table(a.slots, (size_t) a.shm_size, &err)) {
+        fail(PIPE_ERR_BAD_FRAME, "pipe: doorbell attach table rejected: %s", err.c_str());
+    }
+    return a;
+}
+
+std::vector<uint8_t> pipe_encode_expert_doorbell_attach_ack(const pipe_expert_doorbell_attach_ack & p) {
+    if (p.reason.size() > std::numeric_limits<uint32_t>::max()) {
+        fail(PIPE_ERR_BAD_FRAME, "pipe: doorbell attach ack reason is too long");
+    }
+    std::vector<uint8_t> out(12 + p.reason.size());
+    uint8_t * w = out.data();
+    wr_u32(w, PIPE_DOORBELL_ATTACH_ACK_TAG);
+    wr_u32(w, p.accepted ? 1u : 0u);
+    wr_u32(w, (uint32_t) p.reason.size());
+    if (!p.reason.empty()) {
+        std::memcpy(w, p.reason.data(), p.reason.size());
+    }
+    return out;
+}
+
+pipe_expert_doorbell_attach_ack pipe_decode_expert_doorbell_attach_ack(const uint8_t * buf, size_t len) {
+    if (len < 12) {
+        fail(PIPE_ERR_BAD_FRAME, "pipe: doorbell attach ack payload %zu bytes too small", len);
+    }
+    const uint8_t * p   = buf;
+    const uint8_t * end = buf + len;
+    if (rd_u32(p) != PIPE_DOORBELL_ATTACH_ACK_TAG) {
+        fail(PIPE_ERR_BAD_FRAME, "pipe: doorbell attach ack has the wrong payload tag");
+    }
+    const uint32_t accepted = rd_u32(p);
+    const uint32_t reason_len = rd_u32(p);
+    if (accepted > 1u) {
+        fail(PIPE_ERR_BAD_FRAME, "pipe: doorbell attach ack has an invalid accepted flag");
+    }
+    if ((uint64_t) (end - p) != reason_len) {
+        fail(PIPE_ERR_BAD_FRAME, "pipe: doorbell attach ack reason bytes %lld, want %u",
+             (long long) (end - p), reason_len);
+    }
+    pipe_expert_doorbell_attach_ack ack;
+    ack.accepted = accepted == 1u;
+    ack.reason.assign((const char *) p, reason_len);
+    return ack;
+}
+
+// Shared body of PIPE_EXPERT_DEVPLANE_REQ and PIPE_EXPERT_DEVPLANE_CHUNK: the regular dispatch-request header and
+// assignments with activation_bytes == 0, then u32 slot and u32 row_offset. write_expert_dispatch_req_header
+// reserves the 8 trailing bytes (passed as activation_bytes) and returns the pointer just past the assignments.
+static std::vector<uint8_t> encode_devplane_req_body(const pipe_expert_devplane_req & p) {
+    const pipe_expert_dispatch_req & r = p.request;
+    if (!r.activations.empty() || r.activations_view != nullptr || r.activations_lazy_n != 0 ||
+        r.activations_ml8_4_view != nullptr || !r.activations_ml8_4.empty()) {
+        fail(PIPE_ERR_BAD_FRAME, "pipe: devplane request must not carry activation bytes");
+    }
+    std::vector<uint8_t> out;
+    uint8_t * w = write_expert_dispatch_req_header(out, r.layer, r.n_tokens, r.assignments, r.swiglu_clamp, 8ull);
+    wr_u32(w, p.slot);
+    wr_u32(w, p.row_offset);
+    return out;
+}
+
+std::vector<uint8_t> pipe_encode_expert_devplane_req(const pipe_expert_devplane_req & p) {
+    return encode_devplane_req_body(p);
+}
+
+std::vector<uint8_t> pipe_encode_expert_devplane_chunk(const pipe_expert_devplane_chunk & p) {
+    const std::vector<uint8_t> body = encode_devplane_req_body(p.request);
+    std::vector<uint8_t> out(20 + body.size());
+    uint8_t * w = out.data();
+    wr_u32(w, p.chunk_index);
+    wr_u32(w, p.chunk_count);
+    wr_u32(w, p.total_tokens);
+    wr_u32(w, p.token_start);
+    wr_u32(w, p.token_end);
+    std::memcpy(w, body.data(), body.size());
+    return out;
+}
+
+static pipe_expert_devplane_req decode_devplane_req_body(const uint8_t * buf, size_t len) {
+    if (len < 16ull + 8ull) {
+        fail(PIPE_ERR_BAD_FRAME, "pipe: devplane request payload %zu bytes too small", len);
+    }
+    const uint8_t * p   = buf;
+    const uint8_t * end = buf + len;
+    pipe_expert_devplane_req out;
+    pipe_expert_dispatch_req & r = out.request;
+    r.layer        = rd_i32(p);
+    r.n_tokens     = rd_u32(p);
+    const uint32_t n_assignments = rd_u32(p);
+    r.swiglu_clamp = rd_f32(p);
+    if (r.layer < 0 || r.n_tokens == 0 || n_assignments == 0) {
+        fail(PIPE_ERR_BAD_FRAME, "pipe: devplane request has invalid dimensions");
+    }
+    if (!std::isfinite(r.swiglu_clamp) || r.swiglu_clamp < 0.0f) {
+        fail(PIPE_ERR_BAD_FRAME, "pipe: devplane request has an invalid swiglu clamp");
+    }
+    const uint64_t assignment_bytes = (uint64_t) n_assignments * (4ull + (uint64_t) r.n_tokens * 4ull);
+    if ((uint64_t) (end - p) != assignment_bytes + 8ull) {
+        fail(PIPE_ERR_BAD_FRAME, "pipe: devplane request payload bytes %lld do not match dimensions",
+             (long long) (end - p));
+    }
+    std::set<int32_t> seen_experts;
+    r.assignments.reserve(n_assignments);
+    for (uint32_t i = 0; i < n_assignments; ++i) {
+        pipe_expert_assignment assignment;
+        assignment.expert_id = rd_i32(p);
+        if (assignment.expert_id < 0 || !seen_experts.insert(assignment.expert_id).second) {
+            fail(PIPE_ERR_BAD_FRAME, "pipe: devplane request has an invalid or repeated expert");
+        }
+        assignment.weights.reserve(r.n_tokens);
+        for (uint32_t t = 0; t < r.n_tokens; ++t) {
+            const float weight = rd_f32(p);
+            if (!std::isfinite(weight)) {
+                fail(PIPE_ERR_BAD_FRAME, "pipe: devplane request has a non-finite weight");
+            }
+            assignment.weights.push_back(weight);
+        }
+        r.assignments.push_back(std::move(assignment));
+    }
+    out.slot       = rd_u32(p);
+    out.row_offset = rd_u32(p);
+    return out;
+}
+
+pipe_expert_devplane_req pipe_decode_expert_devplane_req(const uint8_t * buf, size_t len) {
+    return decode_devplane_req_body(buf, len);
+}
+
+pipe_expert_devplane_chunk pipe_decode_expert_devplane_chunk(const uint8_t * buf, size_t len) {
+    if (len < 20ull) {
+        fail(PIPE_ERR_BAD_FRAME, "pipe: devplane chunk payload %zu bytes too small", len);
+    }
+    const uint8_t * p = buf;
+    pipe_expert_devplane_chunk c;
+    c.chunk_index  = rd_u32(p);
+    c.chunk_count  = rd_u32(p);
+    c.total_tokens = rd_u32(p);
+    c.token_start  = rd_u32(p);
+    c.token_end    = rd_u32(p);
+    if (c.chunk_count == 0 || c.chunk_index >= c.chunk_count || c.token_end <= c.token_start ||
+        c.token_end > c.total_tokens) {
+        fail(PIPE_ERR_BAD_FRAME, "pipe: devplane chunk has an invalid token range");
+    }
+    c.request = decode_devplane_req_body(p, len - 20);
+    if (c.request.request.n_tokens != c.token_end - c.token_start) {
+        fail(PIPE_ERR_BAD_FRAME, "pipe: devplane chunk n_tokens does not match its token range");
+    }
+    return c;
 }
 
 std::vector<uint8_t> pipe_encode_expert_dispatch_begin(

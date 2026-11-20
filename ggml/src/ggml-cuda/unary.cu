@@ -1,4 +1,5 @@
 #include "unary.cuh"
+#include "xgate.cuh"
 #include "convert.cuh"
 
 static __device__ __forceinline__ float op_abs(float x) {
@@ -115,7 +116,7 @@ static __device__ __forceinline__ float op_trunc(float x) {
 }
 
 template <float (*op)(float), typename T>
-static __global__ void unary_op_kernel(const T * x, T * dst, const int k) {
+static __global__ void unary_op_kernel(const T * x, T * dst, const int k) { XGATE_SCOPE();  // GGML_HIP_XGATE
     ggml_cuda_pdl_lc();
     const int i = blockDim.x*blockIdx.x + threadIdx.x;
 
@@ -306,7 +307,7 @@ void ggml_cuda_op_softplus(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
 /* gated ops */
 
 template <float (*op)(float), typename T>
-static __global__ void unary_gated_op_kernel(const T * x, const T * g, T * dst, const int64_t k, const int64_t n, const int64_t o0, const int64_t o1) {
+static __global__ void unary_gated_op_kernel(const T * x, const T * g, T * dst, const int64_t k, const int64_t n, const int64_t o0, const int64_t o1) { XGATE_SCOPE();  // GGML_HIP_XGATE
     ggml_cuda_pdl_lc();
     const int64_t i = int64_t(blockDim.x)*blockIdx.x + threadIdx.x;
 
@@ -807,7 +808,7 @@ template <float (*op)(float), bool has_scale1>
 static __global__ void scale_unary_scale_f32(const float * x, float * dst,
         const float scale0, const float bias0,
         const float scale1, const float bias1,
-        const int64_t nelements) {
+        const int64_t nelements) { XGATE_SCOPE();  // GGML_HIP_XGATE
     ggml_cuda_pdl_lc();
     int64_t tid    = (int64_t)blockIdx.x * (int64_t)blockDim.x + (int64_t)threadIdx.x;
     int64_t stride = (int64_t)blockDim.x * (int64_t)gridDim.x;

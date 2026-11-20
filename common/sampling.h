@@ -49,6 +49,7 @@ void common_sampler_free(struct common_sampler * gsmpl);
 void                    common_sampler_accept(struct common_sampler * gsmpl, llama_token token, bool is_generated);
 void                    common_sampler_reset (struct common_sampler * gsmpl);
 struct common_sampler * common_sampler_clone (struct common_sampler * gsmpl);
+struct common_sampler * common_sampler_clone_state(struct common_sampler * gsmpl); // no scratch buffers
 void                    common_sampler_copy  (const struct common_sampler * src, struct common_sampler * dst);
 
 // arguments can be nullptr to skip printing
@@ -68,6 +69,10 @@ struct llama_sampler * common_sampler_get(const struct common_sampler * gsmpl);
 // useful in cases where all the resulting candidates (not just the sampled one) must fit the grammar
 //
 llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_context * ctx, int idx, bool grammar_first = false);
+
+// exact top-k over raw logits: fills out with the same k (id, logit) pairs, in the same order, as
+// llama_token_data_array_partial_sort_inplace on the full vocab array. Returns false if k is out of range (k <= 0 or k > 128 or k >= n)
+bool common_sampler_topk_select(const float * logits, int n, int k, std::vector<llama_token_data> & out);
 
 // generalized version of common_sampler_sample
 //

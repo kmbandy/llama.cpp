@@ -3,6 +3,13 @@
 #include "pipe-expert-dispatcher.h"
 #include "pipe-hash-oracle.h"
 #include "pipe-prefetch-hints.h"
+#include "pipe-async-issue.h"
+
+namespace pipe_local_experts {
+class provider;
+}
+
+#include "ggml-backend.h"
 
 #include <atomic>
 #include <chrono>
@@ -11,6 +18,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <deque>
+#include <functional>
 #include <thread>
 #include <map>
 #include <memory>
@@ -28,6 +36,8 @@ namespace pipe_expert_dispatcher {
 class ngram_hint_table;
 
 class graph_dispatcher {
+  private:
+    struct op_context;   // declared first: public build_packed_issue() takes it
   public:
     // last_no_defer_layer: last main-graph MoE layer that must not leave
     // deferred work pending. Pass hparams.n_layer()-1 so NextN/MTP worker
@@ -48,6 +58,9 @@ class graph_dispatcher {
     // WP_DISPATCH_CHUNKS as the dispatcher resolved it (1 = single dispatch);
     // the graph builder decides per-layer chunking from this.
     int dispatch_chunks() const { return remote.dispatch_chunks(); }
+
+    // WP_LOCAL_EXPERT_OWNER: per-layer host table (n_expert entries, 1 = local) for the graph builder; empty = none local.
+    const std::vector<uint8_t> & local_expert_mask(int32_t layer) const { return remote.local_expert_mask(layer); }
 
     ggml_tensor * build(ggml_context * ctx,
                         ggml_tensor *  activations,
@@ -75,6 +88,14 @@ class graph_dispatcher {
     // True iff `t` is an issue op built with the score-probs source.
     bool is_score_issue_tensor(const ggml_tensor * t) const;
 
+    // WP_LOCAL_GPU_PREDICT=1 only: qwen4exp hands the GPU's prediction of layer+1's routed experts (I32 [M, n_tokens])
+    // to the dispatcher before build_moe_ffn. build_pred_next_op attaches the host op that calls the local provider's
+    // prefetch_experts(layer+1, ...); it consumes the pending tensor and returns nullptr when none is set for `layer`.
+    // clear_pred_next drops a pending tensor on a build path that does not attach it (chunked / non-split).
+    void set_pred_next(int32_t layer, ggml_tensor * ids);
+    ggml_tensor * build_pred_next_op(ggml_context * ctx, int32_t layer, ggml_tensor * after);
+    void clear_pred_next();
+
     ggml_tensor * build_issue(ggml_context * ctx,
                               ggml_tensor *  activations,
                               ggml_tensor *  selected_experts,
@@ -89,6 +110,18 @@ class graph_dispatcher {
                               ggml_tensor *  full_weights = nullptr,
                               int64_t        token_offset = 0,
                               int32_t        group = -1);
+    // WP_ISSUE_GPU_PACK (default OFF): the issue op takes the ml8_4 wire bytes packed on the GPU in-graph instead of
+    // the f32 activations. issue_packable() is the single gate for build() and build_issue(); build_packed_issue()
+    // makes the pack node and the issue op over it.
+    // decode_sized: WP_ASYNC_ISSUE_DECODE candidate (n_tokens <= wait slot tokens) admitted below the ne[1] > 64 rule.
+    // wire_blocked (optional): set true when every other rule passes and only the expert wire dtype refuses the pack
+    // (remote.prepacked_wire_dtype_ok() false). Reported as AR_WIRE_DTYPE by the async-issue stats.
+    bool issue_packable(const ggml_tensor * activations, int32_t chunk_count, bool devplane_engaged,
+                        const ggml_tensor * full_activations, const ggml_tensor * full_selected,
+                        const ggml_tensor * full_weights, const ggml_tensor * selected_experts,
+                        const ggml_tensor * weights, bool decode_sized = false, bool * wire_blocked = nullptr) const;
+    ggml_tensor * build_packed_issue(ggml_context * ctx, ggml_tensor * activations, ggml_tensor * selected_experts,
+                                     ggml_tensor * weights, op_context * context);
     ggml_tensor * after_issue(ggml_context * ctx, ggml_tensor * tensor, int32_t layer, int32_t group = -1);
     ggml_tensor * build_wait(ggml_context * ctx, int32_t layer, int32_t group = -1);
 
@@ -258,8 +291,23 @@ class graph_dispatcher {
     // snapshot from an earlier decode can survive to be drained instead of
     // being clobbered.
     static size_t pred_queue_depth();
+    // WP_PREDICT_THREADS=N (default 1): number of predictor worker threads consuming the same queue.
+    // 1 = the original single-thread behaviour (no stale skipping, no ordering change).
+    static size_t pred_thread_count();
 
     size_t n_workers() const;
+    // WP_LOCAL_EXPERT_OWNER: GPU backend that runs the local masked node (llama_context sets it once, after
+    // it enumerates its backends). Never nullptr while a local provider is installed.
+    void           set_local_compute_backend(ggml_backend_t backend) noexcept { local_compute_backend_ = backend; }
+    ggml_backend_t local_compute_backend() const noexcept { return local_compute_backend_; }
+    // Provider offset-table slot of an issue op / its local node: this dispatcher's block + offset_slot().
+    int            local_offset_slot(int32_t group, int32_t chunk_index);
+    // Ring token of this context for the current batch (provider::ring_try_acquire). Defaults to false.
+    void           set_ring_granted(bool v) { ring_granted_.store(v, std::memory_order_release); }
+    bool           ring_granted() const { return ring_granted_.load(std::memory_order_acquire); }
+    // WP_ASYNC_ISSUE_DECODE: the last build of issue (layer, slot) chose the decode publish, so its local node carries
+    // the device gate (llama-graph build_local_experts_partial). Graph thread, build time.
+    bool decode_gate_active(int32_t layer, int slot) const;
     bool failed() const noexcept;
     std::string failure_message() const;
     void begin_decode() noexcept;
@@ -324,10 +372,21 @@ class graph_dispatcher {
     void spine_layer_profile_end(std::chrono::steady_clock::time_point end) noexcept;
 
   private:
-    struct op_context;
+    struct issue_job;
     int32_t              score_probs_layer_ = -1;
     ggml_tensor *        score_probs_       = nullptr;
     const ggml_tensor *  score_issue_tensor_ = nullptr;
+
+    // WP_LOCAL_GPU_PREDICT: pending GPU prediction for the next layer, and the host-op userdata (one per layer, owned
+    // here so the pointer outlives the graph that references it).
+    struct pred_next_owner;
+    static void compute_pred_next(ggml_tensor * dst, const ggml_tensor * ids, const ggml_tensor * after,
+                                  int ith, int nth, void * userdata);
+    int32_t              pred_next_layer_ = -1;
+    ggml_tensor *        pred_next_       = nullptr;
+    std::map<int32_t, std::unique_ptr<pred_next_owner>> pred_next_owners_;
+    std::atomic<uint64_t> pred_next_calls_{ 0 };
+    std::atomic<uint64_t> pred_next_ids_{ 0 };
 
     struct router_layer {
         std::vector<float> w;   // [n_expert][n_embd], expert-major
@@ -344,6 +403,20 @@ class graph_dispatcher {
         int32_t            layer = -1;       // for diagnostics
         int32_t            group = -1;       // -1 = whole layer, 0/1 = row group
         uint64_t           seq = 0;          // epoch counter (dispatch thread only)
+        bool               ring = false;     // WP_WAIT_RING_SLOTS: shared ring entry (prefill-sized waits)
+        int32_t            ring_index = -1;
+        // WP_ASYNC_ISSUE_GPU, ring entries only: one poller lane and one set of request buffers per entry, shared
+        // by every (layer, group) context that publishes through it (build_publish_issue). async_lane < 0 = none.
+        int32_t            async_lane = -1;
+        uint8_t *          async_packed = nullptr;   // cap_tokens * row_bytes
+        int32_t *          async_ids = nullptr;      // cap_tokens * k
+        float *            async_wts = nullptr;      // cap_tokens * k
+        int64_t            async_cap_tokens = 0;
+        int64_t            async_row_bytes = 0;
+        int64_t            async_k = 0;
+        // WP_DOORBELL: ring entry whose blocks live in the dispatcher's shm segment (host pointers, same as device).
+        bool               doorbell = false;
+        uint8_t *          async_valid = nullptr;    // cap_tokens bytes: 1 = real row, 0 = phantom (doorbell only)
     };
     struct wait_job {
         op_context * context = nullptr;
@@ -353,7 +426,10 @@ class graph_dispatcher {
     };
     // 0 = legacy, 1 = zerocopy, 2 = gpu flag; also resolves the slot.
     // Row groups resolve their own slot keyed by (layer, group) (wait_slot_key).
-    int  wait_mode(int32_t layer, int64_t n_tokens, int chunk_count, wait_slot ** slot_out, int32_t group = -1);
+    // skip_publish_rule: async_publish_ok() calls this before the context has recorded its build decision.
+    // decode_publish: the caller is a WP_ASYNC_ISSUE_DECODE publish build (its context is not yet marked built).
+    int  wait_mode(int32_t layer, int64_t n_tokens, int chunk_count, wait_slot ** slot_out, int32_t group = -1,
+                   bool skip_publish_rule = false, bool decode_publish = false);
     wait_slot * wait_slot_for(int32_t layer, int32_t group, int64_t n_floats, bool create);
     // Body shared by compute_wait (host blocking; dst is the CPU wait node) and the
     // background job (dst == nullptr, bg == true). zc_out != nullptr redirects the
@@ -364,11 +440,16 @@ class graph_dispatcher {
     void wait_enqueue(const wait_job & job);
     void wait_bg_loop();
     void wait_drain();                 // dispatch thread: block until every queued job is published+done
+    void wait_drain_below(size_t limit);   // poller thread: block until fewer than `limit` queued+running jobs
     void wait_stop_thread() noexcept;
     void check_wait_gpu_failures();    // dispatch thread: GPU spin timeouts -> latch_failure
-    std::map<int32_t, wait_slot>      wait_slots_;   // key = wait_slot_key(layer, group)
-    // WP_SPINE_ROW_GROUPS hint bookkeeping: group A's routing for `layer`, consumed by
-    // group B's issue (see compute_issue_impl). layer -1 = empty.
+    std::map<int32_t, wait_slot>      wait_slots_;   // key = wait_slot_key(layer, group), or ring key
+    std::map<int32_t, int32_t>        wait_ring_assign_;   // wait_slot_key -> ring index (build order)
+    // Ring depth for this dispatcher: WP_WAIT_RING_SLOTS for the first dispatcher built in the process, and
+    // WP_WAIT_RING_SLOTS_SECONDARY for every later one (0 = per-key path). Set in the constructor.
+    int64_t                           wait_ring_depth_ = 0;
+    // WP_SPINE_ROW_GROUPS hint bookkeeping: lanes 0..last-1 stash their routing for `layer` (lane 0 starts it),
+    // the last lane's issue emits the hints over the union (see compute_issue_impl). layer -1 = empty.
     struct rg_hint_stash {
         int32_t              layer = -1;
         int64_t              n_tokens = 0;
@@ -385,6 +466,49 @@ class graph_dispatcher {
     size_t                            wait_inflight_ = 0;   // queued + running; guarded by wait_mu_
     bool                              wait_stop_ = false;
     bool                              wait_thread_started_ = false;
+
+    // ---- WP_ISSUE_OFFLOAD ---------------------------------------------------
+    // The issue op's body (plan, pack, send, hints) runs on ONE FIFO issue thread,
+    // so the graph thread returns as soon as the activations, selected experts and
+    // weights are copied into the op's job and the job is posted. The wait op joins
+    // its own job first. Posting order == graph execution order == the serial wire
+    // order (seq_id is taken on the issue thread, in job order). Sync path: default.
+    // Only prefill issue ops (ne[1] > 16) on a decode scope whose dispatcher passes
+    // remote.offload_safe(); anything else runs synchronously after issue_drain().
+    static bool issue_offload_enabled();
+    bool        issue_offload_ok(const op_context * context, const ggml_tensor * activations,
+                                 const ggml_tensor * score_probs) const;
+    void        issue_post(op_context * context, ggml_tensor * dst, const ggml_tensor * activations,
+                           const ggml_tensor * selected_experts, const ggml_tensor * weights);
+    void        issue_enqueue(op_context * context);
+    void        issue_loop();
+    void        issue_drain();                        // graph thread: every posted job has run
+    void        issue_join(op_context * context);     // graph thread: this context's job has run; rethrows its error
+    void        issue_stop_thread() noexcept;
+    // WP_ASYNC_ISSUE_GPU (pipe-async-issue.h): publish-op build, poller handlers, local-ids gate.
+    bool        async_publish_ok(op_context * context, int64_t n_tokens, int32_t chunk_count, int32_t layer,
+                                 int32_t group, bool decode = false);
+    // WP_ASYNC_ISSUE_DECODE: the context of (layer, group, chunk 0) was built as a decode publish.
+    bool        decode_published(int32_t layer, int32_t group) const;
+    ggml_tensor * build_publish_issue(ggml_context * ctx, ggml_tensor * activations,
+                                      ggml_tensor * selected_experts, ggml_tensor * weights, op_context * context);
+    void        async_start_lane(op_context * context);     // graph thread, build time: registers + restarts poller
+    void        async_consume(size_t lane, uint64_t epoch); // poller thread: one published epoch -> issue body
+    void        async_zero(size_t lane, uint64_t epoch) noexcept;   // poller thread: release a wait with zeros
+    // Ring publish tags: tag t (1-based, params word 6) names async_publish_tags_[t - 1]. Build thread appends.
+    std::vector<op_context *>                      async_publish_tags_;
+    bool        local_needs_host_ids(int64_t n_tokens) const;   // false = provider absent or needs_ids_for(n_tokens) false
+    std::thread                       issue_thread_;
+    std::mutex                        issue_mu_;
+    std::condition_variable           issue_cv_;      // work queued or stop requested
+    std::condition_variable           issue_done_cv_; // a job finished
+    std::deque<op_context *>          issue_q_;       // FIFO; guarded by issue_mu_
+    size_t                            issue_inflight_ = 0;   // queued + running; guarded by issue_mu_
+    bool                              issue_stop_ = false;
+    bool                              issue_thread_started_ = false;
+    // True between begin_decode() and end_decode(): the graph thread holds io_mutex_
+    // for the whole decode, so an issue job may use the remote without taking it.
+    bool                              decode_scope_open_ = false;
     void layer_trace_issue_return(int32_t layer, std::chrono::steady_clock::time_point time) noexcept;
     void layer_trace_wait_entry(int32_t layer, std::chrono::steady_clock::time_point time) noexcept;
     void spine_profile_issue_begin(std::chrono::steady_clock::time_point time) noexcept;
@@ -393,6 +517,61 @@ class graph_dispatcher {
     void spine_profile_wait_end(std::chrono::steady_clock::time_point time) noexcept;
     void write_layer_trace(int32_t layer) noexcept;
     void write_spine_layer_profile() noexcept;
+    // WP_LOCAL_EXPERT_OWNER (see pipe-local-experts.h): prepare() for an issue op, release() for its paired wait.
+    // local_prepare_issue() runs on every issue path, including the probe; local_release_wait() is a no-op
+    // unless the paired issue prepared.
+    // decode: poller-side prepare of a decode publish (no graph-thread state, no wait pairing; see decode_pin_key_).
+    // decode_gen: the decode gate generation of this publish (decode_gen_ after its increment); used by the early release.
+    // defer (WP_DECODE_HOST_OPT): when non-null and this is a sync-origin prepare, the provider call is NOT run here; the
+    // pre-work (stale release, key) is done and the remainder (prepare, local_key/local_prepared, prefetch) is returned as
+    // a closure for the caller to run on a helper thread and join before the local node can be launched.
+    void local_prepare_issue(op_context * context, const ggml_tensor * selected_experts, bool decode = false,
+                             uint64_t decode_gen = 0, std::function<void()> * defer = nullptr);
+    void local_release_wait(op_context * context);
+    // WP_ASYNC_DECODE_FALLBACK_RELEASE: on a sync prepare failure, release lower-layer sync prepares (safety: see .cpp).
+    void release_lower_sync_prepares(op_context * context);
+    // WP_LOCAL_PREDICT_PREFETCH=1: hand the router predictions in pred_ready_ for layers (layer, layer+2] to the
+    // local provider's prefetch_experts(). Graph thread only; never throws. No-op when the knob is off.
+    void local_predict_prefetch(int32_t layer);
+    // Backstop at end_decode(): releases every context whose prepare still has no paired wait (the graph
+    // execution that issued it did not run the wait). Counted and logged; never throws.
+    void local_release_leaked() noexcept;
+    ggml_backend_t                                 local_compute_backend_ = nullptr;
+    // Process-wide so two dispatchers sharing one provider never produce the same prepare key.
+    static std::atomic<uint64_t> & next_local_key() { static std::atomic<uint64_t> k{ 1 }; return k; }
+    // Ring token of this context for the batch being built/run (see provider::ring_try_acquire). Set by
+    // llama_context::process_ubatch; read by the graph build and the issue/poller threads.
+    std::atomic<bool>                              ring_granted_{ false };
+    std::atomic<int>                               local_ctx_base_{ -1 };   // lazily acquired offset-slot block
+    // WP_ASYNC_ISSUE_DECODE. decode_gate_built_: (layer, offset slot) -> the last build chose the decode publish
+    // (graph thread). decode_gen_: generations committed by the poller per (layer, slot). decode_pin_key_: the open
+    // prepare of each (layer, slot), released by the next decode prepare of the same (layer, slot) or by the end_decode
+    // backstop. decode_mu_ guards decode_gen_ and decode_pin_key_ (poller and graph thread).
+    std::map<std::pair<int32_t, int>, bool>        decode_gate_built_;
+    std::mutex                                     decode_mu_;
+    std::map<std::pair<int32_t, int>, uint64_t>    decode_gen_;
+    std::map<std::pair<int32_t, int>, uint64_t>    decode_pin_key_;   // only with WP_ASYNC_DECODE_EARLY_RELEASE off
+    // WP_ASYNC_ISSUE_DECODE: stale sync prepares (re-issued before their wait) whose release is deferred to end_decode, after
+    // its synchronize, so no fence is recorded on the compute stream. (layer, key). Guarded by decode_mu_.
+    std::vector<std::pair<int32_t, uint64_t>>      stale_pins_;
+    // WP_ASYNC_DECODE_EARLY_RELEASE: open decode prepares whose pins are released as soon as the device has finished their
+    // gate execution (gen_done >= gen), by a sweep before each decode prepare. Replaces decode_pin_key_ when on. Guarded by
+    // decode_mu_; an entry is removed under decode_mu_ before its release, so each prepare is released exactly once.
+    struct early_pin {
+        int32_t         layer;
+        int             slot;
+        uint64_t        gen;    // decode gate execution this prepare feeds
+        uint64_t        key;    // provider prepare key
+        const uint64_t * done;  // provider gen_done word of (layer, slot), read with an acquire load
+    };
+    std::vector<early_pin>                         decode_early_;
+    // Sweep: release every decode_early_ entry whose gate has completed. Takes decode_mu_ only to collect; provider release
+    // runs with no dispatcher lock held. Returns the number released.
+    size_t decode_early_sweep(pipe_local_experts::provider * local) noexcept;
+    // Bounded (50 ms) wait for a sweep to free something after a failed decode prepare. No lock held while waiting.
+    void decode_early_wait(pipe_local_experts::provider * local) noexcept;
+    std::atomic<uint64_t>                          local_stale_releases_{ 0 };   // re-issue before the wait
+    std::atomic<uint64_t>                          local_leaked_releases_{ 0 };  // end_decode backstop
     bool is_phantom_row(int64_t token) const noexcept;
     void zero_phantom_rows(std::vector<float> & result, int64_t n_tokens, int64_t n_embd,
                            int64_t token_offset = 0) const noexcept;
@@ -462,6 +641,8 @@ class graph_dispatcher {
     // WP_SCORE_SUMMARY only: compute_issue with the router probs as a fourth
     // input (score_probs may be null). compute_issue() forwards with null, so
     // the default issue path is unchanged.
+    // job == nullptr: the synchronous issue op (graph thread). job != nullptr: the body of an
+    // offloaded issue, run on the issue thread against the job's copies (see issue_post).
     static void compute_issue_impl(ggml_tensor *       dst,
                                    const ggml_tensor * activations,
                                    const ggml_tensor * selected_experts,
@@ -469,10 +650,15 @@ class graph_dispatcher {
                                    int                 ith,
                                    int                 nth,
                                    void *              userdata,
-                                   const ggml_tensor * score_probs);
+                                   const ggml_tensor * score_probs,
+                                   issue_job *         job = nullptr);
     // ggml_custom_4d entry point: inputs are dst->src[0..3] = activations,
     // selected experts, weights, unbiased router probs.
     static void compute_issue_scored(ggml_tensor * dst, int ith, int nth, void * userdata);
+    // WP_DISPATCH_DEVICE_PLANE: compute_issue with dst->src[3] (the slot-copy dependency) present and never read.
+    static void compute_issue_devplane(ggml_tensor * dst, int ith, int nth, void * userdata);
+    // WP_ISSUE_GPU_PACK: compute_issue with the packed wire carrier as src[0] (see build_packed_issue).
+    static void compute_issue_packed(ggml_tensor * dst, int ith, int nth, void * userdata);
     static void compute_wait(ggml_tensor *       dst,
                              const ggml_tensor * issued,
                              const ggml_tensor * shexp,
@@ -532,6 +718,7 @@ class graph_dispatcher {
         bool               valid    = false;
         uint64_t           gen      = 0;   // pscore_gen_ at enqueue (decode step)
         uint32_t           tstep    = 0;   // pscore_tstep_ at enqueue (target decode step, for the age factor)
+        std::chrono::steady_clock::time_point enq_t{};   // enqueue time, for queue-latency timing
     };
     // Legacy one-slot mailbox. Used verbatim (unconditional overwrite, no
     // count) when pred_queue_depth() == 0, for byte-identical default
@@ -556,6 +743,10 @@ class graph_dispatcher {
         // so the worker's per-step cap truncates the LAST rows first. Empty =
         // legacy single vote-ranked set.
         std::vector<std::vector<int32_t>> tiers;
+        // Provenance of the set: (decode gen, source layer) of the snapshot that produced it. With several
+        // predictor threads a set for the same target can finish out of order; only a newer key overwrites.
+        uint64_t             gen   = 0;
+        int32_t              src   = -1;
     };
     // Ready sets awaiting flush, keyed by target layer (a newer set for the
     // same target overwrites -- same staleness argument).
@@ -567,9 +758,9 @@ class graph_dispatcher {
     size_t                                         router2_pages_this_decode_ = 0;
     // PSCORE admission state (WP_HINT_ROUTER2_PSCORE). pscore_gen_ is bumped by
     // begin_decode (dispatch thread) and stamped on each pred_job; the pages_
-    // array (n_layer x n_expert, sized once on the predictor thread) is touched
-    // only by the predictor thread and validated lazily by comparing a page's
-    // stamp to the job's gen, so a new step never clears anything.
+    // array (n_layer x n_expert, sized once on the first job) is guarded by
+    // pscore_mutex_ (several predictor threads may run jobs) and validated lazily by comparing a page's
+    // stamp to the job's gen, so a new step never clears anything. Lock order: pscore_mutex_ -> pred_mutex_.
     struct pscore_page {
         uint64_t stamp        = 0;   // gen the aggregates below belong to
         uint64_t eval_stamp   = 0;   // pscore_job_seq_ of the last job that listed it
@@ -580,9 +771,11 @@ class graph_dispatcher {
     };
     uint64_t                                       pscore_gen_ = 0;
     uint64_t                                       pscore_job_seq_ = 0;
-    std::vector<pscore_page>                       pscore_pages_;
-    int32_t                                        pscore_n_layer_ = 0;
-    std::vector<int32_t>                           pscore_touched_;
+    std::vector<pscore_page>                       pscore_pages_;   // guarded by pscore_mutex_
+    int32_t                                        pscore_n_layer_ = 0;   // guarded by pscore_mutex_
+    std::mutex                                     pscore_mutex_;
+    // Snapshots skipped because a newer snapshot with the same source layer was already queued (multi-thread only).
+    std::atomic<uint64_t>                          pred_stale_{0};
     // Counters (predictor thread writes, end_decode reads).
     std::atomic<uint64_t>                          pscore_evaluated_{0};
     std::atomic<uint64_t>                          pscore_admitted_d_[64] = {};
@@ -596,7 +789,9 @@ class graph_dispatcher {
     // pscore_routed_[L * n_expert + e] packs (step last routed << 32 | step routed
     // before that); 0 = never. Written on the dispatch thread by pscore_note_routing
     // AFTER the layer's predictions were enqueued, read on the predictor thread.
-    static constexpr int32_t PSCORE_MAX_LAYERS = 64;
+    // PSCORE layer rows of pscore_routed_ (set in the constructor from the MoE layer count; see pscore_n_target()).
+    int32_t pscore_layer_cap_ = 0;
+    int32_t pscore_n_target() const noexcept;
     void pscore_note_step(int32_t layer, int64_t n_tokens) noexcept;
     void pscore_note_routing(int32_t layer, const ggml_tensor * selected_experts, int64_t n_tokens,
                              int64_t n_expert_used) noexcept;
@@ -628,6 +823,7 @@ class graph_dispatcher {
     uint64_t pred_offered() const { return pred_offered_.load(std::memory_order_relaxed); }
     uint64_t pred_dropped() const { return pred_dropped_.load(std::memory_order_relaxed); }
     uint64_t pred_scored()  const { return pred_scored_.load(std::memory_order_relaxed); }
+    uint64_t pred_stale()   const { return pred_stale_.load(std::memory_order_relaxed); }
     uint64_t pred_queue_overflow() const { return pred_queue_overflow_.load(std::memory_order_relaxed); }
     // Snapshot of the high-water mark. Not atomic -- only ever read from the
     // dispatch thread at end_decode(), same thread that (via pred_mutex_)
@@ -684,7 +880,7 @@ class graph_dispatcher {
     mutable std::recursive_mutex                  io_mutex_;
 
     bool                                           pred_stop_ = false;
-    std::thread                                    pred_thread_;
+    std::vector<std::thread>                       pred_threads_;   // WP_PREDICT_THREADS workers (see pred_thread_count)
     std::atomic<bool>                              pred_thread_started_{ false };
     std::unique_ptr<ngram_hint_table>              ngram_table_;
     int32_t                                        ngram_top_m_ = 0;
@@ -739,9 +935,9 @@ class graph_dispatcher {
     ggml_context *                                 graph_build_ctx_ = nullptr;
     int32_t                                         last_issue_layer_ = -1;
     int32_t                                         last_expanded_wait_layer_ = -1;
-    // Per row group (0 = A, 1 = B) copies of the two order-check fields above.
-    int32_t                                         last_group_issue_layer_[2] = { -1, -1 };
-    int32_t                                         last_group_wait_layer_[2] = { -1, -1 };
+    // Per row group (0..3 = A..D) copies of the two order-check fields above.
+    int32_t                                         last_group_issue_layer_[4] = { -1, -1, -1, -1 };
+    int32_t                                         last_group_wait_layer_[4] = { -1, -1, -1, -1 };
     std::atomic<bool>                              failed_{ false };
     mutable std::mutex                             failure_mutex_;
     std::string                                    failure_message_;
@@ -829,6 +1025,9 @@ class graph_dispatcher {
     // through begin_decode(), so the RAII scope in llama-context.cpp is untouched.
     uint32_t                                       decode_n_tokens_ = 0;
     std::vector<worker_dispatch_stats>             decode_workers_;
+    // WP_ASYNC_ISSUE_GPU: declared last so it is destroyed first (its thread calls back into this object).
+    pipe_async_issue::poller                       async_poller_;
+    std::map<size_t, wait_slot *>                  async_ring_lane_slot_;   // ring poller lane -> its ring wait slot (set at lane registration)
 };
 
 }  // namespace pipe_expert_dispatcher

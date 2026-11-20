@@ -1,5 +1,7 @@
 #include "pipe-ml8-pack-cpu.h"
 #include "wp-expert-worker.h"
+#include "wp-doorbell-worker.h"
+#include "wp-expert-pool.h"
 #include "wp-thermal.h"
 
 #include "ggml.h"
@@ -9,15 +11,51 @@
 #include "ggml-ml8.h"
 #include "ggml-vulkan.h"
 #include "pipe-expert-dispatcher.h"
+#include "pipe-local-experts.h"
 #include "pipe-protocol.h"
 #include "pipe-transport.h"
 #include "weight-pager/wp-host-arena.h"
+#include "weight-pager/wp-parallel-read.h"
 #include "weight-pager/wp-placement.h"
 
 extern "C" {
 #include "sha256/sha256.h"
 #ifdef GGML_USE_CUDA
 bool ggml_cuda_expert_wire_pack_ml8_4_device(const float * src, void * dst, int64_t ne);
+bool ggml_cuda_expert_result_bf16_device(const float * d_src, uint16_t * h_dst, int64_t ne);
+bool ggml_backend_cuda_expert_wire_unpack_ml8_4_to(ggml_backend_t backend, const void * packed,
+                                                   float * dst, int64_t ne, size_t pad_bytes);
+// WP_WORKER_CHUNK_PIPELINE helpers (allreduce.cu; see ggml-cuda.h).
+bool ggml_cuda_expert_wire_pack_ml8_4_enqueue(ggml_backend_t backend, const float * d_src, void * d_scratch,
+                                              void * h_dst, int64_t ne, void * done_event);
+void * ggml_backend_cuda_pipe_event_new(void);
+void   ggml_backend_cuda_pipe_event_free(void * ev);
+bool   ggml_backend_cuda_pipe_event_record(ggml_backend_t backend, void * ev);
+bool   ggml_backend_cuda_pipe_event_wait(void * ev);
+bool   ggml_backend_cuda_pipe_event_wait_spin(void * ev, uint64_t spin_ns);
+// WP_WORKER_FUSED_DECODE (ml8-moe-op.cu / allreduce.cu; the struct is ggml_backend_cuda_moe_fused_sink in ggml-cuda.h).
+struct wp_moe_fused_sink {
+    const void * packed_x;
+    float *      result_f32;
+    void *       packed_out;
+    uint32_t *   flag;
+    uint32_t *   counter;
+    uint32_t     seq;
+};
+bool ggml_backend_cuda_moe_fused_set(ggml_backend_t backend, const wp_moe_fused_sink * sink);
+bool ggml_backend_cuda_moe_fused_ok(ggml_backend_t backend, int T, int top_k, int n_as);
+bool ggml_cuda_expert_wire_d2h_enqueue(ggml_backend_t backend, const void * d_src, void * h_dst, size_t nbytes,
+                                       void * done_event);
+// WP_WORKER_RESULT_ZEROCOPY (allreduce.cu)
+bool ggml_cuda_expert_wire_pack_ml8_4_enqueue_zc(ggml_backend_t backend, const float * d_src, void * h_dst_dev,
+                                                 void * flag_dev, int64_t ne, uint32_t seq);
+// WP_DISPATCH_DEVICE_PLANE (same-GPU IPC slots; see ggml-cuda.h). Declared here like the helpers above.
+bool ggml_backend_cuda_devplane_ipc_open(const void * handle64, int device, void ** ptr_out);
+bool ggml_backend_cuda_devplane_ipc_close(void * ptr);
+bool ggml_backend_cuda_devplane_pci_bus_id(int device, char * out, size_t out_size);
+bool ggml_backend_cuda_devplane_copy_async(ggml_backend_t backend, void * dst, const void * src, size_t bytes);
+bool ggml_backend_cuda_devplane_zero_async(ggml_backend_t backend, void * dst, size_t bytes);
+int  ggml_backend_cuda_devplane_backend_device(ggml_backend_t backend);
 #endif
 }
 
@@ -34,6 +72,10 @@ bool ggml_cuda_expert_wire_pack_ml8_4_device(const float * src, void * dst, int6
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#if defined(__linux__)
+#include <sys/syscall.h>
+#include <unistd.h>
+#endif
 #include <cstdlib>
 #include <ctime>
 #include <deque>
@@ -130,6 +172,12 @@ enum wp_span_kind : uint8_t {
     WP_SPAN_LOOKAHEAD_PREP,  // prepare of request N+1 (seq = N+1, aux = seq of N)
     WP_SPAN_LOOKAHEAD_DECLINE, // lookahead declined (seq = N+1, aux = WpLookaheadDecline)
     WP_SPAN_LOOKAHEAD_WAIT,  // N+1 prepared -> consumed (overlap window; aux = ns hidden)
+    // Decode-latency phase spans (overlays; not thread-state kinds). Cover the previously untraced host intervals.
+    WP_SPAN_PREP_IO,         // prepare_io(): io buffer + activation upload/unpack enqueue (aux = n_tokens)
+    WP_SPAN_MOE_PREP,        // moe_v1 host prep: plan/graph cache/gallocr/params build + params H2D enqueue
+    WP_SPAN_RESULT_ENQ,      // moe_wire_enqueue(): pack (+D2H/flag) enqueue (aux = 1 zero-copy, 0 event)
+    WP_SPAN_RESULT_WAIT,     // host wait for the GPU result: event sync / spin / flag poll (aux: 0 sync, 1 spin, 2 zc-flag)
+    WP_SPAN_RESULT_COPY,     // copy of the packed bytes out of the pinned buffer (aux = bytes)
     // ---- thread state records (tiling). Kinds >= 32.
     WP_S_IDLE = 32,          // waiting for work: queue pop, cv wait, poll, sleep, idle recv
     WP_S_READ,               // inside pread / read path of a file (state-level)
@@ -196,6 +244,11 @@ inline const char * wp_span_kind_name(uint8_t k) {
         case WP_SPAN_LOOKAHEAD_PREP:    return "LOOKAHEAD_PREP";
         case WP_SPAN_LOOKAHEAD_DECLINE: return "LOOKAHEAD_DECLINE";
         case WP_SPAN_LOOKAHEAD_WAIT:    return "LOOKAHEAD_WAIT";
+        case WP_SPAN_PREP_IO:           return "PREP_IO";
+        case WP_SPAN_MOE_PREP:          return "MOE_PREP";
+        case WP_SPAN_RESULT_ENQ:        return "RESULT_ENQ";
+        case WP_SPAN_RESULT_WAIT:       return "RESULT_WAIT";
+        case WP_SPAN_RESULT_COPY:       return "RESULT_COPY";
         case WP_S_IDLE:              return "S_IDLE";
         case WP_S_READ:              return "S_READ";
         case WP_S_READ_WAIT:         return "S_READ_WAIT";
@@ -392,6 +445,18 @@ inline uint64_t wp_span_took(uint8_t kind, int layer, uint32_t seq, uint64_t ela
     wp_span_end(kind, layer, seq, elapsed_ns, aux, page_layer);
     return elapsed_ns;
 }
+
+// RAII phase span [ctor, dtor] in CLOCK_REALTIME ns, tagged with the thread's request context. No state record.
+struct WpPhaseSpan {
+    uint8_t kind;
+    int64_t aux;
+    int64_t t0;
+    explicit WpPhaseSpan(uint8_t kind_, int64_t aux_ = 0)
+        : kind(kind_), aux(aux_), t0(g_wp_span_on ? wp_now_realtime_ns() : 0) {}
+    ~WpPhaseSpan() {
+        if (g_wp_span_on) { wp_span(kind, wp_span_ctx_layer, wp_span_ctx_seq, t0, wp_now_realtime_ns(), aux); }
+    }
+};
 
 // ---- Thread state tiling -------------------------------------------------
 // Thread-local current state. last_t is the start of the open span; the open
@@ -618,6 +683,15 @@ struct WpSpanReqScope {
     }
 };
 
+// In-process expert engine gate (ggml-cuda.cu, ggml_backend_cuda_external_work_*).
+// Weak: null on builds without ggml-cuda, where the gate is simply absent.
+extern "C" {
+void ggml_backend_cuda_external_work_enter(void) __attribute__((weak));
+void ggml_backend_cuda_external_work_exit(void) __attribute__((weak));
+void ggml_backend_cuda_set_capture_exempt(ggml_backend_t, bool) __attribute__((weak));
+bool ggml_backend_cuda_capture_open(void) __attribute__((weak));
+}
+
 // These weak references MUST be extern "C": ggml-cuda.h defines the symbols with
 // C linkage (unmangled). With C++ linkage the worker referenced mangled names
 // that never resolve, so every weak pointer was null and copy_stream stayed off.
@@ -629,6 +703,24 @@ bool ggml_backend_cuda_wp_copy_tensor_async(ggml_backend_t, ggml_tensor *,
     __attribute__((weak));
 bool ggml_backend_cuda_wp_copy_stream_record_event(ggml_backend_t,
                                                                ggml_backend_event_t)
+    __attribute__((weak));
+// Makes the WP copy stream wait on `event` (GPU-side, no host block). Not yet provided by ggml-cuda:
+// while it is null the pool falls back to a host event sync before reusing a fenced slot.
+bool ggml_backend_cuda_wp_copy_stream_wait_event(ggml_backend_t, ggml_backend_event_t)
+    __attribute__((weak));
+// Same two with a call-site label for the WP_ASYNC_GATE_DIAG copy-stream ring (null on older ggml-cuda).
+bool ggml_backend_cuda_wp_copy_stream_record_event_at(ggml_backend_t, ggml_backend_event_t, const char *)
+    __attribute__((weak));
+bool ggml_backend_cuda_wp_copy_stream_wait_event_at(ggml_backend_t, ggml_backend_event_t, const char *)
+    __attribute__((weak));
+// Non-blocking copy-event poll (cudaEventQuery). Null off CUDA: lazy holds fall back to a host sync.
+bool ggml_backend_cuda_wp_event_query(ggml_backend_event_t)
+    __attribute__((weak));
+// WP_LOCAL_ZEROCOPY_MISS: device pointer of pinned host memory. Null off CUDA/HIP.
+bool ggml_backend_cuda_wp_host_dev_ptr(const void *, void **)
+    __attribute__((weak));
+// WP_LOCAL_PHASED_STAGES: hipStreamWriteValue64 on the WP copy stream (copy-progress word). Null off HIP.
+bool ggml_backend_cuda_wp_copy_stream_write_value(ggml_backend_t, uint64_t *, uint64_t)
     __attribute__((weak));
 bool ggml_backend_cuda_wp_d2h(ggml_backend_t, const ggml_tensor *, void *, size_t, size_t)
     __attribute__((weak));
@@ -3466,6 +3558,10 @@ private:
     uint64_t          n_experts_  = 0;
 };
 
+// WP_LOCAL_EXPERT_RING: number of arena slots (from the first slot up) that the ring owns. Set only by
+// ExpertPool::create() around the Worker construction; 0 otherwise, so the plan is unchanged for every other caller.
+static uint64_t g_ring_reserve_slots = 0;
+
 static ResourcePlan plan_resources_impl(
         const std::vector<ResourcePage> & pages,
         int requested_slots,
@@ -3651,7 +3747,22 @@ static ResourcePlan plan_resources_impl(
         result.device_bytes +=
             slot_class.stride * (uint64_t) slot_class.slots;
     }
-    if (reserve_bytes != 0 && !reserve_blocks.empty()) {
+    if (g_ring_reserve_slots > 0) {
+        // Ring: the first N slots (always usable, never pad) are reserved and excluded from general use.
+        if (g_ring_reserve_slots > (uint64_t) result.slot_count) {
+            throw std::runtime_error("wp_expert_pool: ring reservation larger than the slot count");
+        }
+        result.reserved_slot_indices.clear();
+        for (uint64_t i = 0; i < g_ring_reserve_slots; ++i) {
+            result.reserved_slot_indices.push_back((int) i);
+        }
+        if (result.slot_classes.empty()) {
+            throw std::runtime_error("wp_expert_pool: ring reservation with no slot class");
+        }
+        result.reserved_bytes = g_ring_reserve_slots * (uint64_t) result.slot_classes.front().size;
+        result.reserved_slot_count = (int) g_ring_reserve_slots;
+        result.general_slot_count = result.slot_count - (int) g_ring_reserve_slots;
+    } else if (reserve_bytes != 0 && !reserve_blocks.empty()) {
         result.requested_reserved_bytes = reserve_bytes;
         uint64_t named_bytes = 0;
         for (const ResourcePage & page : pages) {
@@ -5409,6 +5520,11 @@ backend_ptr init_backend(const std::string & device) {
     if (backend == nullptr) {
         throw std::runtime_error("failed to initialize device " + device);
     }
+    // This backend's own graph capture is the external job the engine gate waits on,
+    // so it must never wait on the gate itself. No-op outside an in-process engine.
+    if (ggml_backend_cuda_set_capture_exempt != nullptr) {
+        ggml_backend_cuda_set_capture_exempt(backend, true);
+    }
     // WP_SELF_BENCH=2 benchmarks HERE -- backend freshly created, no slot pool,
     // no staging pool, nothing else in the process. WP_SELF_BENCH=1 benchmarks
     // in the Worker ctor AFTER both pools exist. The pair bisects the ctor:
@@ -6056,6 +6172,139 @@ private:
     int pinned_pages_ = 0;
 };
 
+// WP_LOCAL_PREP_TIMERS=1 (default off): cumulative host-side phase timers on the ensure_resident path.
+// Off: each scope costs one cached-bool test. Summary: wp_expert_pool::prep_timers_summary().
+enum WpPrepPhase : int {
+    WP_PREP_RESIDENT,         // ExpertPool::ensure_resident, whole call
+    WP_PREP_ENSURE_BATCH,     // ExpertSlotPool::ensure_batch, whole call (plan, hits, pins, reader spawn)
+    WP_PREP_EVICT,            // select_victim inside ensure_batch (per page-in)
+    WP_PREP_SPEC_POLL,        // spec_pagein_poll(true | page) from ensure_batch (may block on a spec batch)
+    WP_PREP_READY_WAIT,       // drain_one_read: wait on the reader 'ready' queue
+    WP_PREP_SLOT_FENCE,       // wait_slot_fence, whole (GPU-side enqueue, or host fallback)
+    WP_PREP_SLOT_FENCE_HOST,  // wait_slot_fence host ggml_backend_event_synchronize fallback
+    WP_PREP_DEMOTE_D2H,       // drain_one_read -> demote_to_arena: blocking D2H of an evicted valid slot
+    WP_PREP_DEMOTE_WAIT,      // drain_one_read -> wait_demote (async host-tier demote)
+    WP_PREP_H2D_ENQ,          // drain_one_read H2D enqueue (copy-stream issue or synchronous tensor_set)
+    WP_PREP_MARK_SYNC,        // mark_in_flight host ggml_backend_synchronize (disarm fallbacks)
+    WP_PREP_RADIANCE_SYNC,    // radiance_scratch growth ggml_backend_synchronize
+    WP_PREP_FLUSH_HOLDS,      // flush_arena_holds, whole
+    WP_PREP_HOLD_SYNC,        // flush_arena_holds per-hold ggml_backend_event_synchronize
+    WP_PREP_HARVEST,          // harvest_copy_events, whole
+    WP_PREP_HARVEST_SYNC,     // harvest_copy_events per-page ggml_backend_event_synchronize
+    WP_PREP_COMPLETE,         // complete_batch, whole (drain + harvest + joins)
+    WP_PREP_JOIN,             // complete_batch reader-thread joins
+    WP_PREP_COMPUTE_WAIT,     // Batch::wait_copy_event on compute (GPU-side waits, one per page event)
+    WP_PREP_OFFSET,           // offset-table update: shadow loop + 3x ggml_backend_tensor_set_async + stats
+    WP_PREP_PHASE_COUNT
+};
+
+struct WpPrepTimers {
+    std::atomic<uint64_t> ns[WP_PREP_PHASE_COUNT];
+    std::atomic<uint64_t> n[WP_PREP_PHASE_COUNT];
+};
+
+inline WpPrepTimers & wp_prep_timers() {
+    static WpPrepTimers t;   // static storage: zero-initialised
+    return t;
+}
+
+inline bool wp_prep_timers_on() {
+    static const bool on = [] {
+        const char * e = std::getenv("WP_LOCAL_PREP_TIMERS");
+        return e != nullptr && e[0] == '1';
+    }();
+    return on;
+}
+
+// WP_ARENA_HOLD_LAZY=1: one deferred async hold, owned by the pool. Holds the
+// arena entry borrowed until its copy event completes.
+struct PoolHold {
+    int                   cache_id;
+    wp::HostArena::Handle handle;
+    void *                data;
+    ggml_backend_event_t  ev;
+    bool                  quota_held;
+    bool                  quota_spec;
+    int                   conn_index;
+};
+
+// WP_ARENA_HOLD_LAZY=1 counters (only moved when the knob is on).
+struct WpHoldCounters {
+    std::atomic<uint64_t> n_hold_lazy_released{0};
+    std::atomic<uint64_t> n_hold_lazy_pending_max{0};
+    std::atomic<uint64_t> n_hold_forced_sync{0};
+};
+
+inline WpHoldCounters & wp_hold_counters() {
+    static WpHoldCounters c;
+    return c;
+}
+
+// WP_RAM_HIT_INLINE=1 (default off): a plan-time RAM hit is resolved on the dispatch thread with a
+// non-blocking HostArena::try_borrow and its ReadResult is queued directly, skipping the reader
+// thread handoff. Anything that cannot be served that way takes the unchanged reader path.
+inline bool wp_ram_hit_inline_on() {
+    static const bool on = [] {
+        const char * e = std::getenv("WP_RAM_HIT_INLINE");
+        return e != nullptr && e[0] == '1';
+    }();
+    return on;
+}
+
+// WP_RAM_HIT_INLINE counters (only moved when the knob is on).
+struct WpRamHitInlineCounters {
+    std::atomic<uint64_t> n_inline{0};
+    std::atomic<uint64_t> n_fallback{0};
+};
+
+inline WpRamHitInlineCounters & wp_ram_hit_inline_counters() {
+    static WpRamHitInlineCounters c;
+    return c;
+}
+
+// WP_ARENA_HOLD_LAZY=1 (default off): release async arena holds on a
+// non-blocking copy-event poll instead of host-syncing each one.
+inline bool wp_arena_hold_lazy_on() {
+    static const bool on = [] {
+        const char * e = std::getenv("WP_ARENA_HOLD_LAZY");
+        return e != nullptr && e[0] == '1';
+    }();
+    return on;
+}
+
+// WP_SPEC_COPY_STREAM=1 (default off): speculative/prefetch page-ins issue their H2D on the WP copy stream
+// like demand page-ins (async, per-slot copy event, GPU-side waits on demand hits), instead of a synchronous
+// ggml_backend_tensor_set on the calling thread. Only effective together with WP_ARENA_HOLD_LAZY=1, because
+// the async arena hold must be parked on the pool (a host-synced hold would block the graph thread).
+inline bool wp_spec_copy_stream_on() {
+    static const bool on = [] {
+        const char * e = std::getenv("WP_SPEC_COPY_STREAM");
+        return e != nullptr && e[0] == '1';
+    }();
+    return on;
+}
+
+struct WpPrepScope {
+    WpPrepPhase                                   phase;
+    bool                                          on;
+    std::chrono::steady_clock::time_point         t0;
+    explicit WpPrepScope(WpPrepPhase p, bool active = true) : phase(p), on(active && wp_prep_timers_on()) {
+        if (on) {
+            t0 = std::chrono::steady_clock::now();
+        }
+    }
+    ~WpPrepScope() {
+        if (on) {
+            WpPrepTimers & t = wp_prep_timers();
+            t.ns[phase].fetch_add((uint64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now() - t0).count(), std::memory_order_relaxed);
+            t.n[phase].fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+    WpPrepScope(const WpPrepScope &) = delete;
+    WpPrepScope & operator=(const WpPrepScope &) = delete;
+};
+
 class ExpertSlotPool;
 
 // WP_DEMAND_LOG=<path>: ground truth for every DEMANDED expert page, joinable
@@ -6267,6 +6516,140 @@ struct DemoteTicket {
     bool                    done = false;
 };
 
+// WP_ASYNC_ISSUE_DECODE copy-stream tripwire. Remembers which stream each ggml event was last recorded on, so a
+// copy-stream wait on a COMPUTE-recorded event is caught where it is about to be enqueued. Such a wait parks the copy
+// stream behind the compute stream's host gate (copy -> compute -> gate -> poller -> copy). Events this process never
+// recorded are unknown and never counted. Keyed by event address; an event is forgotten when it is created, so a
+// reused address starts out unknown.
+namespace wp_copy_tripwire {
+enum class Stream : uint8_t { Copy, Compute };
+inline std::mutex                                       mu;
+inline std::unordered_map<ggml_backend_event_t, Stream> recorded_on;
+inline std::set<std::string>                            logged_sites;
+inline std::atomic<uint64_t>                            n_noncopy_wait{ 0 };
+
+inline void note_recorded(ggml_backend_event_t ev, Stream s) {
+    if (ev == nullptr) {
+        return;
+    }
+    std::lock_guard<std::mutex> lk(mu);
+    recorded_on[ev] = s;
+}
+
+inline void forget(ggml_backend_event_t ev) {
+    if (ev == nullptr) {
+        return;
+    }
+    std::lock_guard<std::mutex> lk(mu);
+    recorded_on.erase(ev);
+}
+
+// Where `ev` was last recorded, as far as this process knows (Unknown = never tagged here).
+enum class Tag : uint8_t { Unknown, Copy, Compute };
+inline Tag tag_of(ggml_backend_event_t ev) {
+    if (ev == nullptr) {
+        return Tag::Unknown;
+    }
+    std::lock_guard<std::mutex> lk(mu);
+    const auto it = recorded_on.find(ev);
+    return it == recorded_on.end() ? Tag::Unknown : (it->second == Stream::Copy ? Tag::Copy : Tag::Compute);
+}
+
+// True when a copy-stream wait on `ev` must not be enqueued as-is: async decode is on and `ev` was recorded on the
+// compute stream. Counted every time; logged once per call site.
+inline bool is_violation(ggml_backend_event_t ev, const char * site) {
+    if (ev == nullptr || !pipe_local_experts::async_decode_active()) {
+        return false;
+    }
+    std::lock_guard<std::mutex> lk(mu);
+    const auto it = recorded_on.find(ev);
+    if (it == recorded_on.end() || it->second == Stream::Copy) {
+        return false;
+    }
+    n_noncopy_wait.fetch_add(1, std::memory_order_relaxed);
+    if (logged_sites.insert(std::string(site)).second) {
+        std::fprintf(stderr, "WP_ASYNC_ISSUE_DECODE tripwire: copy-stream wait on a compute-recorded event at %s "
+                     "(counted as copy_wait_noncopy in ASYNC_FENCE_DIAG)\n", site);
+    }
+    return true;
+}
+} // namespace wp_copy_tripwire
+
+// WP_ASYNC_GATE_DIAG=1: slot evictions and victim demotes (D2H) with timestamps, so a copy-stream stall can be correlated
+// with the first eviction. Counters are cumulative; the ring keeps the last 32. Dumped by the local provider on
+// COPY_STREAM_STALL through wp_evict_diag_dump(). Timestamps share the steady-clock-since-epoch base of the ggml-cuda
+// copy-stream ring (microseconds), so the two dumps line up.
+namespace wp_evict_diag {
+struct Rec { uint64_t t_us; const char * kind; int layer; int expert; size_t slot; unsigned tid; };
+inline std::mutex                mu;
+inline Rec                       ring[32];
+inline uint64_t                  n = 0;
+inline uint64_t                  n_evict = 0;
+inline uint64_t                  n_demote = 0;
+inline uint64_t                  t_first_evict_us = 0;
+inline uint64_t                  t_first_demote_us = 0;
+inline bool on() {
+    static const bool v = [] { const char * e = std::getenv("WP_ASYNC_GATE_DIAG"); return e != nullptr && e[0] == '1'; }();
+    return v;
+}
+inline uint64_t now_us() {
+    return (uint64_t) std::chrono::duration_cast<std::chrono::microseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+inline void note(const char * kind, int layer, int expert, size_t slot) {
+    if (!on()) {
+        return;
+    }
+#if defined(__linux__)
+    const unsigned tid = (unsigned) syscall(SYS_gettid);
+#else
+    const unsigned tid = 0;
+#endif
+    std::lock_guard<std::mutex> lk(mu);
+    const uint64_t t = now_us();
+    const bool demote = std::strcmp(kind, "demote_d2h") == 0;
+    if (demote) {
+        if (n_demote++ == 0) { t_first_demote_us = t; }
+    } else {
+        if (n_evict++ == 0) { t_first_evict_us = t; }
+    }
+    ring[n++ % 32] = Rec{ t, kind, layer, expert, slot, tid };
+}
+} // namespace wp_evict_diag
+
+extern "C" size_t wp_evict_diag_dump(char * out, size_t cap) {
+    if (out == nullptr || cap == 0) {
+        return 0;
+    }
+    out[0] = 0;
+    if (!wp_evict_diag::on()) {
+        return 0;
+    }
+    std::lock_guard<std::mutex> lk(wp_evict_diag::mu);
+    const uint64_t now = wp_evict_diag::now_us();
+    size_t off = 0;
+    int w = std::snprintf(out, cap, "  evictions=%llu (first %.1f ms ago) victim_demotes=%llu (first %.1f ms ago); last %d:\n",
+                          (unsigned long long) wp_evict_diag::n_evict,
+                          wp_evict_diag::n_evict ? (double) (now - wp_evict_diag::t_first_evict_us) / 1000.0 : -1.0,
+                          (unsigned long long) wp_evict_diag::n_demote,
+                          wp_evict_diag::n_demote ? (double) (now - wp_evict_diag::t_first_demote_us) / 1000.0 : -1.0,
+                          (int) std::min<uint64_t>(wp_evict_diag::n, 12));
+    if (w > 0 && (size_t) w < cap) {
+        off += (size_t) w;
+    }
+    const uint64_t total = wp_evict_diag::n;
+    for (uint64_t i = 0; i < 12 && i < total && off < cap; ++i) {
+        const wp_evict_diag::Rec & r = wp_evict_diag::ring[(total - 1 - i) % 32];
+        w = std::snprintf(out + off, cap - off, "    %s layer=%d expert=%d slot=%zu tid=%u age_ms=%.1f\n", r.kind, r.layer,
+                          r.expert, r.slot, r.tid, (double) (now - r.t_us) / 1000.0);
+        if (w < 0 || (size_t) w >= cap - off) {
+            break;
+        }
+        off += (size_t) w;
+    }
+    return off;
+}
+
 class ExpertSlotPool {
 private:
     struct PageIn {
@@ -6349,6 +6732,10 @@ private:
         bool               spec          = false;
         // Which bucket acquire_drain_quota charged (release must refund it).
         bool               quota_spec    = false;
+        // WP_RAM_HIT_INLINE: resolved on the dispatch thread at plan time and
+        // queued as a ReadResult before any reader starts. Readers must skip it
+        // (no stripe jobs, no serial reservation); drain_one_read consumes it.
+        bool               inline_ready  = false;
     };
 
     // One STRIPE of one page-in. A page is read in WP_EXPERT_READ_STRIPES
@@ -6512,6 +6899,46 @@ private:
     };
 
 public:
+    // WP_LOCAL_PHASED_STAGES: host-coherent word the copy stream advances after every page-in (nullptr = off).
+    void set_copy_progress_word(uint64_t * w) { progress_word_ = w; }
+
+    // ---- WP_EXPERT_VICTIM_RESERVE=N (default 0 = off) ----
+    // Demand page-ins of a single-size, single-layer batch (the WP_EXPERT_BATCH_VICTIM shape) take their victims from
+    // a list pre-selected by refill_victim_reserve() (select_victims_batch for N pages of the last demand batch's
+    // shape), so the slot scan is off the path between the routing readback and the first H2D. A candidate is used
+    // only if its slot is exactly as it was at refill (tick, valid, key unchanged), unpinned, big enough and in the
+    // right reservation class; otherwise it is skipped. Too few usable candidates: the batch scans as before. The
+    // victims can differ from a fresh scan (staler ranks): residency changes, numerics do not.
+    static size_t victim_reserve_knob() {
+        static const size_t n = [] {
+            const char * e = std::getenv("WP_EXPERT_VICTIM_RESERVE");
+            const long v = e != nullptr ? std::atol(e) : 0;
+            return v > 0 ? (size_t) v : (size_t) 0;
+        }();
+        return n;
+    }
+    // Rebuild the reserve from the shape of the last demand batch (no-op before the first one, or when off).
+    // Caller holds whatever serializes ensure_batch (the local provider's mutex).
+    void refill_victim_reserve() {
+        const size_t k = victim_reserve_knob();
+        if (k == 0 || victim_proto_ == nullptr) {
+            return;
+        }
+        std::vector<size_t> out;
+        select_victims_batch(*victim_proto_, k, out);
+        victim_reserve_.clear();
+        for (size_t i : out) {
+            const Slot & sl = slots_[i];
+            victim_reserve_.push_back(VictimCand{ i, sl.tick, sl.valid, sl.key });
+        }
+        victim_reserve_size_   = victim_proto_->size;
+        victim_reserve_wants_  = std::binary_search(reserve_blocks_.begin(), reserve_blocks_.end(), victim_proto_->layer);
+        victim_reserve_evict_  = evictions_;
+        ++n_victim_refills_;
+    }
+    uint64_t victim_reserve_used() const { return n_victim_reserve_used_; }
+    uint64_t victim_reserve_missed() const { return n_victim_reserve_missed_; }
+    uint64_t victim_reserve_busy() const { return n_victim_reserve_busy_; }
     ExpertSlotPool(
             ggml_backend_t backend, ResourcePlan resources,
             wp::HostArena & arena, TestHooks * test_hooks,
@@ -6809,6 +7236,11 @@ public:
         // retirement uses, just earlier -- while slots_ and slot_index_ are
         // still alive to be looked up.
         spec_batches_.clear();
+        // WP_ARENA_HOLD_LAZY: block on the parked holds before the arena and
+        // the copy-event map they reference can go away.
+        if (wp_arena_hold_lazy_on()) {
+            pool_holds_release_all();
+        }
         // A landing thread outliving the pool would std::terminate on a joinable
         // thread, and it holds raw pointers into catalog pages and the staging
         // arena. Join every one of them -- possibly several now -- before
@@ -6837,12 +7269,20 @@ public:
     bool reader_h2d_pool() const { return reader_h2d_enabled_; }
 
     ggml_backend_event_t new_copy_event() const {
-        return copy_stream_h2d_ && device_ != nullptr ? ggml_backend_event_new(device_) : nullptr;
+        ggml_backend_event_t ev = copy_stream_h2d_ && device_ != nullptr ? ggml_backend_event_new(device_) : nullptr;
+        wp_copy_tripwire::forget(ev);
+        return ev;
     }
 
-    bool record_copy_event(ggml_backend_event_t event) const {
-        return event != nullptr && ggml_backend_cuda_wp_copy_stream_record_event != nullptr &&
-               ggml_backend_cuda_wp_copy_stream_record_event(backend_, event);
+    bool record_copy_event(ggml_backend_event_t event, const char * site = "record_copy_event") const {
+        const bool ok = event != nullptr && ggml_backend_cuda_wp_copy_stream_record_event != nullptr &&
+               (ggml_backend_cuda_wp_copy_stream_record_event_at != nullptr
+                    ? ggml_backend_cuda_wp_copy_stream_record_event_at(backend_, event, site)
+                    : ggml_backend_cuda_wp_copy_stream_record_event(backend_, event));
+        if (ok) {
+            wp_copy_tripwire::note_recorded(event, wp_copy_tripwire::Stream::Copy);
+        }
+        return ok;
     }
 
     // Record "an async copy out of this arena entry is in flight" on the
@@ -6862,6 +7302,7 @@ public:
             ggml_backend_event_t & slot = copy_flight_events_[data];
             if (slot == nullptr) {
                 slot = ggml_backend_event_new(device_);
+                wp_copy_tripwire::forget(slot);
             }
             ev = slot;
         }
@@ -6870,16 +7311,22 @@ public:
             // so the only safe fallback is a full backend sync now, and the
             // feature disarms for the rest of the process.
             copy_stream_h2d_ = false;
-            { WpStateScope wss(WP_S_GPU_SYNC, -1, 0); ggml_backend_synchronize(backend_); }
+            { WpPrepScope t_ms(WP_PREP_MARK_SYNC); WpStateScope wss(WP_S_GPU_SYNC, -1, 0); ggml_backend_synchronize(backend_); }
             return;
         }
         if (copy_stream_h2d_ && ggml_backend_cuda_wp_copy_stream_record_event != nullptr) {
-            if (!ggml_backend_cuda_wp_copy_stream_record_event(backend_, ev)) {
+            if (!(ggml_backend_cuda_wp_copy_stream_record_event_at != nullptr
+                      ? ggml_backend_cuda_wp_copy_stream_record_event_at(backend_, ev, "mark_in_flight")
+                      : ggml_backend_cuda_wp_copy_stream_record_event(backend_, ev))) {
                 copy_stream_h2d_ = false;
-                { WpStateScope wss(WP_S_GPU_SYNC, -1, 0); ggml_backend_synchronize(backend_); }
+                { WpPrepScope t_ms(WP_PREP_MARK_SYNC); WpStateScope wss(WP_S_GPU_SYNC, -1, 0); ggml_backend_synchronize(backend_); }
+            } else {
+                wp_copy_tripwire::note_recorded(ev, wp_copy_tripwire::Stream::Copy);
             }
         } else {
+            // Compute-stream record: a copy-stream wait on this event is the copy -> compute -> gate deadlock.
             ggml_backend_event_record(ev, backend_);
+            wp_copy_tripwire::note_recorded(ev, wp_copy_tripwire::Stream::Compute);
         }
     }
 
@@ -7003,6 +7450,17 @@ public:
         Batch(Batch && other) noexcept;
         ~Batch();
 
+        // Slots this batch pins (cpu-tier and non-slot entries excluded).
+        std::vector<size_t> held_slots() const {
+            std::vector<size_t> out;
+            for (const Entry & e : entries_) {
+                if (e.slot_index != std::numeric_limits<size_t>::max()) {
+                    out.push_back(e.slot_index);
+                }
+            }
+            return out;
+        }
+
         Batch(const Batch &) = delete;
         Batch & operator=(const Batch &) = delete;
         Batch & operator=(Batch &&) = delete;
@@ -7074,6 +7532,88 @@ public:
 
         void complete();
 
+        // WP_ASYNC_ISSUE_DECODE: order the WP copy stream itself after this batch's copy events (GPU-side when
+        // ggml-cuda provides the wait, else a host sync). Events recorded on the copy stream are already ordered.
+        void wait_copy_event_on_copy_stream(ggml_backend_t backend) const {
+            // Every event waited on here must have been recorded on the copy stream (tripwire below). A compute-recorded
+            // event would park the copy stream behind the host gate, so it is only passed through once it has completed,
+            // and an incomplete one refuses the prepare instead.
+            auto w = [&](ggml_backend_event_t ev, const char * site) {
+                if (ev == nullptr) return;
+                if (wp_copy_tripwire::is_violation(ev, site)) {
+                    if (ggml_backend_cuda_wp_event_query == nullptr || !ggml_backend_cuda_wp_event_query(ev)) {
+                        ++ExpertSlotPool::g_async_wait_refused;
+                        throw std::runtime_error(std::string("copy-stream wait on incomplete compute-recorded event refused "
+                                                             "(WP_ASYNC_ISSUE_DECODE, ") + site + ")");
+                    }
+                    return;
+                }
+                // The WP copy stream is a single in-order stream and an event recorded on it is ordered after every copy
+                // enqueued before the record, i.e. already ordered before everything this prepare enqueues next. A
+                // GPU-side wait on it adds nothing and is the one op here that can park the stream (a wait on an event
+                // the runtime treats as pending). Skip it. An event this process never tagged is only passed through
+                // when the runtime says it is complete (never-recorded counts as complete); otherwise refuse.
+                const wp_copy_tripwire::Tag tag = pipe_local_experts::async_decode_active()
+                    ? wp_copy_tripwire::tag_of(ev) : wp_copy_tripwire::Tag::Compute;   // non-async: unchanged GPU-side wait
+                if (tag == wp_copy_tripwire::Tag::Copy) {
+                    ++ExpertSlotPool::g_async_wait_skipped_same_stream;
+                    return;
+                }
+                if (tag == wp_copy_tripwire::Tag::Unknown) {
+                    if (ggml_backend_cuda_wp_event_query != nullptr && ggml_backend_cuda_wp_event_query(ev)) {
+                        return;
+                    }
+                    ++ExpertSlotPool::g_async_wait_refused;
+                    throw std::runtime_error(std::string("copy-stream wait on incomplete untagged event refused "
+                                                         "(WP_ASYNC_ISSUE_DECODE, ") + site + ")");
+                }
+                if (ggml_backend_cuda_wp_copy_stream_wait_event_at == nullptr ||
+                    !ggml_backend_cuda_wp_copy_stream_wait_event_at(backend, ev, site)) {
+                    if (ggml_backend_cuda_wp_copy_stream_wait_event == nullptr ||
+                        !ggml_backend_cuda_wp_copy_stream_wait_event(backend, ev)) {
+                        ggml_backend_event_synchronize(ev);
+                    }
+                }
+            };
+            for (ggml_backend_event_t event : copy_wait_events_) { w(event, "copy_wait_events"); }
+            w(copy_event_, "copy_event");
+            for (const std::shared_ptr<ggml_backend_event> & event : shared_wait_events_) { w(event.get(), "shared_wait_events"); }
+        }
+
+        // WP_LOCAL_PHASED: entry `index` can be read by a kernel on the compute stream WITHOUT the waits of
+        // wait_copy_event: a hit (VRAM slot or pinned-resident page, present before this batch) whose slot had no copy
+        // in flight. Page-ins of this batch and hits on an in-flight speculative copy return false.
+        bool early_safe(size_t index) const {
+            const Entry & entry = entries_.at(index);
+            return entry.hit && entry.ready && !entry.copy_in_flight && !entry.cpu_tier;
+        }
+        // WP_LOCAL_PHASED_STAGES: copy-progress value after which entry `index` (a page-in of THIS batch) has landed,
+        // 0 = unknown (hits, in-flight hits, fallback copies). Valid after complete().
+        uint64_t landed_seq(size_t index) const {
+            const Entry & entry = entries_.at(index);
+            if (entry.hit || entry.cpu_tier || entry.slot_index >= owner_->slots_.size()) {
+                return 0;
+            }
+            return owner_->slots_[entry.slot_index].copy_seq;
+        }
+        // WP_LOCAL_PHASED: the events wait_copy_event(compute) would wait on, in the same order (no wait enqueued).
+        // Valid while this batch lives (shared events are held by shared_wait_events_).
+        void collect_wait_events(std::vector<ggml_backend_event_t> & out) const {
+            for (ggml_backend_event_t event : copy_wait_events_) {
+                if (event != nullptr) {
+                    out.push_back(event);
+                }
+            }
+            if (copy_event_ != nullptr) {
+                out.push_back(copy_event_);
+            }
+            for (const std::shared_ptr<ggml_backend_event> & event : shared_wait_events_) {
+                if (event) {
+                    out.push_back(event.get());
+                }
+            }
+        }
+
         void wait_copy_event(ggml_backend_t backend) const {
             // Per-page copy-stream events first (WP_EXPERT_COPY_STREAM_EVENTS).
             // Host event_synchronize is not enough on gfx1201 (MAD-114):
@@ -7085,6 +7625,10 @@ public:
             }
             if (copy_event_ != nullptr) {
                 ggml_backend_event_wait(backend, copy_event_);
+            }
+            // Speculative pages hit while their copy was in flight (WP_SPEC_COPY_STREAM): GPU-side wait.
+            for (const std::shared_ptr<ggml_backend_event> & event : shared_wait_events_) {
+                ggml_backend_event_wait(backend, event.get());
             }
         }
 
@@ -7207,6 +7751,9 @@ public:
             bool   hit        = false;
             bool   ready      = false;
             bool   copy_pending = false;
+            // WP_LOCAL_PHASED: a hit on a slot whose (speculative) copy was still in flight at ensure time; its
+            // copy_done event is in shared_wait_events_. Such a hit must be read only after the batch's waits.
+            bool   copy_in_flight = false;
             uint64_t upload_hash = 0;
             bool upload_hash_valid = false;
             // WP_EXPERT_CPU_TIER: computed on the CPU from the arena, never
@@ -7271,6 +7818,9 @@ public:
         ggml_backend_event_t       copy_event_ = nullptr;
         std::vector<PendingCopy>   pending_copies_;
         std::vector<ggml_backend_event_t> copy_wait_events_;
+        // Shared (not owned-raw) per-slot copy events of speculative pages this batch hit while their
+        // copy was still in flight (Slot::copy_done). Shared ownership: the slot may be rewritten later.
+        std::vector<std::shared_ptr<ggml_backend_event>> shared_wait_events_;
         // Deferred (async-copy) arena holds only -- see ArenaHold. Every
         // synchronous copy releases its hold inline in drain_one_read or on
         // the reader thread; this list never holds more than
@@ -7429,6 +7979,10 @@ public:
             bool spec_call = false,
             bool spec_call_is_layer_ahead = false,
             bool lookahead = false) {
+        WpPrepScope t_ensure_batch(WP_PREP_ENSURE_BATCH);
+        if (wp_arena_hold_lazy_on()) {
+            pool_holds_poll();
+        }
         if (static_serve_) {
             for (const ExpertPage * page : pages) {
                 if (page != nullptr && !page->is_resident && find_slot(*page) == slots_.size()) {
@@ -7499,9 +8053,9 @@ public:
                             // cap>1: block only the batch that holds this page
                             // so an unrelated in-flight read cannot stall demand.
                             if (spec_max_inflight_ <= 1) {
-                                spec_pagein_poll(true);
+                                { WpPrepScope t_spec(WP_PREP_SPEC_POLL); spec_pagein_poll(true); }
                             } else {
-                                spec_pagein_poll(false, page);
+                                { WpPrepScope t_spec(WP_PREP_SPEC_POLL); spec_pagein_poll(false, page); }
                             }
                             break;
                         }
@@ -7689,6 +8243,18 @@ public:
                 }
                 Slot & slot = slots_[slot_index];
                 ++slot.pin_count;
+                // WP_SPEC_COPY_STREAM: a prefetched slot whose copy has not landed yet. Compute waits on that
+                // copy event GPU-side (Batch::wait_copy_event); a finished event is dropped, never host-waited.
+                bool hit_copy_in_flight = false;   // WP_LOCAL_PHASED: this hit is not safe to read before the waits
+                if (slot.copy_done) {
+                    if (ggml_backend_cuda_wp_event_query != nullptr &&
+                            ggml_backend_cuda_wp_event_query(slot.copy_done.get())) {
+                        slot.copy_done.reset();
+                    } else {
+                        batch.shared_wait_events_.push_back(slot.copy_done);
+                        hit_copy_in_flight = true;
+                    }
+                }
                 slot.tick = ++tick_;
                 ++slot.uses;
                 if (slot.pinned && count_demand) {
@@ -7725,6 +8291,7 @@ public:
                     true,
                     true,
                 };
+                batch.entries_[i].copy_in_flight = hit_copy_in_flight;
                 batch.entries_[i].upload_hash = slot.upload_hash;
                 batch.entries_[i].upload_hash_valid = slot.upload_hash_valid;
                 // MXFP4 radiance: a slot hit must carry the slot's packed tag, else the compute path
@@ -7736,9 +8303,96 @@ public:
             // Reserve and pin all pagein slots before starting any read. Later
             // allocations in this request cannot select an earlier pagein.
             std::vector<size_t> dropped_pageins;
+            // WP_EXPERT_BATCH_VICTIM (opt-in, default off): when every page-in
+            // shares one size and one layer, pick all victims with one pass over
+            // slots_ instead of one scan per page. Any failed precondition leaves
+            // use_batch_victims false and the loop calls select_victim as before.
+            static const bool batch_victim_on = [] {
+                const char * e = std::getenv("WP_EXPERT_BATCH_VICTIM");
+                return e != nullptr && std::strcmp(e, "1") == 0;
+            }();
+            std::vector<size_t> batch_victims;
+            // WP_EXPERT_VICTIM_RESERVE: single page-ins of a demand batch take the (equivalent) batch path too, so
+            // they can be served from the reserve.
+            bool use_batch_victims = batch_victim_on && !protect_this_call &&
+                                     hint_shield_depth_ == 0 &&
+                                     (pageins.size() >= 2 ||
+                                      (pageins.size() == 1 && victim_reserve_knob() != 0 && count_demand && !spec_call));
+            if (use_batch_victims) {
+                const ExpertPage & first = *pages[pageins[0]];
+                for (size_t entry_index : pageins) {
+                    const ExpertPage & p = *pages[entry_index];
+                    if (p.size != first.size || p.layer != first.layer) {
+                        use_batch_victims = false;
+                        break;
+                    }
+                }
+                if (use_batch_victims) {
+                    WpPrepScope t_evict(WP_PREP_EVICT);
+                    bool from_reserve = false;
+                    if (victim_reserve_knob() != 0 && count_demand && !spec_call) {
+                        victim_proto_ = &first;   // the shape the next refill uses
+                        const bool wants = std::binary_search(reserve_blocks_.begin(), reserve_blocks_.end(), first.layer);
+                        // WP_EXPERT_VICTIM_RESERVE_DRY=1 (diagnostic): refill and validate, but always scan (the
+                        // victims are then exactly the scan's; isolates the reserve's victim choice from the rest).
+                        static const bool reserve_dry = [] {
+                            const char * e = std::getenv("WP_EXPERT_VICTIM_RESERVE_DRY");
+                            return e != nullptr && e[0] == '1';
+                        }();
+                        if (!victim_reserve_.empty() && victim_reserve_size_ == first.size &&
+                            victim_reserve_wants_ == wants) {
+                            batch_victims.clear();
+                            for (const VictimCand & c : victim_reserve_) {
+                                if (batch_victims.size() == pageins.size()) {
+                                    break;
+                                }
+                                if (c.idx >= slots_.size()) {
+                                    continue;
+                                }
+                                const Slot & sl = slots_[c.idx];
+                                if (sl.tick != c.tick || sl.valid != c.valid || sl.key != c.key || sl.pinned ||
+                                    sl.pin_count != 0 || first.size > sl.capacity ||
+                                    effective_reserved(sl, wants) != wants) {
+                                    continue;
+                                }
+                                // Take-time device check: no consumer fence or copy of this slot may still be pending.
+                                // A reserved victim must be idle on the GPU NOW (the scan path relies on the drain's
+                                // fence wait instead).
+                                if (ggml_backend_cuda_wp_event_query == nullptr || !sl.last_use_more.empty() ||
+                                    (sl.last_use && !ggml_backend_cuda_wp_event_query(sl.last_use.get())) ||
+                                    (sl.copy_done && !ggml_backend_cuda_wp_event_query(sl.copy_done.get()))) {
+                                    ++n_victim_reserve_busy_;
+                                    continue;
+                                }
+                                batch_victims.push_back(c.idx);
+                            }
+                            from_reserve = batch_victims.size() == pageins.size() && !reserve_dry;
+                        }
+                        victim_reserve_.clear();   // consumed (or stale): the next refill rebuilds it
+                        if (from_reserve) {
+                            ++n_victim_reserve_used_;
+                        } else {
+                            ++n_victim_reserve_missed_;
+                        }
+                    }
+                    if (!from_reserve) {
+                        select_victims_batch(first, pageins.size(), batch_victims);
+                    }
+                }
+            }
+            size_t batch_next = 0;
             for (size_t entry_index : pageins) {
                 const ExpertPage & page = *pages[entry_index];
-                const size_t slot_index = select_victim(page, protect_this_call);
+                const size_t slot_index = [&] {
+                    if (use_batch_victims) {
+                        const size_t pick = batch_next < batch_victims.size()
+                                                ? batch_victims[batch_next] : slots_.size();
+                        ++batch_next;
+                        return pick;
+                    }
+                    WpPrepScope t_evict(WP_PREP_EVICT);
+                    return select_victim(page, protect_this_call);
+                }();
                 if (slot_index == slots_.size()) {
                     if (protect_this_call) {
                         // Every remaining candidate is a not-yet-consumed
@@ -7900,6 +8554,7 @@ public:
                                 !slot.spec_pending && slot.page != nullptr) {
                             pi.demote_page = slot.page;
                         }
+                        wp_evict_diag::note("evict", slot.key.first, slot.key.second, slot_index);
                         slot_index_.erase(slot_key(slot.key.first, slot.key.second));
                         // Evicted before a demand hit ever confirmed it: the
                         // unconfirmed-speculative occupancy this slot held ends
@@ -7957,6 +8612,11 @@ public:
                     pi.reader_h2d = reader_h2d_this_batch;
                     pi.spec       = spec_call;
                     pi.cpu_direct = cpu_direct_ok(slot.raw, page);
+                    // WP_SPEC_COPY_STREAM: a reader-thread or cpu-direct writer is not ordered on the copy stream,
+                    // so the previous contents' speculative copy must be settled before it writes the slot.
+                    if (slot.copy_done && (reader_h2d_this_batch || pi.cpu_direct || !copy_stream_h2d())) {
+                        sync_slot_copy(slot);
+                    }
                     pi.fd         = fd_for(page.blob);
                     // cpu_direct reads straight into slot.raw and never
                     // touches the arena; everything else's arena_handle/
@@ -7979,7 +8639,38 @@ public:
                         pi.demote_ticket = submit_demote(pi.demote_page, pi.raw);
                         pi.demote_page   = nullptr;
                     }
-                    batch.state_->pageins.push_back(pi);
+                    const size_t pagein_index = batch.state_->pageins.size();
+                    const bool inline_hit = wp_ram_hit_inline_on() && try_ram_hit_inline(pi, conn_index);
+                    if (wp_ram_hit_inline_on()) {
+                        if (inline_hit) {
+                            wp_ram_hit_inline_counters().n_inline.fetch_add(1, std::memory_order_relaxed);
+                        } else {
+                            wp_ram_hit_inline_counters().n_fallback.fetch_add(1, std::memory_order_relaxed);
+                        }
+                    }
+                    if (inline_hit) {
+                        // The one and only ReadResult of this page-in: a whole-page
+                        // RAM hit (no pread, one stripe) that the drain consumes
+                        // exactly like a reader's last-stripe result. Queued before
+                        // any reader thread exists, so the drain never waits on it.
+                        pi.inline_ready = true;
+                        auto result = std::make_unique<ReadResult>();
+                        result->pagein_indexb = pagein_index;
+                        result->src           = pi.arena_data;
+                        result->offset        = 0;
+                        result->len           = pi.page->size;
+                        result->last          = true;
+                        if (measure) {
+                            const auto now = std::chrono::steady_clock::now();
+                            result->read_started = now;
+                            result->read_finished = now;
+                            result->read_timed = true;
+                        }
+                        batch.state_->pageins.push_back(pi);
+                        batch.state_->ready.push_back(std::move(result));
+                    } else {
+                        batch.state_->pageins.push_back(pi);
+                    }
             }
             // Reported bytes resident in the shared host arena right now --
             // no separate "host tier used" accounting exists once every read
@@ -8082,6 +8773,16 @@ public:
                 auto & st = *batch.state_;
                 st.page_shared.reserve(st.pageins.size());
                 for (size_t pi = 0; pi < st.pageins.size(); ++pi) {
+                    if (st.pageins[pi].inline_ready) {
+                        // WP_RAM_HIT_INLINE: already queued as its single whole-page
+                        // result. No stripe jobs; one "stripe" keeps drain's
+                        // page_shared[pagein_indexb]->total bookkeeping balanced.
+                        auto ps = std::make_unique<PageShared>();
+                        ps->remaining.store(0, std::memory_order_relaxed);
+                        ps->total = 1;
+                        st.page_shared.push_back(std::move(ps));
+                        continue;
+                    }
                     // ram_hit is decided on the reader thread, so every page
                     // gets the full stripe plan here; a hit's stripes are
                     // no-op jobs (no pread), only the last one uploads.
@@ -8106,11 +8807,17 @@ public:
                 ? read_inflight_
                 : (stripe_parallel_ || read_chunk_bytes_ != 0 ? read_workers_from_env()
                                                                : inflight_share());
+            // WP_RAM_HIT_INLINE: inline_ready page-ins are already queued in
+            // batch.state_->ready and need no reader. Count only the rest; when
+            // all are inline this is 0 and no thread is spawned.
+            const size_t non_inline_pageins = static_cast<size_t>(std::count_if(
+                batch.state_->pageins.begin(), batch.state_->pageins.end(),
+                [](const PageIn & pi) { return !pi.inline_ready; }));
             const size_t worker_count = !batch.state_->stripe_jobs.empty()
                 ? std::min<size_t>(batch.state_->stripe_jobs.size(),
                                    std::min<size_t>(requested_workers, inflight_share()))
                 : std::min<size_t>(
-                      batch.state_->pageins.size(),
+                      non_inline_pageins,
                       std::min<size_t>(requested_workers, inflight_share()));
             batch.workers_.reserve(worker_count);
             for (size_t i = 0; i < worker_count; ++i) {
@@ -8349,6 +9056,7 @@ public:
     // "next borrower of the same buffer" to "release of this hold". Dispatch
     // thread only, like mark_in_flight().
     void flush_arena_holds(Batch & batch) {
+        WpPrepScope t_flush(WP_PREP_FLUSH_HOLDS);
         for (const Batch::ArenaHold & hold : batch.arena_holds_) {
             ggml_backend_event_t ev = nullptr;
             {
@@ -8359,7 +9067,7 @@ public:
                 }
             }
             if (ev != nullptr) {
-                { WpStateScope wss(WP_S_GPU_SYNC, -1, 0); ggml_backend_event_synchronize(ev); }
+                { WpPrepScope t_hs(WP_PREP_HOLD_SYNC); WpStateScope wss(WP_S_GPU_SYNC, -1, 0); ggml_backend_event_synchronize(ev); }
             }
             arena_.release(hold.cache_id, hold.handle);
             if (hold.pagein != nullptr) {
@@ -8367,6 +9075,138 @@ public:
             }
         }
         batch.arena_holds_.clear();
+    }
+
+    ggml_backend_event_t arena_event_for(void * data) {
+        auto lock = wp_lock_timed(copy_event_mutex_);
+        auto it = copy_flight_events_.find(data);
+        return it != copy_flight_events_.end() ? it->second : nullptr;
+    }
+
+    // Quota release by value: a parked hold outlives its PageIn.
+    void release_drain_quota_flags(bool spec, int conn_index) {
+        {
+            auto lock = wp_lock_timed(drain_quota_mu_);
+            auto it = drain_quota_held_.find(spec ? kDrainQuotaSpecKey : conn_index);
+            if (it != drain_quota_held_.end() && it->second > 0) {
+                --it->second;
+            }
+        }
+        drain_quota_cv_.notify_all();
+    }
+
+    size_t pool_holds_size() {
+        auto lock = wp_lock_timed(pool_holds_mu_);
+        return pool_holds_.size();
+    }
+
+    // Release one parked hold. Waits on its copy event only when no query
+    // helper exists (non-CUDA builds); otherwise the caller already polled it.
+    void pool_hold_release(const PoolHold & h, bool wait_event) {
+        if (wait_event && h.ev != nullptr) {
+            WpPrepScope t_hs(WP_PREP_HOLD_SYNC);
+            WpStateScope wss(WP_S_GPU_SYNC, -1, 0);
+            ggml_backend_event_synchronize(h.ev);
+        }
+        arena_.release(h.cache_id, h.handle);
+        if (h.quota_held) {
+            release_drain_quota_flags(h.quota_spec, h.conn_index);
+        }
+    }
+
+    // WP_ARENA_HOLD_LAZY=1: deferred async holds live on the POOL, not the
+    // batch, so they outlive the batch that issued the copy. A hold is
+    // released only after its copy event polls complete. Blocking happens
+    // only for (a) reader starvation in reserve_arena_for_pagein (oldest
+    // hold), (b) overflow past 4x arena_hold_flush_threshold() (oldest),
+    // (c) pool teardown. Never blocks on the copy-event queue otherwise.
+    void pool_holds_poll() {
+        std::vector<PoolHold> done;
+        {
+            auto lock = wp_lock_timed(pool_holds_mu_);
+            size_t keep = 0;
+            for (size_t i = 0; i < pool_holds_.size(); ++i) {
+                const PoolHold & h = pool_holds_[i];
+                const bool busy = h.ev != nullptr && ggml_backend_cuda_wp_event_query != nullptr &&
+                                  !ggml_backend_cuda_wp_event_query(h.ev);
+                if (busy) {
+                    if (keep != i) {
+                        pool_holds_[keep] = h;
+                    }
+                    ++keep;
+                } else {
+                    done.push_back(h);
+                }
+            }
+            pool_holds_.resize(keep);
+        }
+        for (const PoolHold & h : done) {
+            pool_hold_release(h, /*wait_event=*/ggml_backend_cuda_wp_event_query == nullptr);
+            wp_hold_counters().n_hold_lazy_released.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+
+    // Blocks on the OLDEST parked hold only. False when the list is empty.
+    bool pool_hold_sync_oldest(bool forced) {
+        PoolHold h;
+        {
+            auto lock = wp_lock_timed(pool_holds_mu_);
+            if (pool_holds_.empty()) {
+                return false;
+            }
+            h = pool_holds_.front();
+            pool_holds_.erase(pool_holds_.begin());
+        }
+        pool_hold_release(h, /*wait_event=*/true);
+        if (forced) {
+            wp_hold_counters().n_hold_forced_sync.fetch_add(1, std::memory_order_relaxed);
+        }
+        return true;
+    }
+
+    // Park a deferred async hold on the pool. The quota flags are copied out
+    // of the PageIn, which may be destroyed before the hold is released.
+    void park_arena_hold(int cache_id, wp::HostArena::Handle handle, void * data,
+                         PageIn & pagein, int conn_index) {
+        PoolHold h{ cache_id, handle, data, arena_event_for(data),
+                    pagein.quota_held, pagein.quota_spec, conn_index };
+        pagein.quota_held = false;
+        size_t n = 0;
+        {
+            auto lock = wp_lock_timed(pool_holds_mu_);
+            pool_holds_.push_back(h);
+            n = pool_holds_.size();
+        }
+        WpHoldCounters & hc = wp_hold_counters();
+        uint64_t seen = hc.n_hold_lazy_pending_max.load(std::memory_order_relaxed);
+        while (n > seen &&
+               !hc.n_hold_lazy_pending_max.compare_exchange_weak(seen, (uint64_t) n,
+                                                                std::memory_order_relaxed)) {
+        }
+        // Sync only as many oldest holds as needed to get back under the cap.
+        const size_t cap = arena_hold_cap();
+        while (pool_holds_size() > cap && pool_hold_sync_oldest(/*forced=*/true)) {
+        }
+    }
+
+    // WP_ARENA_HOLD_LAZY_CAP=<n> (lazy only, default 16384): max parked holds.
+    size_t arena_hold_cap() const {
+        static const size_t cap = [] {
+            const char * e = std::getenv("WP_ARENA_HOLD_LAZY_CAP");
+            const long v = (e != nullptr && e[0] != '\0') ? std::strtol(e, nullptr, 10) : 0;
+            return v > 0 ? (size_t) v : (size_t) 16384;
+        }();
+        return cap;
+    }
+
+    // No entry is free or being filled, so a reader's reserve cannot succeed.
+    bool arena_no_free_entry() const {
+        return arena_.entry_count() <= arena_.resident_count() + arena_.reading_count();
+    }
+
+    void pool_holds_release_all() {
+        while (pool_hold_sync_oldest(/*forced=*/false)) {
+        }
     }
 
     // Give back a page-in's arena hold synchronously (drain-copy sync path,
@@ -8867,6 +9707,277 @@ public:
     uint64_t ns_victim_wait() const { return ns_victim_wait_.load(std::memory_order_relaxed); }
     wp::HostArena & arena() { return arena_; }
     const wp::HostArena & arena() const { return arena_; }
+public:
+    // WP_LOCAL_EXPERT_RING: the host tier that holds every owned page (borrowed by the ring pager).
+    wp::HostArena & ring_host_arena() { return arena_; }
+    // WP_LOCAL_ZEROCOPY_MISS: true when `page` already has VRAM (pinned-resident, or a slot assigned, even if its copy
+    // is still in flight). Such pages take the normal ensure_batch path; only true misses go zero-copy.
+    bool zc_has_vram(const ExpertPage & page) const { return page.is_resident || find_slot(page) != slots_.size(); }
+    // WP_LOCAL_EXPERT_RING: marks this pool as hosting a ring region. park is refused from then on.
+    void set_ring_guard() { ring_guard_ = true; }
+    // WP_LOCAL_EXPERT_RING: arena byte offset of the page's slot when the page is pinned in VRAM (pin_pages /
+    // WP_EXPERT_PIN_MODE=pin set slot.pinned; page.is_resident is only set by the static path). false otherwise.
+    // WP_LOCAL_EXPERT_RING: pin a landed, unpinned VRAM slot holding `page` for a ring copy (eviction skips it).
+    bool ring_pin_slot(const ExpertPage & page, size_t * idx, uint64_t * offset) {
+        const size_t i = find_slot(page);
+        if (i == slots_.size()) {
+            return false;
+        }
+        Slot & s = slots_[i];
+        if (!s.valid || s.buffer == nullptr || s.pinned) {
+            return false;
+        }
+        ++s.pin_count;
+        *idx = i;
+        *offset = s.offset;
+        return true;
+    }
+    void ring_unpin_slot(size_t idx) {
+        if (idx < slots_.size() && slots_[idx].pin_count > 0) {
+            --slots_[idx].pin_count;
+        }
+    }
+    // WP_LOCAL_DEVTABLE_CACHE: hands idle slots of the single arena (not pinned, not ring-reserved, no pin, capacity >=
+    // min_capacity) to the device-table mover, leaving `keep` such slots to the pool. Each one is emptied the way
+    // ring_reclaim drops a slot, then marked pinned and left invalid: no page lookup finds it and no victim search,
+    // spec page-in or eviction ever selects or writes it again. Returns the arena byte offsets of the claimed slots.
+    std::vector<uint64_t> devcache_claim(size_t max_n, size_t keep, uint64_t min_capacity) {
+        std::vector<uint64_t> out;
+        const ggml_backend_buffer_t arena = single_arena_buffer();
+        if (arena == nullptr) {
+            return out;
+        }
+        std::vector<size_t> cand;
+        for (size_t i = 0; i < slots_.size(); ++i) {
+            const Slot & s = slots_[i];
+            if (s.pinned || s.reserved || s.pin_count != 0 || s.buffer != arena || s.capacity < min_capacity) {
+                continue;
+            }
+            cand.push_back(i);
+        }
+        if (cand.size() <= keep) {
+            return out;
+        }
+        // Empty slots first, then the lowest-ranked pages (the pool's own eviction order).
+        std::stable_sort(cand.begin(), cand.end(), [&](size_t a, size_t b) {
+            const Slot & sa = slots_[a];
+            const Slot & sb = slots_[b];
+            if (sa.valid != sb.valid) {
+                return !sa.valid;
+            }
+            return sa.valid && rank_less(sa, sb);
+        });
+        const size_t take = std::min(max_n, cand.size() - keep);
+        for (size_t j = 0; j < take; ++j) {
+            Slot & slot = slots_[cand[j]];
+            if (slot.valid) {
+                slot_index_.erase(slot_key(slot.key.first, slot.key.second));
+                if (slot.spec_pending) {
+                    slot.spec_pending = false;
+                    slot.layer_ahead = false;
+                    slot.layer_ahead_depth = 0;
+                    --n_spec_pending_;
+                }
+            }
+            if (slot.last_use) {
+                ggml_backend_event_synchronize(slot.last_use.get());
+                slot.last_use.reset();
+            }
+            for (auto & f : slot.last_use_more) {
+                ggml_backend_event_synchronize(f.get());
+            }
+            slot.last_use_more.clear();
+            sync_slot_copy(slot);
+            slot.valid = false;
+            slot.radiance_packed = false;
+            slot.page = nullptr;
+            slot.pinned = true;
+            ++n_pinned_;
+            out.push_back(slot.offset);
+        }
+        return out;
+    }
+    bool pinned_slot_offset(const ExpertPage & page, uint64_t * offset) const {
+        const size_t idx = find_slot(page);
+        if (idx == slots_.size() || !slots_[idx].pinned || slots_[idx].buffer == nullptr) {
+            return false;
+        }
+        *offset = slots_[idx].offset;
+        return true;
+    }
+    // WP_LOCAL_DYN_PIN step 1: copies the bytes of pinned, idle `page` into a free host-tier entry and pins that
+    // entry (it becomes the ring copy source once the slot is unpinned). The slot stays pinned. Free-room rule as
+    // park_demote: never evicts a tier entry. false = nothing changed.
+    bool dyn_demote_slot(const ExpertPage & page) {
+        const size_t i = find_slot(page);
+        if (i == slots_.size()) {
+            return false;
+        }
+        Slot & s = slots_[i];
+        if (!s.valid || !s.pinned || s.pin_count != 0 || s.buffer == nullptr || s.raw == nullptr) {
+            return false;
+        }
+        if (arena_.state_of(page.cache_id) != wp::HostArena::State::Free) {
+            return false;
+        }
+        const size_t entry = arena_.entry_bytes();
+        if (entry == 0 || arena_.resident_bytes() + entry > arena_.tier_bytes()) {
+            return false;
+        }
+        sync_slot_copy(s);   // the slot's own speculative H2D must land before its bytes are read
+        demote_core(page, s.raw);
+        if (arena_.state_of(page.cache_id) != wp::HostArena::State::Resident) {
+            return false;
+        }
+        if (!arena_.pin(page.cache_id)) {   // ring copies need the entry to stay put
+            arena_.mark_drop(page.cache_id);
+            return false;
+        }
+        return true;
+    }
+    // WP_LOCAL_DYN_PIN step 2: pages `page` into an evictable slot (ensure_batch, as pin_pages does), waits for its
+    // copy on `compute`, pins that slot and drops the page's host-tier copy. Lending must be off (a reserved ring
+    // slot must not become pinned). false = nothing changed beyond a cache fill.
+    bool dyn_promote_slot(const ExpertPage & page, ggml_backend_t compute, uint64_t * offset) {
+        {
+            std::vector<const ExpertPage *> one{ &page };
+            Batch batch = ensure_batch(one, false, {}, 0, -1, nullptr, false);
+            batch.complete();
+            batch.wait_copy_event(compute);
+        }
+        const size_t i = find_slot(page);
+        if (i == slots_.size()) {
+            return false;
+        }
+        Slot & s = slots_[i];
+        if (!s.valid || s.buffer == nullptr || s.pinned || s.reserved || s.pin_count != 0) {
+            return false;
+        }
+        s.pinned = true;
+        ++n_pinned_;
+        shadow_pinned_.insert(slot_key(page.layer, page.expert));
+        if (arena_.state_of(page.cache_id) == wp::HostArena::State::Resident) {
+            arena_.unpin(page.cache_id);
+            arena_.mark_drop(page.cache_id);   // used in place from now on
+        }
+        *offset = s.offset;
+        return true;
+    }
+    // WP_LOCAL_DYN_PIN step 3: `page`'s slot stops being pinned (ordinary cache slot). Its host copy must be pinned.
+    bool dyn_unpin_slot(const ExpertPage & page) {
+        const size_t i = find_slot(page);
+        if (i == slots_.size() || !slots_[i].pinned) {
+            return false;
+        }
+        if (arena_.state_of(page.cache_id) != wp::HostArena::State::Resident) {
+            return false;
+        }
+        slots_[i].pinned = false;
+        if (n_pinned_ > 0) {
+            --n_pinned_;
+        }
+        shadow_pinned_.erase(slot_key(page.layer, page.expert));
+        return true;
+    }
+    // WP_LOCAL_DYN_PIN rollback of dyn_demote_slot: releases the pinned host-tier copy of a page whose slot stays pinned.
+    void dyn_drop_host_copy(const ExpertPage & page) {
+        arena_.unpin(page.cache_id);
+        arena_.mark_drop(page.cache_id);
+    }
+    // Reserved (ring) slots: first byte offset within their buffer, slot bytes, count. false if not contiguous.
+    bool ring_reserved_range(uint64_t * first_offset, uint64_t * slot_bytes, int * count) const {
+        // Reserved slots must be equally spaced in one buffer (spacing = slot stride, which may exceed capacity).
+        const Slot * first = nullptr;
+        uint64_t step = 0;
+        int n = 0;
+        for (const Slot & s : slots_) {
+            if (!s.reserved) {
+                continue;
+            }
+            if (first == nullptr) {
+                first = &s;
+            } else {
+                if (s.buffer != first->buffer || s.offset <= first->offset) {
+                    std::fprintf(stderr, "ring_reserved_range: slot %d not in the first buffer or not ascending\n", n);
+                    *count = n;
+                    return false;
+                }
+                if (n == 1) {
+                    step = s.offset - first->offset;
+                }
+                if (s.offset != first->offset + (uint64_t) n * step) {
+                    std::fprintf(stderr, "ring_reserved_range: slot %d at %llu, expected %llu\n", n,
+                                        (unsigned long long) s.offset,
+                                        (unsigned long long) (first->offset + (uint64_t) n * step));
+                    *count = n;
+                    return false;
+                }
+            }
+            ++n;
+        }
+        if (first == nullptr) {
+            *count = 0;
+            return false;
+        }
+        *first_offset = first->offset;
+        *slot_bytes   = n > 1 ? step : first->capacity;
+        *count        = n;
+        return true;
+    }
+    bool ring_guard_ = false;
+    // WP_LOCAL_RING_LEND: decode page-ins may use the reserved ring slots as ordinary cache slots (for pages whose
+    // layer is not in reserve_blocks_). Off by default; ring_reclaim() must run before any ring (prefill) copy.
+    bool ring_lend_ = false;
+    void set_ring_lend(bool on) { ring_lend_ = on; }
+    // Slot reservation as allocation sees it: a reserved slot is a general slot for a non-reserved page while lending.
+    template <typename SlotT> bool effective_reserved(const SlotT & slot, bool wants_reserved) const {
+        return slot.reserved && (wants_reserved || !ring_lend_);
+    }
+    // WP_LOCAL_RING_LEND: invalidates every valid page held by a reserved slot. Refuses (false, nothing changed) if any
+    // reserved slot is pinned. Same bookkeeping as the ensure_batch eviction path (slot_index_, spec_pending counters,
+    // valid), plus a host wait on the slot's last-use and copy events, since the ring pager writes on its own stream.
+    bool ring_reclaim(std::string & why, size_t * n_dropped) {
+        if (n_dropped != nullptr) {
+            *n_dropped = 0;
+        }
+        for (size_t i = 0; i < slots_.size(); ++i) {
+            const Slot & s = slots_[i];
+            if (s.reserved && (s.pin_count != 0 || s.pinned)) {
+                why = "ring slot " + std::to_string(i) + " is pinned (pin_count=" + std::to_string(s.pin_count) +
+                      (s.pinned ? ", pinned" : "") + ")";
+                return false;
+            }
+        }
+        size_t dropped = 0;
+        for (Slot & slot : slots_) {
+            if (!slot.reserved || !slot.valid) {
+                continue;
+            }
+            slot_index_.erase(slot_key(slot.key.first, slot.key.second));
+            if (slot.spec_pending) {
+                slot.spec_pending = false;
+                slot.layer_ahead = false;
+                slot.layer_ahead_depth = 0;
+                --n_spec_pending_;
+            }
+            if (slot.last_use) {
+                ggml_backend_event_synchronize(slot.last_use.get());
+                slot.last_use.reset();
+            }
+            for (auto & f : slot.last_use_more) {
+                ggml_backend_event_synchronize(f.get());
+            }
+            slot.last_use_more.clear();
+            sync_slot_copy(slot);
+            slot.valid = false;
+            slot.radiance_packed = false;
+            ++dropped;
+        }
+        if (n_dropped != nullptr) {
+            *n_dropped = dropped;
+        }
+        return true;
+    }
     uint64_t host_spec_bytes() const { return host_bytes_.load(std::memory_order_relaxed); }
     uint64_t host_spec_errors() const { return host_errors_.load(std::memory_order_relaxed); }
     uint64_t host_spec_promotions() const { return arena_.spec_promotions(); }
@@ -9209,6 +10320,8 @@ public:
     // hint queue and resolves provenance to a lease at enqueue time.
     uint64_t spec_lease()           const { return spec_lease_; }
     uint64_t spec_lease_predicted() const { return spec_lease_pred_; }
+    // Heat for ExpertPool::heat(): demand references + LFU history (page_heat, private).
+    uint64_t heat_of(const ExpertPage & page) const { return page_heat(page); }
 
     const ResourcePlan & resources() const {
         return resources_;
@@ -9314,6 +10427,9 @@ private:
         // MXFP4 radiance: the slot's radiance role bytes are packed. Set only after the repack is enqueued
         // for the page (drain_one_read); cleared whenever the slot is rewritten, evicted or parked.
         bool                radiance_packed = false;
+        // WP_LOCAL_PHASED_STAGES: copy-progress sequence written on the copy stream right after this slot's last
+        // page-in H2D (0 = unknown: rewritten by a path that writes no progress, or no progress word).
+        uint64_t            copy_seq  = 0;
         uint64_t            tick      = 0;
         // How many times this page has been asked for. Ranking by USE COUNT is
         // the whole policy; tick is only the tie-break. Offline on the reference
@@ -9329,6 +10445,15 @@ private:
         // protected for a fixed number of evictions, then ordinary.
         uint64_t            lease_until = 0;
         int                 pin_count = 0;
+        // Last-use fence: recorded on the consumer's stream by fence_slots() when the slot was released.
+        // Any copy INTO the slot must wait on it first (wait_slot_fence).
+        std::shared_ptr<ggml_backend_event> last_use;
+        // Fences of OTHER consumers (contexts sharing this pool) that were still incomplete when a newer fence replaced
+        // last_use. A copy INTO the slot waits on all of them; kept small (fence_slots caps it).
+        std::vector<std::shared_ptr<ggml_backend_event>> last_use_more;
+        // WP_SPEC_COPY_STREAM: copy-stream event of the speculative H2D that filled this slot. Demand hits
+        // wait on it GPU-side; a non-stream write or a demote of the slot settles it first. Null when none.
+        std::shared_ptr<ggml_backend_event> copy_done;
         bool                reserved  = false;
         bool                valid     = false;
         // Set true ONLY by retire_spec_batch, when a speculative page-in lands
@@ -9495,8 +10620,7 @@ private:
             const Slot & slot = slots_[i];
             if (excluded != nullptr && (*excluded)[i] != 0) { continue; }
             if (slot.pinned || slot.pin_count != 0 || slot.valid ||
-                (!wants_reserved && slot.reserved) ||
-                (wants_reserved && !slot.reserved) ||
+                effective_reserved(slot, wants_reserved) != wants_reserved ||
                 page_size > slot.capacity) {
                 continue;
             }
@@ -9536,8 +10660,7 @@ private:
             const Slot & slot = slots_[i];
             if (excluded != nullptr && (*excluded)[i] != 0) { continue; }
             if (slot.pinned || slot.pin_count != 0 || !slot.valid ||
-                (!wants_reserved && slot.reserved) ||
-                (wants_reserved && !slot.reserved) ||
+                effective_reserved(slot, wants_reserved) != wants_reserved ||
                 page_size > slot.capacity) {
                 continue;
             }
@@ -9587,6 +10710,81 @@ private:
         return victim;
     }
 
+    // WP_EXPERT_BATCH_VICTIM: the k-pick equivalent of calling select_victim_impl
+    // k times for pages of one size and one layer, with no shield, no exclusion
+    // and no layer-ahead protection (ensure_batch gates on those). One pass over
+    // slots_ collects the four candidate tiers, in select_victim_impl's order:
+    //   0. free, reservation matches wants_reserved     (ordered by capacity)
+    //   1. free, not reserved -- only when wants_reserved (ordered by capacity)
+    //   2. valid, reservation matches wants_reserved     (capacity, then rank_less)
+    //   3. valid, not reserved -- only when wants_reserved (capacity, then rank_less)
+    // Sequential select_victim_impl calls drain tier 0 before tier 1, and so on,
+    // so filling `out` tier by tier reproduces its picks. rank_less is evaluated
+    // against evictions_ as it stands at batch start. `out` may hold fewer than k
+    // entries when candidates run out.
+    void select_victims_batch(const ExpertPage & page, size_t k, std::vector<size_t> & out) const {
+        out.clear();
+        if (k == 0) {
+            return;
+        }
+        const uint64_t page_size = page.size;
+        const bool wants_reserved = std::binary_search(reserve_blocks_.begin(), reserve_blocks_.end(), page.layer);
+        std::vector<size_t> tier[4];
+        for (size_t i = 0; i < slots_.size(); ++i) {
+            const Slot & slot = slots_[i];
+            if (slot.pinned || slot.pin_count != 0 || page_size > slot.capacity) {
+                continue;
+            }
+            const bool eff_reserved = effective_reserved(slot, wants_reserved);
+            if (!slot.valid) {
+                if (eff_reserved == wants_reserved) {
+                    tier[0].push_back(i);
+                } else if (wants_reserved) {
+                    tier[1].push_back(i);
+                }
+            } else {
+                if (eff_reserved == wants_reserved) {
+                    tier[2].push_back(i);
+                } else if (wants_reserved) {
+                    tier[3].push_back(i);
+                }
+            }
+        }
+        const auto by_cap = [&](size_t a, size_t b) {
+            if (slots_[a].capacity != slots_[b].capacity) {
+                return slots_[a].capacity < slots_[b].capacity;
+            }
+            return a < b;
+        };
+        const auto by_rank = [&](size_t a, size_t b) {
+            const Slot & sa = slots_[a];
+            const Slot & sb = slots_[b];
+            if (sa.capacity != sb.capacity) {
+                return sa.capacity < sb.capacity;
+            }
+            if (rank_less(sa, sb)) {
+                return true;
+            }
+            if (rank_less(sb, sa)) {
+                return false;
+            }
+            return a < b;
+        };
+        for (int t = 0; t < 4 && out.size() < k; ++t) {
+            std::vector<size_t> & cands = tier[t];
+            const size_t take = std::min(cands.size(), k - out.size());
+            if (take == 0) {
+                continue;
+            }
+            if (t <= 1) {
+                std::partial_sort(cands.begin(), cands.begin() + take, cands.end(), by_cap);
+            } else {
+                std::partial_sort(cands.begin(), cands.begin() + take, cands.end(), by_rank);
+            }
+            out.insert(out.end(), cands.begin(), cands.begin() + take);
+        }
+    }
+
     // protect_layerahead: see layerahead_ahead_protected(). Only ensure_batch's
     // protect_this_call branch ever passes true (a speculative page-in, knob
     // on); the demand path always passes the default false, so demand
@@ -9632,6 +10830,136 @@ private:
     // monotone in the excluded set). Mutates nothing (no tick_, uses,
     // cpu_tier_refs_, shadow_), so a false result leaves the pool as it was.
 public:
+    // WP_ASYNC_ISSUE_DECODE diagnostics (printed by ExpertPool::flush_deferred_releases under WP_ASYNC_GATE_DIAG=1).
+    // deferred: compute-stream releases whose pins were held to step_boundary instead of fenced on compute.
+    // refused: copy-stream waits refused because the fence was not complete.
+    static inline std::atomic<uint64_t> g_async_fence_deferred{ 0 };
+    static inline std::atomic<uint64_t> g_async_wait_refused{ 0 };
+    static inline std::atomic<uint64_t> g_async_wait_skipped_same_stream{ 0 };
+
+    // Pool-side last-use fence for released slots (ExpertPool::release). Records one event on
+    // `compute` after the consumer and attaches it to every listed slot. The slots stay pinned until
+    // the Batch is destroyed, so no copy can target them before this fence is attached.
+    // WP_ASYNC_ISSUE_DECODE: never reached. ExpertPool::release defers those pins instead of fencing them, so a
+    // compute-recorded event is never attached to slot.last_use while async decode is on.
+    void fence_slots(const std::vector<size_t> & slots, ggml_backend_t compute) {
+        if (slots.empty() || compute == nullptr) {
+            return;
+        }
+        if (pipe_local_experts::async_decode_active()) {
+            throw std::logic_error("wp_expert_pool: compute-stream fence under WP_ASYNC_ISSUE_DECODE (must defer)");
+        }
+        ggml_backend_event_t ev = device_ != nullptr ? ggml_backend_event_new(device_) : nullptr;
+        if (ev == nullptr) {
+            // The device refused an event: a host sync of the consumer is the only safe fence.
+            WpStateScope wss(WP_S_GPU_SYNC, -1, 0);
+            ggml_backend_synchronize(compute);
+            return;
+        }
+        wp_copy_tripwire::forget(ev);
+        ggml_backend_event_record(ev, compute);
+        wp_copy_tripwire::note_recorded(ev, wp_copy_tripwire::Stream::Compute);
+        std::shared_ptr<ggml_backend_event> fence(ev, [](ggml_backend_event_t e) { ggml_backend_event_free(e); });
+        for (size_t i : slots) {
+            if (i < slots_.size()) {
+                Slot & sl = slots_[i];
+                // Several contexts can read one slot. A newer fence on another stream does not imply the older one
+                // completed, so keep an older fence while it is incomplete (all of them gate the next copy in).
+                if (sl.last_use && sl.last_use != fence) {
+                    const bool done = ggml_backend_cuda_wp_event_query != nullptr &&
+                                      ggml_backend_cuda_wp_event_query(sl.last_use.get());
+                    if (!done) {
+                        if (sl.last_use_more.size() >= 8) {
+                            WpStateScope wss(WP_S_GPU_SYNC, -1, 0);
+                            ggml_backend_event_synchronize(sl.last_use_more.front().get());
+                            sl.last_use_more.erase(sl.last_use_more.begin());
+                        }
+                        sl.last_use_more.push_back(std::move(sl.last_use));
+                    }
+                }
+                sl.last_use = fence;
+            }
+        }
+    }
+
+    // Orders a copy INTO `slot` after the last consumer of its previous contents.
+    // GPU-side when the copy stream can wait on the event; otherwise a host event sync.
+    void wait_slot_fence(Slot & slot) {
+        if (!slot.last_use_more.empty()) {
+            // Older fences of other consumers: complete ones are no-ops, incomplete ones are waited on host-side
+            // (rare: only when two contexts read the same slot with overlapping steps).
+            for (auto & f : slot.last_use_more) {
+                if (ggml_backend_cuda_wp_event_query == nullptr || !ggml_backend_cuda_wp_event_query(f.get())) {
+                    const bool gpu = copy_stream_h2d_ && backend_ != nullptr &&
+                        !pipe_local_experts::async_decode_active() &&
+                        ggml_backend_cuda_wp_copy_stream_wait_event != nullptr &&
+                        ggml_backend_cuda_wp_copy_stream_wait_event(backend_, f.get());
+                    if (!gpu) {
+                        WpStateScope wss(WP_S_GPU_SYNC, -1, 0);
+                        ggml_backend_event_synchronize(f.get());
+                    }
+                }
+            }
+            slot.last_use_more.clear();
+        }
+        if (!slot.last_use) {
+            return;
+        }
+        WpPrepScope t_fence(WP_PREP_SLOT_FENCE);
+        ggml_backend_event_t ev = slot.last_use.get();
+        if (pipe_local_experts::async_decode_active()) {
+            // WP_ASYNC_ISSUE_DECODE: a copy-stream wait on an incomplete event can park the copy stream behind gates
+            // that are still armed. Query first (non-blocking); refuse the prepare instead of stalling.
+            const bool complete = ggml_backend_cuda_wp_event_query != nullptr && ggml_backend_cuda_wp_event_query(ev);
+            if (!complete) {
+                ++ExpertSlotPool::g_async_wait_refused;
+                std::fprintf(stderr, "WP_ASYNC_ISSUE_DECODE: copy-stream wait on incomplete fence refused "
+                             "(slot %zu, prepare failed)\n", (size_t) (&slot - slots_.data()));
+                throw std::runtime_error("copy-stream wait on incomplete fence refused (WP_ASYNC_ISSUE_DECODE)");
+            }
+            // Complete, so the wait below is a no-op; still count it if it was a compute-recorded fence (must be 0).
+            wp_copy_tripwire::is_violation(ev, "wait_slot_fence");
+        }
+        const bool gpu_side = copy_stream_h2d_ && backend_ != nullptr &&
+            ggml_backend_cuda_wp_copy_stream_wait_event != nullptr &&
+            (ggml_backend_cuda_wp_copy_stream_wait_event_at != nullptr
+                 ? ggml_backend_cuda_wp_copy_stream_wait_event_at(backend_, ev, "wait_slot_fence")
+                 : ggml_backend_cuda_wp_copy_stream_wait_event(backend_, ev));
+        if (!gpu_side) {
+            WpPrepScope t_fh(WP_PREP_SLOT_FENCE_HOST);
+            WpStateScope wss(WP_S_GPU_SYNC, -1, 0);
+            ggml_backend_event_synchronize(ev);
+        }
+        slot.last_use.reset();
+    }
+
+    // WP_SPEC_COPY_STREAM: host-settle a slot's speculative copy event. Only for writers/readers that are NOT
+    // ordered on the copy stream (reader-thread writes, cpu-direct, stream-less fallbacks).
+    void sync_slot_copy(Slot & slot) {
+        if (!slot.copy_done) {
+            return;
+        }
+        { WpStateScope wss(WP_S_GPU_SYNC, -1, 0); ggml_backend_event_synchronize(slot.copy_done.get()); }
+        slot.copy_done.reset();
+    }
+
+    // True while the slot's speculative copy has not finished. Non-blocking when the query helper exists;
+    // otherwise settles it on the host. A finished event is dropped.
+    bool slot_copy_pending(Slot & slot) {
+        if (!slot.copy_done) {
+            return false;
+        }
+        if (ggml_backend_cuda_wp_event_query != nullptr) {
+            if (!ggml_backend_cuda_wp_event_query(slot.copy_done.get())) {
+                return true;
+            }
+            slot.copy_done.reset();
+            return false;
+        }
+        sync_slot_copy(slot);
+        return false;
+    }
+
     bool lookahead_slots_ok(const std::vector<const ExpertPage *> & pages) const {
         std::vector<char> excluded(slots_.size(), 0);
         for (const ExpertPage * page : pages) {
@@ -9699,6 +11027,53 @@ public:
         return true;
     }
 private:
+
+    // WP_RAM_HIT_INLINE: plan-time, non-blocking twin of reserve_arena_for_pagein's
+    // RAM-hit branch. Only a page the arena already holds Resident is served; a miss,
+    // a Reading entry, a full drain quota, or cpu_direct declines with nothing held.
+    // On success the page-in is a drain-copy page (reader_h2d cleared, so the
+    // dispatch thread's drain does the H2D and takes the drain-hold quota, the same
+    // shape a demand page-in on a drain-copy pool has).
+    bool try_ram_hit_inline(PageIn & pagein, int conn_index) {
+        if (pagein.cpu_direct) {
+            return false;
+        }
+        const bool saved_reader_h2d = pagein.reader_h2d;
+        pagein.reader_h2d = false;
+        if (!try_acquire_drain_quota(pagein, conn_index)) {
+            pagein.reader_h2d = saved_reader_h2d;
+            return false;
+        }
+        const void * src = nullptr;
+        int promoted_tag = -1;
+        if (!arena_.try_borrow(pagein.page->cache_id, &src, &pagein.arena_handle,
+                               /*demand=*/true, pagein.prefill, &promoted_tag)) {
+            release_drain_quota(pagein, conn_index);
+            pagein.reader_h2d = saved_reader_h2d;
+            return false;
+        }
+        pagein.ram_hit       = true;
+        pagein.arena_data    = const_cast<void *>(src);
+        pagein.hold_released = false;
+        // Same demand-log labelling as reserve_arena_for_pagein (waited is always
+        // false here: nothing is waited on).
+        if (pagein.demand_rec) {
+            const bool pf_live = tracked(pagein.page->cache_id) &&
+                (attr_state_[pagein.page->cache_id].load(std::memory_order_relaxed) == kAttrQueued ||
+                 attr_state_[pagein.page->cache_id].load(std::memory_order_relaxed) == kAttrReading);
+            pagein.demand_rec->src[pagein.entry_index] =
+                promoted_tag >= 0 ? (pf_live ? 'W' : 'P') : (pf_live ? 'W' : 'R');
+            if (promoted_tag >= 0 && (promoted_tag & kTagPf)) {
+                if (DemandLog * dl = DemandLog::get()) {
+                    dl->f_event(pagein.page->layer, pagein.page->expert, "used");
+                }
+            }
+        }
+        if (host_tier_victim_enabled()) {
+            arena_.mark_drop(pagein.page->cache_id);
+        }
+        return true;
+    }
 
     // WP_WORKER_TWO_IN_FLIGHT (S4): non-blocking drain-quota acquire for a
     // lookahead page-in. False (nothing taken) when the quota is full.
@@ -9799,6 +11174,7 @@ private:
     void demote_to_arena(PageIn & pagein) {
         const ExpertPage & victim = *pagein.demote_page;
         pagein.demote_page = nullptr;
+        wp_evict_diag::note("demote_d2h", victim.layer, victim.expert, pagein.slot_index);
         demote_core(victim, pagein.raw);
     }
 
@@ -10507,8 +11883,13 @@ private:
                 // If a host landing holds this page, it must not yield to us.
                 land_boost_[pagein.page->cache_id].store(1, std::memory_order_relaxed);
             }
+            // WP_ARENA_HOLD_LAZY: only when the arena has no free entry, wait in
+            // short slices and then free the OLDEST parked hold.
+            const bool hold_slice = wp_arena_hold_lazy_on() && left_ms > 2 &&
+                                    arena_no_free_entry() && pool_holds_size() != 0;
             const wp::HostArena::Reserve r = arena_.reserve_wait(
-                pagein.page->cache_id, /*speculative=*/false, &data, &pagein.arena_handle, left_ms);
+                pagein.page->cache_id, /*speculative=*/false, &data, &pagein.arena_handle,
+                hold_slice ? 2 : left_ms);
             if (r == wp::HostArena::Reserve::Reserved) {
                 if (pagein.demand_rec) {
                     pagein.demand_rec->src[pagein.entry_index] = pf_live ? 'W' : 'N';
@@ -10521,6 +11902,10 @@ private:
                     arena_.mark_drop(pagein.page->cache_id);
                 }
                 return true;
+            }
+            if (r == wp::HostArena::Reserve::Timeout && hold_slice) {
+                pool_hold_sync_oldest(/*forced=*/true);
+                continue;
             }
             if (r == wp::HostArena::Reserve::Timeout) {
                 release_drain_quota(pagein, conn_index);
@@ -10812,6 +12197,9 @@ private:
                 return;
             }
             PageIn & pagein = state->pageins[pagein_indexb];
+            if (pagein.inline_ready) {
+                continue;   // WP_RAM_HIT_INLINE: already queued by ensure_batch
+            }
             // Captured per page: the speculative flag is set on the batch just
             // after submit, so the first page of a spec batch may briefly count
             // as demand. Sub-millisecond and harmless; the flag never flips the
@@ -10995,7 +12383,7 @@ private:
 
     uint8_t * radiance_scratch(size_t bytes) {
         if (bytes > radiance_scratch_bytes_) {
-            { WpStateScope wss(WP_S_GPU_SYNC, -1, 0); ggml_backend_synchronize(backend_); }
+            { WpPrepScope t_rs(WP_PREP_RADIANCE_SYNC); WpStateScope wss(WP_S_GPU_SYNC, -1, 0); ggml_backend_synchronize(backend_); }
             radiance_scratch_.reset(ggml_backend_alloc_buffer(backend_, bytes));
             if (!radiance_scratch_) {
                 throw std::runtime_error("failed to allocate mxfp4 radiance repack scratch");
@@ -11037,6 +12425,7 @@ private:
         if (batch.pending_copies_.empty()) {
             return;
         }
+        WpPrepScope t_harvest(WP_PREP_HARVEST);
         const bool measure = batch.state_ != nullptr && batch.state_->measure;
         auto it = batch.pending_copies_.begin();
         while (it != batch.pending_copies_.end()) {
@@ -11048,7 +12437,7 @@ private:
                 {
                     WpStateScope h2d_wait(WP_S_H2D, it->span_layer, it->span_seq, 0,
                                           it->span_page_layer);
-                    { WpStateScope wss(WP_S_GPU_SYNC, -1, 0); ggml_backend_event_synchronize(it->event); }
+                    { WpPrepScope t_hs(WP_PREP_HARVEST_SYNC); WpStateScope wss(WP_S_GPU_SYNC, -1, 0); ggml_backend_event_synchronize(it->event); }
                 }
                 if (measure) {
                     batch.ns_h2d_complete_ += wp_span_took(WP_SPAN_H2D,
@@ -11074,7 +12463,27 @@ private:
     void drain_one_read(Batch & batch) {
         {
             std::unique_ptr<ReadResult> result;
+            // WP_ARENA_HOLD_LAZY: parked holds may pin the arena entries the
+            // readers need. Poll-release them until a result lands; no host sync.
+            if (wp_arena_hold_lazy_on()) {
+                while (true) {
+                    {
+                        auto lock = wp_lock_timed(batch.state_->mutex);
+                        if (!batch.state_->ready.empty()) {
+                            break;
+                        }
+                    }
+                    if (pool_holds_size() == 0) {
+                        break;
+                    }
+                    pool_holds_poll();
+                    if (pool_holds_size() != 0) {
+                        std::this_thread::sleep_for(std::chrono::microseconds(50));
+                    }
+                }
+            }
             {
+                WpPrepScope t_ready(WP_PREP_READY_WAIT);
                 auto lock = wp_lock_timed(batch.state_->mutex);
                 wp_cv_wait(WP_S_READ_WAIT, batch.state_->cv, lock, [&]() {
                     return !batch.state_->ready.empty();
@@ -11134,11 +12543,29 @@ private:
                 // The slot's bytes are about to be rewritten: until the repack below
                 // is enqueued they are not in the radiance layout.
                 slot.radiance_packed = false;
+                slot.copy_seq = 0;   // WP_LOCAL_PHASED_STAGES: unknown until this page's progress write
+                wait_slot_fence(slot);   // last consumer of the previous contents must finish first
                 if (pagein.demote_page != nullptr) {
-                    // before this page-in's first stripe lands in the slot
-                    demote_to_arena(pagein);
+                    // WP_SPEC_COPY_STREAM: the victim's speculative copy may still be in flight, and the demote D2H
+                    // runs on a per-thread stream that is not ordered after the copy stream. Skip the host-tier
+                    // demote of that victim rather than host-block the drain on it.
+                    if (slot_copy_pending(slot)) {
+                        pagein.demote_page = nullptr;
+                    } else {
+                        // before this page-in's first stripe lands in the slot
+                        { WpPrepScope t_dd(WP_PREP_DEMOTE_D2H); demote_to_arena(pagein); }
+                    }
                 }
-                wait_demote(pagein.demote_ticket);
+                { WpPrepScope t_dw(WP_PREP_DEMOTE_WAIT); wait_demote(pagein.demote_ticket); }
+                // WP_SPEC_COPY_STREAM: a copy-stream write is ordered after the slot's previous speculative copy,
+                // so the old event is simply superseded. Any other write is host-settled first.
+                const bool copy_stream_write = copy_stream_h2d() &&
+                    (!batch.state_->speculative || (wp_spec_copy_stream_on() && wp_arena_hold_lazy_on()));
+                if (copy_stream_write) {
+                    slot.copy_done.reset();
+                } else {
+                    sync_slot_copy(slot);
+                }
                 bool copy_stream_async = false;
                 // Set true wherever the H2D below is issued asynchronously
                 // (copy-stream or tensor_set_async -- anywhere mark_in_flight
@@ -11157,9 +12584,10 @@ private:
                     // for the real copy; the no-op carries h2d_bytes == 0
                     // and must not be double-counted as a page.
                     if (result->h2d_bytes > 0) {
+                        // Bytes are counted unconditionally (stat only); only the timings are gated on measure.
+                        batch.bytes_h2d_ += result->h2d_bytes;
                         if (batch.state_->measure) {
                             batch.ns_h2d_    += result->h2d_ns;
-                            batch.bytes_h2d_ += result->h2d_bytes;
                         }
                         ++batch.n_reader_h2d_;
                     }
@@ -11183,10 +12611,11 @@ private:
                 // Copy-stream path: issue on S_copy. Default still publishes
                 // immediately after the API returns. WP_EXPERT_COPY_STREAM_EVENTS
                 // delays slot.valid until E_page completes (see harvest).
-                const bool wanted_copy_stream =
-                    !batch.state_->speculative && copy_stream_h2d();
+                const bool wanted_copy_stream = copy_stream_write;
                 bool used_copy_stream = false;
                 bool used_fallback = false;
+                {
+                WpPrepScope t_h2d(WP_PREP_H2D_ENQ);
                 if (page_needs_chunked_h2d(*pagein.page)) {
                     // The copy-stream event does not order cudaStreamPerThread.
                     // Clear the tail before issuing the H2D so the event covers
@@ -11227,14 +12656,15 @@ private:
                         slot.raw, (const char *) result->src + result->offset,
                         result->offset, result->len); }
                 }
+                }
                 const uint64_t h2d_issue_ns = measure_h2d
                     ? (uint64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(
                           std::chrono::steady_clock::now() - h2d_started).count()
                     : 0;
+                batch.bytes_h2d_ += result->len;   // unconditional: bytes are not a timing measurement
                 if (measure_h2d) {
                     batch.ns_h2d_ += h2d_issue_ns;
                     batch.ns_h2d_issue_ += h2d_issue_ns;
-                    batch.bytes_h2d_ += result->len;
                 }
                 wp_span_end(WP_SPAN_H2D, pagein.span_layer, pagein.span_seq, h2d_issue_ns,
                             (int64_t) result->len, pagein.page->layer);
@@ -11259,6 +12689,17 @@ private:
                                    pagein.page->layer, pagein.page->expert);
                     }
                     slot.radiance_packed = true;
+                }
+                if (page_done && copy_stream_async && progress_word_ != nullptr &&
+                    ggml_backend_cuda_wp_copy_stream_write_value != nullptr) {
+                    // WP_LOCAL_PHASED_STAGES: the progress word passes this value only after every H2D of this page
+                    // (all enqueued above on the in-order copy stream).
+                    std::lock_guard<std::mutex> plock(progress_mu_);
+                    const uint64_t seq = progress_seq_ + 1;
+                    if (ggml_backend_cuda_wp_copy_stream_write_value(backend_, progress_word_, seq)) {
+                        progress_seq_ = seq;
+                        slot.copy_seq = seq;
+                    }
                 }
                 if (page_done) {
                     if (copy_stream_async) {
@@ -11318,12 +12759,17 @@ private:
                             // Bounded: never let deferred holds pin more than
                             // half the in-flight entries, or this batch's own
                             // readers starve in reserve_wait().
-                            if (batch.arena_holds_.size() >= arena_hold_flush_threshold()) {
-                                flush_arena_holds(batch);
+                            if (wp_arena_hold_lazy_on()) {
+                                park_arena_hold(pagein.page->cache_id, pagein.arena_handle,
+                                                pagein.arena_data, pagein, batch.state_->conn_index);
+                            } else {
+                                if (batch.arena_holds_.size() >= arena_hold_flush_threshold()) {
+                                    flush_arena_holds(batch);
+                                }
+                                batch.arena_holds_.push_back(
+                                    { pagein.page->cache_id, pagein.arena_handle,
+                                      pagein.arena_data, &pagein });
                             }
-                            batch.arena_holds_.push_back(
-                                { pagein.page->cache_id, pagein.arena_handle,
-                                  pagein.arena_data, &pagein });
                             pagein.hold_released = true;
                         } else {
                             release_pagein_hold(pagein, batch.state_->conn_index);
@@ -11369,12 +12815,43 @@ private:
                     // is the RAM copy, not a side effect of uploading it.
                     // Stripe mode: any stripe's async copy needs the event, not
                     // just the one drained last.
-                    const bool delay_valid =
-                        wp_copy_stream_events_enabled() &&
+                    // WP_SPEC_COPY_STREAM: a speculative page whose H2D went on the copy stream is published at once
+                    // with its copy event parked on the slot (copy_done). It must NOT go through pending_copies_:
+                    // harvest_copy_events host-syncs those, which would block the graph thread on a prefetch.
+                    // Several contexts share this pool (pipeline streams): a demand page-in published at once, with only the
+                    // batch's own copy_event_ as fence, would let another context hit the slot before the copy lands. Park
+                    // a per-page copy event on the slot as well (hits wait on it GPU-side). Single context: unchanged.
+                    // WP_LOCAL_PHASED: the same per-slot fence, so a hit by a later prepare (another lane / slot) whose node
+                    // may run before this prepare's late pass is classified late (Batch::early_safe) instead of early.
+                    const bool xctx_fenced = !batch.state_->speculative && copy_stream_write &&
+                        !wp_copy_stream_events_enabled() &&
+                        (pipe_local_experts::multi_context_seen() || pipe_local_experts::phased_knob()) &&
                         (copy_stream_async || (pshared != nullptr && pagein.async_hold));
-                    if (delay_valid) {
+                    const bool spec_fenced = xctx_fenced || (batch.state_->speculative && copy_stream_write &&
+                        (copy_stream_async || (pshared != nullptr && pagein.async_hold)));
+                    const bool delay_valid =
+                        !spec_fenced && wp_copy_stream_events_enabled() &&
+                        (copy_stream_async || (pshared != nullptr && pagein.async_hold));
+                    if (spec_fenced) {
                         ggml_backend_event_t ev = new_copy_event();
-                        if (ev != nullptr && record_copy_event(ev)) {
+                        if (ev != nullptr && record_copy_event(ev, "spec_copy_done")) {
+                            slot.copy_done = std::shared_ptr<ggml_backend_event>(
+                                ev, [](ggml_backend_event_t e) { ggml_backend_event_free(e); });
+                        } else {
+                            if (ev != nullptr) {
+                                ggml_backend_event_free(ev);
+                            }
+                            // The device cannot record a fence: settle the copy on the host (fallback only).
+                            { WpStateScope wss(WP_S_GPU_SYNC, -1, 0); ggml_backend_synchronize(backend_); }
+                            slot.copy_done.reset();
+                        }
+                        publish_pagein_slot(
+                            batch, pagein.entry_index, pagein.slot_index,
+                            *pagein.page, slot.upload_hash, slot.upload_hash_valid,
+                            slot.radiance_packed);
+                    } else if (delay_valid) {
+                        ggml_backend_event_t ev = new_copy_event();
+                        if (ev != nullptr && record_copy_event(ev, "pending_copy")) {
                             Batch::PendingCopy pending;
                             pending.entry_index = pagein.entry_index;
                             pending.slot_index = pagein.slot_index;
@@ -11398,7 +12875,7 @@ private:
                                 *pagein.page, slot.upload_hash, slot.upload_hash_valid,
                                 slot.radiance_packed);
                             if (batch.copy_event_ != nullptr) {
-                                record_copy_event(batch.copy_event_);
+                                record_copy_event(batch.copy_event_, "copy_event_nopagein");
                             }
                         }
                     } else {
@@ -11451,7 +12928,7 @@ private:
         // copy_wait_events_ are the fence; skip a covering record that would
         // also wait later pages issued during this drain.
         if (!wp_copy_stream_events_enabled() && batch.copy_event_ != nullptr &&
-                !record_copy_event(batch.copy_event_)) {
+                !record_copy_event(batch.copy_event_, "copy_event_partial")) {
             ggml_backend_event_free(batch.copy_event_);
             batch.copy_event_ = nullptr;
         }
@@ -11473,13 +12950,17 @@ private:
             return;
         }
 
+        WpPrepScope t_complete(WP_PREP_COMPLETE);
         while (batch.received_ < batch.state_->pageins.size()) {
             drain_one_read(batch);
         }
         harvest_copy_events(batch, std::numeric_limits<size_t>::max());
 
-        for (std::thread & worker : batch.workers_) {
-            wp_join(WP_S_READ_WAIT, worker);
+        {
+            WpPrepScope t_join(WP_PREP_JOIN);
+            for (std::thread & worker : batch.workers_) {
+                wp_join(WP_S_READ_WAIT, worker);
+            }
         }
         batch.workers_.clear();
         // WP_WORKER_TWO_IN_FLIGHT (S4): every reader is joined, so every arena
@@ -11487,7 +12968,7 @@ private:
         batch.state_->reservations_done.store(true, std::memory_order_release);
         batch.completed_ = true;
         if (!wp_copy_stream_events_enabled() &&
-                batch.copy_event_ != nullptr && !record_copy_event(batch.copy_event_)) {
+                batch.copy_event_ != nullptr && !record_copy_event(batch.copy_event_, "copy_event_complete")) {
             ggml_backend_event_free(batch.copy_event_);
             batch.copy_event_ = nullptr;
         }
@@ -12370,6 +13851,12 @@ private:
         if (ggml_backend_cuda_wp_reader_copy == nullptr) {
             return false;
         }
+        // Same opt-in as the ggml-cuda definition (WP_WORKER_READER_H2D=1); without it the
+        // copy returns false and the worker would treat that as a read error.
+        const char * const opt = std::getenv("WP_WORKER_READER_H2D");
+        if (opt == nullptr || opt[0] != '1') {
+            return false;
+        }
         const char * const name = ggml_backend_name(backend_);
         return name != nullptr &&
                (std::strstr(name, "CUDA") != nullptr ||
@@ -12408,6 +13895,9 @@ private:
     // it stays Resident.
     std::mutex                                       copy_event_mutex_;
     std::unordered_map<void *, ggml_backend_event_t>  copy_flight_events_;
+    // WP_ARENA_HOLD_LAZY=1 only: parked holds, FIFO (oldest at front).
+    std::mutex                                       pool_holds_mu_;
+    std::vector<PoolHold>                            pool_holds_;
     // *** TWO LRU BANDS, NOT ONE COUNTER. ***
     // Demand ticks start at kDemandTickBase and prefetch ticks at 0, so EVERY
     // prefetched page is strictly older than EVERY demand-touched page and is
@@ -13335,6 +14825,27 @@ private:
     // had enough headroom above its pin_floor to fund its pads from spare.
     uint64_t                   pad_extra_bytes_ = 0;
     std::vector<Slot>          slots_;
+    // WP_LOCAL_PHASED_STAGES: host-coherent copy-progress word (set_copy_progress_word) and its sequence. The pair
+    // (++seq, write_value) is taken under progress_mu_ so the copy stream sees the values in increasing order.
+    uint64_t *                 progress_word_ = nullptr;
+    // WP_EXPERT_VICTIM_RESERVE (see victim_reserve_knob)
+    struct VictimCand {
+        size_t              idx;
+        uint64_t            tick;
+        bool                valid;
+        std::pair<int, int> key;
+    };
+    std::vector<VictimCand>    victim_reserve_;
+    uint64_t                   victim_reserve_size_  = 0;
+    bool                       victim_reserve_wants_ = false;
+    uint64_t                   victim_reserve_evict_ = 0;
+    const ExpertPage *         victim_proto_ = nullptr;
+    uint64_t                   n_victim_refills_ = 0;
+    uint64_t                   n_victim_reserve_used_ = 0;     // batches served from the reserve
+    uint64_t                   n_victim_reserve_missed_ = 0;   // batches that fell back to the scan
+    uint64_t                   n_victim_reserve_busy_ = 0;     // candidates skipped: fence / copy still pending
+    uint64_t                   progress_seq_  = 0;
+    std::mutex                 progress_mu_;
     // Filled once in the constructor, after slots_ is built; see the
     // memoisation note on arena_layout(). Immutable thereafter, so it is
     // safe to read from any thread without a lock.
@@ -13505,6 +15016,10 @@ void ExpertSlotPool::collect_vram_pages(std::vector<SeedItem> & out) const {
 }
 
 bool ExpertSlotPool::park_quiescent(std::string & why) const {
+    if (ring_guard_) {
+        why = "WP_LOCAL_EXPERT_RING: park refused, the ring region lives in this arena";
+        return false;
+    }
     if (!spec_batches_.empty()) {
         why = "speculative page-in batch still in flight";
         return false;
@@ -13554,6 +15069,12 @@ bool ExpertSlotPool::bg_idle(std::string & why) const {
 
 size_t ExpertSlotPool::park_demote(const std::vector<SeedItem> & hot_first,
                                    uint64_t & bytes, uint64_t & not_demoted) {
+    if (ring_guard_) {
+        std::fprintf(stderr, "wp expert pool: park_demote refused (WP_LOCAL_EXPERT_RING)\n");
+        bytes = 0;
+        not_demoted = 0;
+        return 0;
+    }
     size_t n = 0;
     const size_t entry = arena_.entry_bytes();
     const size_t tier  = arena_.tier_bytes();
@@ -13718,7 +15239,7 @@ void ExpertSlotPool::seed_pick(const std::vector<SeedItem> & list, size_t & curs
         if (slot.valid || slot.pinned || slot.pin_count != 0) {
             continue;
         }
-        ++(slot.reserved ? free_reserved : free_general)[slot.capacity];
+        ++((slot.reserved && !ring_lend_) ? free_reserved : free_general)[slot.capacity];
         ++total_free;
     }
     const auto take = [&](std::map<uint64_t, size_t> & census, uint64_t size) {
@@ -13912,6 +15433,7 @@ ExpertSlotPool::Batch::Batch(Batch && other) noexcept :
     copy_event_(other.copy_event_),
     pending_copies_(std::move(other.pending_copies_)),
     copy_wait_events_(std::move(other.copy_wait_events_)),
+    shared_wait_events_(std::move(other.shared_wait_events_)),
     arena_holds_(std::move(other.arena_holds_)),
     // Drain state travels with the batch. It was omitted here originally --
     // harmless while every move ran before the first drain (NRVO covered the
@@ -14041,10 +15563,143 @@ struct WpLookaheadStats {
     uint64_t ns_waited  = 0;     // consumed N+1: I/O wait inside its dispatch (ns_wait + ns_cpu_tier_wait)
 };
 
+// WP_WORKER_CHUNK_PIPELINE: one of two in-flight chunk slots. Owned by DeviceWorker (device buffers, galloc),
+// touched by the serve thread (acquire, stage, enqueue) and by the completion thread (wait ev_done, release).
+// busy/enqueued/read_sync are guarded by DeviceWorker::chunk_pipe_mu_ where another thread can see them.
+struct WpChunkPipeSlot {
+    buffer_ptr      h_stage_buf;             // pinned host: packed ml8 activation (H2D source)
+    uint8_t *       h_stage     = nullptr;
+    size_t          h_stage_cap = 0;
+    buffer_ptr      d_wire_buf;              // device: ml8 pack output
+    void *          d_wire      = nullptr;
+    size_t          d_wire_cap  = 0;
+    buffer_ptr      h_wire_buf;              // pinned host: packed result (D2H destination)
+    uint8_t *       h_wire      = nullptr;
+    size_t          h_wire_cap  = 0;
+    void *          ev_stage    = nullptr;   // recorded after the H2D that read h_stage
+    void *          ev_done     = nullptr;   // recorded after the D2H that wrote h_wire
+    galloc_ptr      galloc;                  // per-slot compute allocator: an in-flight graph keeps its buffer
+    size_t          nbytes      = 0;         // packed result bytes valid in h_wire
+    bool            busy        = false;
+    bool            enqueued    = false;     // dispatch() enqueued the pack instead of reading the result
+    bool            read_sync   = false;     // dispatch() fell back to read_result() for this chunk
+    bool            stage_used  = false;     // h_stage has been written and ev_stage recorded at least once
+    ~WpChunkPipeSlot() {
+#ifdef GGML_USE_CUDA
+        if (ev_stage) { ggml_backend_cuda_pipe_event_free(ev_stage); }
+        if (ev_done)  { ggml_backend_cuda_pipe_event_free(ev_done); }
+#endif
+    }
+};
+
 class DeviceWorker {
     struct CpuTierJob;   // defined below (private, like the definition)
 public:
+    // ---- WP_WORKER_CHUNK_PIPELINE (see WpChunkPipeSlot and WpChunkPipeCompletion) ----
+    // Gate for one streamed chunk. Everything here is a read of configuration or of pinned-residency state.
+    // Pinned residency is what makes the chunk safe to overlap: pinned slots are never evicted or written, and
+    // no page-in or CPU-tier work can be needed.
+    bool chunk_pipe_capable(const pipe_expert_dispatch_req & r) const {
+#ifndef GGML_USE_CUDA
+        (void) r;
+        return false;
+#else
+        static const bool want = [] {
+            const char * e = std::getenv("WP_WORKER_CHUNK_PIPELINE");
+            return e != nullptr && e[0] == '1';
+        }();
+        static const bool wire_ml8 = [] {
+            const char * v = std::getenv("WP_EXPERT_WIRE");
+            return v != nullptr && (std::strcmp(v, "ml8_4") == 0 || std::strcmp(v, "ml8-4") == 0);
+        }();
+        static const bool gpu_unpack = [] {
+            const char * e = std::getenv("WP_WORKER_WIRE_GPU_UNPACK");
+            return e != nullptr && e[0] == '1';
+        }();
+        static const bool skip_unpack = [] {
+            const char * e = std::getenv("WP_WORKER_ML8_SKIP_UNPACK");
+            const char * sc = std::getenv("WP_SELFCHECK");
+            return e != nullptr && e[0] == '1' && !(sc != nullptr && sc[0] == '1');
+        }();
+        if (!want || !wire_ml8 || !gpu_unpack || !skip_unpack) {
+            return false;
+        }
+        if (!submit_async_ || !is_cuda_backend() || !batch_mmid_enabled_ || parked()) {
+            return false;
+        }
+        if (wp_worker_hash_trace_enabled() || wp_placement_log_file() != nullptr || stats_enabled()) {
+            return false;   // hash/placement/selfcheck read f32 results; WorkerStats is not thread-safe
+        }
+        if (r.devplane || r.n_tokens == 0 || r.assignments.empty() || r.activation_ml8_4() == nullptr ||
+                r.activation_size() % 32 != 0) {
+            return false;
+        }
+        for (const pipe_expert_assignment & a : r.assignments) {
+            const auto it = catalog_.pages.find({ r.layer, a.expert_id });
+            if (it == catalog_.pages.end()) {
+                return false;
+            }
+            uint64_t off = 0;
+            if (!pool_.pinned_slot_offset(it->second, &off)) {
+                return false;
+            }
+        }
+        return true;
+#endif
+    }
+
+    // Blocks until one of the two slots is free (the completion thread releases it), marks it busy.
+    WpChunkPipeSlot * chunk_pipe_acquire() {
+        std::unique_lock<std::mutex> lk(chunk_pipe_mu_);
+        WpChunkPipeSlot & s = chunk_pipe_slots_[chunk_pipe_next_];
+        chunk_pipe_next_ ^= 1;
+        chunk_pipe_cv_.wait(lk, [&] { return !s.busy; });
+        s.busy = true;
+        s.enqueued = false;
+        s.read_sync = false;
+        chunk_pipe_inflight_.fetch_add(1, std::memory_order_acq_rel);
+        return &s;
+    }
+
+    void chunk_pipe_release(WpChunkPipeSlot * s) {
+        {
+            std::lock_guard<std::mutex> lk(chunk_pipe_mu_);
+            s->busy = false;
+            s->enqueued = false;
+        }
+        chunk_pipe_inflight_.fetch_sub(1, std::memory_order_acq_rel);
+        chunk_pipe_cv_.notify_all();
+    }
+
+    // Completion thread: host-wait until the slot's D2H has landed in h_wire.
+    bool chunk_pipe_wait_done(WpChunkPipeSlot * s) {
+#ifdef GGML_USE_CUDA
+        return ggml_backend_cuda_pipe_event_wait(s->ev_done);
+#else
+        (void) s;
+        return false;
+#endif
+    }
+
+    void chunk_pipe_set_capture(WpChunkPipeSlot * s) { chunk_pipe_capture_ = s; }
+
+    // Real stream drain. Used before any device buffer is reallocated while a chunk may still read it.
+    void chunk_pipe_quiesce() {
+        if (chunk_pipe_inflight_.load(std::memory_order_acquire) != 0) {
+            WpStateScope wss(WP_S_GPU_SYNC, -1, 0);
+            ggml_backend_synchronize(backend_.get());
+        }
+    }
+
     ~DeviceWorker();
+
+    // In-process pool owner access (wp-expert-pool.h).
+    ExpertSlotPool & expert_pool() { return pool_; }
+    ggml_tensor * rotation_h_a_at(int layer, const std::string & role) const {
+        const auto it = rotation_h_a_.find({ layer, role });
+        return it == rotation_h_a_.end() ? nullptr : it->second;
+    }
+    ggml_backend_t   expert_backend() const { return backend_.get(); }
 
     struct split_pending {
         pipe_expert_dispatch_req request;
@@ -15353,15 +17008,22 @@ public:
             return;
         }
         const int32_t nxt = next_served_layer(layer);
-        if (nxt < 0 || nxt == ahead_target_) {
+        if (nxt < 0) {
+            ++n_layerahead_gate_no_next_;
+            return;
+        }
+        if (nxt == ahead_target_) {
+            ++n_layerahead_gate_latched_;
             return;
         }
         const auto it = layer_pages_sorted_.find(nxt);
         if (it == layer_pages_sorted_.end() || it->second.empty()) {
+            ++n_layerahead_gate_no_owned_pages_;
             return;
         }
         if (pool_.demand_reads_outstanding()) {
             ++pump_vram_demand_defer_;
+            ++n_layerahead_gate_demand_defer_;
             return;
         }
         (void) pool_.spec_pagein_poll(false);
@@ -15371,6 +17033,7 @@ public:
         const size_t budget = unpinned > prefill_layer_ahead_reserve_
             ? unpinned - prefill_layer_ahead_reserve_ : 0;
         if (budget == 0) {
+            ++n_layerahead_gate_no_budget_;
             return;
         }
         if (pages.size() > budget) {
@@ -15887,14 +17550,22 @@ public:
     }
 
     void report_prefetch_hints() const {
-        if (hint_frames_ == 0 && hint_bad_ == 0 && ahead_submits_ == 0) {
+        if (hint_frames_ == 0 && hint_bad_ == 0 && ahead_submits_ == 0 && !prefill_layer_ahead_) {
             return;
         }
         if (hint_frames_ > 0 || hint_bad_ > 0) {
             std::fprintf(stderr, "wp-expert-worker prefetch hints: %s\n",
                          prefetch_hint_line().c_str());
         }
-        if (ahead_submits_ > 0 || n_layerahead_hints_ > 0) {
+        if (ahead_submits_ > 0 || n_layerahead_hints_ > 0 || prefill_layer_ahead_) {
+            std::fprintf(stderr,
+                         "wp-expert-worker prefill layer-ahead gates[no_next/latched/no_owned/demand_defer/no_budget]="
+                         "%llu/%llu/%llu/%llu/%llu\n",
+                         (unsigned long long) n_layerahead_gate_no_next_,
+                         (unsigned long long) n_layerahead_gate_latched_,
+                         (unsigned long long) n_layerahead_gate_no_owned_pages_,
+                         (unsigned long long) n_layerahead_gate_demand_defer_,
+                         (unsigned long long) n_layerahead_gate_no_budget_);
             std::fprintf(stderr,
                          "wp-expert-worker prefill layer-ahead: submits=%llu pages=%llu "
                          "n_layerahead_hints=%llu n_layerahead_pageins=%llu n_layerahead_hits=%llu "
@@ -15942,6 +17613,11 @@ public:
                              (unsigned long long) n_layerahead_retries_);
             }
         }
+    }
+
+    // WP_DISPATCH_DEVICE_PLANE: this device's backend, for the CUDA device index and IPC mapping in the outer worker.
+    ggml_backend_t devplane_backend() const {
+        return backend_.get();
     }
 
     pipe_expert_hello hello() const {
@@ -16793,7 +18469,13 @@ public:
         // Already f32 on the wire as of PIPE_VERSION 4; this used to widen a
         // f16 value back to f32, which recovered the storage type but NOT the
         // ~3e-4 of precision the spine had already thrown away.
-        const float * activation = request.activation_data();
+        // Deferred f32 decode (WP_WORKER_WIRE_GPU_UNPACK): do not force it here on the compute thread; prepare_io
+        // uploads the packed bytes and only decodes if the device path declines.
+        const bool activation_deferred = request.activations_lazy_n != 0 && request.activation_ml8_4() != nullptr &&
+                                         request.activations_view == nullptr &&
+                                         request.activations.size() != request.activations_lazy_n;
+        // WP_DISPATCH_DEVICE_PLANE: a device-plane request has no host rows; prepare_io copies them from the slot.
+        const float * activation = (activation_deferred || request.devplane) ? nullptr : request.activation_data();
         const bool measure = stats_.enabled() || wp_span_on();
         const std::chrono::steady_clock::time_point lookup_started =
             measure ? std::chrono::steady_clock::now() :
@@ -17079,7 +18761,11 @@ public:
         const bool measure_vk = measure && is_vulkan_backend();
         std::chrono::steady_clock::time_point vk_dispatch_started;
         if (!request.assignments.empty()) {
-            prepare_io(activation, request.activation_size(), request.n_tokens, request_stats);
+            {
+                WpPhaseSpan prep_span(WP_SPAN_PREP_IO, (int64_t) request.n_tokens);
+                prepare_io(activation, request.activation_size(), request.n_tokens, request_stats,
+                           request.activation_ml8_4(), &request);
+            }
             request_stats.ns_prep = lap();
             if (measure_vk) {
                 vk_dispatch_started = std::chrono::steady_clock::now();
@@ -17181,6 +18867,8 @@ public:
             // only grows in drain_one_read, which runs inside batch.complete().
             // Read at the lookup point it was always 0 in WP_REQ_LOG.
             request_stats.bytes_read = batch.bytes_read();
+            // Same reason: n_host_hit_ grows beside bytes_read_ in drain_one_read.
+            request_stats.n_host_hit = batch.n_host_hit();
             request_stats.bytes_pf_read = pool_.take_bytes_pf_landed();
             request_stats.ns_read = batch.read_ns();
             request_stats.n_read_inflight_max = batch.n_read_inflight_max();
@@ -17282,9 +18970,14 @@ public:
                     }
                 }
             }
-            read_result(sum, request_stats, std::numeric_limits<size_t>::max(),
-                        (int) request.layer, last_compute_path_,
-                        /* capture_wire = */ cpu_job == nullptr);
+            // WP_WORKER_CHUNK_PIPELINE: enqueue the pack instead of reading the result on this thread. Falls
+            // back to read_result() (which clears the capture) for anything the enqueue does not cover.
+            if (cpu_job != nullptr || !chunk_pipe_enqueue_result(sum.size())) {
+                read_result(sum, request_stats, std::numeric_limits<size_t>::max(),
+                            (int) request.layer, last_compute_path_,
+                            /* capture_wire = */ cpu_job == nullptr,
+                            /* allow_bf16_d2h = */ cpu_job == nullptr);
+            }
             last_compute_path_ = "none";
         }
         request_stats.ns_result = lap();
@@ -17385,7 +19078,7 @@ public:
                             std::fwrite(&a.expert_id, 4, 1, f);
                             std::fwrite(a.weights.data(), 4, a.weights.size(), f);
                         }
-                        std::fwrite(activation, 4, (size_t) request.n_tokens * n_embd, f);
+                        std::fwrite(request.activation_data(), 4, (size_t) request.n_tokens * n_embd, f);
                         std::fwrite(sum.data(), 4, sum.size(), f);
                         std::fwrite(dense.data(), 4, dense.size(), f);
                         std::fclose(f);
@@ -17991,6 +19684,19 @@ private:
         if (it == async_submit_state_by_conn_.end() || !it->second.pending) {
             return;
         }
+        if (chunk_pipe_capture_ != nullptr) {
+            // WP_WORKER_CHUNK_PIPELINE: the pipelined chunk's device work is stream-ordered and its host reads are
+            // guarded by the slot event, so no stream drain here. Only the bookkeeping: the params/ids/route vectors
+            // are pageable (staged by cudaMemcpyAsync before it returns), so releasing them is safe.
+            it->second.pending = false;
+            it->second.graph_pending = false;
+            it->second.fused_fence_waits = 0;
+            it->second.params.clear();
+            it->second.ids.clear();
+            it->second.route_weights.clear();
+            it->second.work_input_traces.clear();
+            return;
+        }
         const auto started = std::chrono::steady_clock::now();
         { WpStateScope wss(WP_S_GPU_SYNC, -1, 0); ggml_backend_synchronize(backend_.get()); }
         take_vk_node_ts(request_stats);
@@ -18054,7 +19760,7 @@ private:
             io_buffer == nullptr ? nullptr : ggml_backend_buffer_get_base(io_buffer),
             input_size,
             0,
-            request.activation_data(),
+            request.devplane ? nullptr : request.activation_data(),   // device-plane rows are not host bytes
         };
         work_input_trace_.slots.reserve(selected.size());
         for (size_t i : selected) {
@@ -18220,6 +19926,7 @@ private:
     enum ggml_status submit_graph(
             ggml_cgraph * graph, RequestStats & request_stats,
             ggml_backend_graph_plan_t persistent_plan = nullptr) {
+        moe_wire_.armed = false;   // any graph submit may write the io result region
         if (submit_async_) {
             AsyncSubmitState & state = async_submit_state();
             if ((is_vulkan_backend() || is_cuda_backend()) && state.graph_pending) {
@@ -18367,6 +20074,13 @@ private:
     // through pump_vram_demand_defer_, which also counts the unrelated
     // decode-time spec_pagein_step pump's defers).
     uint64_t           n_layerahead_defers_   = 0;
+    // d1 (depth<=1) early-return gates, counted so a silent zero is attributable.
+    // Counters only: each increment sits on a return that already happened.
+    uint64_t           n_layerahead_gate_no_next_        = 0;  // next_served_layer() == -1
+    uint64_t           n_layerahead_gate_latched_        = 0;  // nxt == ahead_target_
+    uint64_t           n_layerahead_gate_no_owned_pages_ = 0;  // layer_pages_sorted_ empty for nxt
+    uint64_t           n_layerahead_gate_demand_defer_   = 0;  // demand_reads_outstanding()
+    uint64_t           n_layerahead_gate_no_budget_      = 0;  // unpinned - reserve == 0
     // A call that actually re-submitted a previously-truncated target's
     // remaining pages (subset of n_layerahead_reoffers_ that found the budget
     // to submit at least one page rather than being reoffered-but-starved
@@ -18787,6 +20501,46 @@ private:
         fprintf(stderr, "wp io-src: %zu bytes pinned host staging for activation and readback\n", bytes);
     }
 
+    // Pinned staging for the moe_v1 routing-params blob. That blob was uploaded from a pageable std::vector,
+    // which on the 9070 XT (TB3, 256 MB BAR) took ~25 ms per prefill request through the runtime's unpinned
+    // path (WP_MOEV1_TIMERS, 2026-11-15) against ~0.4 ms on the R9700. A ring of slots, so an async upload's
+    // source is never overwritten in flight: when the ring wraps the backend is synchronized first.
+    // Uses the same switch as the activation staging (WP_IO_SRC_PINNED, default on).
+    static constexpr size_t kParamsPinnedSlots = 8;
+    uint8_t * params_pinned_acquire(size_t bytes) {
+        if (!io_src_pinned_enabled_) {
+            return nullptr;
+        }
+        if (bytes > params_pinned_slot_) {
+            ggml_backend_synchronize(backend_.get());   // the old ring may still be read by queued uploads
+            params_pinned_.reset();
+            params_pinned_base_ = nullptr;
+            params_pinned_slot_ = 0;
+            ggml_backend_dev_t dev = ggml_backend_get_device(backend_.get());
+            ggml_backend_buffer_type_t host_buft = dev != nullptr ? ggml_backend_dev_host_buffer_type(dev) : nullptr;
+            if (host_buft == nullptr) {
+                return nullptr;
+            }
+            const size_t slot = GGML_PAD(bytes + 65536, 4096);
+            buffer_ptr buf(ggml_backend_buft_alloc_buffer(host_buft, slot * kParamsPinnedSlots));
+            void * base = buf ? ggml_backend_buffer_get_base(buf.get()) : nullptr;
+            if (!buf || base == nullptr || ggml_backend_buffer_get_type(buf.get()) != host_buft) {
+                fprintf(stderr, "wp moe_v1 params: pinned host buffer rejected, uploads stay pageable\n");
+                io_src_pinned_enabled_ = false;
+                return nullptr;
+            }
+            params_pinned_      = std::move(buf);
+            params_pinned_base_ = (uint8_t *) base;
+            params_pinned_slot_ = slot;
+            params_pinned_next_ = 0;
+        }
+        if (params_pinned_next_ == kParamsPinnedSlots) {
+            ggml_backend_synchronize(backend_.get());
+            params_pinned_next_ = 0;
+        }
+        return params_pinned_base_ + params_pinned_slot_ * params_pinned_next_++;
+    }
+
     void ensure_io_src_pinned(size_t bytes) {
         if (io_src_pinned_enabled_ && bytes > io_src_size_) {
             alloc_io_src_pinned(bytes + 65536);
@@ -18794,9 +20548,11 @@ private:
     }
 
     void grow_io_buffer(size_t size, RequestStats & request_stats) {
+        moe_wire_.armed = false;   // may replace the io buffer the armed pack points into
         if (io_buffer_ && io_buffer_size_ >= size) {
             return;
         }
+        chunk_pipe_quiesce();   // a realloc frees memory an in-flight chunk may still read
         // GEOMETRIC GROWTH. This used to allocate EXACTLY `size`, so a run whose
         // requests arrive at increasing n_tokens reallocated once per new high-
         // water mark (observed: 65536 -> 81936 -> 81952 -> 131072 -> 163920).
@@ -18841,6 +20597,7 @@ private:
         if (params_buffer_ && params_buffer_size_ >= size) {
             return;
         }
+        chunk_pipe_quiesce();   // a realloc frees memory an in-flight chunk may still read
         // Geometric growth for the same reason as grow_io_buffer: Vulkan frees
         // stall ~318 ms each, so reallocate O(log n) times, not per high-water
         // mark.
@@ -18869,6 +20626,7 @@ private:
         if (batch_scratch_ && batch_scratch_size_ >= size) {
             return;
         }
+        chunk_pipe_quiesce();   // a realloc frees memory an in-flight chunk may still read
         static constexpr size_t BATCH_FLOOR = 1u << 20;   // 1 MiB
         size_t want = std::max(size, BATCH_FLOOR);
         if (batch_scratch_ && want < batch_scratch_size_ * 2) {
@@ -18917,7 +20675,11 @@ private:
             const float * activation,
             size_t activation_count,
             uint32_t n_tokens,
-            RequestStats & request_stats) {
+            RequestStats & request_stats,
+            const uint8_t * activation_ml8_4 = nullptr,
+            const pipe_expert_dispatch_req * deferred_src = nullptr) {
+        moe_wire_.armed = false;   // prepare_io writes the io region
+        fused_defer_.pending = false;
         // WP_PREP_METADATA_CACHE=0 restores a fresh context and tensor for
         // every request. The cached object carries no data; attach_weight below
         // still rebinds it to the active buffer on every request.
@@ -19012,6 +20774,85 @@ private:
             (size_t) catalog_.descriptor.hparams.n_embd * sizeof(float);
         const size_t act_bytes = activation_count * sizeof(float);
         const size_t full_bytes = (size_t) io_cols * col_bytes;
+#ifdef GGML_USE_CUDA
+        // WP_DISPATCH_DEVICE_PLANE: the request's rows are in the spine's device slot, IPC-mapped into this process.
+        // One device-to-device copy on the compute stream (stream-ordered before the graph), then the io_cols pad is
+        // zeroed. No host bytes, no decode. The spine wrote the slot before it sent the control frame.
+        if (deferred_src != nullptr && deferred_src->devplane) {
+            if (deferred_src->devplane_base == nullptr || full_bytes < act_bytes ||
+                act_bytes != deferred_src->devplane_count * sizeof(float)) {
+                throw std::runtime_error("device-plane request has no slot mapping or a size mismatch");
+            }
+            const char * src = static_cast<const char *>(deferred_src->devplane_base) +
+                               (size_t) deferred_src->devplane_row0 * col_bytes;
+            if (!ggml_backend_cuda_devplane_copy_async(backend_.get(), input->data, src, act_bytes)) {
+                throw std::runtime_error("device-plane copy from the slot failed");
+            }
+            if (full_bytes > act_bytes &&
+                !ggml_backend_cuda_devplane_zero_async(backend_.get(), (char *) input->data + act_bytes,
+                                                       full_bytes - act_bytes)) {
+                throw std::runtime_error("device-plane pad zero failed");
+            }
+            sublap(request_stats.ns_prep_set);
+            return;
+        }
+        // WP_WORKER_WIRE_GPU_UNPACK: the packed wire activation goes up and is dequantized on the device, in
+        // stream order with the graphs (the compute stream, as the async set below).
+        static const bool s_gpu_unpack_want = [] {
+            const char * e = std::getenv("WP_WORKER_WIRE_GPU_UNPACK");
+            return e != nullptr && e[0] == '1';
+        }();
+        // WP_WORKER_FUSED_DECODE: for a moe_v1 layer, leave the packed activation on the host. compute_batch_moe_v1
+        // uploads it in the same H2D as the routing params and the rotation kernel dequantizes it; if that arm
+        // declines, it flushes the deferred unpack first (fused_flush_deferred_unpack), so nothing is lost.
+        if (s_gpu_unpack_want && wp_fused_decode_enabled() && deferred_src != nullptr && activation_ml8_4 != nullptr &&
+                chunk_pipe_capture_ == nullptr && layer_is_moe_v1(deferred_src->layer) && submit_async_ &&
+                is_cuda_backend() && full_bytes >= act_bytes && activation_count % 32 == 0 &&
+                activation_count == (size_t) n_tokens * (size_t) catalog_.descriptor.hparams.n_embd) {
+            fused_defer_.pending   = true;
+            fused_defer_.src       = activation_ml8_4;
+            fused_defer_.count     = activation_count;
+            fused_defer_.pad_bytes = full_bytes - act_bytes;
+            sublap(request_stats.ns_prep_set);
+            return;
+        }
+        if (s_gpu_unpack_want) {
+            // WP_WORKER_CHUNK_PIPELINE: from the slot's pinned staging (truly async H2D), else the pageable source.
+            const uint8_t * unpack_src = activation_ml8_4;
+            if (chunk_pipe_capture_ != nullptr && activation_ml8_4 != nullptr && activation_count % 32 == 0) {
+                const uint8_t * staged = chunk_pipe_stage(activation_ml8_4, (activation_count / 32) * 18);
+                if (staged != nullptr) {
+                    unpack_src = staged;
+                }
+            }
+            const bool ok = activation_ml8_4 != nullptr && is_hip_or_cuda_backend() && activation_count % 32 == 0 &&
+                full_bytes >= act_bytes &&
+                ggml_backend_cuda_expert_wire_unpack_ml8_4_to(backend_.get(), unpack_src,
+                        (float *) input->data, (int64_t) activation_count, full_bytes - act_bytes);
+            if (ok && chunk_pipe_capture_ != nullptr && chunk_pipe_capture_->ev_stage != nullptr) {
+                // Completes after the H2D that read the staging slot (stream order).
+                ggml_backend_cuda_pipe_event_record(backend_.get(), chunk_pipe_capture_->ev_stage);
+            }
+            if (!ok && chunk_pipe_capture_ != nullptr) {
+                // The pageable/io_src fallback below must not overlap an in-flight chunk's DMA from shared memory.
+                WpStateScope wss(WP_S_GPU_SYNC, -1, 0);
+                ggml_backend_synchronize(backend_.get());
+            }
+            static std::atomic<int> s_logged{0};
+            if (s_logged.fetch_add(1) < 4) {
+                std::fprintf(stderr, "WARN wp expert worker: WP_WORKER_WIRE_GPU_UNPACK %s (packed=%d cuda=%d n=%zu full=%zu act=%zu)\n",
+                             ok ? "engaged" : "declined", activation_ml8_4 != nullptr, (int) is_hip_or_cuda_backend(),
+                             activation_count, full_bytes, act_bytes);
+            }
+            if (ok) {
+                sublap(request_stats.ns_prep_set);
+                return;
+            }
+        }
+#endif
+        if (activation == nullptr && deferred_src != nullptr) {
+            activation = deferred_src->activation_data();   // the device path declined: decode the f32 copy now
+        }
         const void * src = activation;
         size_t set_bytes = act_bytes;
         ensure_io_src_pinned(std::max(act_bytes, full_bytes));
@@ -20642,7 +22483,7 @@ private:
         // D2 miss: the cached graph needs its OWN allocator. Sharing
         // compute_galloc_ would let the next uncached shape re-plan the buffer
         // and move this graph's intermediate tensors out from under it.
-        ggml_gallocr_t galloc = compute_galloc_.get();
+        ggml_gallocr_t galloc = chunk_pipe_galloc(compute_galloc_);
         if (gc != nullptr) {
             gc->galloc.reset(ggml_gallocr_new(
                 ggml_backend_get_default_buffer_type(backend_.get())));
@@ -21963,6 +23804,11 @@ private:
         if (n == 0) {
             return false;
         }
+        // WP_MOEV1_TIMERS=1: host phase timers for this function, a WARN summary every 48 calls (diagnostic)
+        static const bool s_mt = [] { const char * e = std::getenv("WP_MOEV1_TIMERS"); return e != nullptr && e[0] == '1'; }();
+        using mt_clock = std::chrono::steady_clock;
+        const mt_clock::time_point mt0 = s_mt ? mt_clock::now() : mt_clock::time_point{};
+        mt_clock::time_point mt_plan, mt_graph, mt_params;
         const int layer = pages[sel[0]]->layer;
         const auto & specs = catalog_.descriptor.layers.at(layer);
         const RoleSpec & gate_spec = specs.at("gate");
@@ -21989,6 +23835,28 @@ private:
         }
         const int32_t top_k = (int32_t) plan.k_width;
         const uint32_t n_tokens = request.n_tokens;
+        if (s_mt) { mt_plan = mt_clock::now(); }
+
+        // WP_WORKER_FUSED_DECODE: one H2D (params + packed x), packed-x rotation, fused combine + pack. Declines (and
+        // flushes the deferred activation unpack) unless this call is the request's only moe_v1 compute.
+        bool fused = false;
+        MoeFusedTargets fused_tg;
+        if (fused_defer_.pending) {
+#ifdef GGML_USE_CUDA
+            static const bool s_f_one_sync = [] { const char * e = std::getenv("WP_MOEV1_ONE_SYNC"); return e == nullptr || e[0] != '0'; }();
+            static const bool s_f_wire = [] { const char * v = std::getenv("WP_EXPERT_WIRE"); return v != nullptr && (std::strcmp(v, "ml8_4") == 0 || std::strcmp(v, "ml8-4") == 0); }();
+            const size_t n_values = (size_t) n_embd * n_tokens;
+            fused = s_f_one_sync && s_f_wire && n == request.assignments.size() && !add_previous &&
+                    chunk_pipe_capture_ == nullptr && submit_async_ && is_cuda_backend() &&
+                    !wp_worker_hash_trace_enabled() && fused_defer_.count == n_values && n_values % 32 == 0 &&
+                    (io_active_ != nullptr || io_buffer_) &&
+                    ggml_backend_cuda_moe_fused_ok(backend_.get(), (int) n_tokens, (int) top_k, (int) n_as) &&
+                    moe_wire_fused_targets(n_values, fused_tg);
+#endif
+            if (!fused) {
+                fused_flush_deferred_unpack();
+            }
+        }
 
         // Rotation. gate and up share the gu rotation; load-time validation already
         // proved they match. Kind 1 (kronecker) passes the resident h_a; kind 2
@@ -22010,6 +23878,7 @@ private:
         const int rot_b_dn = down_spec.has_rotation ? (int) down_spec.rotation.b : 1;
 
         // The arena tensor is built at init and re-validated here (buffer may have been reallocated).
+        std::optional<WpPhaseSpan> moe_prep_span(std::in_place, (uint8_t) WP_SPAN_MOE_PREP);
         refresh_moe_arena();
         // Defensive: every routed expert must sit in the single pool buffer the arena tensor covers.
         for (size_t k = 0; k < n; ++k) {
@@ -22026,52 +23895,6 @@ private:
 
         const size_t tensor_count = 48;
         const size_t graph_nodes  = 24;
-        const ggml_init_params params = {
-            /* .mem_size = */ ggml_tensor_overhead() * tensor_count +
-                              ggml_graph_overhead_custom(graph_nodes, false),
-            /* .mem_base = */ nullptr,
-            /* .no_alloc = */ true,
-        };
-        context_ptr ctx(ggml_init(params));
-        if (!ctx) {
-            throw std::runtime_error("failed to allocate moe_v1 graph metadata");
-        }
-        ggml_cgraph * graph = ggml_new_graph_custom(ctx.get(), graph_nodes, false);
-
-        ggml_tensor * ids     = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_I32, top_k, (int64_t) n_tokens);
-        ggml_set_input(ids);
-        ggml_tensor * route_w = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, top_k, (int64_t) n_tokens);
-        ggml_set_input(route_w);
-        ggml_tensor * input2d = make_io_tensor(ctx.get(), n_tokens, 0);
-        ggml_set_input(input2d);
-        // Expert blobs: moe_arena_ (built once at init) covers the single pool buffer.
-        ggml_tensor * off_gate = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_I64, (int64_t) n_as);
-        ggml_tensor * off_up   = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_I64, (int64_t) n_as);
-        ggml_tensor * off_down = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_I64, (int64_t) n_as);
-
-        ggml_tensor * y = ggml_ml8_moe_ffn(
-            ctx.get(), input2d, ids, route_w, moe_arena_, off_gate, off_up, off_down, h_a_gu, h_a_dn,
-            (int) n_embd, (int) n_ff, (int) n_as, top_k, request.swiglu_clamp,
-            rot_a_gu, rot_b_gu, rot_a_dn, rot_b_dn);
-        if (rot_kind_gu == GGML_ML8_ROTATION_KIND_BLOCK_HADAMARD) {
-            y->op_params[10] = GGML_ML8_ROTATION_KIND_BLOCK_HADAMARD;
-        }
-        if (rot_kind_dn == GGML_ML8_ROTATION_KIND_BLOCK_HADAMARD) {
-            y->op_params[11] = GGML_ML8_ROTATION_KIND_BLOCK_HADAMARD;
-        }
-        ggml_set_name(y, "wp_moe_v1_ffn");
-        if (!ggml_backend_supports_op(backend_.get(), y)) {
-            throw std::runtime_error("moe_v1: backend does not support GGML_OP_ML8_MOE_FFN");
-        }
-
-        // The op output is BF16 [n_embd, T]; fold it into the F32 result like the legacy arms.
-        ggml_tensor * y32    = ggml_cast(ctx.get(), y, GGML_TYPE_F32);
-        ggml_tensor * result = make_io_tensor(ctx.get(), n_tokens, io_result_offset_);
-        ggml_tensor * sum    = add_previous ? result : nullptr;
-        sum = sum ? ggml_add(ctx.get(), sum, y32) : y32;
-        ggml_tensor * copy = ggml_cpy(ctx.get(), sum, result);
-        ggml_build_forward_expand(graph, copy);
-
         const size_t params_align = std::max<size_t>(
             1, ggml_backend_buft_get_alignment(ggml_backend_get_default_buffer_type(backend_.get())));
         const auto pad_off = [&](size_t off) { return GGML_PAD(off, params_align); };
@@ -22081,24 +23904,160 @@ private:
         const size_t up_off    = pad_off(gate_off + n_as * sizeof(int64_t));
         const size_t down_off  = pad_off(up_off + n_as * sizeof(int64_t));
         const size_t params_span = down_off + n_as * sizeof(int64_t);
-        grow_params_buffer(params_span + params_align * 8 + 4096, request_stats);
+        // Fused: [params | packed x | 64 B zeroed completion counter] is ONE upload (and one device blob tensor).
+        const size_t packed_bytes = fused ? (fused_defer_.count / 32) * 18 : 0;
+        const size_t pk_off       = pad_off(params_span);
+        const size_t ctr_off      = pad_off(pk_off + packed_bytes);
+        const size_t blob_span    = fused ? ctr_off + 64 : params_span;
+        // Grow before the cache lookup: a grow bumps params_gen_, which invalidates cached entries.
+        grow_params_buffer(blob_span + params_align * 8 + 4096, request_stats);
         void * params_base = ggml_backend_buffer_get_base(params_buffer_.get());
         if (params_base == nullptr) {
             throw std::runtime_error("moe_v1: params buffer is not allocated");
         }
+        ggml_backend_buffer_t io_buf = io_active_ != nullptr ? io_active_ : io_buffer_.get();
 
-        attach_weight(ids, params_buffer_.get(), params_base, ids_off);
-        attach_weight(route_w, params_buffer_.get(), params_base, route_off);
-        attach_weight(off_gate, params_buffer_.get(), params_base, gate_off);
-        attach_weight(off_up, params_buffer_.get(), params_base, up_off);
-        attach_weight(off_down, params_buffer_.get(), params_base, down_off);
+        // moe_v1 graph cache (WP_MOEV1_GRAPH_CACHE, default on; '0' = build and drop per call, the old behaviour).
+        // Keyed on the exact graph shape. Padding n_tokens or n_as is deliberately NOT done: padded token rows
+        // change the GEMM shape and the result region, and padded experts would need proof of neutrality inside
+        // ggml_ml8_moe_ffn; exact keys keep the results bit-identical. A hit reuses the ggml context, graph and
+        // tensors; the params blob is refreshed in place and the graph is re-allocated on the shared gallocr.
+        static const bool s_moev1_cache = [] { const char * e = std::getenv("WP_MOEV1_GRAPH_CACHE"); return e == nullptr || e[0] != '0'; }();
+        static const bool s_moev1_one_sync = [] { const char * e = std::getenv("WP_MOEV1_ONE_SYNC"); return e == nullptr || e[0] != '0'; }();
+        static const bool s_ml8_wire = [] { const char * v = std::getenv("WP_EXPERT_WIRE"); return v != nullptr && (std::strcmp(v, "ml8_4") == 0 || std::strcmp(v, "ml8-4") == 0); }();
+        uint32_t clamp_bits = 0;
+        std::memcpy(&clamp_bits, &request.swiglu_clamp, sizeof(clamp_bits));
+        const MoeV1Key key(layer, n_tokens, (uint32_t) n_as, top_k, add_previous, clamp_bits, (const void *) backend_.get(), fused);
+        MoeV1GraphEntry local_entry;
+        MoeV1GraphEntry * ent = &local_entry;
+        bool hit = false;
+        if (s_moev1_cache) {
+            auto it = moe_v1_graph_cache_.find(key);
+            if (it != moe_v1_graph_cache_.end()) {
+                const MoeV1GraphEntry & c = it->second;
+                if (c.graph != nullptr && c.io_buffer == io_buf && c.io_result_offset == io_result_offset_ &&
+                        c.io_gen == io_gen_ && c.params_gen == params_gen_ &&
+                        c.arena_buf == moe_arena_buf_ && c.arena_base == moe_arena_base_ &&
+                        c.h_a_gu == h_a_gu && c.h_a_dn == h_a_dn) {
+                    hit = true;
+                    ent = &it->second;
+                } else {
+                    moe_v1_graph_cache_.erase(it);   // stale, or a half-built entry from a thrown build
+                }
+            }
+            if (!hit) {
+                if (moe_v1_graph_cache_.size() >= moe_v1_graph_cache_max()) {
+                    auto victim = moe_v1_graph_cache_.begin();
+                    for (auto j = moe_v1_graph_cache_.begin(); j != moe_v1_graph_cache_.end(); ++j) {
+                        if (j->second.last_used < victim->second.last_used) {
+                            victim = j;
+                        }
+                    }
+                    moe_v1_graph_cache_.erase(victim);
+                }
+                ent = &moe_v1_graph_cache_[key];
+            }
+            ent->last_used = ++moe_v1_graph_tick_;
+        }
+        if (hit) {
+            ++moe_v1_cache_hits_;
+        } else {
+            ++moe_v1_cache_misses_;
+        }
 
-        ggml_gallocr_t galloc = compute_galloc_.get();
+        if (!hit) {
+            ent->graph = nullptr;   // half-built until the end of this block
+            ent->blob  = nullptr;
+            const ggml_init_params params = {
+                /* .mem_size = */ ggml_tensor_overhead() * tensor_count +
+                                  ggml_graph_overhead_custom(graph_nodes, false),
+                /* .mem_base = */ nullptr,
+                /* .no_alloc = */ true,
+            };
+            ent->ctx.reset(ggml_init(params));
+            if (!ent->ctx) {
+                throw std::runtime_error("failed to allocate moe_v1 graph metadata");
+            }
+            ggml_context * gctx = ent->ctx.get();
+            ggml_cgraph * graph = ggml_new_graph_custom(gctx, graph_nodes, false);
+
+            ggml_tensor * ids     = ggml_new_tensor_2d(gctx, GGML_TYPE_I32, top_k, (int64_t) n_tokens);
+            ggml_set_input(ids);
+            ggml_tensor * route_w = ggml_new_tensor_2d(gctx, GGML_TYPE_F32, top_k, (int64_t) n_tokens);
+            ggml_set_input(route_w);
+            ggml_tensor * input2d = make_io_tensor(gctx, n_tokens, 0);
+            ggml_set_input(input2d);
+            // Expert blobs: moe_arena_ (built once at init) covers the single pool buffer.
+            ggml_tensor * off_gate = ggml_new_tensor_1d(gctx, GGML_TYPE_I64, (int64_t) n_as);
+            ggml_tensor * off_up   = ggml_new_tensor_1d(gctx, GGML_TYPE_I64, (int64_t) n_as);
+            ggml_tensor * off_down = ggml_new_tensor_1d(gctx, GGML_TYPE_I64, (int64_t) n_as);
+
+            ggml_tensor * y = ggml_ml8_moe_ffn(
+                gctx, input2d, ids, route_w, moe_arena_, off_gate, off_up, off_down, h_a_gu, h_a_dn,
+                (int) n_embd, (int) n_ff, (int) n_as, top_k, request.swiglu_clamp,
+                rot_a_gu, rot_b_gu, rot_a_dn, rot_b_dn);
+            if (rot_kind_gu == GGML_ML8_ROTATION_KIND_BLOCK_HADAMARD) {
+                y->op_params[10] = GGML_ML8_ROTATION_KIND_BLOCK_HADAMARD;
+            }
+            if (rot_kind_dn == GGML_ML8_ROTATION_KIND_BLOCK_HADAMARD) {
+                y->op_params[11] = GGML_ML8_ROTATION_KIND_BLOCK_HADAMARD;
+            }
+            if (fused) {
+                y->op_params[13] = 1;   // consume the fused sink: packed x in, f32 + packed result out
+            }
+            ggml_set_name(y, "wp_moe_v1_ffn");
+            if (!ggml_backend_supports_op(backend_.get(), y)) {
+                throw std::runtime_error("moe_v1: backend does not support GGML_OP_ML8_MOE_FFN");
+            }
+
+            if (fused) {
+                // The op itself writes the f32 result into the io region (bf16-rounded, as the cast + copy did).
+                ggml_set_output(y);
+                ggml_build_forward_expand(graph, y);
+            } else {
+            // The op output is BF16 [n_embd, T]; fold it into the F32 result like the legacy arms.
+            ggml_tensor * y32    = ggml_cast(gctx, y, GGML_TYPE_F32);
+            ggml_tensor * result = make_io_tensor(gctx, n_tokens, io_result_offset_);
+            ggml_tensor * sum    = add_previous ? result : nullptr;
+            sum = sum ? ggml_add(gctx, sum, y32) : y32;
+            ggml_tensor * copy = ggml_cpy(gctx, sum, result);
+            ggml_build_forward_expand(graph, copy);
+            }
+
+            ggml_tensor * blob = ggml_new_tensor_1d(gctx, GGML_TYPE_I8, (int64_t) blob_span);
+            attach_weight(ids, params_buffer_.get(), params_base, ids_off);
+            attach_weight(route_w, params_buffer_.get(), params_base, route_off);
+            attach_weight(off_gate, params_buffer_.get(), params_base, gate_off);
+            attach_weight(off_up, params_buffer_.get(), params_base, up_off);
+            attach_weight(off_down, params_buffer_.get(), params_base, down_off);
+            attach_weight(blob, params_buffer_.get(), params_base, 0);
+
+            ent->blob = blob;
+            ent->graph = graph;
+            ent->io_buffer = io_buf;
+            ent->io_result_offset = io_result_offset_;
+            ent->io_gen = io_gen_;
+            ent->params_gen = params_gen_;
+            ent->arena_buf = moe_arena_buf_;
+            ent->arena_base = moe_arena_base_;
+            ent->h_a_gu = h_a_gu;
+            ent->h_a_dn = h_a_dn;
+        }
+        ggml_tensor * blob = ent->blob;
+        ggml_cgraph * graph = ent->graph;
+
+        ggml_gallocr_t galloc = chunk_pipe_galloc(compute_galloc_);
         if (!ggml_gallocr_alloc_graph(galloc, graph)) {
             throw std::runtime_error("failed to allocate moe_v1 compute graph");
         }
+        if (s_mt) { mt_graph = mt_clock::now(); }
 
-        std::vector<uint8_t> params_host(params_span, 0);
+        // The entry's params buffer is reused across hits (assign keeps capacity; alignment gaps stay zero).
+        std::vector<uint8_t> & params_host = ent->params_host;
+        params_host.assign(blob_span, 0);
+        if (fused) {
+            std::memcpy(params_host.data() + pk_off, fused_defer_.src, packed_bytes);
+        }
         std::memcpy(params_host.data() + ids_off, plan.ids.data(), plan.ids.size() * sizeof(int32_t));
         std::memcpy(params_host.data() + route_off, plan.route_w.data(), plan.route_w.size() * sizeof(float));
         // Offset tables: byte offset of each expert's role blob from the arena base,
@@ -22127,22 +24086,80 @@ private:
         fill_offs("up", up_off);
         fill_offs("down", down_off);
 
-        ggml_tensor * blob = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_I8, (int64_t) params_span);
-        attach_weight(blob, params_buffer_.get(), params_base, 0);
-
         const uint8_t * params_src = params_host.data();
-        if (submit_async_) {
+        // WP_MOEV1_PARAMS_PINNED=1: stage through the pinned ring. Default off: on the 9070 XT it moved ~25 ms
+        // from the upload call into the following sync and made the request ~12 ms slower (2026-11-15).
+        static const bool s_params_pinned = [] { const char * e = std::getenv("WP_MOEV1_PARAMS_PINNED"); return e != nullptr && e[0] == '1'; }();
+        if (uint8_t * pinned = s_params_pinned ? params_pinned_acquire(blob_span) : nullptr) {
+            std::memcpy(pinned, params_host.data(), blob_span);
+            params_src = pinned;
+            if (submit_async_) {
+                async_submit_state().pending = true;
+            }
+        } else if (submit_async_) {
             AsyncSubmitState & state = async_submit_state();
-            state.params.emplace_back(std::move(params_host));
+            if (s_moev1_cache) {
+                // Not moved: the next hit overwrites this buffer. cudaMemcpyAsync from pageable memory returns only
+                // after the host bytes are staged, so the overwrite cannot race the copy (ggml-cuda set_tensor_async).
+                params_src = params_host.data();
+            } else {
+                state.params.emplace_back(std::move(params_host));
+                params_src = state.params.back().data();
+            }
             state.pending = true;
-            params_src = state.params.back().data();
         }
-        ggml_backend_tensor_set_async(backend_.get(), blob, params_src, 0, params_span);
+        ggml_backend_tensor_set_async(backend_.get(), blob, params_src, 0, blob_span);
+#ifdef GGML_USE_CUDA
+        if (fused) {
+            // Arm the one-shot sink for the fused node. Every pointer is a device address.
+            uint8_t * const blob_dev = static_cast<uint8_t *>(params_base);
+            wp_moe_fused_sink sink = {};
+            sink.packed_x   = blob_dev + pk_off;
+            sink.result_f32 = reinterpret_cast<float *>(
+                static_cast<char *>(ggml_backend_buffer_get_base(io_buf)) + io_result_offset_);
+            sink.packed_out = fused_tg.packed_out;
+            sink.flag       = fused_tg.flag;
+            sink.counter    = reinterpret_cast<uint32_t *>(blob_dev + ctr_off);
+            sink.seq        = fused_tg.seq;
+            if (!ggml_backend_cuda_moe_fused_set(backend_.get(), &sink)) {
+                throw std::runtime_error("moe_v1: fused decode sink rejected");
+            }
+            fused_defer_.pending = false;
+        }
+#endif
+        if (s_mt) { ggml_backend_synchronize(backend_.get()); mt_params = mt_clock::now(); }   // diagnostic: copy alone
 
         last_compute_path_ = "batch-mmid-moe-v1";
+        moe_prep_span.reset();
         const enum ggml_status status = submit_graph(graph, request_stats);
         if (status != GGML_STATUS_SUCCESS) {
             throw std::runtime_error("moe_v1 backend graph compute failed");
+        }
+        if (fused) {
+            moe_wire_fused_commit(fused_tg, io_buf, (size_t) n_embd * n_tokens);
+        } else
+        // WP_MOEV1_ONE_SYNC: the result pack goes on the compute stream behind the graph; read_result waits on one event.
+        if (s_moev1_one_sync && s_ml8_wire && io_buf != nullptr) {
+            WpPhaseSpan enq_span(WP_SPAN_RESULT_ENQ, moe_wire_zerocopy_enabled() ? 1 : 0);
+            moe_wire_enqueue(io_buf, io_result_offset_, (size_t) n_embd * n_tokens);
+        }
+        if (s_mt) {
+            const mt_clock::time_point mt_done = mt_clock::now();
+            static uint64_t c = 0, a_plan = 0, a_graph = 0, a_params = 0, a_submit = 0, a_tok = 0, a_n = 0, a_bytes = 0;
+            a_bytes += params_span;
+            const auto us = [](mt_clock::time_point x, mt_clock::time_point y) {
+                return (uint64_t) std::chrono::duration_cast<std::chrono::microseconds>(y - x).count(); };
+            a_plan += us(mt0, mt_plan); a_graph += us(mt_plan, mt_graph); a_params += us(mt_graph, mt_params);
+            a_submit += us(mt_params, mt_done); a_tok += n_tokens; a_n += n;
+            if (++c % 48 == 0) {
+                std::fprintf(stderr, "WARN wp moe_v1 timers (48 calls, mean us): plan=%llu graph+alloc=%llu params=%llu "
+                             "submit+sync=%llu | mean n_tokens=%llu experts=%llu params_bytes=%llu | "
+                             "graph cache hit=%llu miss=%llu (cumulative)\n",
+                             (unsigned long long) (a_plan/48), (unsigned long long) (a_graph/48), (unsigned long long) (a_params/48),
+                             (unsigned long long) (a_submit/48), (unsigned long long) (a_tok/48), (unsigned long long) (a_n/48), (unsigned long long) (a_bytes/48),
+                             (unsigned long long) moe_v1_cache_hits_, (unsigned long long) moe_v1_cache_misses_);
+                a_plan = a_graph = a_params = a_submit = a_tok = a_n = a_bytes = 0;
+            }
         }
         for (size_t k = 0; k < n; ++k) {
             const auto & wv = request.assignments[sel[k]].weights;
@@ -22538,7 +24555,7 @@ private:
             attach_weight(down_ptr_t, params_buffer_.get(), params_base, down_ptr_off);
         }
 
-        ggml_gallocr_t galloc = compute_galloc_.get();
+        ggml_gallocr_t galloc = chunk_pipe_galloc(compute_galloc_);
         const size_t old_compute_size = ggml_gallocr_get_buffer_size(galloc, 0);
         if (!ggml_gallocr_alloc_graph(galloc, graph)) {
             throw std::runtime_error("failed to allocate batch-mmid compute graph");
@@ -23210,7 +25227,7 @@ private:
         ggml_tensor * copy = ggml_cpy(ctx.get(), sum, result);
         ggml_build_forward_expand(graph, copy);
 
-        ggml_gallocr_t galloc = compute_galloc_.get();
+        ggml_gallocr_t galloc = chunk_pipe_galloc(compute_galloc_);
         const size_t old_compute_size = ggml_gallocr_get_buffer_size(galloc, 0);
         if (!ggml_gallocr_alloc_graph(galloc, graph)) {
             throw std::runtime_error("failed to allocate grouped expert compute graph");
@@ -24607,11 +26624,102 @@ private:
                      path, first_index, n_bad);
     }
 
+    // WP_WORKER_RESULT_BF16_D2H=1 gate, read once. Off unless WP_EXPERT_WIRE is exactly "bf16"
+    // (the only wire whose encoder rounds the read-back values as-is), and off under
+    // WP_SELFCHECK=1 and WP_PLACEMENT_LOG (both hash or compare the exact f32 sum).
+    static bool result_bf16_d2h_enabled() {
+        static const bool on = [] {
+            const char * e = std::getenv("WP_WORKER_RESULT_BF16_D2H");
+            const char * w = std::getenv("WP_EXPERT_WIRE");
+            const char * s = std::getenv("WP_SELFCHECK");
+            return e != nullptr && e[0] == '1' && w != nullptr && std::strcmp(w, "bf16") == 0 &&
+                   !(s != nullptr && s[0] == '1');
+        }();
+        return on && wp_placement_log_file() == nullptr;
+    }
+
+    // Expands bf16 bits to f32 (exact: f32 bits = bf16 bits << 16). WP_WORKER_RESULT_BF16_THREADS
+    // (default 4, clamped 1..16) threads for large results; a plain loop otherwise.
+    static void expand_bf16_to_f32(const uint16_t * src, float * dst, size_t n) {
+        static const int nt = [] {
+            const char * v = std::getenv("WP_WORKER_RESULT_BF16_THREADS");
+            int t = v != nullptr ? std::atoi(v) : 4;
+            return std::min(16, std::max(1, t));
+        }();
+        auto run = [src, dst](size_t b, size_t e) {
+            for (size_t i = b; i < e; ++i) {
+                const uint32_t u = (uint32_t) src[i] << 16;
+                std::memcpy(&dst[i], &u, sizeof(float));
+            }
+        };
+        constexpr size_t k_parallel_min = size_t(1) << 18;   // 1 MiB of f32 output
+        if (nt <= 1 || n < k_parallel_min) {
+            run(0, n);
+            return;
+        }
+        const size_t chunk = (n + (size_t) nt - 1) / (size_t) nt;
+        std::vector<std::thread> workers;
+        for (int t = 1; t < nt; ++t) {
+            const size_t b = (size_t) t * chunk;
+            const size_t e = std::min(n, b + chunk);
+            if (b < e) {
+                workers.emplace_back(run, b, e);
+            }
+        }
+        run(0, std::min(n, chunk));
+        for (std::thread & w : workers) {
+            w.join();
+        }
+    }
+
+    // Pinned host staging (uint16) for the bf16 read-back. Same allocation pattern as
+    // alloc_io_src_pinned. nullptr on any failure, and the caller takes the f32 path.
+    uint16_t * ensure_result_bf16_pinned(size_t n_values) {
+        if (result_bf16_base_ != nullptr && result_bf16_count_ >= n_values) {
+            return result_bf16_base_;
+        }
+        ggml_backend_dev_t dev = ggml_backend_get_device(backend_.get());
+        ggml_backend_buffer_type_t host_buft =
+            dev != nullptr ? ggml_backend_dev_host_buffer_type(dev) : nullptr;
+        if (host_buft == nullptr) {
+            return nullptr;
+        }
+        const size_t bytes = n_values * sizeof(uint16_t) + 65536;
+        buffer_ptr buf(ggml_backend_buft_alloc_buffer(host_buft, bytes));
+        void * base = buf ? ggml_backend_buffer_get_base(buf.get()) : nullptr;
+        if (!buf || base == nullptr || ggml_backend_buffer_get_type(buf.get()) != host_buft) {
+            return nullptr;
+        }
+        result_bf16_pinned_ = std::move(buf);
+        result_bf16_base_   = static_cast<uint16_t *>(base);
+        result_bf16_count_  = bytes / sizeof(uint16_t);
+        return result_bf16_base_;
+    }
+
     void read_result(std::vector<float> & result, RequestStats & request_stats,
                      size_t result_offset = std::numeric_limits<size_t>::max(),
                      int finite_check_layer = -1, const char * finite_check_path = nullptr,
-                     bool capture_wire = false) {
-        synchronize_async(&request_stats);
+                     bool capture_wire = false, bool allow_bf16_d2h = false) {
+        // WP_MOEV1_ONE_SYNC: the ml8_4 pack of exactly this result was enqueued behind its graph (moe_v1). Wait on
+        // that event instead of a full backend sync. Any other read takes the synchronize path below.
+        bool moe_fast = false;
+        if (capture_wire && chunk_pipe_capture_ == nullptr && moe_wire_.armed && moe_wire_.n == result.size()) {
+            ggml_backend_buffer_t moe_buf = io_active_ != nullptr ? io_active_ : io_buffer_.get();
+            const size_t moe_off = result_offset == std::numeric_limits<size_t>::max() ? io_result_offset_ : result_offset;
+            moe_fast = moe_buf != nullptr && moe_wire_.d_src == reinterpret_cast<const float *>(
+                static_cast<char *>(ggml_backend_buffer_get_base(moe_buf)) + moe_off);
+        }
+        if (chunk_pipe_capture_ != nullptr) {
+            // Any synchronous read ends the pipelined capture: this read needs a real stream sync.
+            chunk_pipe_capture_->read_sync = true;
+            chunk_pipe_capture_ = nullptr;
+        }
+        if (moe_fast) {
+            moe_wire_complete(request_stats);
+        } else {
+            moe_wire_.armed = false;
+            synchronize_async(&request_stats);
+        }
         const uint32_t n_tokens = (uint32_t) (
             result.size() / (size_t) catalog_.descriptor.hparams.n_embd);
         const size_t effective_result_offset = result_offset ==
@@ -24651,9 +26759,32 @@ private:
                 void * base = ggml_backend_buffer_get_base(buf);
                 const float * d_src = reinterpret_cast<const float *>(
                     static_cast<char *>(base) + effective_result_offset);
-                ml8_wire_partial_.resize((result.size() / 32) * 18);
-                if (ggml_cuda_expert_wire_pack_ml8_4_device(
-                        d_src, ml8_wire_partial_.data(), (int64_t) result.size())) {
+                bool packed = false;
+                if (moe_fast) {
+                    // Packed on the compute stream behind the moe_v1 graph; moe_wire_complete() waited on its event.
+                    WpPhaseSpan copy_span(WP_SPAN_RESULT_COPY, (int64_t) moe_wire_.nbytes);
+                    ml8_wire_partial_.assign(moe_wire_.h_pinned, moe_wire_.h_pinned + moe_wire_.nbytes);
+                    moe_wire_.armed = false;
+                    packed = true;
+                } else {
+                    ml8_wire_partial_.resize((result.size() / 32) * 18);
+                    packed = ggml_cuda_expert_wire_pack_ml8_4_device(
+                        d_src, ml8_wire_partial_.data(), (int64_t) result.size());
+                }
+                if (packed) {
+                    // WP_WORKER_ML8_SKIP_UNPACK=1 (opt-in): the response encoders ship these packed bytes
+                    // (response.wire_bytes) and read the f32 partial only for its size, so the host unpack +
+                    // finite scan of every value is dead work on the serve thread. Kept whenever a diagnostic
+                    // reads the f32 values (worker hash trace, placement log, WP_SELFCHECK).
+                    static const bool skip_unpack = [] {
+                        const char * e = std::getenv("WP_WORKER_ML8_SKIP_UNPACK");
+                        const char * sc = std::getenv("WP_SELFCHECK");
+                        return e != nullptr && e[0] == '1' && !(sc != nullptr && sc[0] == '1') &&
+                               !wp_worker_hash_trace_enabled() && wp_placement_log_file() == nullptr;
+                    }();
+                    if (skip_unpack) {
+                        return;
+                    }
                     pipe_expert_wire_unpack_ml8_4(
                         result.data(), ml8_wire_partial_.data(), result.size());
                     scan_finite(result, request_stats, finite_check_layer, n_tokens, finite_check_path);
@@ -24666,6 +26797,38 @@ private:
                     "is not available in this CPU-only build)");
 #endif
             }
+        }
+        // WP_WORKER_RESULT_BF16_D2H=1 (opt-in, see result_bf16_d2h_enabled): when the
+        // caller encodes `result` as-is with WP_EXPERT_WIRE=bf16, download the device
+        // f32 as bf16 bits (half the bytes) and expand back to f32. The encoder's
+        // ggml_fp32_to_bf16_row re-rounds those exact bf16 values to the same bits.
+        if (allow_bf16_d2h && is_cuda_backend() && result_bf16_d2h_enabled()) {
+#ifdef GGML_USE_CUDA
+            const auto t_bf16 = std::chrono::steady_clock::now();
+            uint16_t * h_bf16 = nullptr;
+            bool bf16_ok = false;
+            {
+                WpStateScope wss(WP_S_GPU_SYNC, -1, 0);
+                // The helper copies on its own stream: wait for the backend's compute first.
+                ggml_backend_synchronize(backend_.get());
+                void * base = ggml_backend_buffer_get_base(buf);
+                const float * d_src = reinterpret_cast<const float *>(
+                    static_cast<char *>(base) + effective_result_offset);
+                h_bf16 = ensure_result_bf16_pinned(result.size());
+                bf16_ok = h_bf16 != nullptr &&
+                    ggml_cuda_expert_result_bf16_device(d_src, h_bf16, (int64_t) result.size());
+            }
+            if (bf16_ok) {
+                expand_bf16_to_f32(h_bf16, result.data(), result.size());
+                const uint64_t bf16_elapsed =
+                    std::chrono::duration_cast<std::chrono::nanoseconds>(
+                        std::chrono::steady_clock::now() - t_bf16).count();
+                request_stats.ns_readback += wp_span_took(WP_SPAN_READBACK, wp_span_ctx_layer, wp_span_ctx_seq, bf16_elapsed,
+                    (int64_t) (result.size() * sizeof(uint16_t)));
+                scan_finite(result, request_stats, finite_check_layer, n_tokens, finite_check_path);
+                return;
+            }
+#endif
         }
         const auto readback_started = std::chrono::steady_clock::now();
         { WpStateScope wss(WP_S_GPU_SYNC, -1, 0); ggml_backend_tensor_get(
@@ -24684,6 +26847,7 @@ private:
     }
 
     void write_io_partial(const std::vector<float> & partial, size_t offset) {
+        moe_wire_.armed = false;   // host write into the io result region
         const ggml_init_params params = {
             /* .mem_size = */ ggml_tensor_overhead(),
             /* .mem_base = */ nullptr,
@@ -24987,6 +27151,59 @@ private:
     ggml_backend_buffer_t moe_arena_buf_ = nullptr;
     void *               moe_arena_base_ = nullptr;
     uint64_t             moe_arena_bytes_ = 0;
+    // moe_v1 graph cache (compute_batch_moe_v1). One entry per exact graph shape, LRU-bounded per worker device.
+    using MoeV1Key = std::tuple<int, uint32_t, uint32_t, int32_t, bool, uint32_t, const void *, bool>;
+    // WP_MOEV1_GRAPH_CACHE_MAX=N (default 64, clamped to 1..4096): LRU capacity of moe_v1_graph_cache_. Keys are exact
+    // (layer, n_tokens, n_as, ...), so WP_SPINE_SEQ_LANES=3 needs ~48*3 distinct graphs per step, more than 64; a cyclic
+    // access over more keys than the capacity evicts each entry before its reuse. Capacity only: keys and hit checks
+    // are unchanged, so results stay bit-identical.
+    static size_t moe_v1_graph_cache_max() {
+        static const size_t v = [] {
+            const char * e = std::getenv("WP_MOEV1_GRAPH_CACHE_MAX");
+            const long n = (e != nullptr && e[0] != '\0') ? std::strtol(e, nullptr, 10) : 64;
+            return (size_t) std::min<long>(4096, std::max<long>(1, n));
+        }();
+        return v;
+    }
+    struct MoeV1GraphEntry {
+        context_ptr                ctx;
+        ggml_cgraph *              graph = nullptr;
+        ggml_tensor *              blob  = nullptr;
+        std::vector<uint8_t>       params_host;
+        ggml_backend_buffer_t      io_buffer = nullptr;
+        size_t                     io_result_offset = 0;
+        uint64_t                   io_gen = 0, params_gen = 0, last_used = 0;
+        ggml_backend_buffer_t      arena_buf = nullptr;
+        void *                     arena_base = nullptr;
+        ggml_tensor *              h_a_gu = nullptr;
+        ggml_tensor *              h_a_dn = nullptr;
+    };
+    std::map<MoeV1Key, MoeV1GraphEntry> moe_v1_graph_cache_;
+    uint64_t moe_v1_graph_tick_ = 0;
+    uint64_t moe_v1_cache_hits_ = 0, moe_v1_cache_misses_ = 0;
+    // moe_v1 one-sync state (WP_MOEV1_ONE_SYNC). d_scratch = device pack scratch, h_pinned = pinned D2H target.
+    // armed: the pack result is valid for the next read_result of exactly (d_src, n). inflight: the event may be pending.
+    struct MoeV1WireState {
+        buffer_ptr             d_buf;
+        uint8_t *              d_scratch = nullptr;
+        size_t                 d_cap = 0;
+        buffer_ptr             h_buf;
+        uint8_t *              h_pinned = nullptr;
+        size_t                 h_cap = 0;
+        std::shared_ptr<void>  ev;
+        bool                   inflight = false;
+        bool                   zc_inflight = false;   // WP_WORKER_RESULT_ZEROCOPY: completion is the flag, not the event
+        uint8_t *              h_dev = nullptr;       // device-visible address of h_pinned (zero-copy kernel writes here)
+        volatile uint32_t *    flag = nullptr;        // host view of the completion flag (inside h_pinned, past the blocks)
+        void *                 flag_dev = nullptr;    // device-visible address of the flag
+        uint32_t               seq = 0;
+        bool                   armed = false;
+        const float *          d_src = nullptr;
+        size_t                 n = 0;
+        size_t                 nbytes = 0;
+    };
+    MoeV1WireState moe_wire_;
+
     galloc_ptr     compute_galloc_;
     // WP_EXPERT_CPU_TIER executor: I/O threads land pages (borrow or NVMe read
     // into the arena), ONE compute thread runs each page's FFN as it lands.
@@ -25199,7 +27416,401 @@ private:
     size_t         io_small_size_ = 0;
     // Pinned HOST staging for activation uploads and result readbacks. Never a
     // graph tensor -- only a transfer source or destination.
+    // ---- WP_WORKER_CHUNK_PIPELINE state (serve thread unless noted) ----
+    std::mutex                    chunk_pipe_mu_;
+    std::condition_variable       chunk_pipe_cv_;
+    WpChunkPipeSlot               chunk_pipe_slots_[2];
+    size_t                        chunk_pipe_next_ = 0;
+    std::atomic<int>              chunk_pipe_inflight_{ 0 };
+    WpChunkPipeSlot *             chunk_pipe_capture_ = nullptr;   // non-null only inside dispatch() of a pipelined chunk
+
+    // Compute allocator for the current dispatch: the slot's own while a chunk is captured, else the shared one.
+    ggml_gallocr_t chunk_pipe_galloc(galloc_ptr & shared) {
+#ifdef GGML_USE_CUDA
+        if (chunk_pipe_capture_ != nullptr) {
+            WpChunkPipeSlot & s = *chunk_pipe_capture_;
+            if (!s.galloc) {
+                s.galloc.reset(ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend_.get())));
+            }
+            return s.galloc.get();
+        }
+#endif
+        return shared.get();
+    }
+
+    // Grow-only pinned/device buffer for a slot. Only called on a slot the serve thread owns (busy, not in flight).
+    template <typename T>
+    static bool chunk_pipe_grow(buffer_ptr & buf, T *& ptr, size_t & cap, size_t bytes, ggml_backend_buffer_type_t buft) {
+        if (ptr != nullptr && cap >= bytes) {
+            return true;
+        }
+        if (buft == nullptr) {
+            return false;
+        }
+        buffer_ptr fresh(ggml_backend_buft_alloc_buffer(buft, bytes + 64));
+        void * base = fresh ? ggml_backend_buffer_get_base(fresh.get()) : nullptr;
+        if (base == nullptr) {
+            return false;
+        }
+        buf = std::move(fresh);
+        ptr = static_cast<T *>(base);
+        cap = bytes + 64;
+        return true;
+    }
+
+    // WP_MOEV1_ONE_SYNC: wait for an in-flight moe_v1 pack (its event), so its host/device scratch can be reused.
+    // WP_WORKER_RESULT_ZEROCOPY=1 (default off): the moe_v1 result pack kernel writes the packed blocks straight into
+    // pinned host memory and a trailing 1-thread kernel writes a sequence flag there; the host polls the flag. This drops
+    // the device scratch, the SDMA/D2H copy command and the event record + event wait (each a TB3 round trip).
+    static bool moe_wire_zerocopy_enabled() {
+        static const bool v = [] { const char * e = std::getenv("WP_WORKER_RESULT_ZEROCOPY"); return e != nullptr && e[0] == '1'; }();
+        return v;
+    }
+    // WP_WORKER_RESULT_SPIN=1 (default off): busy-poll cudaEventQuery (or the zero-copy flag) instead of the blocking
+    // cudaEventSynchronize. Falls back to the blocking wait after WP_WORKER_RESULT_SPIN_US (default 20000) microseconds.
+    static bool moe_wire_spin_enabled() {
+        static const bool v = [] { const char * e = std::getenv("WP_WORKER_RESULT_SPIN"); return e != nullptr && e[0] == '1'; }();
+        return v;
+    }
+    static uint64_t moe_wire_spin_ns() {
+        static const uint64_t v = [] {
+            const char * e = std::getenv("WP_WORKER_RESULT_SPIN_US");
+            const long us = (e != nullptr && e[0] != '\0') ? std::strtol(e, nullptr, 10) : 20000;
+            return (uint64_t) (us > 0 ? us : 20000) * 1000ull;
+        }();
+        return v;
+    }
+
+    void moe_wire_wait_inflight() {
+#ifdef GGML_USE_CUDA
+        if (moe_wire_.inflight) {
+            if (moe_wire_.zc_inflight) {
+                const auto t0 = std::chrono::steady_clock::now();
+                const uint64_t limit = moe_wire_spin_ns();
+                uint32_t it = 0;
+                while (__atomic_load_n(moe_wire_.flag, __ATOMIC_ACQUIRE) != moe_wire_.seq) {
+#if defined(__x86_64__) || defined(__i386__)
+                    __builtin_ia32_pause();
+#endif
+                    if ((++it & 255u) == 0 && (uint64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(
+                            std::chrono::steady_clock::now() - t0).count() > limit) {
+                        // Stream order: once the stream drains the flag kernel has run.
+                        ggml_backend_synchronize(backend_.get());
+                        break;
+                    }
+                }
+                moe_wire_.zc_inflight = false;
+            } else if (moe_wire_spin_enabled()) {
+                ggml_backend_cuda_pipe_event_wait_spin(moe_wire_.ev.get(), moe_wire_spin_ns());
+            } else {
+                ggml_backend_cuda_pipe_event_wait(moe_wire_.ev.get());
+            }
+            moe_wire_.inflight = false;
+        }
+#endif
+    }
+
+    // ---- WP_WORKER_FUSED_DECODE (default OFF, read once) ----
+    // Cuts the decode moe_v1 request from 12 GPU commands to 7 (6 with WP_WORKER_RESULT_ZEROCOPY=1): ONE H2D carries
+    // the routing params and the packed ml8_4 activation; the first rotation kernel dequantizes it (no unpack kernel, no
+    // f32 x tensor); one kernel does route-combine + bf16->f32 cast + ml8_4 pack (+ completion flag) and also writes
+    // the f32 result into the io region, so every fallback reader still sees it. Results are bit-identical.
+    static bool wp_fused_decode_enabled() {
+        static const bool v = [] { const char * e = std::getenv("WP_WORKER_FUSED_DECODE"); return e != nullptr && e[0] == '1'; }();
+        return v;
+    }
+    struct FusedDefer {
+        bool           pending   = false;
+        const uint8_t * src      = nullptr;   // request-owned packed activation (valid for the whole dispatch)
+        size_t         count     = 0;         // f32 values
+        size_t         pad_bytes = 0;         // zeroed io_cols padding after the values
+    };
+    FusedDefer fused_defer_;
+    struct MoeFusedTargets {
+        void *   packed_out = nullptr;   // device-visible
+        uint32_t * flag     = nullptr;   // device-visible; null on the event path
+        uint32_t seq        = 0;
+        bool     zc         = false;
+    };
+
+    // The deferred activation was not consumed by the fused arm: do exactly what prepare_io would have done.
+    void fused_flush_deferred_unpack() {
+        if (!fused_defer_.pending) {
+            return;
+        }
+        fused_defer_.pending = false;
+#ifdef GGML_USE_CUDA
+        ggml_backend_buffer_t b = io_active_ != nullptr ? io_active_ : io_buffer_.get();
+        if (b == nullptr || !ggml_backend_cuda_expert_wire_unpack_ml8_4_to(backend_.get(), fused_defer_.src,
+                static_cast<float *>(ggml_backend_buffer_get_base(b)), (int64_t) fused_defer_.count,
+                fused_defer_.pad_bytes)) {
+            throw std::runtime_error("fused decode: deferred activation unpack failed");
+        }
+#endif
+    }
+
+    // Result targets for the fused combine/pack kernel (same buffers and rules as moe_wire_enqueue, but nothing is
+    // enqueued here). Waits out the previous pack first, since its host/device scratch is reused.
+    bool moe_wire_fused_targets(size_t n_values, MoeFusedTargets & tg) {
+#ifndef GGML_USE_CUDA
+        (void) n_values; (void) tg;
+        return false;
+#else
+        moe_wire_.armed = false;
+        moe_wire_wait_inflight();
+        const size_t nbytes = (n_values / 32) * 18;
+        ggml_backend_dev_t dev = ggml_backend_get_device(backend_.get());
+        ggml_backend_buffer_type_t host_buft = dev != nullptr ? ggml_backend_dev_host_buffer_type(dev) : nullptr;
+        ggml_backend_buffer_type_t dev_buft = ggml_backend_get_default_buffer_type(backend_.get());
+        if (moe_wire_zerocopy_enabled() && ggml_backend_cuda_wp_host_dev_ptr != nullptr) {
+            const size_t flag_off = (nbytes + 63) & ~(size_t) 63;
+            uint8_t * const old_h = moe_wire_.h_pinned;
+            if (chunk_pipe_grow(moe_wire_.h_buf, moe_wire_.h_pinned, moe_wire_.h_cap, flag_off + 64, host_buft)) {
+                if (moe_wire_.h_pinned != old_h || moe_wire_.h_dev == nullptr) {
+                    void * hd = nullptr;
+                    moe_wire_.h_dev = ggml_backend_cuda_wp_host_dev_ptr(moe_wire_.h_pinned, &hd) ? static_cast<uint8_t *>(hd) : nullptr;
+                    moe_wire_.seq = 0;
+                    *reinterpret_cast<volatile uint32_t *>(moe_wire_.h_pinned + flag_off) = 0;
+                }
+                if (moe_wire_.h_dev != nullptr) {
+                    moe_wire_.flag     = reinterpret_cast<volatile uint32_t *>(moe_wire_.h_pinned + flag_off);
+                    moe_wire_.flag_dev = moe_wire_.h_dev + flag_off;
+                    tg.packed_out = moe_wire_.h_dev;
+                    tg.flag       = static_cast<uint32_t *>(moe_wire_.flag_dev);
+                    tg.seq        = moe_wire_.seq + 1;
+                    tg.zc         = true;
+                    return true;
+                }
+            }
+        }
+        if (!chunk_pipe_grow(moe_wire_.d_buf, moe_wire_.d_scratch, moe_wire_.d_cap, nbytes, dev_buft) ||
+                !chunk_pipe_grow(moe_wire_.h_buf, moe_wire_.h_pinned, moe_wire_.h_cap, nbytes, host_buft)) {
+            return false;
+        }
+        if (!moe_wire_.ev) {
+            void * ev = ggml_backend_cuda_pipe_event_new();
+            if (ev == nullptr) {
+                return false;
+            }
+            moe_wire_.ev = std::shared_ptr<void>(ev, [](void * p) { ggml_backend_cuda_pipe_event_free(p); });
+        }
+        tg.packed_out = moe_wire_.d_scratch;
+        tg.flag       = nullptr;
+        tg.seq        = 0;
+        tg.zc         = false;
+        return true;
+#endif
+    }
+
+    // After the fused graph was submitted: publish the in-flight pack exactly as moe_wire_enqueue does.
+    void moe_wire_fused_commit(const MoeFusedTargets & tg, ggml_backend_buffer_t io_buf, size_t n_values) {
+#ifdef GGML_USE_CUDA
+        const size_t nbytes = (n_values / 32) * 18;
+        const float * d_src = reinterpret_cast<const float *>(
+            static_cast<char *>(ggml_backend_buffer_get_base(io_buf)) + io_result_offset_);
+        if (tg.zc) {
+            moe_wire_.seq         = tg.seq;
+            moe_wire_.zc_inflight = true;
+        } else {
+            if (!ggml_cuda_expert_wire_d2h_enqueue(backend_.get(), moe_wire_.d_scratch, moe_wire_.h_pinned, nbytes,
+                                                   moe_wire_.ev.get())) {
+                throw std::runtime_error("fused decode: result D2H enqueue failed");
+            }
+            moe_wire_.zc_inflight = false;
+        }
+        moe_wire_.inflight = true;
+        moe_wire_.armed    = true;
+        moe_wire_.d_src    = d_src;
+        moe_wire_.n        = n_values;
+        moe_wire_.nbytes   = nbytes;
+#else
+        (void) tg; (void) io_buf; (void) n_values;
+#endif
+    }
+
+    // WP_MOEV1_ONE_SYNC, compute side: after a moe_v1 graph submit, enqueue the ml8_4 pack of its result on the compute
+    // stream (D2H into pinned host) and record one event. read_result waits on it instead of a full backend sync.
+    // False leaves read_result on the old path (synchronize + device pack). Preconditions: CUDA, async submit, no
+    // pipelined chunk capture, no work-input trace, n a multiple of 32.
+    bool moe_wire_enqueue(ggml_backend_buffer_t io_buf, size_t io_offset, size_t n_values) {
+#ifndef GGML_USE_CUDA
+        (void) io_buf; (void) io_offset; (void) n_values;
+        return false;
+#else
+        moe_wire_.armed = false;
+        if (!submit_async_ || !is_cuda_backend() || chunk_pipe_capture_ != nullptr ||
+                wp_worker_hash_trace_enabled() || n_values == 0 || n_values % 32 != 0 || io_buf == nullptr) {
+            return false;
+        }
+        moe_wire_wait_inflight();   // the previous pack's scratch is reused below
+        const size_t nbytes = (n_values / 32) * 18;
+        ggml_backend_dev_t dev = ggml_backend_get_device(backend_.get());
+        ggml_backend_buffer_type_t host_buft = dev != nullptr ? ggml_backend_dev_host_buffer_type(dev) : nullptr;
+        ggml_backend_buffer_type_t dev_buft = ggml_backend_get_default_buffer_type(backend_.get());
+        // Zero-copy: blocks at [0, nbytes), flag at the next 64-byte boundary. Falls through to the event path if the
+        // host buffer cannot be mapped for the device.
+        if (moe_wire_zerocopy_enabled() && ggml_backend_cuda_wp_host_dev_ptr != nullptr) {
+            const size_t flag_off = (nbytes + 63) & ~(size_t) 63;
+            uint8_t * const old_h = moe_wire_.h_pinned;
+            if (chunk_pipe_grow(moe_wire_.h_buf, moe_wire_.h_pinned, moe_wire_.h_cap, flag_off + 64, host_buft)) {
+                if (moe_wire_.h_pinned != old_h || moe_wire_.h_dev == nullptr) {
+                    void * hd = nullptr;
+                    moe_wire_.h_dev = ggml_backend_cuda_wp_host_dev_ptr(moe_wire_.h_pinned, &hd) ? static_cast<uint8_t *>(hd) : nullptr;
+                    moe_wire_.seq = 0;
+                    *reinterpret_cast<volatile uint32_t *>(moe_wire_.h_pinned + flag_off) = 0;
+                }
+                if (moe_wire_.h_dev != nullptr) {
+                    moe_wire_.flag     = reinterpret_cast<volatile uint32_t *>(moe_wire_.h_pinned + flag_off);
+                    moe_wire_.flag_dev = moe_wire_.h_dev + flag_off;
+                    const float * d_src_zc = reinterpret_cast<const float *>(
+                        static_cast<char *>(ggml_backend_buffer_get_base(io_buf)) + io_offset);
+                    const uint32_t seq = moe_wire_.seq + 1;
+                    if (ggml_cuda_expert_wire_pack_ml8_4_enqueue_zc(backend_.get(), d_src_zc, moe_wire_.h_dev,
+                            moe_wire_.flag_dev, (int64_t) n_values, seq)) {
+                        moe_wire_.seq         = seq;
+                        moe_wire_.inflight    = true;
+                        moe_wire_.zc_inflight = true;
+                        moe_wire_.armed       = true;
+                        moe_wire_.d_src       = d_src_zc;
+                        moe_wire_.n           = n_values;
+                        moe_wire_.nbytes      = nbytes;
+                        return true;
+                    }
+                }
+            }
+            // fall through: event path (buffers below are grown separately)
+        }
+        if (!chunk_pipe_grow(moe_wire_.d_buf, moe_wire_.d_scratch, moe_wire_.d_cap, nbytes, dev_buft) ||
+                !chunk_pipe_grow(moe_wire_.h_buf, moe_wire_.h_pinned, moe_wire_.h_cap, nbytes, host_buft)) {
+            return false;
+        }
+        if (!moe_wire_.ev) {
+            void * ev = ggml_backend_cuda_pipe_event_new();
+            if (ev == nullptr) {
+                return false;
+            }
+            moe_wire_.ev = std::shared_ptr<void>(ev, [](void * p) { ggml_backend_cuda_pipe_event_free(p); });
+        }
+        const float * d_src = reinterpret_cast<const float *>(
+            static_cast<char *>(ggml_backend_buffer_get_base(io_buf)) + io_offset);
+        if (!ggml_cuda_expert_wire_pack_ml8_4_enqueue(backend_.get(), d_src, moe_wire_.d_scratch,
+                moe_wire_.h_pinned, (int64_t) n_values, moe_wire_.ev.get())) {
+            return false;
+        }
+        moe_wire_.inflight = true;
+        moe_wire_.zc_inflight = false;
+        moe_wire_.armed    = true;
+        moe_wire_.d_src    = d_src;
+        moe_wire_.n        = n_values;
+        moe_wire_.nbytes   = nbytes;
+        return true;
+#endif
+    }
+
+    // WP_MOEV1_ONE_SYNC, read side: the armed pack is the result of this read. Wait on its event and do the bookkeeping
+    // synchronize_async would do (it is skipped, so the full stream drain is skipped too).
+    void moe_wire_complete(RequestStats & request_stats) {
+        {
+            const int64_t wait_mode = moe_wire_.zc_inflight ? 2 : (moe_wire_spin_enabled() ? 1 : 0);
+            WpPhaseSpan wait_span(WP_SPAN_RESULT_WAIT, wait_mode);
+            WpStateScope wss(WP_S_GPU_SYNC, -1, 0);
+            moe_wire_wait_inflight();
+        }
+        moe_wire_.armed = false;
+        finalize_work_input_expected();
+        AsyncSubmitState & st = async_submit_state();
+        request_stats.n_vk_fused_fence_waits += st.fused_fence_waits;
+        st.pending = false;
+        st.graph_pending = false;
+        st.fused_fence_waits = 0;
+        st.params.clear();
+        st.ids.clear();
+        st.route_weights.clear();
+        st.work_input_traces.clear();
+    }
+
+    // Serve thread, inside dispatch(): the packed result of the batch-mmid chunk is still on the device in the io
+    // result region. Enqueue pack + D2H + event on the compute stream; no host wait. False leaves the caller to read
+    // the result synchronously (capture is then cleared so that read is a real sync).
+    bool chunk_pipe_enqueue_result(size_t n_values) {
+#ifndef GGML_USE_CUDA
+        (void) n_values;
+        return false;
+#else
+        WpChunkPipeSlot * s = chunk_pipe_capture_;
+        if (s == nullptr || last_compute_path_ == nullptr || std::strcmp(last_compute_path_, "batch-mmid-moe-v1") != 0 ||
+                n_values == 0 || n_values % 32 != 0) {
+            return false;
+        }
+        const size_t nbytes = (n_values / 32) * 18;
+        ggml_backend_buffer_t buf = io_active_ != nullptr ? io_active_ : io_buffer_.get();
+        if (buf == nullptr) {
+            return false;
+        }
+        ggml_backend_dev_t dev = ggml_backend_get_device(backend_.get());
+        ggml_backend_buffer_type_t host_buft = dev != nullptr ? ggml_backend_dev_host_buffer_type(dev) : nullptr;
+        ggml_backend_buffer_type_t dev_buft = ggml_backend_get_default_buffer_type(backend_.get());
+        if (!chunk_pipe_grow(s->d_wire_buf, s->d_wire, s->d_wire_cap, nbytes, dev_buft) ||
+                !chunk_pipe_grow(s->h_wire_buf, s->h_wire, s->h_wire_cap, nbytes, host_buft)) {
+            return false;
+        }
+        if (s->ev_done == nullptr) {
+            s->ev_done = ggml_backend_cuda_pipe_event_new();
+            if (s->ev_done == nullptr) {
+                return false;
+            }
+        }
+        const float * d_src = reinterpret_cast<const float *>(
+            static_cast<char *>(ggml_backend_buffer_get_base(buf)) + io_result_offset_);
+        if (!ggml_cuda_expert_wire_pack_ml8_4_enqueue(backend_.get(), d_src, s->d_wire, s->h_wire,
+                (int64_t) n_values, s->ev_done)) {
+            return false;
+        }
+        s->nbytes = nbytes;
+        s->enqueued = true;
+        return true;
+#endif
+    }
+
+    // Serve thread, prepare_io(): copy the packed activation into the slot's pinned staging so the H2D is truly
+    // async. Waits on the slot's previous H2D first (normally already complete). False = use the pageable source.
+    const uint8_t * chunk_pipe_stage(const uint8_t * packed, size_t nbytes) {
+#ifndef GGML_USE_CUDA
+        (void) packed; (void) nbytes;
+        return nullptr;
+#else
+        WpChunkPipeSlot * s = chunk_pipe_capture_;
+        if (s == nullptr) {
+            return nullptr;
+        }
+        ggml_backend_dev_t dev = ggml_backend_get_device(backend_.get());
+        ggml_backend_buffer_type_t host_buft = dev != nullptr ? ggml_backend_dev_host_buffer_type(dev) : nullptr;
+        if (!chunk_pipe_grow(s->h_stage_buf, s->h_stage, s->h_stage_cap, nbytes, host_buft)) {
+            return nullptr;
+        }
+        if (s->ev_stage == nullptr) {
+            s->ev_stage = ggml_backend_cuda_pipe_event_new();
+            if (s->ev_stage == nullptr) {
+                return nullptr;
+            }
+        }
+        if (s->stage_used) {
+            ggml_backend_cuda_pipe_event_wait(s->ev_stage);
+        }
+        std::memcpy(s->h_stage, packed, nbytes);
+        s->stage_used = true;
+        return s->h_stage;
+#endif
+    }
+
     buffer_ptr     io_src_pinned_;
+    buffer_ptr     result_bf16_pinned_;            // WP_WORKER_RESULT_BF16_D2H staging
+    uint16_t *     result_bf16_base_  = nullptr;
+    size_t         result_bf16_count_ = 0;
+    buffer_ptr     params_pinned_;
+    uint8_t *      params_pinned_base_ = nullptr;
+    size_t         params_pinned_slot_ = 0;
+    size_t         params_pinned_next_ = 0;
     void *         io_src_base_ = nullptr;
     size_t         io_src_size_ = 0;
     bool           io_src_pinned_enabled_ = false;
@@ -25397,6 +28008,19 @@ static void accumulate_request_stats(RequestStats & dst, const RequestStats & sr
 
 class Worker {
 public:
+    // In-process pool owner access (wp-expert-pool.h).
+    DeviceWorker & expert_device(size_t i) { return *devices_.at(i); }
+    const Catalog & expert_catalog() const { return catalog_; }
+
+    // WP_WORKER_CHUNK_PIPELINE forwarders: single-device only (multi-device dispatch fans out to other threads).
+    bool chunk_pipe_capable(const pipe_expert_dispatch_req & r) const {
+        return !multi_device() && devices_.front()->chunk_pipe_capable(r);
+    }
+    WpChunkPipeSlot * chunk_pipe_acquire() { return devices_.front()->chunk_pipe_acquire(); }
+    void chunk_pipe_release(WpChunkPipeSlot * s) { devices_.front()->chunk_pipe_release(s); }
+    bool chunk_pipe_wait_done(WpChunkPipeSlot * s) { return devices_.front()->chunk_pipe_wait_done(s); }
+    void chunk_pipe_set_capture(WpChunkPipeSlot * s) { devices_.front()->chunk_pipe_set_capture(s); }
+
     Worker(
             Catalog catalog,
             const std::string & device,
@@ -25609,6 +28233,15 @@ public:
             // <= this % of the arena's entries (they take a demand/reject victim
             // instead of the oldest spec entry). See
             // wp::HostArena::Config::spec_protect_pct. RAM-arena contents only.
+            // WP_HOST_ARENA_PIN_CAP_PCT (default 90): max % of tier entries WP_EXPERT_PIN_FILE may pin in RAM.
+            // Raise it when the tier is sized to hold every owned page that has no VRAM pin, so each page has
+            // exactly one guaranteed home and nothing is re-read from NVMe.
+            if (const char * e = std::getenv("WP_HOST_ARENA_PIN_CAP_PCT")) {
+                const long v = std::strtol(e, nullptr, 10);
+                if (v >= 0 && v <= 100) {
+                    cfg.pinned_cap_pct = (int) v;
+                }
+            }
             if (const char * e = std::getenv("WP_HOST_ARENA_SPEC_PROTECT_PCT")) {
                 const long v = std::strtol(e, nullptr, 10);
                 if (v >= 0 && v <= 100) {
@@ -25849,6 +28482,125 @@ public:
     // and pin()ned, until pin() refuses (pinned cap) or the arena has no
     // room. Runs once, after the arena bootstrap. A page already Resident
     // (nothing is, at construction) would be pinned in place.
+    // Pages load_pin_file() put into a device slot pool (pinned or seeded). The slot
+    // pool does not set ExpertPage::is_resident, so preload_pinned() skips these by
+    // key: pinning them in RAM too would spend host-tier entries on pages VRAM already
+    // holds, and push the coldest ranked pages out of both tiers onto NVMe.
+    std::set<std::pair<int, int>> vram_pin_keys_;
+
+    // Parallel form of the serial walk in preload_pinned(). Same ranked order and
+    // same arena calls per page, but the reads of up to `window` pages run
+    // together on several threads (WP_ARENA_READ_THREADS / _WINDOW / _CHUNK_MB).
+    // Entries are reserved and landed in rank order on this thread, so the same
+    // pages get pinned. Caller must check the arena is empty at start.
+    void preload_pinned_parallel(const std::vector<size_t> & ranked,
+                                 const std::unordered_map<int, const ExpertPage *> & by_cache_id,
+                                 TestHooks * test_hooks,
+                                 size_t & n_pinned, size_t & n_skipped, uint64_t & bytes) {
+        struct Item {
+            size_t                rank;
+            const ExpertPage *    page;
+            wp::HostArena::Handle handle;
+            void *                data;
+            bool                  ok;
+        };
+        const size_t   window  = wp::wp_parallel_read_window();
+        const unsigned threads = wp::wp_parallel_read_threads();
+        const size_t   chunk   = wp::wp_parallel_read_chunk_bytes();
+        std::map<std::string, int> fds;
+        auto fd_for = [&fds](const std::string & blob) -> int {
+            auto it = fds.find(blob);
+            if (it == fds.end()) {
+                it = fds.emplace(blob, ::open(blob.c_str(), O_RDONLY | O_CLOEXEC)).first;
+            }
+            return it->second;
+        };
+        size_t next = 0;      // next ranked index to examine
+        bool   done = false;
+        while (!done && next < ranked.size()) {
+            // Reserve entries in rank order; skips match the serial walk.
+            std::vector<Item> items;
+            bool refused = false;
+            while (next < ranked.size() && items.size() < window) {
+                const auto it = by_cache_id.find((int) ranked[next]);
+                if (it == by_cache_id.end() || it->second->is_resident ||
+                        vram_pin_keys_.count({ it->second->layer, it->second->expert }) != 0) {
+                    ++next;
+                    continue;
+                }
+                Item item{ next, it->second, wp::HostArena::kInvalidHandle, nullptr, false };
+                if (!arena_.begin_read(it->second->cache_id, /*speculative=*/false,
+                                       &item.data, &item.handle)) {
+                    refused = true;   // nothing evictable: arena full of pins
+                    break;
+                }
+                items.push_back(item);
+                ++next;
+            }
+            if (items.empty()) {
+                if (refused) {
+                    n_skipped = ranked.size() - next;
+                }
+                break;
+            }
+            // Read the window in parallel, in large chunks.
+            std::vector<wp::ReadTask> tasks;
+            for (size_t k = 0; k < items.size(); ++k) {
+                Item & item = items[k];
+                const int fd = fd_for(item.page->blob);
+                item.ok = fd >= 0;
+                if (fd < 0) {
+                    continue;
+                }
+                if (test_hooks != nullptr && test_hooks->read_started) {
+                    test_hooks->read_started(item.page->layer, item.page->expert);
+                }
+                wp::wp_append_chunked_reads(tasks, fd, item.data, item.page->offset,
+                                            item.page->size, chunk, k);
+            }
+            {
+                WpStateScope rd_state(WP_S_READ, -1, 0, 0, items.front().page->layer);
+                wp::wp_run_read_tasks(tasks, threads);
+            }
+            for (const wp::ReadTask & t : tasks) {
+                if (!t.ok) {
+                    items[t.tag].ok = false;
+                }
+            }
+            // Land and pin in rank order, exactly as the serial walk does.
+            for (size_t k = 0; k < items.size(); ++k) {
+                const Item & item = items[k];
+                const ExpertPage & page = *item.page;
+                if (item.ok && test_hooks != nullptr && test_hooks->read_finished) {
+                    test_hooks->read_finished(page.layer, page.expert);
+                }
+                arena_.finish_read(page.cache_id, item.handle, item.ok);
+                if (!item.ok) {
+                    std::cerr << "WARN wp expert worker: WP_EXPERT_PIN_FILE preload read failed for "
+                              << page.layer << " " << page.expert << std::endl;
+                    continue;
+                }
+                if (!arena_.pin(page.cache_id)) {
+                    // Pinned cap: this rank and all later ones are skipped. Drop
+                    // the reads of later window pages the serial walk never started.
+                    n_skipped = ranked.size() - item.rank;
+                    for (size_t j = k + 1; j < items.size(); ++j) {
+                        arena_.finish_read(items[j].page->cache_id, items[j].handle, false);
+                    }
+                    done = true;
+                    break;
+                }
+                ++n_pinned;
+                bytes += page.size;
+            }
+        }
+        for (auto & kv : fds) {
+            if (kv.second >= 0) {
+                ::close(kv.second);
+            }
+        }
+    }
+
     void preload_pinned(TestHooks * test_hooks) {
         const char * const pin_path = std::getenv("WP_EXPERT_PIN_FILE");
         if (pin_path == nullptr || pin_path[0] == '\0' || !arena_.is_initialized() ||
@@ -25865,10 +28617,14 @@ public:
         size_t   n_skipped = 0;   // ranked pages left unpinned once the cap was hit
         uint64_t bytes    = 0;
         const std::vector<size_t> ranked = ranked_pages_from_pin_file();
-        for (size_t rank = 0; rank < ranked.size(); ++rank) {
+        // Parallel walk needs an empty arena; WP_ARENA_PARALLEL_READ=0 keeps the serial walk.
+        if (wp::wp_parallel_read_enabled() && arena_.resident_count() == 0) {
+            preload_pinned_parallel(ranked, by_cache_id, test_hooks, n_pinned, n_skipped, bytes);
+        } else for (size_t rank = 0; rank < ranked.size(); ++rank) {
             const size_t cache_id = ranked[rank];
             const auto it = by_cache_id.find((int) cache_id);
-            if (it == by_cache_id.end() || it->second->is_resident) {
+            if (it == by_cache_id.end() || it->second->is_resident ||
+                    vram_pin_keys_.count({ it->second->layer, it->second->expert }) != 0) {
                 continue;
             }
             const ExpertPage & page = *it->second;
@@ -25987,8 +28743,153 @@ public:
             catalog_.descriptor.expert_last, device_slots_);
     }
 
+    // ---- WP_DISPATCH_DEVICE_PLANE (item 6) -----------------------------------------------------------------
+    // The IPC mappings of the spine's two request slots on this worker's device, set by an accepted ATTACH.
+    struct devplane_state {
+        bool                        attached   = false;
+        uint32_t                    max_tokens = 0;
+        uint32_t                    n_embd     = 0;
+        std::array<const void *, 2> base{};
+    };
+    devplane_state devplane_;
+
+    static bool devplane_wanted() {
+        static const bool on = [] {
+            const char * e = std::getenv("WP_DISPATCH_DEVICE_PLANE");
+            return e != nullptr && std::strcmp(e, "1") == 0;
+        }();
+        return on;
+    }
+
+    // Empty when this worker can serve device-plane requests; otherwise why it refuses the attach (one WARN spine-side).
+    std::string devplane_refusal() const {
+#ifndef GGML_USE_CUDA
+        return "this build has no CUDA/HIP device plane";
+#else
+        if (!devplane_wanted()) {
+            return "WP_DISPATCH_DEVICE_PLANE is off on this worker";
+        }
+        if (devices_.size() != 1) {
+            return "the worker serves more than one device";
+        }
+        if (wp_worker_two_in_flight_enabled()) {
+            return "WP_WORKER_TWO_IN_FLIGHT (lookahead) is on";
+        }
+        if (const char * e = std::getenv("WP_EXPERT_CPU_TIER"); e != nullptr && e[0] != '\0' && std::strcmp(e, "0") != 0) {
+            return "WP_EXPERT_CPU_TIER is on";
+        }
+        if (std::getenv("WP_REQUEST_DUMP") != nullptr) {
+            return "WP_REQUEST_DUMP is on (dumps read the host activations)";
+        }
+        if (wp_worker_hash_trace_enabled()) {
+            return "the work-input hash trace is on (it hashes the host activations)";
+        }
+        return "";
+#endif
+    }
+
+    // WP_DOORBELL: does this worker own (layer, expert)? The doorbell routes by ownership alone (single candidate),
+    // so this must agree with the spine's placement. No placement = every expert this worker serves.
+    bool doorbell_owns(int32_t layer, int32_t expert) const {
+        return !placement_ || placement_->owns(layer, expert);
+    }
+
+    // WP_DOORBELL: the CUDA/HIP device index of this worker's single device, or -1.
+    int doorbell_device() const {
+#ifdef GGML_USE_CUDA
+        return ggml_backend_cuda_devplane_backend_device(devices_.front()->devplane_backend());
+#else
+        return -1;
+#endif
+    }
+
+    // ATTACH: open the spine's two slot handles on this worker's device. The returned ACK says accepted or why not.
+    pipe_expert_devplane_attach_ack devplane_attach(const pipe_expert_devplane_attach & a) {
+        pipe_expert_devplane_attach_ack ack;
+#ifdef GGML_USE_CUDA
+        ack.reason = devplane_refusal();
+        if (!ack.reason.empty()) {
+            return ack;
+        }
+        const pipe_expert_hello self = hello();
+        if (a.n_embd != (uint32_t) self.n_embd) {
+            ack.reason = "device-plane n_embd " + std::to_string(a.n_embd) + " does not match the worker";
+            return ack;
+        }
+        if (a.handles.size() != devplane_.base.size() || a.max_tokens == 0) {
+            ack.reason = "device-plane attach must carry " + std::to_string(devplane_.base.size()) + " slots";
+            return ack;
+        }
+        const int device = ggml_backend_cuda_devplane_backend_device(devices_.front()->devplane_backend());
+        if (device < 0) {
+            ack.reason = "worker device is not a CUDA/HIP device";
+            return ack;
+        }
+        std::array<void *, 2> opened{};
+        for (size_t i = 0; i < opened.size(); ++i) {
+            if (!ggml_backend_cuda_devplane_ipc_open(a.handles[i].data(), device, &opened[i])) {
+                for (size_t j = 0; j < i; ++j) {
+                    ggml_backend_cuda_devplane_ipc_close(opened[j]);
+                }
+                ack.reason = "hipIpcOpenMemHandle failed for slot " + std::to_string(i);
+                return ack;
+            }
+        }
+        for (size_t i = 0; i < opened.size(); ++i) {
+            devplane_.base[i] = opened[i];
+        }
+        devplane_.max_tokens = a.max_tokens;
+        devplane_.n_embd     = a.n_embd;
+        devplane_.attached   = true;
+        ack.accepted = true;
+        ack.reason.clear();
+        std::fprintf(stderr,
+                     "WARN wp expert worker: WP_DISPATCH_DEVICE_PLANE engaged (device %d, %zu slots x %u tokens, n_embd %u)\n",
+                     device, opened.size(), a.max_tokens, a.n_embd);
+#else
+        ack.reason = "this build has no CUDA/HIP device plane";
+#endif
+        return ack;
+    }
+
+    // A PIPE_EXPERT_DEVPLANE_REQ body as a dispatch request marked devplane: rows come from the slot at devplane_row0.
+    // Binds a device-plane request (plain or chunk) to this worker's slot mapping. Throws when not attached, or when
+    // the request's slot or rows fall outside the attached slots. Called on the compute thread, after decode.
+    void devplane_bind(pipe_expert_dispatch_req & r, int32_t n_embd) const {
+        if (!devplane_.attached) {
+            throw std::runtime_error("device-plane request before a successful attach");
+        }
+        if (r.devplane_slot >= devplane_.base.size() || n_embd != (int32_t) devplane_.n_embd ||
+            (uint64_t) r.devplane_row0 + (uint64_t) r.n_tokens > (uint64_t) devplane_.max_tokens) {
+            throw std::runtime_error("device-plane request lies outside its slot");
+        }
+        r.devplane_base = devplane_.base[r.devplane_slot];
+    }
+
+    pipe_expert_dispatch_req devplane_decode_req(const uint8_t * data, size_t len, int32_t n_embd) const {
+        pipe_expert_devplane_req d = pipe_decode_expert_devplane_req(data, len);
+        pipe_expert_dispatch_req r = std::move(d.request);
+        r.devplane       = true;
+        r.devplane_slot  = d.slot;
+        r.devplane_row0  = d.row_offset;
+        r.devplane_count = (size_t) r.n_tokens * (size_t) n_embd;
+        devplane_bind(r, n_embd);
+        return r;
+    }
+
     pipe_expert_hello hello() const {
         pipe_expert_hello result = devices_.front()->hello();
+#ifdef GGML_USE_CUDA
+        // WP_DISPATCH_DEVICE_PLANE: advertise the plane and this device's PCI bus id only when this worker can serve it.
+        if (devplane_wanted() && devplane_refusal().empty()) {
+            char bus[32] = {};
+            const int device = ggml_backend_cuda_devplane_backend_device(devices_.front()->devplane_backend());
+            if (device >= 0 && ggml_backend_cuda_devplane_pci_bus_id(device, bus, sizeof(bus))) {
+                result.devplane_flags = 1u;
+                result.pci_bus_id     = bus;
+            }
+        }
+#endif
         uint64_t slots = 0;
         for (const std::unique_ptr<DeviceWorker> & device : devices_) {
             slots += device->hello().n_slots;
@@ -28554,9 +31455,13 @@ private:
         if (request.activations_view != nullptr) {
             result.activations_view = request.activations_view;
             result.activations_view_size = request.activations_view_size;
+        } else if (request.activations_lazy_n != 0 && request.activations.size() != request.activations_lazy_n) {
+            result.activations_lazy_n = request.activations_lazy_n;   // still deferred: decode from the packed view
         } else {
             result.activations = request.activations;
         }
+        // the packed wire activation: same rows, so the device dequant stays valid for the subrequest
+        result.activations_ml8_4_view = request.activation_ml8_4();
         return result;
     }
 
@@ -28717,6 +31622,7 @@ private:
                 continue;
             }
             pages[device_id].push_back(key);
+            vram_pin_keys_.insert(key);
             if (seed_mode) {
                 pages_counts[device_id].push_back(seed_count);
             }
@@ -29603,6 +32509,26 @@ bool wp_req_log_timeline_enabled() {
 // knob does. It does not by itself fix the allocation (a real fix would
 // reuse the activations buffer across chunks; out of scope here -- see the
 // no-behaviour-change constraint above), it only relocates who pays for it.
+// WP_DISPATCH_DEVICE_PLANE (item 7): decode a PIPE_EXPERT_DEVPLANE_CHUNK into the same chunk struct a host chunk
+// decodes to, with the devplane fields set. No activation bytes exist, so this is cheap enough for the reader thread.
+// The rows are read from the slot later, on the compute thread, by devplane_bind(). row_offset is already absolute
+// (the spine sends devplane_row0 + token_start), so the slot row is row_offset.
+static pipe_expert_dispatch_chunk wp_devplane_chunk_decode(const uint8_t * data, size_t len, int32_t n_embd) {
+    pipe_expert_devplane_chunk d = pipe_decode_expert_devplane_chunk(data, len);
+    pipe_expert_dispatch_chunk c;
+    c.chunk_index  = d.chunk_index;
+    c.chunk_count  = d.chunk_count;
+    c.total_tokens = d.total_tokens;
+    c.token_start  = d.token_start;
+    c.token_end    = d.token_end;
+    c.request      = std::move(d.request.request);
+    c.request.devplane       = true;
+    c.request.devplane_slot  = d.request.slot;
+    c.request.devplane_row0  = d.request.row_offset;
+    c.request.devplane_count = (size_t) c.request.n_tokens * (size_t) n_embd;
+    return c;
+}
+
 bool wp_worker_decode_ahead_enabled() {
     static const bool on = [] {
         const char * e = std::getenv("WP_WORKER_DECODE_AHEAD");
@@ -29692,6 +32618,11 @@ struct WpPipelineFrame {
     pipe_frame_type       type = PIPE_PING;
     uint64_t              seq_id = 0;
     std::vector<uint8_t>  payload;
+    // WP_DOORBELL: a doorbell request is queued as two items, BEGIN (db_begin, db_meta carries the request header)
+    // then ACTS (db_acts). Both are consecutive on the queue. See wp_worker_pipeline_reader_thread.
+    bool                  db_begin = false;
+    bool                  db_acts  = false;
+    WpDoorbellRequest     db_meta;
     uint64_t              hdr_done_ns = 0;
     // Header-recv-return -> body-complete, measured IN THE READER (the
     // thread that actually did the recv) rather than left for the compute
@@ -29770,6 +32701,16 @@ public:
     explicit WpPipelineQueue(size_t max_depth) : max_depth_(max_depth) {}
 
     void set_byte_cap(size_t cap) { byte_cap_ = cap; }
+
+    // Raises (or lowers) the item-count bound at runtime. Used once a doorbell is attached, so the reader can stage
+    // every lane's BEGIN/ACTS pair ahead of compute. Wakes a producer blocked on the old bound.
+    void set_max_depth(size_t depth) {
+        {
+            auto lock = wp_lock_timed(mu_);
+            max_depth_ = depth;
+        }
+        not_full_.notify_all();
+    }
 
     // Blocks while the queue is at max_depth_ items, or (byte_cap_ != 0) at
     // or over the byte cap -- UNLESS the queue is currently empty, in which
@@ -29853,11 +32794,17 @@ public:
         not_full_.notify_all();
     }
 
+    // Producer side: true once close() ran (push() silently drops items after that).
+    bool closed() {
+        auto lock = wp_lock_timed(mu_);
+        return closed_;
+    }
+
     size_t high_water() const { return high_water_.load(std::memory_order_relaxed); }
 
 private:
     struct PendingItem { T item; size_t bytes; };
-    const size_t             max_depth_;
+    size_t                   max_depth_;
     size_t                   byte_cap_ = 0;
     std::mutex               mu_;
     std::condition_variable  not_empty_;
@@ -29891,10 +32838,51 @@ private:
 void wp_worker_pipeline_reader_thread(pipe_socket_t & socket, bool time_recv, bool timeline,
                                       bool decode_ahead, int32_t n_embd,
                                       WpPipelineQueue<WpPipelineFrame> & frames,
-                                      bool act_pool_enabled, WpActivationPool * act_pool) {
+                                      bool act_pool_enabled, WpActivationPool * act_pool,
+                                      WpDoorbellFeed * doorbell) {
     WpThreadScope wp_thread(WP_ROLE_PIPE_READER);
     uint64_t next_ord = 0;
+    // WP_DOORBELL socket-unit tracking. A doorbell pair may only be queued when no socket multi-frame unit is
+    // open: between a socket BEGIN and its ACTS, or between streamed chunks. See the design note in
+    // ~/scratch/decode/struct/doorbell_pipeline_design.txt (rule 3).
+    bool split_open = false;
+    bool chunk_open = false;
     for (;;) {
+        if (doorbell != nullptr && !split_open && !chunk_open) {
+            std::shared_ptr<WpDoorbellRunner> rn = doorbell->get();
+            if (rn && !frames.closed()) {
+                WpDoorbellRequest req;
+                if (rn->try_pop(req)) {
+                    WpPipelineFrame b;
+                    b.ok        = true;
+                    b.type      = PIPE_EXPERT_DISPATCH_BEGIN;
+                    b.seq_id    = req.expect;
+                    b.db_begin  = true;
+                    b.ord       = next_ord++;
+                    b.payload   = std::move(req.begin_payload);
+                    WpPipelineFrame a;
+                    a.ok        = true;
+                    a.type      = PIPE_EXPERT_DISPATCH_ACTS;
+                    a.seq_id    = req.expect;
+                    a.db_acts   = true;
+                    a.ord       = next_ord++;
+                    a.payload   = std::move(req.acts_payload);
+                    const size_t b_bytes = b.payload.size();
+                    const size_t a_bytes = a.payload.size();
+                    if (wp_doorbell_stats_on()) {
+                        req.t_enqueue_ns = wp_doorbell_now_ns();   // WP_DOORBELL_STATS: handed to the pipeline
+                    }
+                    b.db_meta = std::move(req);   // header only: its payload vectors are already moved out
+                    frames.push(std::move(b), b_bytes);
+                    frames.push(std::move(a), a_bytes);
+                    continue;
+                }
+                if (!WpDoorbellRunner::sock_readable(socket.poll_fd())) {
+                    rn->wait_for_work(socket.poll_fd());
+                    continue;
+                }
+            }
+        }
         WpPipelineFrame f;
         f.ord = next_ord++;
         uint64_t hdr_done_ns = 0;
@@ -29903,6 +32891,24 @@ void wp_worker_pipeline_reader_thread(pipe_socket_t & socket, bool time_recv, bo
                                (time_recv || wp_span_on()) ? &hdr_done_ns : nullptr);
         wp_state_recv_split(hdr_done_ns);
         wp_state(WP_S_BOOKKEEP, -1, 0);
+        if (f.ok && doorbell != nullptr) {
+            if (f.type == PIPE_EXPERT_DISPATCH_BEGIN) {
+                split_open = true;
+            } else if (f.type == PIPE_EXPERT_DISPATCH_ACTS || f.type == PIPE_EXPERT_DISPATCH_ACTS_PUBLISH ||
+                       f.type == PIPE_EXPERT_DISPATCH_ACTS_REF) {
+                split_open = false;
+            }
+            if ((f.type == PIPE_EXPERT_DISPATCH_CHUNK || f.type == PIPE_EXPERT_DEVPLANE_CHUNK) &&
+                    f.payload.size() >= 8) {
+                // Chunk header starts with u32 chunk_index, u32 chunk_count (little endian).
+                const uint8_t * p = f.payload.data();
+                const uint32_t idx = (uint32_t) p[0] | ((uint32_t) p[1] << 8) | ((uint32_t) p[2] << 16) |
+                                     ((uint32_t) p[3] << 24);
+                const uint32_t cnt = (uint32_t) p[4] | ((uint32_t) p[5] << 8) | ((uint32_t) p[6] << 16) |
+                                     ((uint32_t) p[7] << 24);
+                chunk_open = idx + 1 < cnt;
+            }
+        }
         f.hdr_done_ns = hdr_done_ns;
         if (wp_span_on()) { f.span_arrive_ns = wp_now_realtime_ns(); }
         if (time_recv && hdr_done_ns != 0) {
@@ -29915,7 +32921,8 @@ void wp_worker_pipeline_reader_thread(pipe_socket_t & socket, bool time_recv, bo
                     std::chrono::system_clock::now().time_since_epoch()).count();
             }
         }
-        if (decode_ahead && f.ok && f.type == PIPE_EXPERT_DISPATCH_CHUNK) {
+        if (decode_ahead && f.ok &&
+            (f.type == PIPE_EXPERT_DISPATCH_CHUNK || f.type == PIPE_EXPERT_DEVPLANE_CHUNK)) {
             const auto t_decode_start = time_recv
                 ? std::chrono::steady_clock::now()
                 : std::chrono::steady_clock::time_point{};
@@ -29923,9 +32930,11 @@ void wp_worker_pipeline_reader_thread(pipe_socket_t & socket, bool time_recv, bo
             std::vector<float> reuse_activations = act_pool_enabled ? act_pool->acquire()
                                                                      : std::vector<float>();
             try {
-                f.decoded_chunk = pipe_decode_expert_dispatch_chunk(
-                    f.payload.data(), f.payload.size(), n_embd,
-                    act_pool_enabled ? &reuse_activations : nullptr);
+                f.decoded_chunk = f.type == PIPE_EXPERT_DEVPLANE_CHUNK
+                    ? wp_devplane_chunk_decode(f.payload.data(), f.payload.size(), n_embd)
+                    : pipe_decode_expert_dispatch_chunk(
+                        f.payload.data(), f.payload.size(), n_embd,
+                        act_pool_enabled ? &reuse_activations : nullptr);
             } catch (const pipe_protocol_error & error) {
                 f.decode_failed = true;
                 f.decode_error_code = error.code;
@@ -29982,6 +32991,204 @@ void wp_worker_pipeline_writer_thread(pipe_socket_t & socket,
             responses.close();
         }
     }
+}
+
+// WP_WORKER_CHUNK_PIPELINE: one job per pipelined chunk, FIFO. The serve thread builds it after dispatch() has
+// enqueued the pack; the completion thread waits on the slot event, copies the packed bytes out of the pinned slot,
+// encodes and sends (through the connection's writer queue), then releases the slot and the activation.
+struct WpChunkPipeJob {
+    WpChunkPipeSlot *          slot = nullptr;
+    pipe_expert_partial_chunk  response;     // partial.partial sized, wire_bytes filled by the completion thread
+    uint64_t                   seq_id = 0;
+    int                        conn_index = -1;
+    std::vector<float>         activations; // handed back to the pool once the chunk is finished
+    bool                       release_activations = false;
+};
+
+class WpChunkPipeCompletion {
+public:
+    using Send = std::function<bool(pipe_frame_type, uint64_t, const uint8_t *, size_t)>;
+
+    WpChunkPipeCompletion(Worker & worker, Send send, WpActivationPool * pool)
+        : worker_(worker), send_(std::move(send)), pool_(pool),
+          thread_([this] { run(); }) {}
+
+    ~WpChunkPipeCompletion() {
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            closed_ = true;
+        }
+        cv_.notify_all();
+        if (thread_.joinable()) {
+            thread_.join();   // finishes every queued job first: slots are released, no response is dropped
+        }
+    }
+
+    void submit(WpChunkPipeJob && job) {
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            queue_.push_back(std::move(job));
+            ++pending_;
+        }
+        cv_.notify_all();
+    }
+
+    // Blocks until every submitted chunk has been sent (or failed). Called before any response that is not pipelined.
+    void drain() {
+        std::unique_lock<std::mutex> lk(mu_);
+        done_cv_.wait(lk, [this] { return pending_ == 0; });
+    }
+
+    bool failed() const { return failed_.load(std::memory_order_acquire); }
+
+private:
+    void run() {
+        for (;;) {
+            WpChunkPipeJob job;
+            {
+                std::unique_lock<std::mutex> lk(mu_);
+                cv_.wait(lk, [this] { return closed_ || !queue_.empty(); });
+                if (queue_.empty()) {
+                    return;   // closed and drained
+                }
+                job = std::move(queue_.front());
+                queue_.pop_front();
+            }
+            process(job);
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                --pending_;
+            }
+            done_cv_.notify_all();
+        }
+    }
+
+    void process(WpChunkPipeJob & job) {
+        bool sent = false;
+        if (worker_.chunk_pipe_wait_done(job.slot)) {
+            try {
+                const size_t nbytes = job.slot->nbytes;
+                job.response.partial.wire_bytes.assign(job.slot->h_wire, job.slot->h_wire + nbytes);
+                job.response.partial.dtype = PIPE_HIDDEN_ML8_4;
+                const std::vector<uint8_t> encoded = pipe_encode_expert_partial_chunk(job.response);
+                sent = send_(PIPE_EXPERT_PARTIAL_CHUNK, job.seq_id, encoded.data(), encoded.size());
+            } catch (const std::exception & error) {
+                std::fprintf(stderr, "wp expert worker: chunk pipeline encode error: %s\n", error.what());
+            }
+        } else {
+            std::fprintf(stderr, "wp expert worker: chunk pipeline GPU completion failed\n");
+        }
+        if (!sent) {
+            // Never drop a response: the spine must see one reply for this sequence, even a failure.
+            failed_.store(true, std::memory_order_release);
+            pipe_error e;
+            e.code = (uint32_t) PIPE_ERR_EXPERT_COMPUTE;
+            e.msg = "chunk pipeline: pipelined chunk could not be completed";
+            try {
+                const std::vector<uint8_t> err = pipe_encode_error(e);
+                send_(PIPE_ERROR, job.seq_id, err.data(), err.size());
+            } catch (const std::exception &) {
+            }
+        }
+        worker_.chunk_pipe_release(job.slot);
+        if (job.release_activations && pool_ != nullptr) {
+            pool_->release(std::move(job.activations));
+        }
+        if (job.conn_index >= 0) {
+            g_worker_conn_request_counts[(size_t) job.conn_index].fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+
+    Worker &                     worker_;
+    Send                         send_;
+    WpActivationPool *           pool_;
+    std::mutex                   mu_;
+    std::condition_variable      cv_;
+    std::condition_variable      done_cv_;
+    std::deque<WpChunkPipeJob>   queue_;
+    size_t                       pending_ = 0;
+    bool                         closed_ = false;
+    std::atomic<bool>            failed_{ false };
+    std::thread                  thread_;   // last: starts only once every member above is constructed
+};
+
+// WP_DOORBELL: PIPE_EXPERT_DOORBELL_ATTACH handler. Maps the segment, registers it on this worker's device, installs
+// the table, validates the lanes and starts the runner. Any failure resets the connection's doorbell state, so the
+// socket path stays in charge of the connection.
+static pipe_expert_doorbell_attach_ack wp_doorbell_attach(Worker & worker, const pipe_expert_doorbell_attach & a,
+                                                          bool pipeline_on, WpDoorbellConn & db) {
+    pipe_expert_doorbell_attach_ack ack;
+    ack.accepted = false;
+    const auto refuse = [&](const std::string & why) {
+        db.reset();
+        ack.accepted = false;
+        ack.reason   = why;
+        return ack;
+    };
+    // Pipelined receive (WP_WORKER_PIPELINE, the default) is supported: the reader thread pulls doorbell requests
+    // (see wp_worker_pipeline_reader_thread). Combinations not analysed for the doorbell stay refused.
+    if (wp_worker_two_in_flight_enabled()) {
+        return refuse("WP_WORKER_TWO_IN_FLIGHT is on; the doorbell does not support lookahead yet");
+    }
+    {
+        const char * cp = std::getenv("WP_WORKER_CHUNK_PIPELINE");
+        if (cp != nullptr && cp[0] == '1') {
+            return refuse("WP_WORKER_CHUNK_PIPELINE=1 is on; the doorbell does not support the chunk completion thread yet");
+        }
+    }
+    if (worker.multi_device()) {
+        return refuse("the worker serves more than one device");
+    }
+    const int device = worker.doorbell_device();
+    if (device < 0) {
+        return refuse("worker device is not a CUDA/HIP device");
+    }
+    const int32_t n_embd = worker.hello().n_embd;
+    // Stop the old runner before its table is replaced. The spine only re-attaches with nothing in flight, so no
+    // request of the old table is lost in practice; any that were queued are dropped here.
+    db.feed.install(nullptr);
+    db.runner.reset();
+    db.cur_valid = false;
+    db.in_acts = false;
+    db.have_pending_acts = false;
+    db.pending_acts.clear();
+    std::string err;
+    if (!db.seg || db.seg->name() != a.shm_name || db.seg->size() != a.shm_size) {
+        db.seg.reset();
+        db.seg = pipe_doorbell_segment::attach(a.shm_name, (size_t) a.shm_size, &err);
+        if (!db.seg) {
+            return refuse("shm attach failed: " + err);
+        }
+    }
+    if (!db.seg->registered()) {
+        if (!db.seg->register_device(device, &err)) {
+            return refuse("hipHostRegister on device " + std::to_string(device) + " failed: " + err);
+        }
+    } else if (db.seg->device() != device) {
+        return refuse("segment is already registered on another device");
+    }
+    if (!db.seg->set_table(a.slots, &err)) {
+        return refuse("table rejected: " + err);
+    }
+    std::vector<WpDoorbellEntry> entries;
+    int32_t * tags = nullptr;
+    uint32_t  n_tags = 0;
+    if (!wp_doorbell_build_entries(*db.seg, n_embd, &entries, &tags, &n_tags, &err)) {
+        return refuse(err);
+    }
+    db.n_embd = n_embd;
+    const size_t n_lanes = entries.size();
+    db.runner = std::make_shared<WpDoorbellRunner>(
+        std::move(entries), n_embd, a.swiglu_clamp,
+        [&worker](int32_t layer, int32_t expert) { return worker.doorbell_owns(layer, expert); },
+        wp_doorbell_spin_ms(), tags, n_tags);
+    db.feed.install(db.runner);
+    ack.accepted = true;
+    ack.reason.clear();
+    db.trace_seen = 0;
+    std::fprintf(stderr, "wp expert worker: WP_DOORBELL attached (device %d, %zu lanes, %zu slots, n_embd %d)\n",
+                 device, n_lanes, a.slots.size(), (int) n_embd);
+    return ack;
 }
 
 int serve_connection(pipe_socket_t & socket, Worker & worker, int conn_index = -1) {
@@ -30510,6 +33717,8 @@ int serve_connection(pipe_socket_t & socket, Worker & worker, int conn_index = -
     // because the buffer is only ever read between its own encode and the send
     // that immediately follows, inside one loop iteration on this thread.
     std::vector<uint8_t> encode_buf;
+    // WP_DOORBELL: per-connection doorbell state. Inert until a DOORBELL_ATTACH is accepted (see wp_doorbell_attach).
+    WpDoorbellConn db;
     bool                  shm_request = false;
     bool                  shm_request_consumed = false;
     pipe_expert_shm_ref   shm_request_ref;
@@ -30589,7 +33798,7 @@ int serve_connection(pipe_socket_t & socket, Worker & worker, int conn_index = -
         pipeline_threads.reader = std::thread(wp_worker_pipeline_reader_thread,
             std::ref(socket), time_recv, wp_req_log_timeline_enabled(),
             wp_worker_decode_ahead_enabled(), mine.n_embd, std::ref(pipeline_frames),
-            act_pool_enabled, &activation_pool);
+            act_pool_enabled, &activation_pool, &db.feed);
         pipeline_threads.writer = std::thread(wp_worker_pipeline_writer_thread,
             std::ref(socket), std::ref(pipeline_responses), std::ref(pipeline_write_failed));
         pipeline_threads.started = true;
@@ -30606,6 +33815,10 @@ int serve_connection(pipe_socket_t & socket, Worker & worker, int conn_index = -
     // order the single-threaded path would have sent them in.
     const auto send_response_frame = [&](pipe_frame_type resp_type, uint64_t resp_seq,
                                          const uint8_t * data, size_t len) -> bool {
+        // WP_DOORBELL: the doorbell's ACTS partial goes into the lane's rows, not onto the socket.
+        if (db.in_acts && resp_type == PIPE_EXPERT_PARTIAL) {
+            return db.write_partial(data, len);
+        }
         if (!pipeline_on) {
             WpStateScope ss(WP_S_SEND, -1, (uint32_t) resp_seq);
             return pipe_send_frame(socket, resp_type, resp_seq, data, len);
@@ -30626,6 +33839,12 @@ int serve_connection(pipe_socket_t & socket, Worker & worker, int conn_index = -
     // encoded bytes to send_response_frame instead of sending them directly.
     const auto send_response_error = [&](uint64_t resp_seq, pipe_error_code code,
                                          const std::string & msg) -> bool {
+        // WP_DOORBELL: a failed doorbell request fails its lane (ctrl->fail, flag released) instead of the socket.
+        // The caller still returns and closes the connection, as it does for any error.
+        if (db.cur_valid) {
+            db.fail_cur(msg);
+            return true;
+        }
         if (!pipeline_on) {
             WpStateScope ss(WP_S_SEND, -1, (uint32_t) resp_seq);
             return pipe_send_error(socket, resp_seq, code, msg);
@@ -30642,6 +33861,30 @@ int serve_connection(pipe_socket_t & socket, Worker & worker, int conn_index = -
         return send_response_frame(PIPE_ERROR, resp_seq, encoded.data(), encoded.size());
     };
 
+    // WP_WORKER_CHUNK_PIPELINE: completion thread for pipelined streamed chunks. Constructed only when the knob is on
+    // AND the writer queue exists (pipeline_on): completions must go through pipeline_responses, which is mutex-
+    // guarded, so the completion thread can share it with the serve thread. Declared after activation_pool and
+    // pipeline_threads so it is destroyed first (it joins before the socket and the pool go away).
+    std::optional<WpChunkPipeCompletion> chunk_pipe_completion;
+    {
+        static const bool chunk_pipe_env = [] {
+            const char * e = std::getenv("WP_WORKER_CHUNK_PIPELINE");
+            return e != nullptr && e[0] == '1';
+        }();
+        if (chunk_pipe_env && pipeline_on) {
+            chunk_pipe_completion.emplace(worker,
+                [&](pipe_frame_type t, uint64_t s, const uint8_t * d, size_t n) {
+                    return send_response_frame(t, s, d, n);
+                },
+                &activation_pool);
+        }
+    }
+    const auto chunk_pipe_drain = [&]() {
+        if (chunk_pipe_completion) {
+            chunk_pipe_completion->drain();
+        }
+    };
+
     // Comma operator so the pump runs before EVERY recv, including after the
     // PING branch's `continue` -- appending it to the loop body would skip
     // that. With the pipeline engaged the pump is skipped entirely (see
@@ -30654,6 +33897,41 @@ int serve_connection(pipe_socket_t & socket, Worker & worker, int conn_index = -
     // queue directly waits on exactly the right condition instead.
     // Direct path recv: header wait is S_IDLE, body is S_RECV (split at hdr_done).
     const auto recv_direct_frame = [&]() -> bool {
+        db.in_acts = false;
+        if (db.have_pending_acts) {
+            // ACTS half of the doorbell request whose BEGIN half was the previous iteration.
+            db.have_pending_acts = false;
+            db.in_acts = true;
+            type        = PIPE_EXPERT_DISPATCH_ACTS;
+            seq_id      = db.cur.expect;
+            payload     = std::move(db.pending_acts);
+            hdr_done_ns = 0;
+            return true;
+        }
+        if (db.active()) {
+            for (;;) {
+                WpDoorbellRequest req;
+                if (db.runner->try_pop(req)) {
+                    if (wp_doorbell_stats_on()) {
+                        req.t_enqueue_ns = wp_doorbell_now_ns();   // direct path: handed over at the pop
+                    }
+                    db.cur = std::move(req);
+                    db.cur_valid = true;
+                    db.note_begin_taken();
+                    db.pending_acts = std::move(db.cur.acts_payload);
+                    db.have_pending_acts = true;
+                    type        = PIPE_EXPERT_DISPATCH_BEGIN;
+                    seq_id      = db.cur.expect;
+                    payload     = std::move(db.cur.begin_payload);
+                    hdr_done_ns = 0;
+                    return true;
+                }
+                if (WpDoorbellRunner::sock_readable(socket.poll_fd())) {
+                    break;
+                }
+                db.runner->wait_for_work(socket.poll_fd());
+            }
+        }
         wp_state(WP_S_IDLE, -1, 0);
         const bool ok = pipe_recv_frame(socket, type, seq_id, payload,
                                         (time_recv || wp_span_on()) ? &hdr_done_ns : nullptr);
@@ -30718,8 +33996,23 @@ int serve_connection(pipe_socket_t & socket, Worker & worker, int conn_index = -
     while (pipeline_on
                ? [&] {
                      WpPipelineFrame f;
-                     if (!pipeline_frames.pop(f) || !f.ok) {
-                         return false;
+                     for (;;) {
+                         if (!pipeline_frames.pop(f) || !f.ok) {
+                             return false;
+                         }
+                         // WP_DOORBELL: an ACTS whose BEGIN already failed its lane (cur_valid cleared by fail_cur)
+                         // is dropped here; the lane was answered through ctrl->fail.
+                         if (f.db_acts && !db.cur_valid) {
+                             continue;
+                         }
+                         break;
+                     }
+                     // WP_DOORBELL: per-frame doorbell state, mirroring recv_direct_frame.
+                     db.in_acts = f.db_acts;
+                     if (f.db_begin) {
+                         db.cur = std::move(f.db_meta);
+                         db.cur_valid = true;
+                         db.note_begin_taken();   // WP_DOORBELL_STATS: compute start
                      }
                      type        = f.type;
                      seq_id      = f.seq_id;
@@ -30743,7 +34036,7 @@ int serve_connection(pipe_socket_t & socket, Worker & worker, int conn_index = -
                      pipeline_ns_req_decode_ahead = f.ns_req_decode_ahead;
                      return true;
                  }()
-               : (await_request(), recv_direct_frame())) {
+               : (db.active() ? (void) 0 : await_request(), recv_direct_frame())) {
         // Bracket this whole iteration -- see FrameResidency above. Declared
         // FIRST so it spans every branch below, including the ones that
         // `continue` (PING, PREFETCH_HINT, BEGIN) and the ones that return.
@@ -30770,10 +34063,14 @@ int serve_connection(pipe_socket_t & socket, Worker & worker, int conn_index = -
                              type == PIPE_EXPERT_DISPATCH_ACTS ||
                              type == PIPE_EXPERT_DISPATCH_ACTS_PUBLISH ||
                              type == PIPE_EXPERT_DISPATCH_ACTS_REF ||
-                             type == PIPE_EXPERT_DISPATCH_CHUNK),
+                             type == PIPE_EXPERT_DISPATCH_CHUNK ||
+                             type == PIPE_EXPERT_DEVPLANE_CHUNK),
             (uint32_t) seq_id, pipeline_on ? pipeline_span_arrive : 0);
         // Segment stamps. Reuse the scope's own start so the two agree exactly.
         const bool seg_trace = frame_trace_enabled();
+        if (type != PIPE_EXPERT_DISPATCH_CHUNK && type != PIPE_EXPERT_DEVPLANE_CHUNK) {
+            chunk_pipe_drain();   // WP_WORKER_CHUNK_PIPELINE: pipelined chunk replies go out before this frame's reply
+        }
         const std::chrono::steady_clock::time_point t_frame =
             frame_residency_scope.started;
         // "The whole frame is in hand." Identical to t_frame when the frame
@@ -30827,10 +34124,51 @@ int serve_connection(pipe_socket_t & socket, Worker & worker, int conn_index = -
                 }
             }
         } park_scope{ worker, conn_index, stream_dispatch.active };
-        if (type == PIPE_EXPERT_DISPATCH_REQ || type == PIPE_EXPERT_SHM_DISPATCH_REQ ||
+        // WP_DISPATCH_DEVICE_PLANE: map the spine's request slots, or refuse with the reason. One ACK either way.
+        if (type == PIPE_EXPERT_DEVPLANE_ATTACH) {
+            pipe_expert_devplane_attach_ack ack;
+            try {
+                ack = worker.devplane_attach(pipe_decode_expert_devplane_attach(payload.data(), payload.size()));
+            } catch (const std::exception & error) {
+                ack.accepted = false;
+                ack.reason   = error.what();
+            }
+            const std::vector<uint8_t> ack_payload = pipe_encode_expert_devplane_attach_ack(ack);
+            if (!send_response_frame(PIPE_EXPERT_DEVPLANE_ATTACH_ACK, seq_id, ack_payload.data(), ack_payload.size())) {
+                return 1;
+            }
+            continue;
+        }
+        // WP_DOORBELL: attach the shm segment and slot table, or refuse. One ACK either way.
+        if (type == PIPE_EXPERT_DOORBELL_ATTACH) {
+            pipe_expert_doorbell_attach_ack ack;
+            try {
+                ack = wp_doorbell_attach(worker, pipe_decode_expert_doorbell_attach(payload.data(), payload.size()),
+                                         pipeline_on, db);
+                // WP_DOORBELL: each lane contributes one BEGIN and one ACTS item. Let the reader stage up to
+                // WP_DOORBELL_QUEUE_LANES_MAX lanes' pairs ahead of compute (FIFO order is unchanged). WP_DOORBELL_SERIAL=1
+                // keeps the pipeline's default depth for A/B.
+                if (ack.accepted && pipeline_on && db.active() && !wp_doorbell_serial_on()) {
+                    constexpr size_t WP_DOORBELL_QUEUE_LANES_MAX = 16;
+                    pipeline_frames.set_max_depth(WP_WORKER_PIPELINE_QUEUE_DEPTH +
+                        2 * std::min<size_t>(db.runner->n_entries(), WP_DOORBELL_QUEUE_LANES_MAX));
+                }
+            } catch (const std::exception & error) {
+                db.reset();
+                ack.accepted = false;
+                ack.reason   = error.what();
+            }
+            const std::vector<uint8_t> ack_payload = pipe_encode_expert_doorbell_attach_ack(ack);
+            if (!send_response_frame(PIPE_EXPERT_DOORBELL_ATTACH_ACK, seq_id, ack_payload.data(), ack_payload.size())) {
+                return 1;
+            }
+            continue;
+        }
+        if (type == PIPE_EXPERT_DISPATCH_REQ || type == PIPE_EXPERT_DEVPLANE_REQ ||
+            type == PIPE_EXPERT_SHM_DISPATCH_REQ ||
             type == PIPE_EXPERT_DISPATCH_BEGIN || type == PIPE_EXPERT_DISPATCH_ACTS ||
             type == PIPE_EXPERT_DISPATCH_ACTS_PUBLISH || type == PIPE_EXPERT_DISPATCH_ACTS_REF ||
-            type == PIPE_EXPERT_DISPATCH_CHUNK) {
+            type == PIPE_EXPERT_DISPATCH_CHUNK || type == PIPE_EXPERT_DEVPLANE_CHUNK) {
             std::string park_err;
             const int park_mode = worker.park_frame_enter(
                 conn_index, stream_dispatch.active, park_err);
@@ -30883,13 +34221,15 @@ int serve_connection(pipe_socket_t & socket, Worker & worker, int conn_index = -
             }
         } park_txn_probe{ park_scope, worker };
         if (stream_dispatch.active &&
-            (type != PIPE_EXPERT_DISPATCH_CHUNK || seq_id != stream_dispatch.seq_id)) {
+            ((type != PIPE_EXPERT_DISPATCH_CHUNK && type != PIPE_EXPERT_DEVPLANE_CHUNK) ||
+             seq_id != stream_dispatch.seq_id)) {
             send_response_error(seq_id, PIPE_ERR_BAD_FRAME,
                                 "frame is not legal between streamed dispatch chunks");
             return 1;
         }
-        const bool stream_partials = wp_worker_stream_partials_enabled() &&
+        const bool stream_partials = wp_worker_stream_partials_enabled() && !db.in_acts &&
                                      type != PIPE_EXPERT_DISPATCH_CHUNK &&
+                                     type != PIPE_EXPERT_DEVPLANE_CHUNK &&
                                      type != PIPE_EXPERT_SHM_DISPATCH_REQ;
         size_t stream_sent_count = 0;
         std::chrono::steady_clock::time_point stream_first_sent;
@@ -31044,6 +34384,10 @@ int serve_connection(pipe_socket_t & socket, Worker & worker, int conn_index = -
                 type = PIPE_EXPERT_DISPATCH_REQ;
             } catch (const pipe_protocol_error & error) {
                 send_response_error(seq_id, error.code, error.what());
+                if (db.take_lane_failed()) {
+                    worker.abandon_split_dispatch(conn_index);
+                    continue;
+                }
                 return 1;
             }
         }
@@ -31080,9 +34424,17 @@ int serve_connection(pipe_socket_t & socket, Worker & worker, int conn_index = -
                 worker.begin_split_dispatch(split_log_begin, seq_id, conn_index, &gpu_lock);
             } catch (const pipe_protocol_error & error) {
                 send_response_error(seq_id, error.code, error.what());
+                if (db.take_lane_failed()) {
+                    worker.abandon_split_dispatch(conn_index);
+                    continue;
+                }
                 return 1;
             } catch (const std::exception & error) {
                 send_response_error(seq_id, PIPE_ERR_EXPERT_COMPUTE, error.what());
+                if (db.take_lane_failed()) {
+                    worker.abandon_split_dispatch(conn_index);
+                    continue;
+                }
                 return 1;
             }
             continue;
@@ -31147,6 +34499,25 @@ int serve_connection(pipe_socket_t & socket, Worker & worker, int conn_index = -
                     wp_worker_hash_emit(seq_id, response.layer, device, response.partial);
                 }
                 const bool sent1 = stream_sent_count != 0 || send_legacy_response(response, split_log_stats);
+                // WP_DOORBELL_TRACE: same fields on both paths. Doorbell rows are the rows write_partial just wrote
+                // (phantom rows zeroed); socket rows are the computed partial as sent.
+                if (wp_doorbell_trace_on() && db.trace_seen < wp_doorbell_trace_budget()) {
+                    double act_sum = 0.0, act_abs = 0.0, resp_sum = 0.0, resp_abs = 0.0;
+                    wp_doorbell_checksum(acts.activations.data(), acts.activations.size(), &act_sum, &act_abs);
+                    if (db.in_acts) {
+                        resp_sum = db.last_resp_sum;
+                        resp_abs = db.last_resp_abs;
+                    } else {
+                        wp_doorbell_checksum(response.partial.data(), response.partial.size(), &resp_sum, &resp_abs);
+                    }
+                    const bool dbpath = db.in_acts;
+                    wp_doorbell_trace_line(dbpath ? "db" : "sock", db.trace_seen, split_log_begin.layer,
+                                           split_log_begin.n_tokens,
+                                           dbpath && db.cur.valid.size() == split_log_begin.n_tokens
+                                               ? db.cur.valid.data() : nullptr,
+                                           split_log_begin.assignments, act_sum, act_abs, resp_sum, resp_abs);
+                    ++db.trace_seen;
+                }
                 // Stamped before the bookkeeping below so ns_resp_send is
                 // exactly encode + unlock + send + relock -- the worker->spine
                 // leg, and the last thing that is still inside the spine's wait.
@@ -31154,6 +34525,10 @@ int serve_connection(pipe_socket_t & socket, Worker & worker, int conn_index = -
                     ? std::chrono::steady_clock::now()
                     : std::chrono::steady_clock::time_point{};
                 if (!sent1) {
+                    if (db.take_lane_failed()) {
+                        worker.abandon_split_dispatch(conn_index);
+                        continue;
+                    }
                     return 1;
                 }
                 if (conn_index >= 0) {
@@ -31188,9 +34563,17 @@ int serve_connection(pipe_socket_t & socket, Worker & worker, int conn_index = -
                 worker.spec_pagein_after_dispatch();
             } catch (const pipe_protocol_error & error) {
                 send_response_error(seq_id, error.code, error.what());
+                if (db.take_lane_failed()) {
+                    worker.abandon_split_dispatch(conn_index);
+                    continue;
+                }
                 return 1;
             } catch (const std::exception & error) {
                 send_response_error(seq_id, PIPE_ERR_EXPERT_COMPUTE, error.what());
+                if (db.take_lane_failed()) {
+                    worker.abandon_split_dispatch(conn_index);
+                    continue;
+                }
                 return 1;
             }
             continue;
@@ -31300,9 +34683,17 @@ int serve_connection(pipe_socket_t & socket, Worker & worker, int conn_index = -
                 worker.spec_pagein_after_dispatch();
             } catch (const pipe_protocol_error & error) {
                 send_response_error(seq_id, error.code, error.what());
+                if (db.take_lane_failed()) {
+                    worker.abandon_split_dispatch(conn_index);
+                    continue;
+                }
                 return 1;
             } catch (const std::exception & error) {
                 send_response_error(seq_id, PIPE_ERR_EXPERT_COMPUTE, error.what());
+                if (db.take_lane_failed()) {
+                    worker.abandon_split_dispatch(conn_index);
+                    continue;
+                }
                 return 1;
             }
             continue;
@@ -31410,15 +34801,23 @@ int serve_connection(pipe_socket_t & socket, Worker & worker, int conn_index = -
                 worker.spec_pagein_after_dispatch();
             } catch (const pipe_protocol_error & error) {
                 send_response_error(seq_id, error.code, error.what());
+                if (db.take_lane_failed()) {
+                    worker.abandon_split_dispatch(conn_index);
+                    continue;
+                }
                 return 1;
             } catch (const std::exception & error) {
                 send_response_error(seq_id, PIPE_ERR_EXPERT_COMPUTE, error.what());
+                if (db.take_lane_failed()) {
+                    worker.abandon_split_dispatch(conn_index);
+                    continue;
+                }
                 return 1;
             }
             continue;
         }
 #endif // __linux__
-        if (type == PIPE_EXPERT_DISPATCH_CHUNK) {
+        if (type == PIPE_EXPERT_DISPATCH_CHUNK || type == PIPE_EXPERT_DEVPLANE_CHUNK) {
             try {
                 // WP_WORKER_DECODE_AHEAD=1: the reader thread already decoded
                 // this frame (or already hit the exact error decoding it
@@ -31451,13 +34850,19 @@ int serve_connection(pipe_socket_t & socket, Worker & worker, int conn_index = -
                     std::vector<float> reuse_activations = act_pool_enabled
                         ? activation_pool.acquire() : std::vector<float>();
                     WpStateScope dec_st_15(WP_S_DECODE, -1, (uint32_t) seq_id);
-                    chunk = pipe_decode_expert_dispatch_chunk(
-                        payload.data(), payload.size(), mine.n_embd,
-                        act_pool_enabled ? &reuse_activations : nullptr);
+                    chunk = type == PIPE_EXPERT_DEVPLANE_CHUNK
+                        ? wp_devplane_chunk_decode(payload.data(), payload.size(), mine.n_embd)
+                        : pipe_decode_expert_dispatch_chunk(
+                            payload.data(), payload.size(), mine.n_embd,
+                            act_pool_enabled ? &reuse_activations : nullptr);
                     ns_req_decode_frame = time_recv
                         ? (uint64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(
                               std::chrono::steady_clock::now() - t_chunk_decode_start).count()
                         : 0;
+                }
+                // WP_DISPATCH_DEVICE_PLANE: bind a devplane chunk to this worker's slot mapping (both decode paths).
+                if (chunk.request.devplane) {
+                    worker.devplane_bind(chunk.request, mine.n_embd);
                 }
                 if (!stream_dispatch.active) {
                     if (chunk.chunk_index != 0 || chunk.token_start != 0) {
@@ -31516,8 +34921,72 @@ int serve_connection(pipe_socket_t & socket, Worker & worker, int conn_index = -
                         (uint64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(
                             t_pre_dispatch - t_chunk_decode_start).count();
                 }
-                const pipe_expert_partial partial = worker.dispatch(
+                // WP_WORKER_CHUNK_PIPELINE: capture the result pack on the compute stream instead of waiting for it.
+                // Non-pipelined chunks drain the completion thread first so responses stay in submission order.
+                WpChunkPipeSlot * pipe_slot = nullptr;
+                if (chunk_pipe_completion && g_worker_gpu_mutex == nullptr && ref_log == nullptr &&
+                        req_log == nullptr && worker.chunk_pipe_capable(chunk.request)) {
+                    pipe_slot = worker.chunk_pipe_acquire();
+                }
+                struct ChunkPipeScope {
+                    Worker & w;
+                    WpChunkPipeSlot * slot;
+                    bool submitted = false;
+                    ~ChunkPipeScope() {
+                        w.chunk_pipe_set_capture(nullptr);
+                        if (slot != nullptr && !submitted) {
+                            w.chunk_pipe_release(slot);
+                        }
+                    }
+                } pipe_scope{ worker, pipe_slot };
+                if (pipe_slot != nullptr) {
+                    worker.chunk_pipe_set_capture(pipe_slot);
+                }
+                pipe_expert_partial partial = worker.dispatch(
                     chunk.request, request_stats, std::nullopt, conn_index, seq_id, {});
+                worker.chunk_pipe_set_capture(nullptr);
+                if (pipe_slot != nullptr && pipe_slot->enqueued && !pipe_slot->read_sync) {
+                    WpChunkPipeJob job;
+                    job.slot = pipe_slot;
+                    job.seq_id = seq_id;
+                    job.conn_index = conn_index;
+                    job.response.chunk_index = chunk.chunk_index;
+                    job.response.chunk_count = chunk.chunk_count;
+                    job.response.total_tokens = chunk.total_tokens;
+                    job.response.token_start = chunk.token_start;
+                    job.response.token_end = chunk.token_end;
+                    job.response.partial = std::move(partial);
+                    if (act_pool_enabled && !chunk.request.devplane) {
+                        job.activations = std::move(chunk.request.activations);
+                        job.release_activations = true;
+                    }
+                    chunk_pipe_completion->submit(std::move(job));
+                    pipe_scope.submitted = true;
+                    {
+                        static std::atomic<uint64_t> s_pipe_n{0};
+                        const uint64_t n = ++s_pipe_n;
+                        if (n == 1 || n % 2000 == 0) {
+                            std::fprintf(stderr, "wp expert worker: chunk pipeline engaged, %llu chunks pipelined\n",
+                                         (unsigned long long) n);
+                        }
+                    }
+                    worker.spec_pagein_after_dispatch();
+                    ++stream_dispatch.next_index;
+                    stream_dispatch.next_start = chunk.token_end;
+                    if (stream_dispatch.next_index == stream_dispatch.chunk_count) {
+                        stream_dispatch = {};
+                    }
+                    continue;
+                }
+                if (pipe_slot != nullptr) {
+                    static std::atomic<uint64_t> s_pipe_fb{0};
+                    const uint64_t n = ++s_pipe_fb;
+                    if (n == 1 || n % 2000 == 0) {
+                        std::fprintf(stderr, "wp expert worker: chunk pipeline fallback (slot taken but read synchronously), %llu\n",
+                                     (unsigned long long) n);
+                    }
+                }
+                chunk_pipe_drain();   // synchronous reply from here on: nothing pipelined may still be ahead of it
                 if (wp_worker_hash_trace_enabled()) {
                     const char * device = worker.device_count() == 1
                         ? worker.device_name(0).c_str() : "fold";
@@ -31586,17 +35055,28 @@ int serve_connection(pipe_socket_t & socket, Worker & worker, int conn_index = -
                 // allocating. Skipped on any exception path below (the
                 // buffer is simply freed instead) -- rare, and every such
                 // path already returns 1 and ends the connection.
-                if (act_pool_enabled) {
+                // A devplane chunk has no host activation bytes to recycle (its rows are in the slot).
+                if (act_pool_enabled && !chunk.request.devplane) {
                     activation_pool.release(std::move(chunk.request.activations));
                 }
             } catch (const pipe_protocol_error & error) {
                 std::fprintf(stderr, "wp expert worker: protocol error (code %d): %s\n",
                              (int) error.code, error.what());
+                chunk_pipe_drain();
                 send_response_error(seq_id, error.code, error.what());
+                if (db.take_lane_failed()) {
+                    worker.abandon_split_dispatch(conn_index);
+                    continue;
+                }
                 return 1;
             } catch (const std::exception & error) {
                 std::fprintf(stderr, "wp expert worker: compute error: %s\n", error.what());
+                chunk_pipe_drain();
                 send_response_error(seq_id, PIPE_ERR_EXPERT_COMPUTE, error.what());
+                if (db.take_lane_failed()) {
+                    worker.abandon_split_dispatch(conn_index);
+                    continue;
+                }
                 return 1;
             }
             continue;
@@ -31606,7 +35086,7 @@ int serve_connection(pipe_socket_t & socket, Worker & worker, int conn_index = -
                                 "frame is not legal between dispatch BEGIN and ACTS");
             return 1;
         }
-        if (type != PIPE_EXPERT_DISPATCH_REQ) {
+        if (type != PIPE_EXPERT_DISPATCH_REQ && type != PIPE_EXPERT_DEVPLANE_REQ) {
             send_response_error(seq_id, PIPE_ERR_BAD_FRAME, "expected expert dispatch request");
             return 1;
         }
@@ -31629,7 +35109,9 @@ int serve_connection(pipe_socket_t & socket, Worker & worker, int conn_index = -
                 ? pipe_expert_dispatch_req()
                 : (shm_request
                     ? pipe_decode_expert_dispatch_req_view(request_data, request_length, mine.n_embd)
-                    : pipe_decode_expert_dispatch_req(request_data, request_length, mine.n_embd));
+                    : (type == PIPE_EXPERT_DEVPLANE_REQ
+                        ? worker.devplane_decode_req(request_data, request_length, mine.n_embd)
+                        : pipe_decode_expert_dispatch_req(request_data, request_length, mine.n_embd)));
             if (!la_taken) {
                 worker.tail_skip_filter(la_decoded);   // a prepared N+1 was filtered at prepare
             }
@@ -31707,6 +35189,20 @@ int serve_connection(pipe_socket_t & socket, Worker & worker, int conn_index = -
                                   /* notes_done = */ true)
                 : worker.dispatch(request, request_stats, std::nullopt, conn_index, seq_id,
                                   stream_callback, /* lookahead = */ false, la_notes_done);
+            // WP_DOORBELL_TRACE: monolithic DISPATCH_REQ emits the same WPDBG line as the split path (path=sock).
+            // Activations are the decoded f32 rows; the partial is the computed response that is sent.
+            if (wp_doorbell_trace_on() && !request.devplane && db.trace_seen < wp_doorbell_trace_budget()) {
+                double act_sum = 0.0, act_abs = 0.0, resp_sum = 0.0, resp_abs = 0.0;
+                wp_doorbell_checksum(request.activation_data(), request.activation_size(), &act_sum, &act_abs);
+                wp_doorbell_checksum(response.partial.data(), response.partial.size(), &resp_sum, &resp_abs);
+                std::vector<pipe_expert_assignment> asg = request.assignments;
+                std::sort(asg.begin(), asg.end(), [](const pipe_expert_assignment & x, const pipe_expert_assignment & y) {
+                    return x.expert_id < y.expert_id;
+                });
+                wp_doorbell_trace_line("sock", db.trace_seen, request.layer, request.n_tokens, nullptr, asg,
+                                       act_sum, act_abs, resp_sum, resp_abs);
+                ++db.trace_seen;
+            }
             if (la_taken) {
                 worker.lookahead_note_wait(conn_index,
                     request_stats.ns_wait + request_stats.ns_cpu_tier_wait, seq_id, request.layer);
@@ -32163,6 +35659,34 @@ struct ParkControl {
 
 } // namespace
 
+// MAD-LAB load-phase stop deferral (declared in wp-expert-worker.h).
+namespace {
+volatile sig_atomic_t g_load_term_sig = 0;
+
+void load_phase_signal_handler(int sig) {
+    g_load_term_sig = sig;
+}
+
+} // namespace
+
+int load_phase_term_signal() {
+    return (int) g_load_term_sig;
+}
+
+void install_load_phase_signal_handlers() {
+#if defined(__linux__)
+    struct sigaction sa;
+    std::memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = load_phase_signal_handler;
+    sa.sa_flags   = SA_RESTART;
+    sigemptyset(&sa.sa_mask);
+    ::sigaction(SIGTERM, &sa, nullptr);
+    ::sigaction(SIGINT, &sa, nullptr);
+#endif
+}
+
+
+
 void apply_other_cpus_early() {
 #if defined(__linux__)
     const char * e = std::getenv("WP_EXPERT_OTHER_CPUS");
@@ -32302,6 +35826,31 @@ private:
     std::thread                             thread_;
 };
 
+// --placement FILE / --placement-owner / --placement-default -> the owned coverage.
+// Shared by run() and the in-process engine so both build the same worker.
+static std::shared_ptr<const wp::PlacementCoverage> load_placement_coverage(
+        const Options & options, const Catalog & catalog) {
+    std::shared_ptr<const wp::PlacementCoverage> placement;
+    if (!options.placement_file.empty()) {
+        if (catalog.descriptor.sliced) {
+            throw std::invalid_argument("--placement is not supported with width-sliced expert shards");
+        }
+        const wp::PlacementFile file = wp::load_placement_file(options.placement_file.string());
+        std::vector<wp::placement_key> universe;
+        universe.reserve(catalog.pages.size());
+        for (const auto & kv : catalog.pages) {
+            universe.push_back(kv.first);
+        }
+        placement = std::make_shared<const wp::PlacementCoverage>(
+            wp::placement_coverage_for(file, options.placement_owner, options.placement_default, universe));
+        std::fprintf(stderr,
+                     "wp expert worker: placement owner=%s default=%d owned=%zu of %zu pages file=%s\n",
+                     options.placement_owner.c_str(), options.placement_default ? 1 : 0,
+                     placement->owned.size(), universe.size(), options.placement_file.string().c_str());
+    }
+    return placement;
+}
+
 int run(const Options & options) {
     std::vector<std::string> devices = options.devices;
     if (devices.empty() && !options.device.empty()) {
@@ -32337,24 +35886,7 @@ int run(const Options & options) {
     // Declared before the Worker, so it is joined after the Worker is destroyed.
     WpThermalSensor thermal_sensor(catalog.pages.empty() ? std::string()
                                                          : catalog.pages.begin()->second.blob.string());
-    std::shared_ptr<const wp::PlacementCoverage> placement;
-    if (!options.placement_file.empty()) {
-        if (catalog.descriptor.sliced) {
-            throw std::invalid_argument("--placement is not supported with width-sliced expert shards");
-        }
-        const wp::PlacementFile file = wp::load_placement_file(options.placement_file.string());
-        std::vector<wp::placement_key> universe;
-        universe.reserve(catalog.pages.size());
-        for (const auto & kv : catalog.pages) {
-            universe.push_back(kv.first);
-        }
-        placement = std::make_shared<const wp::PlacementCoverage>(
-            wp::placement_coverage_for(file, options.placement_owner, options.placement_default, universe));
-        std::fprintf(stderr,
-                     "wp expert worker: placement owner=%s default=%d owned=%zu of %zu pages file=%s\n",
-                     options.placement_owner.c_str(), options.placement_default ? 1 : 0,
-                     placement->owned.size(), universe.size(), options.placement_file.string().c_str());
-    }
+    std::shared_ptr<const wp::PlacementCoverage> placement = load_placement_coverage(options, catalog);
     Worker worker(
         std::move(catalog),
         devices,
@@ -32581,6 +36113,12 @@ int run(const Options & options) {
                                  "not exist; starting cold\n", park_file.c_str());
         }
     }
+    // MAD-LAB: a stop requested while the worker was still loading (see install_load_phase_signal_handlers):
+    // exit cleanly now, before the stop-snapshot handlers are armed, so no half-warm park file is written.
+    if (const int sig = load_phase_term_signal(); sig != 0) {
+        std::fprintf(stderr, "wp expert worker: signal %d received during load; exiting cleanly after load\n", sig);
+        return 0;
+    }
     // Signal handlers are armed only after the startup seed has been planned.
     park_control.start();
     std::fprintf(stderr, "wp expert worker: park control armed: SIGUSR1=park SIGUSR2=unpark "
@@ -32692,10 +36230,36 @@ struct trunk_shard_spec {
     std::filesystem::path manifest;
     std::filesystem::path descriptor;
     uint64_t              host_tier_bytes = 0;
+    // Same meaning as the worker's --placement / --placement-owner / --placement-default.
+    std::filesystem::path placement_file;
+    std::string           placement_owner;
+    bool                  placement_default = false;
 };
 
+// K/M/G-suffixed size (same grammar as the worker's --host-tier-bytes).
+uint64_t parse_engine_size(const std::string & text, const char * what, bool allow_zero) {
+    char * end = nullptr;
+    errno = 0;
+    const unsigned long long value = std::strtoull(text.c_str(), &end, 10);
+    if (text.empty() || errno != 0 || end == text.c_str()) {
+        throw std::runtime_error(std::string(what) + " requires a size");
+    }
+    std::string suffix(end);
+    for (char & c : suffix) c = (char) std::tolower((unsigned char) c);
+    uint64_t multiplier = 1;
+    if (suffix == "k" || suffix == "kb" || suffix == "kib") multiplier = 1ull << 10;
+    else if (suffix == "m" || suffix == "mb" || suffix == "mib") multiplier = 1ull << 20;
+    else if (suffix == "g" || suffix == "gb" || suffix == "gib") multiplier = 1ull << 30;
+    else if (!suffix.empty()) throw std::runtime_error(std::string(what) + " has an invalid suffix");
+    if ((value == 0 && !allow_zero) || value > UINT64_MAX / multiplier) {
+        throw std::runtime_error(std::string(what) + " is out of range");
+    }
+    return (uint64_t) value * multiplier;
+}
+
 // WP_TRUNK_INPROC_SHARDS=
-//   port,device,slots,manifest,descriptor[,host_tier_bytes][;port,...]
+//   port,device,slots,manifest,descriptor[,host_tier_bytes[,placement_file,placement_owner[,placement_default]]][;port,...]
+// host_tier_bytes may be empty (= 0, then WP_EXPERT_HOST_TIER_BYTES if set) and takes K/M/G.
 std::vector<trunk_shard_spec> parse_trunk_shards() {
     const char * e = std::getenv("WP_TRUNK_INPROC_SHARDS");
     if (e == nullptr || e[0] == '\0') {
@@ -32712,7 +36276,7 @@ std::vector<trunk_shard_spec> parse_trunk_shards() {
             std::vector<std::string> fields;
             size_t f0 = 0;
             while (f0 <= item.size()) {
-                const size_t comma = item.find(',', f0);
+                const size_t comma = item.find_first_of(",|", f0);   // '|' too: the router's env line splits on ','
                 fields.push_back(item.substr(
                     f0, comma == std::string::npos ? std::string::npos : comma - f0));
                 if (comma == std::string::npos) {
@@ -32720,10 +36284,10 @@ std::vector<trunk_shard_spec> parse_trunk_shards() {
                 }
                 f0 = comma + 1;
             }
-            if (fields.size() < 5 || fields.size() > 6) {
+            if (fields.size() < 5 || fields.size() > 9) {
                 throw std::runtime_error(
                     "WP_TRUNK_INPROC_SHARDS entry must be "
-                    "port,device,slots,manifest,descriptor[,host_tier_bytes]");
+                    "port,device,slots,manifest,descriptor[,host_tier_bytes[,placement_file,placement_owner[,placement_default]]]");
             }
             trunk_shard_spec spec;
             spec.port = std::atoi(fields[0].c_str());
@@ -32731,8 +36295,16 @@ std::vector<trunk_shard_spec> parse_trunk_shards() {
             spec.slots = std::atoi(fields[2].c_str());
             spec.manifest = fields[3];
             spec.descriptor = fields[4];
-            if (fields.size() == 6) {
-                spec.host_tier_bytes = (uint64_t) std::strtoull(fields[5].c_str(), nullptr, 10);
+            if (fields.size() >= 6 && !fields[5].empty()) {
+                spec.host_tier_bytes = parse_engine_size(fields[5], "WP_TRUNK_INPROC_SHARDS host_tier_bytes", true);
+            }
+            if (fields.size() >= 7 && !fields[6].empty()) {
+                if (fields.size() < 8 || fields[7].empty()) {
+                    throw std::runtime_error("WP_TRUNK_INPROC_SHARDS placement_file requires placement_owner");
+                }
+                spec.placement_file = fields[6];
+                spec.placement_owner = fields[7];
+                spec.placement_default = fields.size() == 9 && fields[8] == "1";
             }
             if (spec.port <= 0 || spec.port > 65535 || spec.slots <= 0 ||
                     spec.device.empty() || spec.manifest.empty() || spec.descriptor.empty()) {
@@ -32751,29 +36323,265 @@ std::vector<trunk_shard_spec> parse_trunk_shards() {
     return specs;
 }
 
+bool trunk_env_set(const char * name) {
+    const char * v = std::getenv(name);
+    return v != nullptr && v[0] != '\0';
+}
+
+bool engine_capture_open() {
+    return ggml_backend_cuda_capture_open != nullptr && ggml_backend_cuda_capture_open();
+}
+
+// The in-process expert engine. ONE thread owns the Worker for its whole life: the
+// worker's device executor is single-driver (see Worker::dispatch), so every dispatch
+// -- prefill (async) and decode (sync) alike -- runs on this thread. The spine's thread
+// only enqueues and collects.
+//
+// Lanes: at most k_lanes jobs are submitted-but-not-collected at once. They run FIFO on
+// the engine thread, so a second lane overlaps the spine's queued work, not a second
+// expert kernel stream.
+//
+// Gate: each job brackets its dispatch with ggml_backend_cuda_external_work_enter/exit,
+// so the spine cannot open a HIP graph capture while the engine has work in flight, and
+// the engine does not start while a capture is open (see ggml-cuda.cu).
 class InProcessEngine final : public pipe_expert_dispatcher::inproc_backend {
-    Worker worker_;
+    static constexpr size_t k_lanes = 2;
 
-  public:
-    explicit InProcessEngine(const trunk_shard_spec & spec) :
-        worker_(
-            load_catalog(fs::canonical(spec.manifest), fs::canonical(spec.descriptor)),
-            spec.device,
-            spec.slots,
-            /*host_budget_bytes=*/0,
-            spec.host_tier_bytes,
-            /*test_hooks=*/nullptr,
-            /*resident_expert_blocks=*/{},
-            /*expert_reserve_blocks=*/{},
-            /*expert_reserve_bytes=*/0) {}
+    struct Job {
+        uint64_t                  ticket = 0;
+        pipe_expert_dispatch_req  request;
+    };
+    struct Result {
+        pipe_expert_partial partial;
+        std::exception_ptr  error;
+    };
 
-    pipe_expert_hello hello() override {
-        return worker_.hello();
+    trunk_shard_spec                         spec_;
+    pipe_expert_hello                        hello_;
+    std::mutex                               mutex_;
+    std::condition_variable                  work_cv_;
+    std::condition_variable                  done_cv_;
+    std::condition_variable                  startup_cv_;
+    std::deque<Job>                          queue_;
+    std::map<uint64_t, Result>               results_;   // present == finished, not yet collected
+    uint64_t                                 next_ticket_ = 1;
+    size_t                                   lanes_in_use_ = 0;
+    bool                                     stop_ = false;
+    bool                                     startup_done_ = false;
+    std::exception_ptr                       startup_error_;
+    std::once_flag                           engaged_once_;
+    // Declared before worker_ so it outlives it (process-wide WP_THERMAL governor).
+    std::unique_ptr<WpThermalSensor>         thermal_;
+    std::unique_ptr<Worker>                  worker_;
+    std::thread                              thread_;
+
+    uint64_t enqueue_locked(pipe_expert_dispatch_req && request) {
+        const uint64_t ticket = next_ticket_++;
+        queue_.push_back(Job{ticket, std::move(request)});
+        ++lanes_in_use_;
+        work_cv_.notify_one();
+        return ticket;
     }
 
-    pipe_expert_partial dispatch(const pipe_expert_dispatch_req & request) override {
-        RequestStats stats;
-        return worker_.dispatch(request, stats);
+    // Builds the worker exactly as run() does for --listen, minus the TCP serve loop:
+    // same catalog, placement, host tier, slots and static flag. Env fallbacks follow
+    // parse_cli() in tools/wp-expert-worker/main.cpp.
+    void serve_thread() {
+        try {
+            Catalog catalog = load_catalog(fs::canonical(spec_.manifest), fs::canonical(spec_.descriptor));
+            Options placement_options;
+            placement_options.placement_file    = spec_.placement_file;
+            placement_options.placement_owner   = spec_.placement_owner;
+            placement_options.placement_default = spec_.placement_default;
+            std::shared_ptr<const wp::PlacementCoverage> placement =
+                load_placement_coverage(placement_options, catalog);
+
+            uint64_t host_budget = 0;
+            if (trunk_env_set("WP_EXPERT_HOST_BUDGET_BYTES")) {
+                host_budget = parse_engine_size(std::getenv("WP_EXPERT_HOST_BUDGET_BYTES"),
+                                                "WP_EXPERT_HOST_BUDGET_BYTES", false);
+            }
+            uint64_t host_tier = spec_.host_tier_bytes;
+            if (host_tier == 0 && trunk_env_set("WP_EXPERT_HOST_TIER_BYTES")) {
+                host_tier = parse_engine_size(std::getenv("WP_EXPERT_HOST_TIER_BYTES"),
+                                              "WP_EXPERT_HOST_TIER_BYTES", true);
+            }
+            const char * static_env = std::getenv("WP_EXPERT_STATIC");
+            const bool static_serve = static_env != nullptr && std::strcmp(static_env, "1") == 0;
+            // Not wired in-process: refuse rather than silently serve a different set.
+            for (const char * name : {"WP_EXPERT_RESIDENT_EXPERTS", "WP_EXPERT_RESERVE_BLOCKS",
+                                      "WP_EXPERT_RESERVE_BYTES", "WP_EXPERT_LAYER_DEVICE"}) {
+                if (trunk_env_set(name)) {
+                    throw std::runtime_error(std::string(name) + " is not supported by the in-process engine");
+                }
+            }
+
+            thermal_.reset(new WpThermalSensor(catalog.pages.empty()
+                ? std::string() : catalog.pages.begin()->second.blob.string()));
+            log_openmp_runtime_once();
+            worker_.reset(new Worker(
+                std::move(catalog),
+                std::vector<std::string>{spec_.device},
+                std::vector<int>{spec_.slots},
+                host_budget,
+                host_tier,
+                /*test_hooks=*/nullptr,
+                std::vector<int>(),
+                std::vector<int>(),
+                /*expert_reserve_bytes=*/0,
+                std::vector<std::pair<std::vector<int>, std::string>>(),
+                placement,
+                static_serve));
+            hello_ = worker_->hello();
+            std::fprintf(stderr,
+                         "wp expert worker: in-process engine port=%d device=%s slots=%d host_tier=%llu static=%d\n",
+                         spec_.port, spec_.device.c_str(), spec_.slots,
+                         (unsigned long long) host_tier, static_serve ? 1 : 0);
+        } catch (...) {
+            std::lock_guard<std::mutex> lock(mutex_);
+            startup_error_ = std::current_exception();
+            startup_done_ = true;
+            startup_cv_.notify_all();
+            return;
+        }
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            startup_done_ = true;
+        }
+        startup_cv_.notify_all();
+
+        for (;;) {
+            std::optional<Job> job;
+            {
+                std::unique_lock<std::mutex> lock(mutex_);
+                work_cv_.wait(lock, [this] { return stop_ || !queue_.empty(); });
+                if (queue_.empty()) {
+                    return;   // stop_ and drained
+                }
+                job.emplace(std::move(queue_.front()));
+                queue_.pop_front();
+            }
+            Result result;
+            if (ggml_backend_cuda_external_work_enter != nullptr) {
+                ggml_backend_cuda_external_work_enter();
+            }
+            try {
+                RequestStats stats;
+                result.partial = worker_->dispatch(job->request, stats);
+            } catch (...) {
+                result.error = std::current_exception();
+            }
+            if (ggml_backend_cuda_external_work_exit != nullptr) {
+                ggml_backend_cuda_external_work_exit();
+            }
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                results_.emplace(job->ticket, std::move(result));
+            }
+            done_cv_.notify_all();
+        }
+    }
+
+  public:
+    explicit InProcessEngine(const trunk_shard_spec & spec) : spec_(spec) {
+        thread_ = std::thread([this] { serve_thread(); });
+        std::unique_lock<std::mutex> lock(mutex_);
+        startup_cv_.wait(lock, [this] { return startup_done_; });
+        if (startup_error_) {
+            lock.unlock();
+            thread_.join();
+            std::rethrow_exception(startup_error_);
+        }
+    }
+
+    ~InProcessEngine() override {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            stop_ = true;
+        }
+        work_cv_.notify_all();
+        if (thread_.joinable()) {
+            thread_.join();
+        }
+    }
+
+    pipe_expert_hello hello() override {
+        return hello_;
+    }
+
+    bool try_submit(pipe_expert_dispatch_req & request, uint64_t & ticket,
+                    const char ** decline_reason) override {
+        if (engine_capture_open()) {
+            *decline_reason = "graph capture open";
+            return false;
+        }
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (lanes_in_use_ >= k_lanes) {
+            *decline_reason = "lanes full";
+            return false;
+        }
+        ticket = enqueue_locked(std::move(request));
+        std::call_once(engaged_once_, [] {
+            std::fprintf(stderr, "WARN wp inproc async engine engaged: two lanes, prefill-sized requests\n");
+        });
+        return true;
+    }
+
+    // Sync dispatch (decode, and any request that could not be submitted).
+    //
+    // With no lane outstanding the engine thread is idle, and only this (spine) thread
+    // ever submits, so running the worker INLINE here is exclusive: nothing else drives
+    // the worker, and the gate is not needed (it exists to stop an ENGINE job from
+    // overlapping a spine capture; here the spine thread is the one running). This is
+    // the same thread and the same call the pre-async in-process path used, and it runs
+    // under a HIP graph capture exactly as that path did (the decode await is inside the
+    // spine's capture in this fork). Why that is safe: the worker's streams are its own
+    // non-blocking streams (ggml-cuda context streams and the per-thread reader streams),
+    // which are not the spine's capturing stream; capture is relaxed-mode, so unsafe
+    // calls are allowed from this thread; and no engine job can be in flight, so the
+    // worker sees no concurrent driver.
+    //
+    // With a lane outstanding (a deferred prefill job), the job must run on the engine
+    // thread. That is only possible when no capture is open; otherwise the job's gate
+    // would wait on the capture this thread holds, so fail loudly instead.
+    pipe_expert_partial dispatch(pipe_expert_dispatch_req & request) override {
+        bool inline_ok = false;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            inline_ok = lanes_in_use_ == 0;
+        }
+        if (inline_ok) {
+            RequestStats stats;
+            return worker_->dispatch(request, stats);
+        }
+        if (engine_capture_open()) {
+            throw std::runtime_error("in-process expert dispatch: a job is outstanding while a HIP graph capture is open");
+        }
+        uint64_t ticket = 0;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            ticket = enqueue_locked(std::move(request));
+        }
+        return collect(ticket);
+    }
+
+    pipe_expert_partial collect(uint64_t ticket) override {
+        std::unique_lock<std::mutex> lock(mutex_);
+        if (results_.find(ticket) == results_.end() && engine_capture_open()) {
+            // The job cannot start while a capture is open, and only this thread
+            // opens captures, so waiting here could never finish. Fail fast.
+            throw std::runtime_error("in-process expert job collected while a HIP graph capture is open");
+        }
+        done_cv_.wait(lock, [this, ticket] { return results_.find(ticket) != results_.end(); });
+        auto it = results_.find(ticket);
+        Result result = std::move(it->second);
+        results_.erase(it);
+        --lanes_in_use_;
+        lock.unlock();
+        if (result.error) {
+            std::rethrow_exception(result.error);
+        }
+        return std::move(result.partial);
     }
 };
 
@@ -32810,3 +36618,1510 @@ void install_inproc_factory() {
 }
 
 } // namespace wp_expert_worker
+
+// In-process expert pool for the spine (wp-expert-pool.h). Same construction as the
+// in-process engine above, minus the dispatch thread.
+namespace wp_expert_pool {
+
+using namespace wp_expert_worker;
+
+namespace {
+
+const char * const k_role_names[3] = { "gate", "up", "down" };
+
+// Deduplicated pages for `experts`, in input order.
+void collect_pages(const Catalog & cat, int layer, int n_expert, const std::vector<int> & experts,
+                   std::vector<int> & ids, std::vector<const ExpertPage *> & pages) {
+    for (int e : experts) {
+        if (e < 0 || e >= n_expert) {
+            throw std::out_of_range("wp_expert_pool: expert id out of range");
+        }
+        if (std::find(ids.begin(), ids.end(), e) != ids.end()) {
+            continue;
+        }
+        const auto it = cat.pages.find({ layer, e });
+        if (it == cat.pages.end()) {
+            throw std::runtime_error("wp_expert_pool: expert page missing from catalog");
+        }
+        ids.push_back(e);
+        pages.push_back(&it->second);
+    }
+}
+
+// WP_DECODE_HOST_OPT=1 (read once, default off): trims serial host work of ExpertPool::ensure_resident on the decode
+// path (catalog lookups, per-call vectors, unchanged offset-table copies). Results are unchanged.
+bool wp_decode_host_opt() {
+    static const bool on = [] {
+        const char * e = std::getenv("WP_DECODE_HOST_OPT");
+        return e != nullptr && e[0] == '1';
+    }();
+    return on;
+}
+
+} // namespace
+
+struct ExpertPool::Impl {
+    struct LayerTables {
+        ggml_tensor *        tensor[kOffsetSlots][3] = {};                  // [slot][gate, up, down]
+        std::vector<int64_t> shadow[kOffsetSlots][3];                       // host copy, source of truth
+        // WP_DECODE_HOST_OPT: 1 once the device table of [slot] holds exactly shadow[slot] (every role copied after the
+        // last shadow change). A prepare whose entries all equal the shadow then skips the three table copies.
+        uint8_t              clean[kOffsetSlots] = {};
+        // WP_DECODE_HOST_OPT: per-expert catalog page pointers (collect_pages without the std::map walk); rebuilt when the
+        // catalog's page count changes. Unset entries are resolved through the catalog.
+        std::vector<const ExpertPage *> page_by_expert;
+        size_t                          page_cache_size = (size_t) -1;
+    };
+
+    // Destruction runs bottom-up: live pins die first, then tables, then the worker.
+    std::unique_ptr<WpThermalSensor>       thermal;
+    std::unique_ptr<Worker>                worker;
+    context_ptr                            table_ctx;
+    buffer_ptr                             table_buf;
+    std::map<int, LayerTables>             layers;
+    std::map<Token, ExpertSlotPool::Batch> live;
+    // WP_ASYNC_ISSUE_DECODE: pins of compute-stream releases, held until flush_deferred_releases() (step_boundary).
+    std::vector<ExpertSlotPool::Batch>     deferred_releases;
+
+    // WP_LOCAL_ZEROCOPY_MISS. A lease is one borrowed host-arena entry that a kernel may be reading in place.
+    struct ZcLease {
+        int                   cache_id = -1;
+        wp::HostArena::Handle handle   = wp::HostArena::kInvalidHandle;
+    };
+    struct ZcPending {                       // leases fenced on the consumer's compute stream
+        std::vector<ZcLease> leases;
+        ggml_backend_event_t ev = nullptr;   // owned; freed when it completes
+    };
+    std::map<Token, std::vector<ZcLease>>  zc_live;       // token -> leases, until release()
+    std::vector<ZcPending>                 zc_pending;    // released, waiting for the kernel's event
+    std::vector<ZcLease>                   zc_deferred;   // released without a fence: dropped after the step sync
+    size_t                                 zc_outstanding = 0;   // leases in zc_live + zc_pending + zc_deferred
+    bool                                   zc_broken = false;    // a mapping call failed once: stay on the paged path
+    // WP_LOCAL_DEVTABLE: host-tier entries borrowed for the pool's lifetime (read in place through the device tables).
+    std::vector<ZcLease>                   dt_borrows;
+    // WP_LOCAL_DEVTABLE_CACHE: host image of each host-read page (layer, expert) -> source, bytes, role device offsets.
+    // cacheable: the host image is the device image (device_size == size, device_offset == offset for every role).
+    struct DtSrc {
+        const void * src = nullptr;
+        uint64_t     bytes = 0;
+        uint64_t     role_off[3] = { 0, 0, 0 };
+        int64_t      home[3] = { 0, 0, 0 };   // arena-relative entries of the in-place host blobs
+        int64_t      pinned_off = -1;         // arena offset of its pinned VRAM slot, -1 = none
+        bool         cacheable = false;
+    };
+    std::map<std::pair<int, int>, DtSrc>   dt_src;
+    // WP_LOCAL_DEVTABLE_WT_PINNED: host copies of pinned-origin pages read in the background (droppable), and the lock
+    // the background reader shares with the graph thread for dt_borrows / dt_src / dt_bf.
+    std::mutex                                           dt_mu;
+    std::map<std::pair<int, int>, ZcLease>               dt_bf;
+
+    static bool zc_env(const char * name, bool dflt) {
+        const char * e = std::getenv(name);
+        return (e != nullptr && e[0] != '\0') ? e[0] != '0' : dflt;
+    }
+    static bool zc_enabled() {
+        static const bool v = zc_env("WP_LOCAL_ZEROCOPY_MISS", false);
+        return v;
+    }
+    static bool zc_fill_enabled() {
+        static const bool v = zc_env("WP_LOCAL_ZEROCOPY_FILL", true);
+        return v;
+    }
+    static int zc_max_tokens() {
+        static const int v = [] {
+            const char * e = std::getenv("WP_LOCAL_ZEROCOPY_MAX_TOKENS");
+            const long x = (e != nullptr && e[0] != '\0') ? std::strtol(e, nullptr, 10) : 4;
+            return x > 0 ? (int) x : 4;
+        }();
+        return v;
+    }
+    // Cap on borrowed host entries (they are unavailable to readers while held).
+    static size_t zc_lease_cap() {
+        static const size_t v = [] {
+            const char * e = std::getenv("WP_LOCAL_ZEROCOPY_MAX_LEASES");
+            const long x = (e != nullptr && e[0] != '\0') ? std::strtol(e, nullptr, 10) : 512;
+            return x > 0 ? (size_t) x : (size_t) 512;
+        }();
+        return v;
+    }
+    void zc_drop(const std::vector<ZcLease> & leases) {
+        for (const ZcLease & l : leases) {
+            pool->ring_host_arena().release(l.cache_id, l.handle);
+        }
+        zc_outstanding -= std::min(zc_outstanding, leases.size());
+    }
+    // Releases every lease whose kernel-completion event has completed (non-blocking).
+    void zc_reap() {
+        size_t keep = 0;
+        for (size_t i = 0; i < zc_pending.size(); ++i) {
+            ZcPending & p = zc_pending[i];
+            if (ggml_backend_cuda_wp_event_query == nullptr || ggml_backend_cuda_wp_event_query(p.ev)) {
+                zc_drop(p.leases);
+                ggml_backend_event_free(p.ev);
+            } else {
+                if (keep != i) { zc_pending[keep] = std::move(p); }
+                ++keep;
+            }
+        }
+        zc_pending.resize(keep);
+    }
+    // Only after the compute backend is synchronized: every lease is free.
+    void zc_flush_all() {
+        for (ZcPending & p : zc_pending) {
+            zc_drop(p.leases);
+            ggml_backend_event_free(p.ev);
+        }
+        zc_pending.clear();
+        zc_drop(zc_deferred);
+        zc_deferred.clear();
+    }
+    ExpertSlotPool *                       pool = nullptr;
+    std::shared_ptr<const wp::PlacementCoverage> placement;   // null = every catalog page is owned
+    ggml_backend_t                         backend = nullptr;
+    int                                    n_expert = 0;
+    int                                    n_embd = 0;
+    int                                    n_ff = 0;
+    Token                                  next_token = 1;
+    uint64_t                               ring_S = 0;   // WP_LOCAL_EXPERT_RING: pages per ring slot
+    Stats                                  st;
+
+    // WP_ASYNC_ISSUE_DECODE: pinned staging for the three offset-table writes of a copy-stream prepare. The tables'
+    // host shadows are std::vector (pageable); a pageable hipMemcpyAsync is staged by the runtime and may serialize
+    // with other streams, so under async decode the shadow is memcpy'd into this pinned ring and the copy reads from
+    // there. Ring of kGroups groups of 3 tables (gate, up, down). One copy-stream event is recorded after each group's
+    // three copies; a group is reused only after that event has completed, so an in-flight copy's source is never
+    // overwritten. Pool-wide, ensure_resident runs under the provider's mutex (single driver).
+    struct TableStage {
+        static constexpr int kGroups = 32;
+        buffer_ptr           buf;
+        uint8_t *            base = nullptr;
+        size_t               nb = 0;                  // bytes of one table
+        int                  next = 0;
+        ggml_backend_event_t ev[kGroups] = {};
+        bool                 rec[kGroups] = {};
+        bool                 unavailable = false;     // allocation failed once: stay on the shadow source
+    } tstage;
+
+    // Returns the pinned base of a free group (3 * nb bytes) and its index, or nullptr when staging is unavailable.
+    // Throws when the group's previous copies are still in flight after 200 ms (copy stream stalled).
+    uint8_t * tstage_acquire(size_t nb, int * group) {
+        TableStage & s = tstage;
+        if (s.unavailable || ggml_backend_cuda_wp_event_query == nullptr ||
+            ggml_backend_cuda_wp_copy_stream_record_event == nullptr) {
+            return nullptr;
+        }
+        if (s.base == nullptr || nb > s.nb) {
+            if (s.base != nullptr) {
+                // Growing: only possible if a table got bigger, which the pool never does. Refuse rather than
+                // free memory an in-flight copy may still read.
+                s.unavailable = true;
+                return nullptr;
+            }
+            ggml_backend_dev_t dev = ggml_backend_get_device(backend);
+            ggml_backend_buffer_type_t host_buft = dev != nullptr ? ggml_backend_dev_host_buffer_type(dev) : nullptr;
+            const size_t bytes = (size_t) TableStage::kGroups * 3 * nb;
+            buffer_ptr b(host_buft != nullptr ? ggml_backend_buft_alloc_buffer(host_buft, bytes) : nullptr);
+            void * p = b ? ggml_backend_buffer_get_base(b.get()) : nullptr;
+            // The CUDA host buffer type silently hands back a plain CPU buffer when pinned allocation fails.
+            if (!b || p == nullptr || ggml_backend_buffer_get_type(b.get()) != host_buft) {
+                std::fprintf(stderr, "wp_expert_pool: pinned offset-table staging rejected, table writes stay pageable\n");
+                s.unavailable = true;
+                return nullptr;
+            }
+            for (int g = 0; g < TableStage::kGroups; ++g) {
+                s.ev[g] = ggml_backend_event_new(dev);
+                if (s.ev[g] == nullptr) {
+                    for (int h = 0; h < g; ++h) {
+                        ggml_backend_event_free(s.ev[h]);
+                        s.ev[h] = nullptr;
+                    }
+                    s.unavailable = true;
+                    return nullptr;
+                }
+                s.rec[g] = false;
+            }
+            s.buf  = std::move(b);
+            s.base = (uint8_t *) p;
+            s.nb   = nb;
+            s.next = 0;
+        }
+        const int g = s.next;
+        if (s.rec[g]) {
+            const auto t0 = std::chrono::steady_clock::now();
+            while (!ggml_backend_cuda_wp_event_query(s.ev[g])) {
+                if (std::chrono::steady_clock::now() - t0 > std::chrono::milliseconds(200)) {
+                    throw std::runtime_error("wp_expert_pool: offset-table staging group still in flight after 200 ms "
+                                             "(copy stream stalled)");
+                }
+                std::this_thread::yield();
+            }
+            s.rec[g] = false;
+        }
+        s.next = (g + 1) % TableStage::kGroups;
+        *group = g;
+        return s.base + (size_t) g * 3 * s.nb;
+    }
+
+    // Records the group's guard event on the copy stream, after the group's copies were enqueued there.
+    void tstage_commit(int group) {
+        TableStage & s = tstage;
+        if (!ggml_backend_cuda_wp_copy_stream_record_event(backend, s.ev[group])) {
+            throw std::runtime_error("wp_expert_pool: failed to record offset-table staging guard event");
+        }
+        s.rec[group] = true;
+    }
+};
+
+ExpertPool::ExpertPool() : impl_(new Impl()) {}
+
+ExpertPool::~ExpertPool() {
+    if (impl_) {
+        impl_->zc_flush_all();   // WP_LOCAL_ZEROCOPY_MISS: return borrowed host entries, free fence events
+        for (const Impl::ZcLease & l : impl_->dt_borrows) {   // WP_LOCAL_DEVTABLE (no kernel runs past the provider)
+            impl_->pool->ring_host_arena().release(l.cache_id, l.handle);
+        }
+        impl_->dt_borrows.clear();
+        for (const auto & kv : impl_->dt_bf) {
+            impl_->pool->ring_host_arena().release(kv.second.cache_id, kv.second.handle);
+        }
+        impl_->dt_bf.clear();
+        for (ggml_backend_event_t & e : impl_->tstage.ev) {
+            if (e != nullptr) {
+                ggml_backend_event_free(e);
+                e = nullptr;
+            }
+        }
+    }
+}
+
+// WP_LOCAL_EXPERT_RING auto S: replays the pin selection before the Worker exists. Same file order, dedupe,
+// placement ownership, and caps as Worker::load_pin_file (pin budget = min(WP_EXPERT_PIN_MAX_SLOTS, slots),
+// per-class cap = slots * WP_EXPERT_PIN_CLASS_PCT / 100 for a single class). S = max over layers of
+// (owned - pinned) + margin. The real counts are checked again after the pins land (wp_local_provider init_ring).
+static uint64_t auto_ring_slot_pages(const Catalog & cat, const std::shared_ptr<const wp::PlacementCoverage> & placement,
+                                     int slots, uint64_t margin) {
+    std::map<int, uint64_t> owned_by_layer;
+    for (const auto & kv : cat.pages) {
+        if (placement && !placement->owns(kv.first.first, kv.first.second)) {
+            continue;
+        }
+        ++owned_by_layer[kv.first.first];
+    }
+    uint64_t budget = (uint64_t) slots;
+    if (const char * e = std::getenv("WP_EXPERT_PIN_MAX_SLOTS"); e != nullptr && e[0] != '\0') {
+        const long long parsed = std::strtoll(e, nullptr, 10);
+        budget = parsed > 0 ? std::min<uint64_t>((uint64_t) parsed, budget) : 0;
+    }
+    budget = std::min<uint64_t>(budget, (uint64_t) slots * expert_pin_class_pct_from_env() / 100);
+
+    std::map<int, uint64_t> pinned_by_layer;
+    const char * pin_path = std::getenv("WP_EXPERT_PIN_FILE");
+    if (pin_path != nullptr && pin_path[0] != '\0') {
+        std::ifstream pin_file(pin_path);
+        if (!pin_file) {
+            throw std::runtime_error("failed to open WP_EXPERT_PIN_FILE: " + std::string(pin_path));
+        }
+        std::set<std::pair<int, int>> seen;
+        uint64_t n = 0;
+        std::string line;
+        while (n < budget && std::getline(pin_file, line)) {
+            if (line.empty() || line[0] == '#') {
+                continue;
+            }
+            std::istringstream input(line);
+            int layer = -1;
+            int expert = -1;
+            if (!(input >> layer >> expert)) {
+                continue;
+            }
+            if (!seen.insert({ layer, expert }).second) {
+                continue;
+            }
+            if (cat.pages.find({ layer, expert }) == cat.pages.end()) {
+                continue;
+            }
+            if (placement && !placement->owns(layer, expert)) {
+                continue;
+            }
+            ++n;
+            ++pinned_by_layer[layer];
+        }
+    }
+    uint64_t max_streamed = 0;
+    for (const auto & kv : owned_by_layer) {
+        const uint64_t pinned = pinned_by_layer.count(kv.first) ? pinned_by_layer.at(kv.first) : 0;
+        max_streamed = std::max<uint64_t>(max_streamed, kv.second - std::min<uint64_t>(kv.second, pinned));
+    }
+    const uint64_t S = max_streamed + margin;
+    std::fprintf(stderr, "wp_expert_pool: ring auto S=%llu (max streamed %llu + margin %llu, pin budget %llu)\n",
+                 (unsigned long long) S, (unsigned long long) max_streamed, (unsigned long long) margin,
+                 (unsigned long long) budget);
+    return S;
+}
+
+std::unique_ptr<ExpertPool> ExpertPool::create(const Config & cfg) {
+    if (cfg.slots <= 0 || cfg.device.empty() || cfg.manifest.empty() || cfg.descriptor.empty()) {
+        throw std::runtime_error("wp_expert_pool: device, slots, manifest and descriptor are required");
+    }
+    if (!cfg.placement_file.empty() && cfg.placement_owner.empty()) {
+        throw std::runtime_error("wp_expert_pool: placement_file requires placement_owner");
+    }
+    std::unique_ptr<ExpertPool> out(new ExpertPool());
+    Impl & m = *out->impl_;
+
+    Catalog catalog = load_catalog(std::filesystem::canonical(cfg.manifest),
+                                   std::filesystem::canonical(cfg.descriptor));
+    Options placement_options;
+    placement_options.placement_file    = cfg.placement_file;
+    placement_options.placement_owner   = cfg.placement_owner;
+    placement_options.placement_default = cfg.placement_default;
+    std::shared_ptr<const wp::PlacementCoverage> placement =
+        load_placement_coverage(placement_options, catalog);
+    m.placement = placement;
+
+    uint64_t host_budget = 0;
+    if (trunk_env_set("WP_EXPERT_HOST_BUDGET_BYTES")) {
+        host_budget = parse_engine_size(std::getenv("WP_EXPERT_HOST_BUDGET_BYTES"),
+                                        "WP_EXPERT_HOST_BUDGET_BYTES", false);
+    }
+    uint64_t host_tier = cfg.host_tier_bytes;
+    if (host_tier == 0 && trunk_env_set("WP_EXPERT_HOST_TIER_BYTES")) {
+        host_tier = parse_engine_size(std::getenv("WP_EXPERT_HOST_TIER_BYTES"),
+                                      "WP_EXPERT_HOST_TIER_BYTES", true);
+    }
+    const char * static_env = std::getenv("WP_EXPERT_STATIC");
+    const bool static_serve = static_env != nullptr && std::strcmp(static_env, "1") == 0;
+    for (const char * name : { "WP_EXPERT_RESIDENT_EXPERTS", "WP_EXPERT_RESERVE_BLOCKS",
+                               "WP_EXPERT_RESERVE_BYTES", "WP_EXPERT_LAYER_DEVICE" }) {
+        if (trunk_env_set(name)) {
+            throw std::runtime_error(std::string(name) + " is not supported by the in-process pool");
+        }
+    }
+
+    m.thermal.reset(new WpThermalSensor(catalog.pages.empty()
+        ? std::string() : catalog.pages.begin()->second.blob.string()));
+    log_openmp_runtime_once();
+    // WP_LOCAL_EXPERT_RING: carve the ring slots out of the arena (only when requested).
+    if (cfg.ring_slots > 0 && catalog.pages.empty()) {
+        throw std::runtime_error("wp_expert_pool: ring requested with no expert pages");
+    }
+    // Ring slot size S: configured, or computed here from the pin file (the pins land inside the Worker ctor,
+    // after the reservation, so they are replayed deterministically). Reserved pages = R * S.
+    const uint64_t ring_S = cfg.ring_slots == 0 ? 0
+        : (cfg.ring_slot_pages != 0 ? cfg.ring_slot_pages
+           : auto_ring_slot_pages(catalog, placement, cfg.slots, cfg.ring_slot_margin));
+    const uint64_t ring_reserve_pages = cfg.ring_slots * ring_S;
+    m.ring_S = ring_S;
+    struct RingReserveScope {
+        explicit RingReserveScope(uint64_t n) { g_ring_reserve_slots = n; }
+        ~RingReserveScope() { g_ring_reserve_slots = 0; }
+    } ring_reserve_scope(ring_reserve_pages);
+    m.worker.reset(new Worker(
+        std::move(catalog),
+        std::vector<std::string>{ cfg.device },
+        std::vector<int>{ cfg.slots },
+        host_budget,
+        host_tier,
+        /*test_hooks=*/nullptr,
+        std::vector<int>(),
+        std::vector<int>(),
+        /*expert_reserve_bytes=*/0,
+        std::vector<std::pair<std::vector<int>, std::string>>(),
+        placement,
+        static_serve));
+
+    DeviceWorker & dw = m.worker->expert_device(0);
+    m.pool     = &dw.expert_pool();
+    m.backend  = dw.expert_backend();
+    if (ring_reserve_pages > 0) {
+        m.pool->set_ring_guard();
+        uint64_t off = 0, sb = 0;
+        int cnt = 0;
+        if (!m.pool->ring_reserved_range(&off, &sb, &cnt) || cnt < (int) ring_reserve_pages) {
+            throw std::runtime_error("wp_expert_pool: could not reserve " + std::to_string(ring_reserve_pages) +
+                                     " contiguous ring slots (got " + std::to_string(cnt) + ")");
+        }
+    }
+    const Catalog & cat = m.worker->expert_catalog();
+    m.n_expert = cat.descriptor.hparams.n_expert;
+
+    size_t n_moe = 0;
+    for (int layer : cat.layers) {
+        const auto it = cat.ml8_layout_by_layer.find(layer);
+        if (it == cat.ml8_layout_by_layer.end() || it->second != ML8_LAYOUT_MOE_V1) {
+            continue;
+        }
+        const RoleSpec & gate = cat.descriptor.layers.at(layer).at("gate");
+        const int layer_embd = (int) gate.ne0;
+        const int layer_ff   = (int) gate.ne1;
+        if (n_moe == 0) {
+            m.n_embd = layer_embd;
+            m.n_ff   = layer_ff;
+        } else if (layer_embd != m.n_embd || layer_ff != m.n_ff) {
+            throw std::runtime_error("wp_expert_pool: moe_v1 layers disagree on n_embd/n_ff");
+        }
+        ++n_moe;
+    }
+    if (m.pool->single_arena_buffer() == nullptr) {
+        throw std::runtime_error("wp_expert_pool: expert pool is not a single arena buffer");
+    }
+
+    if (n_moe > 0) {
+        const ggml_init_params params = {
+            /* .mem_size = */ ggml_tensor_overhead() * 3 * kOffsetSlots * n_moe + 1024,
+            /* .mem_base = */ nullptr,
+            /* .no_alloc = */ true,
+        };
+        m.table_ctx.reset(ggml_init(params));
+        if (!m.table_ctx) {
+            throw std::runtime_error("wp_expert_pool: failed to allocate offset table metadata");
+        }
+        for (int layer : cat.layers) {
+            const auto it = cat.ml8_layout_by_layer.find(layer);
+            if (it == cat.ml8_layout_by_layer.end() || it->second != ML8_LAYOUT_MOE_V1) {
+                continue;
+            }
+            Impl::LayerTables & lt = m.layers[layer];
+            for (int slot = 0; slot < kOffsetSlots; ++slot) {
+                for (int r = 0; r < 3; ++r) {
+                    lt.tensor[slot][r] = ggml_new_tensor_1d(m.table_ctx.get(), GGML_TYPE_I64, m.n_expert);
+                    lt.shadow[slot][r].assign((size_t) m.n_expert, 0);
+                }
+            }
+        }
+        m.table_buf.reset(ggml_backend_alloc_ctx_tensors(m.table_ctx.get(), m.backend));
+        if (!m.table_buf) {
+            throw std::runtime_error("wp_expert_pool: failed to allocate offset tables");
+        }
+        ggml_backend_buffer_clear(m.table_buf.get(), 0);
+    }
+    return out;
+}
+
+ggml_backend_buffer_t ExpertPool::arena_buffer() const {
+    return impl_->pool->single_arena_buffer();
+}
+
+ggml_backend_t ExpertPool::backend() const {
+    return impl_->backend;
+}
+
+void ExpertPool::set_copy_progress_word(uint64_t * word) {
+    impl_->pool->set_copy_progress_word(word);
+}
+
+void ExpertPool::refill_victim_reserve() {
+    impl_->pool->refill_victim_reserve();
+}
+
+uint64_t ExpertPool::victim_reserve_used() const {
+    return impl_->pool->victim_reserve_used();
+}
+
+uint64_t ExpertPool::victim_reserve_missed() const {
+    return impl_->pool->victim_reserve_missed();
+}
+
+uint64_t ExpertPool::victim_reserve_busy() const {
+    return impl_->pool->victim_reserve_busy();
+}
+
+int ExpertPool::n_expert() const {
+    return impl_->n_expert;
+}
+
+int ExpertPool::n_embd() const {
+    return impl_->n_embd;
+}
+
+int ExpertPool::n_ff() const {
+    return impl_->n_ff;
+}
+
+bool ExpertPool::layer_is_moe_v1(int layer) const {
+    return impl_->layers.find(layer) != impl_->layers.end();
+}
+
+OffsetTables ExpertPool::offset_tables(int layer, int slot) const {
+    const auto it = impl_->layers.find(layer);
+    if (it == impl_->layers.end()) {
+        throw std::invalid_argument("wp_expert_pool: layer is not moe_v1");
+    }
+    if (slot < 0 || slot >= kOffsetSlots) {
+        throw std::invalid_argument("wp_expert_pool: offset slot out of range");
+    }
+    const auto & t = it->second.tensor[slot];
+    return OffsetTables{ t[0], t[1], t[2] };
+}
+
+Token ExpertPool::ensure_resident(int layer, const std::vector<int> & experts,
+                                  ggml_backend_t compute, int slot, int n_tokens, bool copy_stream,
+                                  std::vector<ggml_backend_event_t> * phase_events,
+                                  std::vector<int> * phase_late, int64_t * host_tables,
+                                  std::vector<uint64_t> * phase_late_seq) {
+    Impl & m = *impl_;
+    WpPrepScope t_resident(WP_PREP_RESIDENT);
+    const auto lt = m.layers.find(layer);
+    if (lt == m.layers.end()) {
+        throw std::invalid_argument("wp_expert_pool: layer is not moe_v1");
+    }
+    if (slot < 0 || slot >= kOffsetSlots) {
+        throw std::invalid_argument("wp_expert_pool: offset slot out of range");
+    }
+    if ((compute == nullptr && !copy_stream) || experts.empty()) {
+        throw std::invalid_argument("wp_expert_pool: compute backend and experts are required");
+    }
+    // Stream that waits for the page-in copies and receives the table writes. Same stream as the page-ins
+    // when copy_stream, so stream order puts the tables after the copies.
+    const ggml_backend_t stream = copy_stream ? m.backend : compute;
+    const bool host_opt = wp_decode_host_opt();
+    // WP_DECODE_HOST_OPT: per-thread scratch (ensure_resident is not re-entrant on a thread), no allocation per call.
+    thread_local std::vector<int>                  ids_tl;
+    thread_local std::vector<const ExpertPage *>   pages_tl;
+    thread_local std::vector<uint32_t>             dedup_tl;
+    thread_local uint32_t                          dedup_gen = 0;
+    std::vector<int> ids_loc;
+    std::vector<const ExpertPage *> pages_loc;
+    std::vector<int> & ids = host_opt ? ids_tl : ids_loc;
+    std::vector<const ExpertPage *> & pages = host_opt ? pages_tl : pages_loc;
+    if (host_opt) {
+        ids.clear();
+        pages.clear();
+        // Same result as collect_pages: first occurrence order, duplicates dropped, range and catalog checks. The catalog
+        // std::map walk is replaced by a per-layer pointer table (nodes are stable; rebuilt if the page count changes).
+        const Catalog & cat = m.worker->expert_catalog();
+        Impl::LayerTables & lt_c = lt->second;
+        if (lt_c.page_cache_size != cat.pages.size() || lt_c.page_by_expert.size() != (size_t) m.n_expert) {
+            lt_c.page_by_expert.assign((size_t) m.n_expert, nullptr);
+            lt_c.page_cache_size = cat.pages.size();
+        }
+        if (dedup_tl.size() < (size_t) m.n_expert) {
+            dedup_tl.assign((size_t) m.n_expert, 0);
+        }
+        if (++dedup_gen == 0) {
+            std::fill(dedup_tl.begin(), dedup_tl.end(), 0);
+            dedup_gen = 1;
+        }
+        for (int e : experts) {
+            if (e < 0 || e >= m.n_expert) {
+                throw std::out_of_range("wp_expert_pool: expert id out of range");
+            }
+            if (dedup_tl[(size_t) e] == dedup_gen) {
+                continue;
+            }
+            const ExpertPage * pg = lt_c.page_by_expert[(size_t) e];
+            if (pg == nullptr) {
+                const auto it = cat.pages.find({ layer, e });
+                if (it == cat.pages.end()) {
+                    throw std::runtime_error("wp_expert_pool: expert page missing from catalog");
+                }
+                pg = &it->second;
+                lt_c.page_by_expert[(size_t) e] = pg;
+            }
+            dedup_tl[(size_t) e] = dedup_gen;
+            ids.push_back(e);
+            pages.push_back(pg);
+        }
+    } else {
+        collect_pages(m.worker->expert_catalog(), layer, m.n_expert, experts, ids, pages);
+    }
+
+    // WP_LOCAL_ZEROCOPY_MISS: split off the true misses that the host arena holds right now. They are not paged in
+    // for THIS execution: the tables point the kernel at the pinned host blob. zc_dev_base[k] is the device-visible
+    // address of page k's host image (0 = normal path).
+    std::vector<uintptr_t>          zc_dev_base(ids.size(), 0);
+    std::vector<Impl::ZcLease>      zc_new;
+    std::vector<const ExpertPage *> zc_pages;
+    if (Impl::zc_enabled() && !m.zc_broken && compute != nullptr && !copy_stream &&
+            !pipe_local_experts::async_decode_active() && n_tokens <= Impl::zc_max_tokens() &&
+            ggml_backend_cuda_wp_event_query != nullptr && ggml_backend_cuda_wp_host_dev_ptr != nullptr) {
+        m.zc_reap();
+        const auto blob_ok = [&](int r, const MemberSpan & sp) {
+            // Kernel reads exactly blob_bytes(K,N) = N*K/2 + N*(K/64)*4 + (K/64)*16 from the blob start.
+            const uint64_t K = r == 2 ? (uint64_t) m.n_ff : (uint64_t) m.n_embd;
+            const uint64_t N = r == 2 ? (uint64_t) m.n_embd : (uint64_t) m.n_ff;
+            return sp.size >= N * K / 2 + N * (K / 64) * 4 + (K / 64) * 16;
+        };
+        for (size_t k = 0; k < ids.size() && m.zc_outstanding < Impl::zc_lease_cap(); ++k) {
+            const ExpertPage & page = *pages[k];
+            if (m.pool->zc_has_vram(page) || page.cache_id < 0) {
+                continue;
+            }
+            const void *          src = nullptr;
+            wp::HostArena::Handle h   = wp::HostArena::kInvalidHandle;
+            // try_borrow: hit-only, never waits, never reserves, never evicts. A page that is not RAM-resident
+            // (still on disk) keeps the paged path: a disk read cannot be read in place.
+            if (!m.pool->ring_host_arena().try_borrow(page.cache_id, &src, &h, /*demand=*/true)) {
+                ++m.st.n_zc_refused;
+                continue;
+            }
+            void * dev = nullptr;
+            bool ok = ggml_backend_cuda_wp_host_dev_ptr(src, &dev) && ((uintptr_t) dev & 15) == 0;
+            for (int r = 0; ok && r < 3; ++r) {
+                const MemberSpan & sp = page.roles.at(k_role_names[r]);
+                ok = blob_ok(r, sp) && (sp.offset & 15) == 0;   // kernel loads dwords; keep 16-B alignment
+            }
+            if (!ok) {
+                m.pool->ring_host_arena().release(page.cache_id, h);
+                ++m.st.n_zc_refused;
+                if (dev == nullptr && !m.zc_broken) {   // (alignment/size refusals leave dev set and do not disable)
+                    std::fprintf(stderr, "wp_expert_pool: WP_LOCAL_ZEROCOPY_MISS off: host arena is not device-mappable\n");
+                    m.zc_broken = true;   // unmappable arena: stop trying
+                }
+                continue;
+            }
+            zc_dev_base[k] = (uintptr_t) dev;
+            zc_new.push_back({ page.cache_id, h });
+            ++m.zc_outstanding;
+            zc_pages.push_back(&page);
+        }
+    }
+
+    std::vector<const ExpertPage *> batch_pages;
+    std::vector<size_t>             batch_pos(ids.size(), 0);   // k -> index in the batch
+    batch_pages.reserve(ids.size());
+    for (size_t k = 0; k < ids.size(); ++k) {
+        if (zc_dev_base[k] == 0) {
+            batch_pos[k] = batch_pages.size();
+            batch_pages.push_back(pages[k]);
+        }
+    }
+
+    m.pool->set_current_layer(layer);
+    std::optional<ExpertSlotPool::Batch> batch_opt;
+    if (!batch_pages.empty()) {
+        try {
+            batch_opt.emplace(m.pool->ensure_batch(
+                batch_pages, false, std::chrono::steady_clock::now(), (uint32_t) n_tokens, -1, nullptr,
+                /* count_demand = */ true, /* spec_call = */ false,
+                /* spec_call_is_layer_ahead = */ false, /* lookahead = */ false));
+        } catch (const std::runtime_error & e) {
+            m.zc_drop(zc_new);   // nothing else holds them
+            // Nothing is pinned here: ensure_batch's own unwinding released any pins it took. Say what was
+            // demanded, so an exhausted pool (pins held by live prepares + the pin-file hot set) is diagnosable.
+            throw std::runtime_error(std::string(e.what()) + ": layer " + std::to_string(layer) + " slot " +
+                                     std::to_string(slot) + " needs " + std::to_string(ids.size()) +
+                                     " distinct local experts, live prepares " + std::to_string(m.live.size()) +
+                                     ", arena slots " + std::to_string(m.pool->resources().slot_count));
+        }
+    }
+    if (batch_opt) {
+        batch_opt->complete();
+    }
+    // GPU-side: the stream waits for the page copies before it reads the offset tables.
+    // WP_ASYNC_ISSUE_DECODE (copy_stream): everything for this prepare goes on the WP copy stream only. A ggml
+    // context stream can share a hardware queue with the compute stream, whose whole step (including the gate this
+    // prepare must release) is already enqueued -> work appended there lands behind the spinning gate.
+    const bool on_copy = copy_stream && ggml_backend_cuda_wp_copy_tensor_async != nullptr;
+    // WP_LOCAL_PHASED: hand the waits to the consumer instead of enqueuing them here (compute-stream path only).
+    const bool phased = phase_events != nullptr && phase_late != nullptr && !copy_stream && compute != nullptr;
+    if (batch_opt) {
+        if (on_copy) {
+            WpPrepScope t_cw(WP_PREP_COMPUTE_WAIT);
+            batch_opt->wait_copy_event_on_copy_stream(m.backend);
+        } else if (phased) {
+            batch_opt->collect_wait_events(*phase_events);
+            for (size_t k = 0; k < ids.size(); ++k) {
+                // Zero-copy entries read the pinned host blob directly: no page-in, nothing to wait for.
+                if (zc_dev_base[k] == 0 && !batch_opt->early_safe(batch_pos[k])) {
+                    phase_late->push_back(ids[k]);
+                    if (phase_late_seq != nullptr) {   // WP_LOCAL_PHASED_STAGES (parallel to phase_late)
+                        phase_late_seq->push_back(batch_opt->landed_seq(batch_pos[k]));
+                    }
+                }
+            }
+        } else {
+            WpPrepScope t_cw(WP_PREP_COMPUTE_WAIT);
+            batch_opt->wait_copy_event(stream);
+        }
+        // WP_LOCAL_PHASED async (copy stream + host tables): the waits above stay on the copy stream (the caller's
+        // late flag is written there after them); only the late classification is handed back.
+        if (on_copy && host_tables != nullptr && phase_late != nullptr) {
+            for (size_t k = 0; k < ids.size(); ++k) {
+                if (zc_dev_base[k] == 0 && !batch_opt->early_safe(batch_pos[k])) {
+                    phase_late->push_back(ids[k]);
+                }
+            }
+        }
+    }
+
+    WpPrepScope t_off(WP_PREP_OFFSET);
+    const ggml_backend_buffer_t arena = m.pool->single_arena_buffer();
+    const uintptr_t arena_addr = (uintptr_t) ggml_backend_buffer_get_base(arena);
+    const uint64_t  arena_bytes = (uint64_t) ggml_backend_buffer_get_size(arena);
+    Impl::LayerTables & tab = lt->second;
+    for (size_t k = 0; k < ids.size(); ++k) {
+        if (zc_dev_base[k] != 0) {
+            // Zero-copy: arena-relative offset of the host blob, as a wrapping 64-bit difference. The kernel forms
+            // arena + off (64-bit add, no bounds check), which lands exactly on the host blob's device address.
+            for (int r = 0; r < 3; ++r) {
+                const MemberSpan & span = pages[k]->roles.at(k_role_names[r]);
+                const int64_t v = (int64_t) ((uint64_t) zc_dev_base[k] + span.offset - (uint64_t) arena_addr);
+                int64_t & sh = tab.shadow[slot][r][(size_t) ids[k]];
+                if (sh != v) { sh = v; tab.clean[slot] = 0; }
+            }
+            continue;
+        }
+        const ExpertSlotPool::Loaded loaded = batch_opt->loaded(batch_pos[k]);
+        if (loaded.buffer != arena || loaded.base == nullptr) {
+            throw std::runtime_error("wp_expert_pool: routed expert is not in the arena");
+        }
+        const uintptr_t slot_addr = (uintptr_t) loaded.base;
+        if (slot_addr < arena_addr) {
+            throw std::runtime_error("wp_expert_pool: expert slot lies below its arena");
+        }
+        for (int r = 0; r < 3; ++r) {
+            const MemberSpan & span = pages[k]->roles.at(k_role_names[r]);
+            const uint64_t o = (uint64_t) (slot_addr - arena_addr) + span.device_offset;
+            if (o > arena_bytes || span.device_bytes > arena_bytes - o) {
+                throw std::runtime_error("wp_expert_pool: expert blob lies outside its arena");
+            }
+            int64_t & sh = tab.shadow[slot][r][(size_t) ids[k]];
+            if (sh != (int64_t) o) { sh = (int64_t) o; tab.clean[slot] = 0; }
+        }
+    }
+    // WP_DECODE_HOST_OPT: every entry this prepare reads equals the shadow, and the device table already holds the shadow
+    // (clean[slot], set below after a full copy): skip the stage copy, the 3 table uploads and the guard event.
+    // WP_LOCAL_PHASED async: the entries go to the caller's host-coherent tables (read by the node after its gate), not
+    // to the device tables (whose copy-stream writes would queue behind the page-ins). The device table is then stale.
+    if (host_tables != nullptr && on_copy) {
+        const size_t ne = (size_t) m.n_expert;
+        for (size_t k = 0; k < ids.size(); ++k) {
+            for (int r = 0; r < 3; ++r) {
+                host_tables[(size_t) r * ne + (size_t) ids[k]] = tab.shadow[slot][r][(size_t) ids[k]];
+            }
+        }
+        tab.clean[slot] = 0;
+    }
+    const bool skip_table_copy = (host_opt && tab.clean[slot] != 0) || (host_tables != nullptr && on_copy);
+    // Async decode: the copy source is a pinned staging group (see Impl::TableStage), not the pageable shadow.
+    int      stage_group = -1;
+    uint8_t * stage = nullptr;
+    if (!skip_table_copy && on_copy && pipe_local_experts::async_decode_active()) {
+        stage = m.tstage_acquire(tab.shadow[slot][0].size() * sizeof(int64_t), &stage_group);
+    }
+    bool staged_copy = false;
+    for (int r = 0; r < 3 && !skip_table_copy; ++r) {
+        const size_t nb = tab.shadow[slot][r].size() * sizeof(int64_t);
+        const void * src = tab.shadow[slot][r].data();
+        if (stage != nullptr) {
+            uint8_t * dst = stage + (size_t) r * m.tstage.nb;
+            std::memcpy(dst, src, nb);
+            src = dst;
+        }
+        if (on_copy && ggml_backend_cuda_wp_copy_tensor_async(m.backend, tab.tensor[slot][r], src, 0, nb)) {
+            staged_copy = staged_copy || stage != nullptr;
+            continue;
+        }
+        {
+            if (copy_stream) {
+                // Copy-stream prepare: never enqueue on the compute stream (it sits behind the host gate). Synchronous
+                // copy on the device's own stream instead; it returns with the bytes in place.
+                ggml_backend_tensor_set(tab.tensor[slot][r], tab.shadow[slot][r].data(), 0, nb);
+            } else {
+                ggml_backend_tensor_set_async(stream, tab.tensor[slot][r], tab.shadow[slot][r].data(), 0, nb);
+            }
+        }
+    }
+    if (staged_copy) {
+        m.tstage_commit(stage_group);   // guard event after the group's copies: the group is reusable once it completes
+    }
+    if (host_opt && !skip_table_copy) {
+        tab.clean[slot] = 1;   // all three roles were enqueued; any throw above left it 0
+    }
+
+    ++m.st.n_ensure;
+    m.st.n_experts_requested += ids.size();
+    if (batch_opt) {
+        m.st.n_resident_hit      += batch_opt->n_resident();
+        m.st.n_pagein            += batch_opt->n_pagein();
+        m.st.n_host_hit          += batch_opt->n_host_hit();
+        m.st.bytes_h2d           += batch_opt->bytes_h2d();
+    }
+    m.st.n_zc += zc_new.size();
+
+    const Token token = m.next_token++;
+    if (batch_opt) {
+        m.live.emplace(token, std::move(*batch_opt));
+    }
+    if (!zc_new.empty()) {
+        m.zc_live.emplace(token, std::move(zc_new));
+        // Queue an async VRAM fill so later executions find the expert resident. The kernel of THIS execution reads
+        // the host blob, never the fill's slot: the fill's slot is pinned by the spec batch (not by this token), and
+        // a later ensure_batch that finds it resident orders on its copy event exactly as for any speculative page-in.
+        if (Impl::zc_fill_enabled()) {
+            m.pool->spec_pagein_poll(false);
+            m.st.n_zc_fill += m.pool->spec_pagein_submit(zc_pages, {}, /*layer_ahead=*/false);
+        }
+    }
+    return token;
+}
+
+Token ExpertPool::prefetch_pin(int layer, const std::vector<int> & experts) {
+    Impl & m = *impl_;
+    WpPrepScope t_resident(WP_PREP_RESIDENT);
+    if (m.layers.find(layer) == m.layers.end()) {
+        throw std::invalid_argument("wp_expert_pool: layer is not moe_v1");
+    }
+    if (experts.empty()) {
+        throw std::invalid_argument("wp_expert_pool: experts are required");
+    }
+    std::vector<int> ids;
+    std::vector<const ExpertPage *> pages;
+    collect_pages(m.worker->expert_catalog(), layer, m.n_expert, experts, ids, pages);
+
+    m.pool->set_current_layer(layer);
+    ExpertSlotPool::Batch batch = [&]() {
+        try {
+            return m.pool->ensure_batch(
+                pages, false, std::chrono::steady_clock::now(), (uint32_t) 1, -1, nullptr,
+                /* count_demand = */ true, /* spec_call = */ false,
+                /* spec_call_is_layer_ahead = */ false, /* lookahead = */ false);
+        } catch (const std::runtime_error & e) {
+            throw std::runtime_error(std::string(e.what()) + ": prefetch_pin layer " + std::to_string(layer) +
+                                     " needs " + std::to_string(ids.size()) +
+                                     " distinct local experts, live prepares " + std::to_string(m.live.size()) +
+                                     ", arena slots " + std::to_string(m.pool->resources().slot_count));
+        }
+    }();
+    batch.complete();
+    // No compute-stream wait and no offset-table writes here: the consuming prepare does both via ensure_resident.
+
+    ++m.st.n_pred_pin;
+    m.st.n_pred_pin_pagein += batch.n_pagein();
+
+    const Token token = m.next_token++;
+    m.live.emplace(token, std::move(batch));
+    return token;
+}
+
+void ExpertPool::wait_token_copies(Token token, ggml_backend_t compute) {
+    Impl & m = *impl_;
+    if (compute == nullptr) {
+        throw std::invalid_argument("wp_expert_pool: compute backend is required");
+    }
+    const auto it = m.live.find(token);
+    if (it == m.live.end()) {
+        return;
+    }
+    it->second.wait_copy_event(compute);
+}
+
+size_t ExpertPool::prefetch(int layer, const std::vector<int> & experts, uint32_t depth) {
+    Impl & m = *impl_;
+    if (m.layers.find(layer) == m.layers.end()) {
+        throw std::invalid_argument("wp_expert_pool: layer is not moe_v1");
+    }
+    std::vector<int> ids;
+    std::vector<const ExpertPage *> pages;
+    collect_pages(m.worker->expert_catalog(), layer, m.n_expert, experts, ids, pages);
+    m.pool->spec_pagein_poll(false);
+    const size_t n = m.pool->spec_pagein_submit(pages, {}, depth > 0, depth);
+    if (n == 0) {
+        ++m.st.n_prefetch_refused;
+    } else {
+        m.st.n_prefetch_submitted += n;
+    }
+    return n;
+}
+
+size_t ExpertPool::unpinned_slots() const {
+    return impl_->pool->unpinned_slots();
+}
+
+uint64_t ExpertPool::heat(int layer, int expert) const {
+    Impl & m = *impl_;
+    const auto it = m.layers.find(layer);
+    if (it == m.layers.end()) {
+        throw std::invalid_argument("wp_expert_pool: layer is not moe_v1");
+    }
+    const Catalog & cat = m.worker->expert_catalog();
+    const auto page = cat.pages.find({ layer, expert });
+    if (page == cat.pages.end()) {
+        return 0;
+    }
+    return m.pool->heat_of(page->second);
+}
+
+void ExpertPool::release(Token token, ggml_backend_t compute) {
+    Impl & m = *impl_;
+    const auto zt = m.zc_live.find(token);
+    if (zt != m.zc_live.end()) {
+        // WP_LOCAL_ZEROCOPY_MISS: the host entries may still be read by the layer's kernel. Fence them on the
+        // consumer's stream (event completes after the kernel); without a fence they wait for the step sync.
+        std::vector<Impl::ZcLease> leases = std::move(zt->second);
+        m.zc_live.erase(zt);
+        ggml_backend_event_t ev = (compute != nullptr && !pipe_local_experts::async_decode_active())
+            ? ggml_backend_event_new(ggml_backend_get_device(m.backend)) : nullptr;
+        if (ev != nullptr) {
+            ggml_backend_event_record(ev, compute);
+            m.zc_pending.push_back({ std::move(leases), ev });
+        } else {
+            m.zc_deferred.insert(m.zc_deferred.end(), leases.begin(), leases.end());
+        }
+    }
+    const auto it = m.live.find(token);
+    if (it == m.live.end()) {
+        return;
+    }
+    if (compute != nullptr && pipe_local_experts::async_decode_active()) {
+        // WP_ASYNC_ISSUE_DECODE: no compute-stream event. The pins move to deferred_releases: their slots stay out of
+        // reuse until flush_deferred_releases() drops them after the step's GPU sync (no fence needed then).
+        ExpertSlotPool::g_async_fence_deferred.fetch_add(1, std::memory_order_relaxed);
+        m.deferred_releases.push_back(std::move(it->second));
+        m.live.erase(it);
+        return;
+    }
+    // Fence the slots on the consumer's stream BEFORE the pins drop (Batch dtor): a slot cannot be
+    // planned for reuse until its pin is gone, and its next copy waits on this fence.
+    m.pool->fence_slots(it->second.held_slots(), compute);
+    m.live.erase(it);
+}
+
+void ExpertPool::flush_deferred_releases() {
+    Impl & m = *impl_;
+    static const bool diag = [] {
+        const char * e = std::getenv("WP_ASYNC_GATE_DIAG");
+        return e != nullptr && e[0] == '1';
+    }();
+    static uint64_t steps = 0;
+    // Caller (step_boundary) has synchronized the compute backend: no GPU work still reads these slots.
+    m.deferred_releases.clear();   // ~Batch drops the pins
+    m.zc_flush_all();              // WP_LOCAL_ZEROCOPY_MISS host leases: no kernel still reads them
+    if (diag && ++steps % 200 == 0) {
+        std::fprintf(stderr, "ASYNC_FENCE_DIAG steps=%llu deferred=%llu wait_refused=%llu copy_wait_noncopy=%llu copy_wait_skipped=%llu live=%zu\n",
+                     (unsigned long long) steps,
+                     (unsigned long long) ExpertSlotPool::g_async_fence_deferred.load(std::memory_order_relaxed),
+                     (unsigned long long) ExpertSlotPool::g_async_wait_refused.load(std::memory_order_relaxed),
+                     (unsigned long long) wp_copy_tripwire::n_noncopy_wait.load(std::memory_order_relaxed),
+                     (unsigned long long) ExpertSlotPool::g_async_wait_skipped_same_stream.load(std::memory_order_relaxed),
+                     m.live.size());
+    }
+}
+
+std::vector<int> ExpertPool::moe_layers() const {
+    std::vector<int> out;
+    for (const auto & kv : impl_->layers) {
+        out.push_back(kv.first);
+    }
+    return out;
+}
+
+std::vector<int> ExpertPool::owned_experts(int layer) const {
+    Impl & m = *impl_;
+    if (m.layers.find(layer) == m.layers.end()) {
+        throw std::invalid_argument("wp_expert_pool: layer is not moe_v1");
+    }
+    const Catalog & cat = m.worker->expert_catalog();
+    std::vector<int> out;
+    for (int e = 0; e < m.n_expert; ++e) {
+        if (m.placement && !m.placement->owns(layer, e)) {
+            continue;
+        }
+        if (cat.pages.find({ layer, e }) != cat.pages.end()) {
+            out.push_back(e);
+        }
+    }
+    return out;
+}
+
+LayerRotation ExpertPool::rotation(int layer) const {
+    Impl & m = *impl_;
+    if (m.layers.find(layer) == m.layers.end()) {
+        throw std::invalid_argument("wp_expert_pool: layer is not moe_v1");
+    }
+    const Catalog & cat = m.worker->expert_catalog();
+    const auto & roles = cat.descriptor.layers.at(layer);
+    const RoleSpec & gate = roles.at("gate");
+    const RoleSpec & down = roles.at("down");
+    LayerRotation out;
+    out.n_ff = (int) gate.ne1;
+    out.rot_a_gu    = gate.has_rotation ? (int) gate.rotation.a : 1;
+    out.rot_b_gu    = gate.has_rotation ? (int) gate.rotation.b : 1;
+    out.rot_a_dn    = down.has_rotation ? (int) down.rotation.a : 1;
+    out.rot_b_dn    = down.has_rotation ? (int) down.rotation.b : 1;
+    out.rot_kind_gu = gate.has_rotation ? (int) gate.rotation.kind : 0;
+    out.rot_kind_dn = down.has_rotation ? (int) down.rotation.kind : 0;
+    const auto h_a = [&](const char * role, const RoleSpec & spec) -> ggml_tensor * {
+        if (!spec.has_rotation || spec.rotation.kind != GGML_ML8_ROTATION_KIND_KRONECKER_ORTH_SYLVESTER) {
+            return nullptr;
+        }
+        return m.worker->expert_device(0).rotation_h_a_at(layer, role);
+    };
+    out.h_a_gu = h_a("gate", gate);
+    out.h_a_dn = h_a("down", down);
+    return out;
+}
+
+size_t ExpertPool::arena_bytes() const {
+    return (size_t) ggml_backend_buffer_get_size(impl_->pool->single_arena_buffer());
+}
+
+Stats ExpertPool::stats() const {
+    Impl & m = *impl_;
+    Stats out = m.st;
+    out.n_live_tokens = m.live.size();
+    out.n_spec_pageins = m.pool->spec_pageins();
+    out.n_prefetch_hit = m.pool->pf_used();
+    out.n_prefetch_evicted = m.pool->host_spec_wasted();
+    return out;
+}
+
+std::string prep_timers_summary() {
+    if (!wp_prep_timers_on()) {
+        return std::string();
+    }
+    static const char * const names[WP_PREP_PHASE_COUNT] = {
+        "resident", "ensure_batch", "evict", "spec_poll", "ready_wait", "slot_fence",
+        "slot_fence_host", "demote_d2h", "demote_wait", "h2d_enq", "mark_sync", "radiance_sync",
+        "flush_holds", "hold_sync", "harvest", "harvest_sync", "complete", "join", "compute_wait",
+        "offset_tables",
+    };
+    WpPrepTimers & t = wp_prep_timers();
+    std::string out = " prep_timers:";
+    char buf[96];
+    for (int i = 0; i < WP_PREP_PHASE_COUNT; ++i) {
+        std::snprintf(buf, sizeof(buf), " %s=%llu/%.1fms", names[i],
+                      (unsigned long long) t.n[i].load(std::memory_order_relaxed),
+                      t.ns[i].load(std::memory_order_relaxed) / 1e6);
+        out += buf;
+    }
+    const WpHoldCounters & hc = wp_hold_counters();
+    char hbuf[160];
+    std::snprintf(hbuf, sizeof(hbuf), " hold_lazy=%d released=%llu pending_max=%llu forced_sync=%llu",
+                  wp_arena_hold_lazy_on() ? 1 : 0,
+                  (unsigned long long) hc.n_hold_lazy_released.load(std::memory_order_relaxed),
+                  (unsigned long long) hc.n_hold_lazy_pending_max.load(std::memory_order_relaxed),
+                  (unsigned long long) hc.n_hold_forced_sync.load(std::memory_order_relaxed));
+    out += hbuf;
+    if (wp_ram_hit_inline_on()) {
+        const WpRamHitInlineCounters & rc = wp_ram_hit_inline_counters();
+        char rbuf[96];
+        std::snprintf(rbuf, sizeof(rbuf), " n_ram_hit_inline=%llu n_ram_hit_inline_fallback=%llu",
+                      (unsigned long long) rc.n_inline.load(std::memory_order_relaxed),
+                      (unsigned long long) rc.n_fallback.load(std::memory_order_relaxed));
+        out += rbuf;
+    }
+    return out;
+}
+
+
+// ── ring pager support (wp-local-ring.cpp): borrow of host-tier pages, owned pages with device layout ──
+bool ExpertPool::borrow_page(int layer, int expert, const void ** src, uint64_t * handle) {
+    Impl & m = *impl_;
+    const Catalog & cat = m.worker->expert_catalog();
+    const auto it = cat.pages.find({ layer, expert });
+    if (it == cat.pages.end()) {
+        return false;
+    }
+    wp::HostArena::Handle h = wp::HostArena::kInvalidHandle;
+    if (!m.pool->ring_host_arena().borrow(it->second.cache_id, src, &h, /*demand=*/true)) {
+        return false;
+    }
+    *handle = (uint64_t) h;
+    return true;
+}
+
+void ExpertPool::release_page(int layer, int expert, uint64_t handle) {
+    Impl & m = *impl_;
+    const Catalog & cat = m.worker->expert_catalog();
+    const auto it = cat.pages.find({ layer, expert });
+    if (it != cat.pages.end()) {
+        m.pool->ring_host_arena().release(it->second.cache_id, (wp::HostArena::Handle) handle);
+    }
+}
+
+// WP_LOCAL_DYN_PIN swap steps. Called with the provider's mu_ held and the ring idle. See wp-expert-pool.h.
+bool ExpertPool::dyn_demote(int layer, int expert) {
+    Impl & m = *impl_;
+    const Catalog & cat = m.worker->expert_catalog();
+    const auto it = cat.pages.find({ layer, expert });
+    if (m.layers.find(layer) == m.layers.end() || it == cat.pages.end()) {
+        return false;
+    }
+    return m.pool->dyn_demote_slot(it->second);
+}
+
+bool ExpertPool::dyn_promote(int layer, int expert, ggml_backend_t compute, uint64_t * arena_offset) {
+    Impl & m = *impl_;
+    const Catalog & cat = m.worker->expert_catalog();
+    const auto it = cat.pages.find({ layer, expert });
+    if (m.layers.find(layer) == m.layers.end() || it == cat.pages.end() || compute == nullptr) {
+        return false;
+    }
+    try {
+        return m.pool->dyn_promote_slot(it->second, compute, arena_offset);
+    } catch (const std::exception &) {
+        // ensure_batch unwound its own pins; the page stays an ordinary cache entry or is not resident.
+        return false;
+    }
+}
+
+bool ExpertPool::dyn_unpin(int layer, int expert) {
+    Impl & m = *impl_;
+    const Catalog & cat = m.worker->expert_catalog();
+    const auto it = cat.pages.find({ layer, expert });
+    if (m.layers.find(layer) == m.layers.end() || it == cat.pages.end()) {
+        return false;
+    }
+    return m.pool->dyn_unpin_slot(it->second);
+}
+
+void ExpertPool::dyn_drop_host(int layer, int expert) {
+    Impl & m = *impl_;
+    const Catalog & cat = m.worker->expert_catalog();
+    const auto it = cat.pages.find({ layer, expert });
+    if (m.layers.find(layer) != m.layers.end() && it != cat.pages.end()) {
+        m.pool->dyn_drop_host_copy(it->second);
+    }
+}
+
+std::vector<OwnedPage> ExpertPool::owned_pages(int layer) const {
+    Impl & m = *impl_;
+    if (m.layers.find(layer) == m.layers.end()) {
+        throw std::invalid_argument("wp_expert_pool: layer is not moe_v1");
+    }
+    const Catalog & cat = m.worker->expert_catalog();
+    std::vector<OwnedPage> out;
+    for (int e : owned_experts(layer)) {
+        const ExpertPage & page = cat.pages.at({ layer, e });
+        OwnedPage op;
+        op.expert      = e;
+        op.blob        = page.blob.string();
+        op.offset      = page.offset;
+        op.size        = page.size;
+        op.device_size = page.device_size;
+        for (int r = 0; r < 3; ++r) {
+            op.role_off[r] = page.roles.at(k_role_names[r]).device_offset;
+        }
+        op.heat = m.pool->heat_of(page);
+        uint64_t pinned_off = 0;
+        if (m.pool->pinned_slot_offset(page, &pinned_off)) {
+            // Pinned page: its slot does not move while pinned (pin mode 'pin'; park is refused in ring mode).
+            const uint64_t size = (uint64_t) ggml_backend_buffer_get_size(m.pool->single_arena_buffer());
+            if (pinned_off + page.size > size) {
+                throw std::runtime_error("wp_expert_pool: pinned page lies outside the arena");
+            }
+            op.resident_offset = (int64_t) pinned_off;
+        }
+        out.push_back(op);
+    }
+    return out;
+}
+
+void ExpertPool::devtable_entries(int layer, int64_t * gate, int64_t * up, int64_t * down, DevtableCounts & counts,
+                                  bool host_for_pinned) {
+    Impl & m = *impl_;
+    if (m.layers.find(layer) == m.layers.end()) {
+        throw std::invalid_argument("wp_expert_pool: layer is not moe_v1");
+    }
+    if (ggml_backend_cuda_wp_host_dev_ptr == nullptr) {
+        throw std::runtime_error("WP_LOCAL_DEVTABLE: no host-mapping hook (HIP backend not linked)");
+    }
+    const Catalog & cat = m.worker->expert_catalog();
+    const ggml_backend_buffer_t arena = m.pool->single_arena_buffer();
+    const uint64_t arena_addr  = (uint64_t) (uintptr_t) ggml_backend_buffer_get_base(arena);
+    const uint64_t arena_bytes = (uint64_t) ggml_backend_buffer_get_size(arena);
+    wp::HostArena & ha = m.pool->ring_host_arena();
+    int64_t * const out[3] = { gate, up, down };
+    // The kernel reads exactly blob_bytes(K,N) = N*K/2 + N*(K/64)*4 + (K/64)*16 from each role blob start.
+    const auto blob_need = [&](int r) {
+        const uint64_t K = r == 2 ? (uint64_t) m.n_ff : (uint64_t) m.n_embd;
+        const uint64_t N = r == 2 ? (uint64_t) m.n_embd : (uint64_t) m.n_ff;
+        return N * K / 2 + N * (K / 64) * 4 + (K / 64) * 16;
+    };
+    // Borrows the page's host image for the pool's lifetime (reads it from its blob if the tier lacks it) and records
+    // it in dt_src. Returns the arena-relative entries of the in-place host blobs in home[3].
+    const auto host_hold = [&](const ExpertPage & page, const std::string & tag, int64_t home[3], int64_t pinned_off) {
+        for (int r = 0; r < 3; ++r) {
+            const MemberSpan & sp = page.roles.at(k_role_names[r]);
+            if (sp.radiance || sp.size < blob_need(r) || (sp.offset & 15) != 0 || sp.offset + sp.size > page.size) {
+                throw std::runtime_error("WP_LOCAL_DEVTABLE: host blob not readable in place (radiance/size/align)" + tag);
+            }
+        }
+        if (page.cache_id < 0) {
+            throw std::runtime_error("WP_LOCAL_DEVTABLE: page has no host-tier id" + tag);
+        }
+        const void *          src = nullptr;
+        wp::HostArena::Handle h   = wp::HostArena::kInvalidHandle;
+        if (!ha.try_borrow(page.cache_id, &src, &h, /*demand=*/true)) {
+            void * data = nullptr;
+            const wp::HostArena::Reserve rs = ha.reserve_wait(page.cache_id, false, &data, &h, 60000);
+            if (rs == wp::HostArena::Reserve::Present) {
+                if (!ha.borrow(page.cache_id, &src, &h, /*demand=*/true)) {
+                    throw std::runtime_error("WP_LOCAL_DEVTABLE: host page vanished before borrow" + tag);
+                }
+            } else if (rs == wp::HostArena::Reserve::Reserved) {
+                bool ok = false;
+                const int fd = ::open(page.blob.c_str(), O_RDONLY | O_CLOEXEC);
+                if (fd >= 0) {
+                    size_t done = 0;
+                    while (done < (size_t) page.size) {
+                        const ssize_t n = ::pread(fd, (char *) data + done, (size_t) page.size - done,
+                                                  (off_t) (page.offset + done));
+                        if (n < 0 && errno == EINTR) {
+                            continue;
+                        }
+                        if (n <= 0) {
+                            break;
+                        }
+                        done += (size_t) n;
+                    }
+                    ::close(fd);
+                    ok = done == (size_t) page.size;
+                }
+                ha.finish_read(page.cache_id, h, ok, /*keep_borrowed=*/ok);
+                if (!ok) {
+                    throw std::runtime_error("WP_LOCAL_DEVTABLE: host-tier read failed" + tag);
+                }
+                src = data;
+                ++counts.host_read;
+            } else {
+                throw std::runtime_error("WP_LOCAL_DEVTABLE: host tier has no room for every owned page; raise "
+                                         "WP_EXPERT_HOST_TIER_BYTES" + tag);
+            }
+        }
+        {
+            std::lock_guard<std::mutex> lock(m.dt_mu);
+            m.dt_borrows.push_back({ page.cache_id, h });
+        }
+        void * dev = nullptr;
+        if (!ggml_backend_cuda_wp_host_dev_ptr(src, &dev) || dev == nullptr || ((uintptr_t) dev & 15) != 0) {
+            throw std::runtime_error("WP_LOCAL_DEVTABLE: host arena is not device-mappable" + tag);
+        }
+        Impl::DtSrc ds;
+        ds.src        = src;
+        ds.bytes      = page.size;
+        ds.cacheable  = page.device_size == page.size;
+        ds.pinned_off = pinned_off;
+        for (int r = 0; r < 3; ++r) {
+            const MemberSpan & sp = page.roles.at(k_role_names[r]);
+            home[r]        = (int64_t) ((uint64_t) (uintptr_t) dev + sp.offset - arena_addr);
+            ds.home[r]     = home[r];
+            ds.role_off[r] = sp.device_offset;
+            ds.cacheable   = ds.cacheable && sp.device_offset == sp.offset;
+        }
+        std::lock_guard<std::mutex> lock(m.dt_mu);
+        m.dt_src[{ page.layer, page.expert }] = ds;
+    };
+    for (int e : owned_experts(layer)) {
+        const ExpertPage & page = cat.pages.at({ layer, e });
+        const std::string tag = " (layer " + std::to_string(layer) + " expert " + std::to_string(e) + ")";
+        uint64_t pinned_off = 0;
+        if (m.pool->pinned_slot_offset(page, &pinned_off)) {
+            for (int r = 0; r < 3; ++r) {
+                const MemberSpan & sp = page.roles.at(k_role_names[r]);
+                const uint64_t o = pinned_off + sp.device_offset;
+                if (o > arena_bytes || blob_need(r) > arena_bytes - o) {
+                    throw std::runtime_error("WP_LOCAL_DEVTABLE: pinned blob outside its arena" + tag);
+                }
+                out[r][e] = (int64_t) o;
+            }
+            if (host_for_pinned) {
+                int64_t home[3];
+                host_hold(page, tag, home, (int64_t) pinned_off);   // entries stay on the VRAM slot
+            }
+            ++counts.vram;
+            continue;
+        }
+        int64_t home[3];
+        host_hold(page, tag, home, -1);
+        for (int r = 0; r < 3; ++r) {
+            out[r][e] = home[r];
+        }
+        ++counts.host;
+    }
+}
+
+bool ExpertPool::devtable_host_page(int layer, int expert, const void ** src, uint64_t * bytes, uint64_t role_off[3],
+                                    int64_t home[3], int64_t * pinned_off) const {
+    std::lock_guard<std::mutex> lock(impl_->dt_mu);
+    const auto it = impl_->dt_src.find({ layer, expert });
+    if (it == impl_->dt_src.end() || !it->second.cacheable) {
+        return false;
+    }
+    *src   = it->second.src;
+    *bytes = it->second.bytes;
+    for (int r = 0; r < 3; ++r) {
+        role_off[r] = it->second.role_off[r];
+        home[r]     = it->second.home[r];
+    }
+    *pinned_off = it->second.pinned_off;
+    return true;
+}
+
+bool ExpertPool::devtable_backfill(int layer, int expert, const void ** src, uint64_t * bytes, uint64_t role_off[3],
+                                   int64_t home[3], bool * read_disk, uint64_t timeout_ms) {
+    Impl & m = *impl_;
+    const Catalog & cat = m.worker->expert_catalog();
+    const auto pit = cat.pages.find({ layer, expert });
+    if (pit == cat.pages.end() || ggml_backend_cuda_wp_host_dev_ptr == nullptr) {
+        return false;
+    }
+    const ExpertPage & page = pit->second;
+    {
+        std::lock_guard<std::mutex> lock(m.dt_mu);
+        if (m.dt_bf.count({ layer, expert }) != 0) {
+            return false;   // already held
+        }
+    }
+    if (page.cache_id < 0 || page.device_size != page.size) {
+        return false;
+    }
+    for (int r = 0; r < 3; ++r) {
+        const MemberSpan & sp = page.roles.at(k_role_names[r]);
+        if (sp.radiance || sp.device_offset != sp.offset || (sp.offset & 15) != 0 || sp.offset + sp.size > page.size) {
+            return false;
+        }
+    }
+    wp::HostArena & ha = m.pool->ring_host_arena();
+    const void *          s = nullptr;
+    wp::HostArena::Handle h = wp::HostArena::kInvalidHandle;
+    *read_disk = false;
+    if (!ha.try_borrow(page.cache_id, &s, &h, /*demand=*/true)) {
+        void * data = nullptr;
+        const wp::HostArena::Reserve rs = ha.reserve_wait(page.cache_id, false, &data, &h, timeout_ms);
+        if (rs == wp::HostArena::Reserve::Present) {
+            if (!ha.borrow(page.cache_id, &s, &h, /*demand=*/true)) {
+                return false;
+            }
+        } else if (rs == wp::HostArena::Reserve::Reserved) {
+            bool ok = false;
+            const int fd = ::open(page.blob.c_str(), O_RDONLY | O_CLOEXEC);
+            if (fd >= 0) {
+                size_t done = 0;
+                while (done < (size_t) page.size) {
+                    const ssize_t n = ::pread(fd, (char *) data + done, (size_t) page.size - done,
+                                              (off_t) (page.offset + done));
+                    if (n < 0 && errno == EINTR) {
+                        continue;
+                    }
+                    if (n <= 0) {
+                        break;
+                    }
+                    done += (size_t) n;
+                }
+                ::close(fd);
+                ok = done == (size_t) page.size;
+            }
+            ha.finish_read(page.cache_id, h, ok, /*keep_borrowed=*/ok);
+            if (!ok) {
+                return false;
+            }
+            s = data;
+            *read_disk = true;
+        } else {
+            return false;   // no room in the tier right now
+        }
+    }
+    void * dev = nullptr;
+    if (!ggml_backend_cuda_wp_host_dev_ptr(s, &dev) || dev == nullptr || ((uintptr_t) dev & 15) != 0) {
+        ha.release(page.cache_id, h);
+        return false;
+    }
+    const uint64_t arena_addr = (uint64_t) (uintptr_t) ggml_backend_buffer_get_base(m.pool->single_arena_buffer());
+    for (int r = 0; r < 3; ++r) {
+        const MemberSpan & sp = page.roles.at(k_role_names[r]);
+        home[r]     = (int64_t) ((uint64_t) (uintptr_t) dev + sp.offset - arena_addr);
+        role_off[r] = sp.device_offset;
+    }
+    *src   = s;
+    *bytes = page.size;
+    std::lock_guard<std::mutex> lock(m.dt_mu);
+    m.dt_bf[{ layer, expert }] = { page.cache_id, h };
+    return true;
+}
+
+void ExpertPool::devtable_release_host(int layer, int expert) {
+    Impl & m = *impl_;
+    Impl::ZcLease l;
+    {
+        std::lock_guard<std::mutex> lock(m.dt_mu);
+        const auto it = m.dt_bf.find({ layer, expert });
+        if (it == m.dt_bf.end()) {
+            return;
+        }
+        l = it->second;
+        m.dt_bf.erase(it);
+    }
+    m.pool->ring_host_arena().release(l.cache_id, l.handle);
+}
+
+uint64_t ExpertPool::host_tier_resident_bytes() const {
+    return (uint64_t) impl_->pool->ring_host_arena().resident_bytes();
+}
+
+std::vector<uint64_t> ExpertPool::devcache_claim(size_t max_n, size_t keep, uint64_t min_capacity) {
+    return impl_->pool->devcache_claim(max_n, keep, min_capacity);
+}
+
+RingRegion ExpertPool::ring_region() const {
+    RingRegion r;
+    uint64_t off = 0, sb = 0;
+    int cnt = 0;
+    if (impl_->pool->ring_reserved_range(&off, &sb, &cnt)) {
+        r.first_offset = off;
+        r.slot_bytes   = sb;
+        r.count        = cnt;
+    }
+    return r;
+}
+
+ExpertPool::RingSource ExpertPool::resolve_ring_source(int layer, int expert) {
+    RingSource r;
+    const Catalog & cat = impl_->worker->expert_catalog();
+    const auto it = cat.pages.find({ layer, expert });
+    if (it == cat.pages.end()) {
+        return r;
+    }
+    const void * src = nullptr;
+    uint64_t handle = 0;
+    if (borrow_page(layer, expert, &src, &handle)) {
+        r.kind = 0;
+        r.src = src;
+        r.handle = handle;
+        return r;
+    }
+    size_t idx = 0;
+    uint64_t off = 0;
+    if (impl_->pool->ring_pin_slot(it->second, &idx, &off)) {
+        r.kind = 1;
+        r.slot = idx;
+        r.offset = off;
+    }
+    return r;
+}
+
+void ExpertPool::release_ring_source(int layer, int expert, const RingSource & s) {
+    if (s.kind == 0) {
+        release_page(layer, expert, s.handle);
+    } else if (s.kind == 1) {
+        impl_->pool->ring_unpin_slot(s.slot);
+    }
+}
+
+uint64_t ExpertPool::ring_slot_pages() const {
+    return impl_->ring_S;
+}
+
+int ExpertPool::total_slots() const {
+    return impl_->pool->resources().slot_count;
+}
+
+// WP_LOCAL_RING_LEND: decode may use the reserved ring slots as cache slots. Driver thread only (no pool lock).
+void ExpertPool::set_ring_lend(bool on) {
+    impl_->pool->set_ring_lend(on);
+}
+
+// WP_LOCAL_RING_LEND: drops every page held in a reserved slot before a ring (prefill) commit. Driver thread only.
+size_t ExpertPool::ring_reclaim() {
+    std::string why;
+    size_t n = 0;
+    if (!impl_->pool->ring_reclaim(why, &n)) {
+        throw std::runtime_error("wp_expert_pool: ring reclaim refused: " + why);
+    }
+    impl_->st.n_ring_lend_dropped += n;
+    return n;
+}
+
+} // namespace wp_expert_pool

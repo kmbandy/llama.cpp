@@ -460,6 +460,16 @@ node_child_info server_node::spawn(const node_spawn_request & req) {
     return info;
 }
 
+// MAD-LAB: minimum seconds between SIGTERM and SIGKILL for any child (LLAMA_NODE_KILL_FLOOR_S, default 300).
+static int node_kill_floor_s() {
+    static const int v = [] {
+        const char * e = std::getenv("LLAMA_NODE_KILL_FLOOR_S");
+        const int n = e != nullptr ? std::atoi(e) : 300;
+        return n > 0 ? n : 300;
+    }();
+    return v;
+}
+
 node_child_info server_node::stop(const std::string & name, int timeout_s, const std::string & method) {
     if (method != "both" && method != "stdin" && method != "term") {
         throw server_node_error(400, "method must be one of both, stdin, term");
@@ -500,7 +510,9 @@ node_child_info server_node::stop(const std::string & name, int timeout_s, const
             }
         }
 #endif
-        const int64_t deadline = steady_ms() + (int64_t) timeout_s * 1000;
+        // MAD-LAB: never SIGKILL sooner than node_kill_floor_s() after a stop: a GPU process killed mid-load
+        // (while it is still allocating VRAM) wedges amdgpu/KFD until a reboot (2026-10-22, 2026-11-15).
+        const int64_t deadline = steady_ms() + (int64_t) std::max(timeout_s, node_kill_floor_s()) * 1000;
         if (c.kill_deadline == 0 || deadline < c.kill_deadline) {
             c.kill_deadline = deadline;
         }
@@ -539,6 +551,21 @@ node_child_info server_node::signal(const std::string & name, int sig) {
     const int pid = c.adopted ? (same_tagged_process(c.pid, c.gen) ? c.pid : 0) : c.proc->sproc.pid();
     if (pid <= 0) {
         throw server_node_error(409, "child '" + name + "' is not running");
+    }
+    if (sig == SIGKILL) {
+        // MAD-LAB: a requested SIGKILL becomes SIGTERM now and SIGKILL only after node_kill_floor_s() (see
+        // stop()); the processes we run defer SIGTERM until their load finishes and then exit cleanly.
+        if (kill(pid, SIGTERM) != 0) {
+            throw server_node_error(400, string_format("cannot send SIGTERM to '%s'", name.c_str()));
+        }
+        const int64_t deadline = steady_ms() + (int64_t) node_kill_floor_s() * 1000;
+        if (c.kill_deadline == 0 || deadline < c.kill_deadline) {
+            c.kill_deadline = deadline;
+        }
+        NODE_WRN("SIGKILL requested for %s (pid %d): sent SIGTERM, SIGKILL in %d s if still running\n",
+                 name.c_str(), pid, node_kill_floor_s());
+        waiter.wake();
+        return info_of(c);
     }
     if (kill(pid, sig) != 0) {
         throw server_node_error(400, string_format("cannot send signal %d to '%s'", sig, name.c_str()));

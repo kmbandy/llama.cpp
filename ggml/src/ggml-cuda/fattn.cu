@@ -4,6 +4,7 @@
 #include "fattn-tile.cuh"
 #include "fattn-vec.cuh"
 #include "fattn.cuh"
+#include "fattn-r4d-sel.cuh"
 
 #if !defined(GGML_USE_MUSA)
 
@@ -740,6 +741,8 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
         if (!fp8_pair || kv_rows || K->ne[1] % FATTN_KQ_STRIDE != 0) {
             return BEST_FATTN_KERNEL_NONE;
         }
+        // Prefill takes the per-query selection path instead (ggml_flash_attn_ext_sel, fattn-r4d-sel.cu): the
+        // vendored R4D kernel reads this cache natively. No path converts it to F16.
         return BEST_FATTN_KERNEL_VEC;
     }
 
@@ -894,6 +897,9 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
 
 size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * dst) {
     GGML_ASSERT(dst->op == GGML_OP_FLASH_ATTN_EXT);
+    if (ggml_flash_attn_ext_is_sel(dst)) {
+        return ggml_nbytes(dst);
+    }
 
     const ggml_tensor * Q = dst->src[0];
     const ggml_tensor * K = dst->src[1];
@@ -930,6 +936,10 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
 
 void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     ggml_cuda_set_device(ctx.device);
+    if (ggml_flash_attn_ext_is_sel(dst)) {
+        ggml_cuda_flash_attn_ext_sel(ctx, dst);
+        return;
+    }
     switch (ggml_cuda_get_best_fattn_kernel(ggml_cuda_get_device(), dst)) {
         case BEST_FATTN_KERNEL_NONE:
             GGML_ABORT("fatal error");
@@ -946,5 +956,8 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
 }
 
 bool ggml_cuda_flash_attn_ext_supported(int device, const ggml_tensor * dst) {
+    if (ggml_flash_attn_ext_is_sel(dst)) {
+        return ggml_cuda_flash_attn_ext_sel_supported(device, dst);
+    }
     return ggml_cuda_get_best_fattn_kernel(device, dst) != BEST_FATTN_KERNEL_NONE;
 }

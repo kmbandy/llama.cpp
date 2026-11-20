@@ -5,6 +5,7 @@
 #include "log.h"
 #include "reasoning-budget.h"
 #include "speculative.h"
+#include "wp-spec-timers.h"
 
 #include "ggml.h"
 
@@ -114,6 +115,38 @@ struct ring_buffer {
     std::vector<T> data;
 };
 
+static bool topk_logit_gt(const llama_token_data & a, const llama_token_data & b) {
+    return a.logit > b.logit;
+}
+
+bool common_sampler_topk_select(const float * logits, int n, int k, std::vector<llama_token_data> & out) {
+    if (k <= 0 || k > 128 || k >= n) {
+        return false;
+    }
+
+    // same call sequence as std::partial_sort(first, first + k, last, comp) on the identity-ordered
+    // vocab array: make_heap on the first k, then pop_heap for each element that beats the heap top
+    out.resize(k + 1);
+    for (int i = 0; i < k; ++i) {
+        out[i] = llama_token_data{ i, logits[i], 0.0f };
+    }
+    std::make_heap(out.begin(), out.begin() + k, topk_logit_gt);
+
+    float thr = out[0].logit;
+    for (int i = k; i < n; ++i) {
+        if (logits[i] > thr) {
+            out[k] = llama_token_data{ i, logits[i], 0.0f };
+            std::pop_heap(out.begin(), out.begin() + k + 1, topk_logit_gt);
+            thr = out[0].logit;
+        }
+    }
+
+    std::sort_heap(out.begin(), out.begin() + k, topk_logit_gt);
+    out.resize(k);
+
+    return true;
+}
+
 struct common_sampler {
     common_params_sampling params;
 
@@ -134,6 +167,10 @@ struct common_sampler {
     // logits instead of materializing and filtering an n_vocab candidate array
     bool fast_greedy = false;
     std::vector<llama_logit_bias> biases; // user logit biases + model suppress tokens (-INFINITY)
+
+    // top-k fast path: the chain's first effective sampler is top-k, so cur is filled with the top-k pairs only
+    bool fast_topk = false;
+    int32_t fast_topk_k = 0;
 
     void reset() {
         prev.clear();
@@ -489,6 +526,40 @@ struct common_sampler * common_sampler_init(
         }
     }
 
+    // exact top-k fast path: the chain's first effective sampler is top-k and no earlier sampler
+    // (or logit bias / reasoning budget / grammar) reads or moves the full candidate set.
+    // WP_SAMPLE_FAST_TOPK=1 enables (default OFF: end-to-end equality not yet proven, gain was small).
+    {
+        static const bool enabled = [] {
+            const char * e = getenv("WP_SAMPLE_FAST_TOPK");
+            return e != nullptr && atoi(e) != 0;
+        }();
+        int32_t n_suppress = 0;
+        llama_vocab_get_suppress_tokens(vocab, &n_suppress);
+        bool ok = enabled && params.mirostat == 0 && !grmr && !rbudget && !params.backend_sampling &&
+                  params.logit_bias.empty() && n_suppress == 0;
+        int32_t k = 0;
+        for (const auto & cnstr : params.samplers) {
+            if (cnstr == COMMON_SAMPLER_TYPE_PENALTIES) {
+                // no-op when disabled (llama_sampler_penalties::is_disabled)
+                ok = ok && (params.penalty_last_n == 0 ||
+                            (params.penalty_repeat == 1.0f && params.penalty_freq == 0.0f && params.penalty_present == 0.0f));
+            } else if (cnstr == COMMON_SAMPLER_TYPE_DRY) {
+                ok = ok && params.dry_multiplier == 0.0f;
+            } else if (cnstr == COMMON_SAMPLER_TYPE_TOP_N_SIGMA) {
+                ok = ok && params.top_n_sigma <= 0.0f;
+            } else if (cnstr == COMMON_SAMPLER_TYPE_TOP_K) {
+                k = params.top_k;
+                break;
+            } else {
+                ok = false;
+                break;
+            }
+        }
+        result->fast_topk   = ok && k > 0 && k <= 128;
+        result->fast_topk_k = k;
+    }
+
     return result;
 }
 
@@ -562,7 +633,7 @@ void common_sampler_reset(struct common_sampler * gsmpl) {
 }
 
 struct common_sampler * common_sampler_clone(common_sampler * gsmpl) {
-    return new common_sampler {
+    auto * res = new common_sampler {
         /* .params  = */ gsmpl->params,
         /* .grmr    = */ llama_sampler_clone(gsmpl->grmr),
         /* .rbudget = */ llama_sampler_clone(gsmpl->rbudget),
@@ -570,6 +641,23 @@ struct common_sampler * common_sampler_clone(common_sampler * gsmpl) {
         /* .prev    = */ gsmpl->prev,
         /* .cur     = */ gsmpl->cur,
         /* .cur_p   = */ gsmpl->cur_p,
+        /* .rng     = */ gsmpl->rng,
+    };
+    res->fast_topk   = gsmpl->fast_topk;
+    res->fast_topk_k = gsmpl->fast_topk_k;
+    return res;
+}
+
+// cur and cur_p are scratch: set_logits() or the greedy fast path rewrites them before any read
+struct common_sampler * common_sampler_clone_state(common_sampler * gsmpl) {
+    return new common_sampler {
+        /* .params  = */ gsmpl->params,
+        /* .grmr    = */ llama_sampler_clone(gsmpl->grmr),
+        /* .rbudget = */ llama_sampler_clone(gsmpl->rbudget),
+        /* .chain   = */ llama_sampler_clone(gsmpl->chain),
+        /* .prev    = */ gsmpl->prev,
+        /* .cur     = */ {},
+        /* .cur_p   = */ {},
         /* .rng     = */ gsmpl->rng,
     };
 }
@@ -593,6 +681,8 @@ void common_sampler_copy(const common_sampler * src, common_sampler * dst) {
     dst->cur_p.data = src->cur_p.data ? dst->cur.data() : nullptr; // re-point to dst's buffer
     dst->rng        = src->rng;
     dst->t_total_us = src->t_total_us;
+    dst->fast_topk   = src->fast_topk;
+    dst->fast_topk_k = src->fast_topk_k;
 }
 
 void common_perf_print(const struct llama_context * ctx, const struct common_sampler * gsmpl) {
@@ -771,7 +861,10 @@ static int common_argmax_row(const float * x, int n, float & best) {
 }
 
 llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_context * ctx, int idx, bool grammar_first) {
-    llama_synchronize(ctx);
+    {
+        wp_spec_timers::scope tm_sync(wp_spec_timers::PH_SAMPLE_SYNC);
+        llama_synchronize(ctx);
+    }
 
     // start measuring sampling time after the llama_context synchronization in order to not measure any ongoing async operations
     const auto tm = gsmpl->tm();
@@ -837,7 +930,27 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
         }
     }
 
-    gsmpl->set_logits(ctx, idx);
+    {
+        wp_spec_timers::scope tm_setl(wp_spec_timers::PH_SAMPLE_SETLOGITS);
+
+        // top-k fast path: only raw full-vocab logits (no backend-sampled candidates or token)
+        bool topk_done = false;
+        if (gsmpl->fast_topk && llama_get_sampled_token_ith(ctx, idx) == LLAMA_TOKEN_NULL &&
+                llama_get_sampled_logits_ith(ctx, idx) == nullptr && llama_get_sampled_probs_ith(ctx, idx) == nullptr) {
+            const float * logits = llama_get_logits_ith(ctx, idx);
+            GGML_ASSERT(logits != nullptr);
+            const int n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(ctx)));
+            topk_done = common_sampler_topk_select(logits, n_vocab, gsmpl->fast_topk_k, gsmpl->cur);
+            if (topk_done) {
+                // already sorted and sized to k: the chain's top-k step is then a no-op
+                cur_p = { gsmpl->cur.data(), gsmpl->cur.size(), -1, true };
+            }
+        }
+
+        if (!topk_done) {
+            gsmpl->set_logits(ctx, idx);
+        }
+    }
 
     // Check if a backend sampler has already sampled a token in which case we
     // return that token id directly.
@@ -868,7 +981,10 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
         llama_sampler_apply(grmr, &cur_p);
     }
 
-    llama_sampler_apply(chain, &cur_p);
+    {
+        wp_spec_timers::scope tm_chain(wp_spec_timers::PH_SAMPLE_CHAIN);
+        llama_sampler_apply(chain, &cur_p);
+    }
 
     id = cur_p.data[cur_p.selected].id;
 

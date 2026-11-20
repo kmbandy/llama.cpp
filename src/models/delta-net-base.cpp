@@ -58,8 +58,9 @@ ggml_tensor * llm_build_delta_net_base::build_conv_state(
         int64_t              conv_channels,
         int                  il) {
     const int64_t n_seqs = ubatch.n_seqs;
+    GGML_ASSERT(!inp->lane_active() || n_seqs == (int64_t) inp->nseq);
 
-    const auto     kv_head  = inp->mctx->get_head();
+    const uint32_t kv_head  = inp->lane_head(); // == mctx->get_head() when no lane window is set
     const uint32_t mem_size = inp->mctx->get_size();
 
     ggml_tensor * conv_states = build_rs(inp, conv_states_all, hparams.n_embd_r(), n_seqs);
@@ -227,7 +228,7 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn_replay(
         ggml_tensor *        s,
         int                  il) {
     const auto * mctx_cur   = inp->mctx;
-    const auto   kv_head    = mctx_cur->get_head();
+    const uint32_t kv_head  = inp->lane_head(); // == mctx->get_head() when no lane window is set
     const uint32_t mem_size = mctx_cur->get_size();
 
     const int64_t S_v          = s->ne[0];
@@ -235,6 +236,7 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn_replay(
     const int64_t n_seqs       = s->ne[3];
     const int64_t n_seq_tokens = q->ne[2];
     const int64_t S_k          = k->ne[0];
+    GGML_ASSERT(!inp->lane_active() || n_seqs == (int64_t) inp->nseq);
     const int64_t H_k          = hparams.ssm_n_group;
     const int64_t D            = S_v * S_v * H_v;
     const int64_t K_log        = mctx_cur->get_n_rs_seq() + 1;
@@ -324,13 +326,14 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn(
         ggml_tensor *        s,
         int                  il) {
     const auto * mctx_cur   = inp->mctx;
-    const auto   kv_head    = mctx_cur->get_head();
+    const uint32_t kv_head  = inp->lane_head(); // == mctx->get_head() when no lane window is set
     const uint32_t mem_size = mctx_cur->get_size();
 
     const int64_t S_v          = s->ne[0];
     const int64_t H_v          = s->ne[2];
     const int64_t n_seqs       = s->ne[3];
     const int64_t n_seq_tokens = q->ne[2];
+    GGML_ASSERT(!inp->lane_active() || n_seqs == (int64_t) inp->nseq);
 
     const bool keep = cparams.n_rs_seq > 0;
 

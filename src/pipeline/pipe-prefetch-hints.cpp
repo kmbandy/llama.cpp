@@ -114,28 +114,65 @@ std::vector<int32_t> rank_top_gated(const std::vector<double> & scores,
     return kept;
 }
 
-// One token's router pass: raw logits, DS4 selection scores (sqrt(softplus)
-// + bias), `order` reset to 0..n_expert-1, and the best softmax probability
-// over the RAW logits (what the confidence gate reads).
-double router2_score_token(const float * h, const float * weights, const float * bias,
-                           int32_t n_expert, int32_t n_embd,
-                           std::vector<double> & logits, std::vector<double> & scores,
-                           std::vector<int32_t> & order) {
+// Vector-extension f32x8 for the block logits kernel (GCC/Clang).
+typedef float v8f __attribute__((vector_size(32)));
+
+// Raw router logits for a block of token rows: out[t * n_expert + e] = dot(activations row t,
+// weights row e). Experts are the OUTER loop and token rows are processed in groups of 4 INNER,
+// so each weight row is streamed from memory once per group and reused across the group's
+// token rows (activations are small and stay cache-resident). Remainder rows use g < 4.
+void router2_logits_block(const float * weights, const float * activations, int64_t n_tokens,
+                          int32_t n_expert, int32_t n_embd, std::vector<float> & out) {
+    out.resize((size_t) n_tokens * (size_t) n_expert);
+    const size_t  ne      = (size_t) n_embd;
+    const int32_t vec_end = n_embd - (n_embd % 16);
+    for (int32_t e = 0; e < n_expert; ++e) {
+        const float * w = weights + (size_t) e * ne;
+        for (int64_t t0 = 0; t0 < n_tokens; t0 += 4) {
+            const int g = (int) std::min<int64_t>(4, n_tokens - t0);
+            v8f   a0[4] = {};
+            v8f   a1[4] = {};
+            float tail[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+            for (int32_t i = 0; i < vec_end; i += 16) {
+                v8f wl, wh;
+                __builtin_memcpy(&wl, w + i, sizeof(v8f));
+                __builtin_memcpy(&wh, w + i + 8, sizeof(v8f));
+                for (int k = 0; k < g; ++k) {
+                    const float * h = activations + (size_t) (t0 + k) * ne + i;
+                    v8f hl, hh;
+                    __builtin_memcpy(&hl, h, sizeof(v8f));
+                    __builtin_memcpy(&hh, h + 8, sizeof(v8f));
+                    a0[k] += hl * wl;
+                    a1[k] += hh * wh;
+                }
+            }
+            for (int32_t i = vec_end; i < n_embd; ++i) {
+                for (int k = 0; k < g; ++k) {
+                    tail[k] += activations[(size_t) (t0 + k) * ne + (size_t) i] * w[i];
+                }
+            }
+            for (int k = 0; k < g; ++k) {
+                const v8f s = a0[k] + a1[k];
+                float lanes[8];
+                __builtin_memcpy(lanes, &s, sizeof(lanes));
+                float dot = tail[k];
+                for (int j = 0; j < 8; ++j) {
+                    dot += lanes[j];
+                }
+                out[(size_t) (t0 + k) * (size_t) n_expert + (size_t) e] = dot;
+            }
+        }
+    }
+}
+
+// Post-dot pass for one row, starting from precomputed raw logits for
+// one row (row_logits[0..n_expert-1]).
+double router2_score_from_logits(const float * row_logits, const float * bias, int32_t n_expert,
+                                 std::vector<double> & logits, std::vector<double> & scores,
+                                 std::vector<int32_t> & order) {
     double max_logit = -std::numeric_limits<double>::infinity();
     for (int32_t expert = 0; expert < n_expert; ++expert) {
-        const float * row = weights + (size_t) expert * (size_t) n_embd;
-        float         d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
-        int32_t       i  = 0;
-        for (; i + 3 < n_embd; i += 4) {
-            d0 += h[i]     * row[i];
-            d1 += h[i + 1] * row[i + 1];
-            d2 += h[i + 2] * row[i + 2];
-            d3 += h[i + 3] * row[i + 3];
-        }
-        float dot = d0 + d1 + d2 + d3;
-        for (; i < n_embd; ++i) {
-            dot += h[i] * row[i];
-        }
+        const float dot = row_logits[expert];
         logits[(size_t) expert] = (double) dot;
         const float softplus =
             std::max(dot, 0.0f) + std::log1p(std::exp(-std::fabs(dot)));
@@ -273,11 +310,12 @@ std::vector<int32_t> router2_top_experts(const float *      weights,
     logits.resize((size_t) n_expert);
     scores.resize((size_t) n_expert);
     order.resize((size_t) n_expert);
+    router2_logits_block(weights, activations, n_tokens, n_expert, n_embd, scratch.block);
     double best_p = 0.0;
     for (int64_t token = 0; token < n_tokens; ++token) {
-        const float * h = activations + (size_t) token * (size_t) n_embd;
-        best_p = std::max(best_p, router2_score_token(h, weights, bias, n_expert, n_embd,
-                                                      logits, scores, order));
+        const float * row_logits = scratch.block.data() + (size_t) token * (size_t) n_expert;
+        best_p = std::max(best_p, router2_score_from_logits(row_logits, bias, n_expert,
+                                                            logits, scores, order));
         // WP_HINT_ROUTER2_MARGIN=x (default 0.15; 0 = off) keeps only experts whose score beats this
         // token's (top_m+1)-th best by at least x. Offline on DS4.1 decode
         // (~/ds4-runs/dsv41/pred/score3.py, L+2 top-6): no gate reads 26%
@@ -360,12 +398,13 @@ std::vector<std::vector<int32_t>> router2_row_tiers(const float *     weights,
     // Score every row first: the confidence gate is all-or-nothing on the
     // layer (best p over ALL rows), so a layer that fails it must emit
     // nothing, not just row 0's share.
+    router2_logits_block(weights, activations, n_tokens, n_expert, n_embd, scratch.block);
     double best_p = 0.0;
     std::vector<std::vector<int32_t>> ranked((size_t) n_tokens);
     for (int64_t token = 0; token < n_tokens; ++token) {
-        const float * h = activations + (size_t) token * (size_t) n_embd;
-        best_p = std::max(best_p, router2_score_token(h, weights, bias, n_expert, n_embd,
-                                                      logits, scores, order));
+        const float * row_logits = scratch.block.data() + (size_t) token * (size_t) n_expert;
+        best_p = std::max(best_p, router2_score_from_logits(row_logits, bias, n_expert,
+                                                            logits, scores, order));
         const float   m      = token >= 2 ? margin_late : margin;
         const int32_t n_sort = m > 0.0f ? std::min(cap + 1, n_expert) : cap;
         std::partial_sort(order.begin(), order.begin() + n_sort, order.end(),
@@ -434,9 +473,14 @@ void router2_trace_scores(const float *     weights,
     scores.resize((size_t) n_expert);
     order.resize((size_t) n_expert);
     const int32_t n_sort = std::min(top_n, n_expert);
+    // Raw logits for all rows in one vectorised block pass (same kernel the
+    // selection scorer uses) instead of a scalar dot per row here. Summation
+    // order differs from the old per-row scalar dot, so logits can move in the last
+    // float bit; the post-dot pass is unchanged.
+    router2_logits_block(weights, activations, n_tokens, n_expert, n_embd, scratch.block);
     for (int64_t token = 0; token < n_tokens; ++token) {
-        const float * h = activations + (size_t) token * (size_t) n_embd;
-        router2_score_token(h, weights, bias, n_expert, n_embd, logits, scores, order);
+        const float * row_logits = scratch.block.data() + (size_t) token * (size_t) n_expert;
+        router2_score_from_logits(row_logits, bias, n_expert, logits, scores, order);
         std::partial_sort(order.begin(), order.begin() + n_sort, order.end(),
                           [&scores](int32_t a, int32_t b) {
                               if (scores[(size_t) a] != scores[(size_t) b]) {

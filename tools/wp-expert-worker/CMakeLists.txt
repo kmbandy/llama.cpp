@@ -2,6 +2,8 @@ set(TARGET llama-wp-expert-worker-lib)
 
 add_library(${TARGET}
     wp-expert-worker.cpp
+    wp-local-provider.cpp
+    wp-local-ring.cpp
     ${CMAKE_SOURCE_DIR}/src/weight-pager/wp-router.cpp
     ${CMAKE_SOURCE_DIR}/src/weight-pager/wp-placement.cpp
     ${CMAKE_SOURCE_DIR}/vendor/hash/sha256/sha256.c
@@ -19,6 +21,12 @@ target_include_directories(${TARGET} PUBLIC
 # happened to tolerate the other order, the HIP/CUDA builds do not.
 target_link_libraries(${TARGET} PUBLIC llama-common llama-expert-dispatch llama ${CMAKE_THREAD_LIBS_INIT})
 target_compile_features(${TARGET} PUBLIC cxx_std_17)
+# WP_LOCAL_EXPERT_RING pager (wp-local-ring.cpp) calls the HIP runtime directly.
+if (GGML_HIP)
+    find_package(hip REQUIRED)
+    target_link_libraries(${TARGET} PRIVATE hip::host)
+    target_compile_definitions(${TARGET} PRIVATE WP_LOCAL_RING_HIP=1)
+endif()
 
 set(TARGET llama-wp-expert-worker)
 

@@ -230,7 +230,26 @@ template <> struct EltBytes<true> { static constexpr int v = 2; };
 // Per M-tile the lane's A row is src_row(16*m + c). Each B fragment is expanded once per (group, q)
 // and reused by all MT WMMAs. The per-row chain (q ascending, groups ascending, same fold) does not
 // depend on MT, so MT=1, 2 and 4 agree bit for bit.
-template <int K, int N, bool GU, bool BF16, int MT>
+// WP_LOCAL_DEVTABLE_WRITETHROUGH: store one loaded weight group (the wave's 4 code dwords per lane, its 16 scales,
+// the group's 16 LUT bytes) to the same byte offsets of the fill blob `dst`. Every byte the kernel reads from a blob
+// is loaded by exactly one (16-col tile nt, group g, q, lane) of the expert's first row tile, so each is stored once.
+template <int K, int N>
+__device__ __forceinline__ void wt_store_group(uint8_t* dst, const uint32_t (&w)[4], const uint32_t (&l)[4], float s,
+                                               int g, int nt, int lane, int c, int h) {
+    constexpr int G = K / 64;
+    constexpr uint32_t SC_OFF  = (uint32_t)(N * K / 2);
+    constexpr uint32_t LUT_OFF = SC_OFF + (uint32_t)(N * G * 4);
+    uint8_t* cp = dst + (size_t)nt * (4 * G) * 128 + lane * 4;
+#pragma unroll
+    for (int q = 0; q < 4; ++q) *(uint32_t*)(cp + (g * 4 + q) * 128) = w[q];
+    if (h == 0) *((float*)(dst + SC_OFF) + (size_t)nt * G * 16 + c + g * 16) = s;
+    if (nt == 0 && lane < 4) {
+        const uint32_t v = lane == 0 ? l[0] : lane == 1 ? l[1] : lane == 2 ? l[2] : l[3];
+        ((uint32_t*)(dst + LUT_OFF))[g * 4 + lane] = v;
+    }
+}
+
+template <int K, int N, bool GU, bool BF16, int MT, int NBUF, bool WT = false, bool HL = false>
 __global__ void __launch_bounds__(kBlock)
 ml8_moe_gemm_kernel(const gemm_args a) {
     constexpr int G  = K / 64;          // 64-K groups (one LUT and one weight scale each)
@@ -255,7 +274,14 @@ ml8_moe_gemm_kernel(const gemm_args a) {
     const int ntslot = SPLIT ? (wave & 1) : wave;       // 16-col tile index within the block
 
     int e, lt;
-    if (!find_tile<TH>(a.off, a.n_as, (int)blockIdx.x, lane, e, lt)) return;   // block-uniform
+    if (TH == 16 && a.tile_e != nullptr) {
+        // Tile list from the route kernel. Block-uniform: every lane reads the same entry.
+        if ((int)blockIdx.x >= *a.n_tiles) return;
+        e  = a.tile_e[blockIdx.x];
+        lt = a.tile_lt[blockIdx.x];
+    } else if (!find_tile<TH>(a.off, a.n_as, (int)blockIdx.x, lane, e, lt)) {
+        return;   // block-uniform
+    }
     e  = __builtin_amdgcn_readfirstlane(e);
     lt = __builtin_amdgcn_readfirstlane(lt);
 
@@ -267,6 +293,42 @@ ml8_moe_gemm_kernel(const gemm_args a) {
 
     const uint8_t* ba = (SPLIT && is_up) ? blob_ptr(a.arena, a.off1, e) : blob_ptr(a.arena, a.off0, e);
     const uint8_t* bb = DUAL ? blob_ptr(a.arena, a.off1, e) : ba;
+
+    // ML8_MOE_HOST_STREAM: host-resident blob (block-uniform: every wave of the block has the same expert). Its LUT
+    // (G dwords x4 per matrix) goes to LDS in one cooperative vector load, so the K loop never waits on a scalar
+    // PCIe round trip per group.
+    __shared__ uint32_t lut_s[HL ? (DUAL ? 2 : 1) * G * 4 : 1];
+    bool is_host = false;
+    if constexpr (HL) {
+        static_assert(MT == 1, "host streaming is for the MT=1 kernels");
+        is_host = (uint64_t)((uintptr_t)ba - (uintptr_t)a.arena) >= a.host_arena_bytes;
+        if (is_host) {
+            const uint32_t* la_g = (const uint32_t*)(ba + LUT_OFF);
+            const uint32_t* lb_g = (const uint32_t*)(bb + LUT_OFF);
+            for (int i = (int)threadIdx.x; i < G * 4; i += kBlock) {
+                lut_s[i] = la_g[i];
+                if constexpr (DUAL) lut_s[G * 4 + i] = lb_g[i];
+            }
+            __syncthreads();
+        }
+    }
+
+    // WP_LOCAL_DEVTABLE_WRITETHROUGH: fill targets (wave-uniform), first row tile of the expert only.
+    uint8_t* wa_dst = nullptr;
+    uint8_t* wb_dst = nullptr;
+    if constexpr (WT) {
+        static_assert(MT == 1, "write-through is for the MT=1 kernels");
+        if (lt == 0) {
+            const uint64_t v  = (uint64_t)a.fill[e];
+            const uint32_t lo = (uint32_t)__builtin_amdgcn_readfirstlane((int)(uint32_t)v);
+            const uint32_t hi = (uint32_t)__builtin_amdgcn_readfirstlane((int)(uint32_t)(v >> 32));
+            const int64_t  f  = (int64_t)(((uint64_t)hi << 32) | lo);
+            if (f >= 0) {
+                wa_dst = a.fill_arena + f + a.fill_off0;
+                if constexpr (DUAL) wb_dst = a.fill_arena + f + a.fill_off1;
+            }
+        }
+    }
 
     // Source row of tile row r. Rows past the run's end clamp to the last real row; never stored.
     auto src_row = [&](int r) -> int {
@@ -304,10 +366,18 @@ ml8_moe_gemm_kernel(const gemm_args a) {
             D.wa[q] = *(const uint32_t*)(cpa + (g * 4 + q) * 128);
             if constexpr (DUAL) D.wb[q] = *(const uint32_t*)(cpb + (g * 4 + q) * 128);
         }
+        if (HL && is_host) {
 #pragma unroll
-        for (int k = 0; k < 4; ++k) {
-            D.la[k] = lpa[g * 4 + k];
-            if constexpr (DUAL) D.lb[k] = lpb[g * 4 + k];
+            for (int k = 0; k < 4; ++k) {
+                D.la[k] = lut_s[g * 4 + k];
+                if constexpr (DUAL) D.lb[k] = lut_s[G * 4 + g * 4 + k];
+            }
+        } else {
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                D.la[k] = lpa[g * 4 + k];
+                if constexpr (DUAL) D.lb[k] = lpb[g * 4 + k];
+            }
         }
         D.sa = sca[g * 16];
         if constexpr (DUAL) D.sb = scb[g * 16];
@@ -331,6 +401,12 @@ ml8_moe_gemm_kernel(const gemm_args a) {
     // Even group: stash P. Odd group: fold, groups ascending:
     //   v = fmaf(P_odd, s_odd, P_even*s_even); fp8: acc = fmaf(v, as, acc); bf16: acc = acc + v.
     auto compute_bg = [&](const BG& D, int g, bool odd) {
+        if constexpr (WT) {
+            if (wa_dst != nullptr) wt_store_group<K, N>(wa_dst, D.wa, D.la, D.sa, g, nt, lane, c, h);
+            if constexpr (DUAL) {
+                if (wb_dst != nullptr) wt_store_group<K, N>(wb_dst, D.wb, D.lb, D.sb, g, nt, lane, c, h);
+            }
+        }
         f8v ra[MT], rb[MT];
 #pragma unroll
         for (int m = 0; m < MT; ++m) { ra[m] = zero8(); rb[m] = zero8(); }
@@ -401,16 +477,37 @@ ml8_moe_gemm_kernel(const gemm_args a) {
         }
     };
 
-    // Ping-pong buffers X (even groups) and Y (odd groups); one pair per iteration, no unroll.
-    BG X, Y;
-    load_bg(0, X);
-    load_bg(1, Y);
+    if constexpr (NBUF == 2) {
+        // Ping-pong buffers X (even groups) and Y (odd groups); one pair per iteration, no unroll.
+        BG X, Y;
+        load_bg(0, X);
+        load_bg(1, Y);
 #pragma unroll 1
-    for (int p = 0; p < NP; ++p) {
-        compute_bg(X, 2 * p, false);
-        if (2 * p + 2 < G) load_bg(2 * p + 2, X);
-        compute_bg(Y, 2 * p + 1, true);
-        if (2 * p + 3 < G) load_bg(2 * p + 3, Y);
+        for (int p = 0; p < NP; ++p) {
+            compute_bg(X, 2 * p, false);
+            if (2 * p + 2 < G) load_bg(2 * p + 2, X);
+            compute_bg(Y, 2 * p + 1, true);
+            if (2 * p + 3 < G) load_bg(2 * p + 3, Y);
+        }
+    } else {
+        // Four-buffer ring, 3 groups in flight. Group g uses R[g & 3]; its successor load (g + 3)
+        // refills R[(g + 3) & 3], which group g - 1 has just released. Groups still run in ascending order.
+        static_assert(G >= 3, "ring prefetch needs at least 3 groups");
+        BG R[4];
+        load_bg(0, R[0]);
+        load_bg(1, R[1]);
+        load_bg(2, R[2]);
+#pragma unroll 1
+        for (int p = 0; p < (G + 3) / 4; ++p) {
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const int g = 4 * p + j;
+                if (g < G) {
+                    compute_bg(R[j], g, (j & 1) != 0);
+                    if (g + 3 < G) load_bg(g + 3, R[(j + 3) & 3]);
+                }
+            }
+        }
     }
 
     // SPLIT: up waves hand their accumulators to the gate waves through LDS, then leave.
@@ -453,6 +550,181 @@ ml8_moe_gemm_kernel(const gemm_args a) {
     }
 }
 
+// ---- ML8_MOE_DECODE_V3: split-K decode kernel (bf16 activations, MT=1, tile-list route only) ---------
+//
+// One block (KW waves) owns one (expert row tile, 16-column tile) work item; wave w runs the K range
+// [w*GW, (w+1)*GW) 64-K groups (GW = G/KW, even so every wave keeps the even/odd pair structure) with the
+// same per-group math as ml8_moe_gemm_kernel (bf16 B feed, DUAL gate+up for gate_up). The KW partial
+// accumulators are summed through LDS in ascending wave order, then the epilogue runs. The only numeric
+// change against the baseline kernel is the f32 re-association of the pair sums (K split in KW chunks).
+// Work items are numbered tile-major with the column tile fastest, so adjacent blocks read adjacent
+// weight bytes; the grid is a grid-stride loop over the n_tiles * N/16 items.
+template <int K, int N, bool GU, int KW>
+__global__ void __launch_bounds__(KW * kLanes)
+ml8_moe_gemm_sk_kernel(const gemm_args a) {
+    constexpr int G  = K / 64;
+    constexpr int NP = G / 2;
+    static_assert(NP % KW == 0, "pairs must split evenly across the K waves");
+    constexpr int GW = G / KW;
+    constexpr int NT = N / 16;
+    constexpr bool DUAL = GU;
+    constexpr uint32_t SC_OFF  = (uint32_t)(N * K / 2);
+    constexpr uint32_t LUT_OFF = SC_OFF + (uint32_t)(N * G * 4);
+
+    __shared__ float xch[KW * (DUAL ? 2 : 1) * 8 * kLanes];
+
+    const int lane = threadIdx.x & (kLanes - 1);
+    const int wave = __builtin_amdgcn_readfirstlane((int)(threadIdx.x / kLanes));
+    const int c    = lane & 15;
+    const int h    = lane >> 4;
+    const int ntiles = *a.n_tiles;
+    const int total  = ntiles * NT;
+
+    for (int item = (int)blockIdx.x; item < total; item += (int)gridDim.x) {
+        const int ti = item / NT;
+        const int nt = item - ti * NT;
+        const int e  = __builtin_amdgcn_readfirstlane(a.tile_e[ti]);
+        const int lt = __builtin_amdgcn_readfirstlane(a.tile_lt[ti]);
+        const int start  = a.off[e];
+        const int cnt    = a.off[e + 1] - start;
+        const int row0   = lt * 16;
+        const int rows_t = cnt - row0 < 16 ? cnt - row0 : 16;
+
+        const uint8_t* ba = blob_ptr(a.arena, a.off0, e);
+        const uint8_t* bb = DUAL ? blob_ptr(a.arena, a.off1, e) : ba;
+        const int rr0 = c < rows_t ? c : rows_t - 1;
+        const int pos0 = start + row0 + rr0;
+        const int srow = GU ? a.sorted[pos0] / a.top_k : pos0;
+        const uint8_t* arow = a.aq + (size_t)srow * K * 2 + h * 8 * 2;
+
+        const int gs = wave * GW;
+        const uint8_t*  cpa = ba + (size_t)nt * (4 * G) * 128 + lane * 4;
+        const uint8_t*  cpb = bb + (size_t)nt * (4 * G) * 128 + lane * 4;
+        const uint32_t* __restrict__ lpa = (const uint32_t*)(ba + LUT_OFF);
+        const uint32_t* __restrict__ lpb = (const uint32_t*)(bb + LUT_OFF);
+        const float*    sca = (const float*)(ba + SC_OFF) + (size_t)nt * G * 16 + c;
+        const float*    scb = (const float*)(bb + SC_OFF) + (size_t)nt * G * 16 + c;
+
+        struct BG {
+            uint32_t wa[4], wb[4];
+            uint32_t la[4], lb[4];
+            float    sa, sb;
+        };
+        auto load_bg = [&](int g, BG& D) {
+#pragma unroll
+            for (int q = 0; q < 4; ++q) {
+                D.wa[q] = *(const uint32_t*)(cpa + (g * 4 + q) * 128);
+                if constexpr (DUAL) D.wb[q] = *(const uint32_t*)(cpb + (g * 4 + q) * 128);
+            }
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                D.la[k] = lpa[g * 4 + k];
+                if constexpr (DUAL) D.lb[k] = lpb[g * 4 + k];
+            }
+            D.sa = sca[g * 16];
+            if constexpr (DUAL) D.sb = scb[g * 16];
+        };
+
+        float oa[8], ob[8];
+#pragma unroll
+        for (int j = 0; j < 8; ++j) { oa[j] = 0.0f; ob[j] = 0.0f; }
+        f8v pe_a = zero8(), pe_b = zero8();
+        float se_a = 0.0f, se_b = 0.0f;
+
+        auto compute_bg = [&](const BG& D, int g, bool odd) {
+            f8v ra = zero8(), rb = zero8();
+            uint32_t lo_a[4], hi_a[4], lo_b[4], hi_b[4];
+            build_planes(D.la, lo_a, hi_a);
+            if constexpr (DUAL) build_planes(D.lb, lo_b, hi_b);
+#pragma unroll
+            for (int q = 0; q < 4; ++q) {
+                union { uint4 u; v8s v; } ua;
+                ua.u = *(const uint4*)(arow + (g * 64 + q * 16) * 2);
+                const v8s Bf = expand_b_bf16(D.wa[q], lo_a, hi_a);
+                ra = wmma_bf16(ua.v, Bf, ra);
+                if constexpr (DUAL) {
+                    const v8s Bg = expand_b_bf16(D.wb[q], lo_b, hi_b);
+                    rb = wmma_bf16(ua.v, Bg, rb);
+                }
+            }
+            if (!odd) {
+                pe_a = ra; pe_b = rb; se_a = D.sa; se_b = D.sb;
+                return;
+            }
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const float va = __fmaf_rn(ra[j], D.sa, pe_a[j] * se_a);
+                oa[j] = oa[j] + va;
+                if constexpr (DUAL) {
+                    const float vb = __fmaf_rn(rb[j], D.sb, pe_b[j] * se_b);
+                    ob[j] = ob[j] + vb;
+                }
+            }
+        };
+
+        BG R[4];
+#pragma unroll
+        for (int i = 0; i < 3; ++i)
+            if (i < GW) load_bg(gs + i, R[i]);
+#pragma unroll
+        for (int j = 0; j < GW; ++j) {
+            compute_bg(R[j & 3], gs + j, (j & 1) != 0);
+            if (j + 3 < GW) load_bg(gs + j + 3, R[(j + 3) & 3]);
+        }
+
+        // Cross-wave K reduction, ascending wave order, then the epilogue on wave 0.
+        __syncthreads();   // previous item's LDS reads are finished
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            xch[((wave * (DUAL ? 2 : 1) + 0) * 8 + j) * kLanes + lane] = oa[j];
+            if constexpr (DUAL) xch[((wave * 2 + 1) * 8 + j) * kLanes + lane] = ob[j];
+        }
+        __syncthreads();
+        if (wave == 0) {
+            uint16_t* out = (uint16_t*)a.out;
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const int rr = h * 8 + j;
+                if (rr >= rows_t) continue;
+                float g = xch[((0 * (DUAL ? 2 : 1) + 0) * 8 + j) * kLanes + lane];
+                float u = DUAL ? xch[((0 * 2 + 1) * 8 + j) * kLanes + lane] : 0.0f;
+#pragma unroll
+                for (int w = 1; w < KW; ++w) {
+                    g = g + xch[((w * (DUAL ? 2 : 1) + 0) * 8 + j) * kLanes + lane];
+                    if constexpr (DUAL) u = u + xch[((w * 2 + 1) * 8 + j) * kLanes + lane];
+                }
+                const size_t idx = (size_t)(start + row0 + rr) * N + nt * 16 + c;
+                if constexpr (GU) {
+                    if (a.clamp > 0.0f) {
+                        g = fminf(g, a.clamp);
+                        u = fminf(fmaxf(u, -a.clamp), a.clamp);
+                    }
+                    const float hv = (g / (1.0f + expf(-g))) * u;
+                    out[idx] = f32_to_bf16_rne(hv);
+                } else {
+                    out[idx] = f32_to_bf16_rne(g);
+                }
+            }
+        }
+    }
+}
+
+template <int K, int N, bool GU, int KW>
+void launch_sk(const gemm_args& a, hipStream_t stream) {
+    if (a.S <= 0 || a.tile_e == nullptr) return;
+    constexpr int NT = N / 16;
+    const int n_nonempty = a.n_as < a.S ? a.n_as : a.S;
+    const int ub = (a.S + 15) / 16 + n_nonempty;   // same bound as the route's tile list
+    long long blocks = (long long) ub * NT;
+    static const long long cap = [] {
+        const char* e = getenv("ML8_MOE_V3_GRID");
+        const long long v = e != nullptr ? atoll(e) : 0;
+        return v > 0 ? v : 4096LL;
+    }();
+    if (blocks > cap) blocks = cap;
+    ml8_moe_gemm_sk_kernel<K, N, GU, KW><<<dim3((unsigned) blocks), dim3(KW * kLanes), 0, stream>>>(a);
+}
+
 template <int K, int N, bool GU, bool BF16, int MT>
 void launch(const gemm_args& a, hipStream_t stream) {
     static_assert(K % 128 == 0, "K must be a multiple of 128");
@@ -465,7 +737,26 @@ void launch(const gemm_args& a, hipStream_t stream) {
     if (a.S <= 0) return;
     const int n_nonempty = a.n_as < a.S ? a.n_as : a.S;
     const dim3 grid((unsigned)((a.S + TH - 1) / TH + n_nonempty), (unsigned)(N / (16 * NB)));
-    ml8_moe_gemm_kernel<K, N, GU, BF16, MT><<<grid, dim3(kBlock), 0, stream>>>(a);
+    if constexpr (MT == 1) {
+        // WP_LOCAL_DEVTABLE_WRITETHROUGH (a.fill) and ML8_MOE_HOST_STREAM (a.host_arena_bytes) variants.
+        const bool wt = a.fill != nullptr;
+        const bool hl = a.host_arena_bytes != 0;
+        if (wt || hl) {
+#define ML8_LAUNCH_V(NB_, WT_, HL_) ml8_moe_gemm_kernel<K, N, GU, BF16, MT, NB_, WT_, HL_><<<grid, dim3(kBlock), 0, stream>>>(a)
+            if (a.deep) {
+                if (wt && hl) ML8_LAUNCH_V(4, true, true); else if (wt) ML8_LAUNCH_V(4, true, false); else ML8_LAUNCH_V(4, false, true);
+            } else {
+                if (wt && hl) ML8_LAUNCH_V(2, true, true); else if (wt) ML8_LAUNCH_V(2, true, false); else ML8_LAUNCH_V(2, false, true);
+            }
+#undef ML8_LAUNCH_V
+            return;
+        }
+    }
+    if (a.deep && MT == 1) {
+        ml8_moe_gemm_kernel<K, N, GU, BF16, MT, 4><<<grid, dim3(kBlock), 0, stream>>>(a);
+    } else {
+        ml8_moe_gemm_kernel<K, N, GU, BF16, MT, 2><<<grid, dim3(kBlock), 0, stream>>>(a);
+    }
 }
 
 }  // namespace
@@ -497,6 +788,26 @@ void down_fp8_auto(const gemm_args& a, hipStream_t stream) {
         default: down<K, N, false, 4>(a, stream); break;
     }
 }
+
+static int v3_env(const char* n, int d) { const char* e = getenv(n); return e != nullptr ? atoi(e) : d; }
+template <int K, int N> void gate_up_sk(const gemm_args& a, hipStream_t stream) {
+    static const int kw = v3_env("ML8_MOE_V3_KWGU", 4);
+    switch (kw) {
+        case 2:  launch_sk<K, N, true, 2>(a, stream); break;
+        case 5:  launch_sk<K, N, true, 5>(a, stream); break;
+        case 10: launch_sk<K, N, true, 10>(a, stream); break;
+        default: launch_sk<K, N, true, 4>(a, stream); break;
+    }
+}
+template <int K, int N> void down_sk(const gemm_args& a, hipStream_t stream) {
+    static const int kw = v3_env("ML8_MOE_V3_KWDN", 5);
+    switch (kw) {
+        case 1:  launch_sk<K, N, false, 1>(a, stream); break;
+        default: launch_sk<K, N, false, 5>(a, stream); break;
+    }
+}
+template void gate_up_sk<2560, 640>(const gemm_args&, hipStream_t);
+template void down_sk<640, 2560>(const gemm_args&, hipStream_t);
 
 template void gate_up<2560, 640, false, 1>(const gemm_args&, hipStream_t);
 template void gate_up<2560, 640, false, 2>(const gemm_args&, hipStream_t);

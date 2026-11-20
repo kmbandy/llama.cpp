@@ -28,6 +28,8 @@
 #include "llama-sampler.h"
 #include "llama.h"
 #include "pipeline/pipe-expert-dispatch-graph.h"
+#include "pipeline/pipe-local-experts.h"
+#include "pipeline/pipe-span-trace.h"
 
 #include <algorithm>
 #include <atomic>
@@ -704,8 +706,90 @@ static void wp_router_score_install(ggml_backend_sched_eval_callback & eval_cb, 
 // (cparams.cb_eval, or the weight pager's callback when paging is active).
 // Chains the trace onto whichever of those is already selected rather than
 // replacing it.
+// WP_NODE_HASH=<prefix>[|<prefix>...] (debug, default off): after each graph node whose name starts with one of
+// the prefixes is computed, print "NODEHASH <name> n=<bytes> h=<fnv1a>" of its output (host readback, syncs).
+static ggml_backend_sched_eval_callback wp_node_hash_inner_cb = nullptr;
+static void *                           wp_node_hash_inner_ud = nullptr;
+
+static const std::vector<std::string> & wp_node_hash_prefixes() {
+    static const std::vector<std::string> v = [] {
+        std::vector<std::string> out;
+        const char * e = getenv("WP_NODE_HASH");
+        if (e == nullptr) {
+            return out;
+        }
+        std::string s(e);
+        size_t pos = 0;
+        while (pos <= s.size()) {
+            const size_t c = s.find('|', pos);
+            const std::string tok = s.substr(pos, c == std::string::npos ? std::string::npos : c - pos);
+            if (!tok.empty()) {
+                out.push_back(tok);
+            }
+            if (c == std::string::npos) {
+                break;
+            }
+            pos = c + 1;
+        }
+        return out;
+    }();
+    return v;
+}
+
+static bool wp_node_hash_watch(const ggml_tensor * t) {
+    if (t == nullptr || t->data == nullptr || !ggml_is_contiguous(t)) {
+        return false;
+    }
+    for (const std::string & p : wp_node_hash_prefixes()) {
+        if (strncmp(t->name, p.c_str(), p.size()) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool wp_node_hash_chain_cb(struct ggml_tensor * t, bool ask, void * user_data) {
+    bool inner_need = true;
+    if (wp_node_hash_inner_cb) {
+        inner_need = wp_node_hash_inner_cb(t, ask, user_data);
+    }
+    const bool mine = wp_node_hash_watch(t);
+    if (ask) {
+        return inner_need || mine;
+    }
+    if (mine) {
+        std::vector<uint8_t> buf(ggml_nbytes(t));
+        ggml_backend_tensor_get(t, buf.data(), 0, buf.size());
+        uint64_t h = UINT64_C(14695981039346656037);
+        for (uint8_t b : buf) {
+            h ^= b;
+            h *= UINT64_C(1099511628211);
+        }
+        // WP_NODE_HASH_FILE=<path>: write to <path>.<pid> instead of stderr (journald rate-limits and drops lines)
+        static FILE * s_f = [] {
+            const char * p = getenv("WP_NODE_HASH_FILE");
+            if (p == nullptr || p[0] == '\0') {
+                return (FILE *) nullptr;
+            }
+            const std::string fn = std::string(p) + "." + std::to_string((long long) getpid());
+            return fopen(fn.c_str(), "w");
+        }();
+        fprintf(s_f ? s_f : stderr, "NODEHASH %s n=%zu h=%llu\n", t->name, buf.size(), (unsigned long long) h);
+        if (s_f && t->name[0] == 'r' && strncmp(t->name, "result_output", 13) == 0) {
+            fflush(s_f);
+        }
+    }
+    return true;
+}
+
 static void wp_ced_nan_trace_install(ggml_backend_sched_eval_callback & eval_cb, void * & eval_cb_user_data) {
     wp_router_score_install(eval_cb, eval_cb_user_data);
+    if (!wp_node_hash_prefixes().empty()) {
+        wp_node_hash_inner_cb = eval_cb;
+        wp_node_hash_inner_ud = eval_cb_user_data;
+        eval_cb           = wp_node_hash_chain_cb;
+        eval_cb_user_data = wp_node_hash_inner_ud;
+    }
     if (!wp_ced_nan_trace_enabled() && !wp_ced_value_dump_path()) {
         return;
     }
@@ -1288,6 +1372,9 @@ static void register_router_oracle(const llama_model &                        mo
     if (pipe_expert_dispatcher::graph_dispatcher::router2_topm() <= 0) {
         return;   // do not pay the host copies for a feature that is off
     }
+    // WP_ROUTER2_ZERO_BIAS=1: register routers without ffn_exp_probs_b (zero bias), from layer 1.
+    static const bool zero_bias = [] { const char * e = getenv("WP_ROUTER2_ZERO_BIAS"); return e && e[0] == '1'; }();
+    const uint32_t min_il   = zero_bias ? 1u : 2u;
     const uint32_t n_layer  = model.hparams.n_layer();
     const int32_t  n_embd   = (int32_t) model.hparams.n_embd;
     const int32_t  n_expert = (int32_t) model.hparams.n_expert;
@@ -1333,21 +1420,26 @@ static void register_router_oracle(const llama_model &                        mo
             const auto unloaded = [](const ggml_tensor * t) {
                 return t == nullptr || t->data == nullptr;
             };
-            if (unloaded(w) || unloaded(b)) {
+            const bool has_b = !unloaded(b);
+            if (unloaded(w) || (!has_b && !zero_bias)) {
                 skipped.push_back(il);
                 continue;
             }
-            if (il < 2) {
+            if (il < min_il) {
                 continue;
             }
             if (w->ne[0] != n_embd || w->ne[1] != n_expert ||
                 ggml_nelements(w) != (int64_t) n_embd * n_expert ||
-                ggml_nelements(b) != n_expert) {
+                (has_b && ggml_nelements(b) != n_expert)) {
                 throw std::runtime_error(
                     "layer " + std::to_string(il) + " has inconsistent router tensor dimensions");
             }
             to_f32(w, (size_t) n_embd * (size_t) n_expert, w_host);
-            to_f32(b, (size_t) n_expert, b_host);
+            if (has_b) {
+                to_f32(b, (size_t) n_expert, b_host);
+            } else {
+                b_host.assign((size_t) n_expert, 0.0f);
+            }
             dispatcher.register_router_layer((int32_t) il, n_expert, n_embd,
                                              w_host.data(), b_host.data());
             ++registered;
@@ -1556,15 +1648,31 @@ llama_context::llama_context(
             // A NextN/MTP layer this model did not load (spec decode off) gets 0:
             // workers may still advertise it, but nothing will ever dispatch to it.
             std::map<int32_t, int32_t> layer_n_expert;
+            // WP_DISPATCH_ALLOW_LOCAL_ONLY: dense main-stack layers have no routed experts to cover.
+            const char * local_only_gate = std::getenv("WP_DISPATCH_ALLOW_LOCAL_ONLY");
+            const bool local_only_dense_zero = local_only_gate != nullptr && local_only_gate[0] == '1';
             for (uint32_t il = 0; il < hparams.n_layer_all && il < model.layers.size(); ++il) {
                 const ggml_tensor * gate_inp = model.layers[il].ffn_gate_inp;
                 if (gate_inp == nullptr) {
-                    if (il >= hparams.n_layer()) {
+                    // WP_DISPATCH_ALLOW_LOCAL_ONLY: only a layer with no routed-expert tensors at all is dense.
+                    const bool has_routed = model.layers[il].ffn_gate_exps != nullptr ||
+                                            model.layers[il].ffn_up_exps != nullptr;
+                    if (il >= hparams.n_layer() || (local_only_dense_zero && !has_routed)) {
                         layer_n_expert[(int32_t) il] = 0;
                     }
                 } else if (gate_inp->ne[1] != (int64_t) hparams.n_expert) {
                     layer_n_expert[(int32_t) il] = (int32_t) gate_inp->ne[1];
                 }
+            }
+            if (local_only_dense_zero) {
+                int32_t n_zero = 0;
+                for (const auto & kv : layer_n_expert) {
+                    n_zero += kv.second == 0 && kv.first < (int32_t) hparams.n_layer();
+                }
+                LLAMA_LOG_WARN("%s: WP_DISPATCH_ALLOW_LOCAL_ONLY: layer_n_expert entries=%zu, main-stack zero-count=%d, "
+                               "n_layer=%u, n_layer_all=%u, n_expert=%u, model.layers=%zu\n",
+                               __func__, layer_n_expert.size(), (int) n_zero, hparams.n_layer(),
+                               hparams.n_layer_all, hparams.n_expert, model.layers.size());
             }
             expert_dispatch_owned.reset(new pipe_expert_dispatcher::graph_dispatcher(
                 params.expert_dispatch,
@@ -2172,6 +2280,50 @@ llama_context::llama_context(
         }
 
         LLAMA_LOG_DEBUG("%s: backend_ptrs.size() = %zu\n", __func__, backend_ptrs.size());
+
+        // WP_LOCAL_EXPERT_OWNER: the local masked node runs on the GPU backend of the device holding the
+        // provider's arena (matched by device identity). A device with no backend in this context is a
+        // misconfiguration: fail loudly rather than silently moving the experts to another GPU. The old
+        // first-GPU fallback is only taken with explicit opt-in WP_LOCAL_EXPERT_ALLOW_GPU_FALLBACK=1.
+        if (expert_dispatch_owned != nullptr && pipe_local_experts::get_provider() != nullptr) {
+            const ggml_backend_dev_t local_dev = pipe_local_experts::get_provider()->device();
+            const std::string local_name = local_dev ? ggml_backend_dev_name(local_dev) : "(null)";
+            ggml_backend_t local_backend = nullptr;
+            for (ggml_backend_t b : backend_ptrs) {
+                if (local_dev != nullptr && ggml_backend_get_device(b) == local_dev) {
+                    local_backend = b;
+                    break;
+                }
+            }
+            if (local_backend == nullptr) {
+                std::string available;
+                for (ggml_backend_t b : backend_ptrs) {
+                    ggml_backend_dev_t d = ggml_backend_get_device(b);
+                    if (!available.empty()) {
+                        available += ", ";
+                    }
+                    available += std::string(ggml_backend_dev_name(d)) + " (" + ggml_backend_dev_description(d) + ")";
+                }
+                const char * opt_in = std::getenv("WP_LOCAL_EXPERT_ALLOW_GPU_FALLBACK");
+                if (opt_in != nullptr && std::string(opt_in) == "1") {
+                    for (ggml_backend_t b : backend_ptrs) {
+                        if (ggml_backend_dev_type(ggml_backend_get_device(b)) == GGML_BACKEND_DEVICE_TYPE_GPU) {
+                            local_backend = b;
+                            break;
+                        }
+                    }
+                    LLAMA_LOG_WARN("%s: local expert device '%s' not in the backend list, using the first GPU backend "
+                                   "(WP_LOCAL_EXPERT_ALLOW_GPU_FALLBACK=1); available: %s\n",
+                                   __func__, local_name.c_str(), available.c_str());
+                }
+                if (local_backend == nullptr) {
+                    throw std::runtime_error("WP_LOCAL_EXPERT_OWNER: local expert device '" + local_name +
+                                             "' has no backend in this context; available backends: " + available +
+                                             ". Set WP_LOCAL_EXPERT_ALLOW_GPU_FALLBACK=1 to use the first GPU backend");
+                }
+            }
+            expert_dispatch_owned->set_local_compute_backend(local_backend);
+        }
 
         // TODO: move these checks to ggml_backend_sched
         // enabling pipeline parallelism in the scheduler increases memory usage, so it is only done when necessary
@@ -4893,10 +5045,31 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     // in order to correctly reuse a graph, it's full topology has to be uniquely determined by these parameters
     const auto gparams = graph_params(res, ubatch, mctx, gtype, sched_active);
 
+    // WP_LOCAL_EXPERT_RING: the generations are counted at run time (gen_done), so a reused graph is valid. Its
+    // consumer plan is restored by ring_rearm_last(); ring_commit() below then queues this execution's copies.
+    pipe_local_experts::provider * wp_local_ring_provider = pipe_local_experts::get_provider();
+    const bool wp_ring_on = wp_local_ring_provider != nullptr && wp_local_ring_provider->ring_active();
+    // The ring is process-wide: with several contexts only the token holder pages a prefill-sized batch through it.
+    // A context that cannot take the token immediately builds this batch on the non-ring local prepare path.
+    const bool wp_ring_granted = wp_ring_on && expert_dispatch != nullptr &&
+        wp_local_ring_provider->ring_try_acquire(expert_dispatch, ubatch.n_tokens);
+    if (expert_dispatch != nullptr) {
+        expert_dispatch->set_ring_granted(wp_ring_granted);
+    }
+    struct wp_ring_token_guard {
+        pipe_local_experts::provider * p;
+        const void * owner;
+        bool held;
+        ~wp_ring_token_guard() { if (held) { p->ring_release(owner); } }
+    } wp_ring_guard{ wp_local_ring_provider, expert_dispatch, wp_ring_granted };
+
     bool graph_reusable = false;
     {
         const ggml_host_phase_scope host_phase_reuse(GGML_HOST_PHASE_REUSE);
         graph_reusable = !graph_reuse_disable && !disable_reuse && res->can_reuse(gparams);
+        if (graph_reusable && wp_ring_on) {
+            graph_reusable = wp_local_ring_provider->ring_rearm_last(res, wp_ring_granted);   // no plan for res: rebuild
+        }
     }
 
     if (graph_reusable) {
@@ -4939,6 +5112,9 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 
         //const auto t_start_us = ggml_time_us();
 
+        if (wp_ring_on) {
+            wp_local_ring_provider->ring_build_begin(res, wp_ring_granted);
+        }
         {
             const ggml_host_phase_scope host_phase_build(GGML_HOST_PHASE_BUILD);
             gf = model.build_graph(gparams);
@@ -4956,6 +5132,43 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             LLAMA_LOG_ERROR("%s: ggml_backend_sched_alloc_graph returned false\n", __func__);
             ret = GGML_STATUS_ALLOC_FAILED;
             return nullptr;
+        }
+
+        // WP_GRAPH_ORDER_DUMP=<dir> (debug, default off): once per process, write the node order of the first
+        // graph with >= 1024 tokens (index, op, name, data, bytes, src names) to <dir>/graph-order.<pid>.txt.
+        static const char * order_dump_dir = getenv("WP_GRAPH_ORDER_DUMP");
+        static bool order_dumped = false;
+        // WP_GRAPH_ORDER_DUMP_TOKENS=lo:hi (optional): dump the first graph with lo <= n_tokens <= hi instead
+        // (e.g. 12:12 for a 3-sequence decode verify ubatch).
+        static const std::pair<uint32_t, uint32_t> order_dump_range = [] {
+            std::pair<uint32_t, uint32_t> r{1024u, UINT32_MAX};
+            if (const char * e = getenv("WP_GRAPH_ORDER_DUMP_TOKENS")) {
+                unsigned lo = 0, hi = 0;
+                if (sscanf(e, "%u:%u", &lo, &hi) == 2 && lo <= hi) {
+                    r = {lo, hi};
+                }
+            }
+            return r;
+        }();
+        if (order_dump_dir != nullptr && order_dump_dir[0] != '\0' && !order_dumped &&
+                ubatch.n_tokens >= order_dump_range.first && ubatch.n_tokens <= order_dump_range.second) {
+            order_dumped = true;
+            char path[512];
+            snprintf(path, sizeof(path), "%s/graph-order.%d.txt", order_dump_dir, (int) getpid());
+            if (FILE * f = fopen(path, "w")) {
+                const int n = ggml_graph_n_nodes(gf);
+                for (int i = 0; i < n; ++i) {
+                    const ggml_tensor * t = ggml_graph_node(gf, i);
+                    fprintf(f, "%d %s %s %p %zu", i, ggml_op_desc(t), t->name, t->data, ggml_nbytes(t));
+                    for (int j = 0; j < GGML_MAX_SRC; ++j) {
+                        if (t->src[j] != nullptr) {
+                            fprintf(f, " s%d=%s@%p", j, t->src[j]->name, t->src[j]->data);
+                        }
+                    }
+                    fprintf(f, "\n");
+                }
+                fclose(f);
+            }
         }
     }
 
@@ -5078,6 +5291,9 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             wp_spine_layer_profile_index, ubatch.n_tokens, wp_gc_t0);
         ggml_backend_sched_set_split_callback(
             sched_active, wp_spine_layer_profile_split_cb, expert_dispatch);
+    }
+    if (wp_ring_on) {
+        wp_local_ring_provider->ring_commit(res, wp_ring_granted);   // this graph is about to run: queue its ring copies
     }
     const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1, sched_active);
     if (wp_spine_layer_profile) {
@@ -6501,6 +6717,12 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         // traffic. That is the whole point of pinning the LM head to rank 0.
         const bool tp_skip_output_readback = tp_is_follower();
         const ggml_host_phase_scope host_phase_output(GGML_HOST_PHASE_OUTPUT);
+
+        // async decode: drain the graph before any D2H readback below, so a readback never queues
+        // behind a host-latch decode gate on the compute stream (deadlocks against the page-in H2D)
+        if (!tp_skip_output_readback && pipe_local_experts::async_decode_active()) {
+            ggml_backend_sched_synchronize(sched_active);
+        }
 
         // LLAMA_GPU_ARGMAX under tensor split: the argmax is per vocab shard, run host-driven (wp_tp_argmax_read)
         const bool tp_argmax = wp_tp_argmax_enabled() && llama_gpu_argmax_enabled() && cparams.tensor_split && cparams.ctx_other == nullptr &&
@@ -8242,9 +8464,14 @@ ggml_status llama_context::graph_compute(
     // go through the same synchronous upload path as set_inputs(); stage them on this
     // context's stream too, or the host drains the device at every ubatch's split boundary.
     const wp_input_async_scope input_async(backends, input_async_eligible());
-    auto status = gf_pair != nullptr
-        ? ggml_backend_sched_graph_compute_async_pair(sched_active, gf, sched_pair, gf_pair)
-        : ggml_backend_sched_graph_compute_async(sched_active, gf);
+    // WP_SPINE_SPAN_TRACE: graph thread timeline (see pipe-span-trace.h). Off = one branch.
+    pipe_span::ThreadGuard span_graph(pipe_span::ROLE_GRAPH);
+    auto status = [&] {
+        pipe_span::Scope span_prep(pipe_span::S_GRAPH_PREP, -1, 0, 0);
+        return gf_pair != nullptr
+            ? ggml_backend_sched_graph_compute_async_pair(sched_active, gf, sched_pair, gf_pair)
+            : ggml_backend_sched_graph_compute_async(sched_active, gf);
+    }();
     if (status != GGML_STATUS_SUCCESS) {
         LLAMA_LOG_ERROR("%s: ggml_backend_sched_graph_compute_async failed with error %d\n", __func__, status);
     }
@@ -9254,7 +9481,19 @@ llama_ckpt_async_handle_t llama_context::ckpt_async_capture(
     // (chain 177: 2515 ms then 1391 ms captures, then 64 ms). Sizing the whole
     // ring on the first grow moves all of it into warmup.
     if (!slot.buf || slot.cap < size) {
-        ggml_backend_dev_t dev0 = ggml_backend_get_device(backends[0].get());
+        // Pinned host memory is registered with every GPU, so any GPU backend's host buft works; prefer a GPU
+        // over index 0 (identical when backend 0 is a GPU).
+        ggml_backend_dev_t dev0 = nullptr;
+        for (const auto & b : backends) {
+            ggml_backend_dev_t d = ggml_backend_get_device(b.get());
+            if (d != nullptr && ggml_backend_dev_type(d) == GGML_BACKEND_DEVICE_TYPE_GPU) {
+                dev0 = d;
+                break;
+            }
+        }
+        if (dev0 == nullptr) {
+            dev0 = ggml_backend_get_device(backends[0].get());
+        }
         ggml_backend_buffer_type_t host_buft = dev0 != nullptr ? ggml_backend_dev_host_buffer_type(dev0) : nullptr;
         if (host_buft == nullptr) {
             return nullptr;

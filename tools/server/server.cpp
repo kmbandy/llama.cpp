@@ -16,6 +16,7 @@
 #include "tp-follower.h"
 #include "pipe-dense-segment-manifest.h"
 #include "wp-expert-worker.h"
+#include "wp-expert-pool.h"
 
 #include <algorithm>
 #include <atomic>
@@ -33,6 +34,14 @@
 
 static std::function<void(int)> shutdown_handler;
 static std::atomic_flag is_terminating = ATOMIC_FLAG_INIT;
+
+// MAD-LAB: SIGTERM/SIGINT while the model is still loading. The normal handlers are installed only after
+// load_model() returns, so without this a stop during load killed the process by the default action, mid
+// VRAM allocation -- which wedges amdgpu/KFD until a reboot. The flag is checked once load_model() returns.
+static volatile sig_atomic_t g_load_phase_term = 0;
+static void load_phase_signal_handler(int sig) {
+    g_load_phase_term = sig;
+}
 
 static inline void signal_handler(int signal) {
     if (is_terminating.test_and_set()) {
@@ -779,11 +788,30 @@ static int server_run_instance(common_params & params, server_role & role, commo
         });
     }
 
+#if defined (__unix__) || (defined (__APPLE__) && defined (__MACH__))
+    if (opts.install_signal_handlers) {
+        struct sigaction load_action;
+        load_action.sa_handler = load_phase_signal_handler;
+        sigemptyset(&load_action.sa_mask);
+        load_action.sa_flags = SA_RESTART;
+        sigaction(SIGINT, &load_action, NULL);
+        sigaction(SIGTERM, &load_action, NULL);
+    }
+#endif
+
     if (!ctx_server.load_model(params)) {
         clean_up();
         ctx_http.join();
         SRV_ERR("%s", "exiting due to model loading error\n");
         return 1;
+    }
+
+    if (g_load_phase_term != 0) {
+        SRV_WRN("signal %d received during model load; exiting cleanly\n", (int) g_load_phase_term);
+        ctx_http.stop();
+        ctx_http.join();
+        clean_up();
+        return 0;
     }
 
     routes.update_meta(ctx_server);
@@ -1037,6 +1065,8 @@ int llama_server(int argc, char ** argv) {
     llama_backend_init();
     llama_numa_init(params.numa);
     wp_expert_worker::install_inproc_factory();
+    // WP_LOCAL_EXPERT_OWNER: local routed-expert provider. Must precede model/context (graph) creation.
+    wp_expert_pool::install_local_provider_from_env();
 
     // Cross-host tensor parallelism: a follower rank serves no HTTP and holds no slots. It runs
     // the lockstep loop instead of the server, using the same model/context construction the

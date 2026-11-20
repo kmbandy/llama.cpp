@@ -179,8 +179,22 @@ private:
     size_t size_s_bytes() const;
     size_t size_p_bytes() const;
 
+    // LLAMA_GDN_REPLAY state save: one entry per saved cell, in cell order
+    struct gdn_save_row {
+        uint32_t s_row;    // group-0 row of the cell (its delta-net state when no rollback is pending)
+        uint32_t cell;     // logical cell (its base row and log rows)
+        uint32_t n_replay; // pending rollback: logged tokens of the cell re-applied to its base
+        bool     replay;   // pending rollback: the saved delta-net state is replayed on the host
+    };
+
+    // LLAMA_GDN_REPLAY: the delta-net state of layer il after a pending rollback of `cell` (the base group
+    // with its first n_replay logged tokens applied, i.e. what the next graph's replay writes to group 0),
+    // encoded as the saved S row of type enc
+    bool gdn_replay_row(int32_t il, uint32_t cell, uint32_t n_replay, ggml_type enc, std::vector<uint8_t> & out) const;
+
     void state_write_meta(llama_io_write_i & io, const std::vector<std::pair<uint32_t, uint32_t>> & cell_ranges, llama_seq_id seq_id = -1) const;
-    void state_write_data(llama_io_write_i & io, const std::vector<std::pair<uint32_t, uint32_t>> & cell_ranges) const;
+    void state_write_data(llama_io_write_i & io, const std::vector<std::pair<uint32_t, uint32_t>> & cell_ranges,
+                          const std::vector<gdn_save_row> * gdn_rows) const;
 
     bool state_read_meta(llama_io_read_i & io, uint32_t cell_count, llama_seq_id dest_seq_id = -1);
     bool state_read_data(llama_io_read_i & io, uint32_t cell_count);
@@ -236,6 +250,10 @@ public:
     // LLAMA_GDN_REPLAY + LLAMA_GDN_INPLACE=1: every ubatch seq sits in its own cell, so the delta-net op
     // can read its group-0/group-1 row straight from the cache (rows s_copy_s) instead of a gather
     bool gdn_states_in_place(uint32_t n_seqs, uint32_t n_seq_tokens) const;
+
+    // decode sequence lanes split the ubatch's recurrent rows between lanes; each lane must only read and write
+    // its own rows, which holds only when every cell is self-sourced and there are no extra copy rows
+    bool lane_safe(uint32_t n_seqs) const;
 
     // LLAMA_GDN_REPLAY: delta-net state row (group 0 or the base group 1) and tokens to replay for
     // cell i of the batch range; must be read before s_copy(i), which consumes the rollback index

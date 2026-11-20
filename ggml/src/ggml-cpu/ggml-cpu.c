@@ -2097,6 +2097,14 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
             {
                 GGML_ABORT("TP_ALLREDUCE has no CPU implementation");
             } break;
+        case GGML_OP_ML8_WIRE_PACK:
+            {
+                GGML_ABORT("ML8_WIRE_PACK has no CPU implementation (GPU-only)");
+            } break;
+        case GGML_OP_WP_FLAG_GATE:
+            {
+                GGML_ABORT("WP_FLAG_GATE has no CPU implementation (GPU-only)");
+            } break;
         case GGML_OP_MUL_MAT:
             {
                 ggml_compute_forward_mul_mat(params, tensor);
@@ -2316,6 +2324,26 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
             {
                 ggml_compute_forward_gated_delta_net(params, tensor);
             } break;
+        case GGML_OP_GDN_MIX:
+            {
+                ggml_compute_forward_gdn_mix(params, tensor);
+            } break;
+        case GGML_OP_MOE_ROUTE_POST:
+            {
+                ggml_compute_forward_moe_route_post(params, tensor);
+            } break;
+        case GGML_OP_MOE_TAIL:
+            {
+                ggml_compute_forward_moe_tail(params, tensor);
+            } break;
+        case GGML_OP_QSA_POOL_QPREP:
+        case GGML_OP_QSA_SCORE:
+        case GGML_OP_QSA_SELECT_MASK:
+        case GGML_OP_QSA_PROLOGUE:
+        case GGML_OP_QSA_EPILOGUE:
+            {
+                ggml_compute_forward_qsa_ops(params, tensor);
+            } break;
         case GGML_OP_TURBO_WHT:
             {
                 ggml_compute_forward_turbo_wht(params, tensor);
@@ -2331,6 +2359,14 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
         case GGML_OP_DSV4_HC_PRE:
             {
                 ggml_compute_forward_dsv4_hc_pre(params, tensor);
+            } break;
+        case GGML_OP_HC_READ_DOWN:
+            {
+                ggml_compute_forward_hc_read_down(params, tensor);
+            } break;
+        case GGML_OP_HC_READ_MIX:
+            {
+                ggml_compute_forward_hc_read_mix(params, tensor);
             } break;
         case GGML_OP_DSV4_HC_POST:
             {
@@ -2558,10 +2594,20 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
         case GGML_OP_DSV4_HC_COMB:
         case GGML_OP_DSV4_HC_PRE:
         case GGML_OP_DSV4_HC_POST:
+        case GGML_OP_HC_READ_DOWN:
+        case GGML_OP_HC_READ_MIX:
         case GGML_OP_TOP_K_MASK:
             {
                 n_tasks = n_threads;
             } break;
+        case GGML_OP_GDN_MIX:
+        case GGML_OP_MOE_ROUTE_POST:
+        case GGML_OP_MOE_TAIL:
+        case GGML_OP_QSA_POOL_QPREP:
+        case GGML_OP_QSA_SCORE:
+        case GGML_OP_QSA_SELECT_MASK:
+        case GGML_OP_QSA_PROLOGUE:
+        case GGML_OP_QSA_EPILOGUE:
         case GGML_OP_REPEAT:
         case GGML_OP_REPEAT_BACK:
         case GGML_OP_LEAKY_RELU:
@@ -2716,6 +2762,8 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
         case GGML_OP_WAIT_ADD:
         case GGML_OP_DFLASH_CONV:
         case GGML_OP_TP_ALLREDUCE:
+        case GGML_OP_ML8_WIRE_PACK:
+        case GGML_OP_WP_FLAG_GATE:
             {
                 n_tasks = 1;
             } break;

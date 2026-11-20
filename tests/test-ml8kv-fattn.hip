@@ -51,6 +51,7 @@
 #include <csignal>
 #include <random>
 #include <vector>
+#include <algorithm>
 
 namespace {
 
@@ -67,7 +68,7 @@ constexpr unsigned kWallClockSec = 1800;   // dense 393216 x 24 queries takes mi
 constexpr int    kSparseKeep = 2048;       // allowed cells per query in sparse mode
 constexpr int    kTimedIters = 20;
 
-enum class MaskMode { mixed, sparse, dense };
+enum class MaskMode { mixed, sparse, dense, sel };
 
 struct CaseSpec {
     int n_kv;
@@ -83,10 +84,13 @@ constexpr CaseSpec kCases[] = {
     { 131072,  1, MaskMode::dense  }, { 131072,  8, MaskMode::dense  }, { 131072, 24, MaskMode::dense  },
     { 393216,  1, MaskMode::sparse }, { 393216,  8, MaskMode::sparse }, { 393216, 24, MaskMode::sparse },
     { 393216,  1, MaskMode::dense  }, { 393216,  8, MaskMode::dense  }, { 393216, 24, MaskMode::dense  },
+    // ggml_flash_attn_ext_sel (R4D gqa 12 per-query rows): 1..2048 live cells per query, shuffled, plus dead slots
+    { 4096,    1, MaskMode::sel }, { 4096,   37, MaskMode::sel }, { 131072, 64, MaskMode::sel }, { 131072, 256, MaskMode::sel },
 };
+constexpr int kSelDead = 3;   // dead slots per row: -1, n_kv, and -7
 
 const char * mode_name(MaskMode m) {
-    return m == MaskMode::mixed ? "mixed" : m == MaskMode::sparse ? "sparse" : "dense";
+    return m == MaskMode::mixed ? "mixed" : m == MaskMode::sparse ? "sparse" : m == MaskMode::sel ? "sel" : "dense";
 }
 
 // The embedded canonical Qwen3.5-4B LUT. Used only to report whether the registry returned the
@@ -123,6 +127,16 @@ double e4m3_to_double(uint8_t b) {
 // Round-trip through fp16, as the Q cast does before the kernel reads it.
 double fp16_round(float x) {
     return (double) ggml_fp16_to_fp32(ggml_fp32_to_fp16(x));
+}
+
+// Round-trip through bf16 (round to nearest even), as the R4D selection path reads Q.
+double bf16_round(float x) {
+    uint32_t u;
+    std::memcpy(&u, &x, sizeof(u));
+    u = (u + 0x7FFFu + ((u >> 16) & 1u)) & 0xFFFF0000u;
+    float r;
+    std::memcpy(&r, &u, sizeof(r));
+    return (double) r;
 }
 
 // Decode element j (0..255) of one 162-byte block with the given dequant LUT.
@@ -332,6 +346,32 @@ bool run_case(ggml_backend_t backend, const CaseSpec & cs, const uint8_t * dev_l
             }
         }
     }
+    // sel: a random live count per query, the live cells as allowed mask entries, the row shuffled with dead slots
+    const int n_sel = kSparseKeep + kSelDead;
+    std::vector<int32_t> sel_rows;
+    if (cs.mode == MaskMode::sel) {
+        std::uniform_int_distribution<int> pick_n(1, kSparseKeep);
+        sel_rows.resize((size_t) n_sel * n_q);
+        for (int qi = 0; qi < n_q; ++qi) {
+            for (int t = 0; t < n_kv; ++t) mask[(size_t) t + (size_t) n_kv * qi] = ggml_fp32_to_fp16(-INFINITY);
+            const int keep = qi == 0 ? kSparseKeep : pick_n(rng);
+            int32_t * row = &sel_rows[(size_t) n_sel * qi];
+            int kept = 0;
+            while (kept < keep) {
+                const int t = pick(rng);
+                const size_t c = (size_t) t + (size_t) n_kv * qi;
+                if (ggml_fp16_to_fp32(mask[c]) == 0.0f) continue;   // already picked
+                mask[c] = ggml_fp32_to_fp16(0.0f);
+                row[kept++] = t;
+            }
+            for (int j = kept; j < n_sel; ++j) {
+                const int r = j % kSelDead;
+                row[j] = r == 0 ? -1 : r == 1 ? n_kv : -7;
+            }
+            std::shuffle(row, row + n_sel, rng);
+        }
+    }
+
     std::vector<int64_t> idx((size_t) n_kv);
     for (int t = 0; t < n_kv; ++t) idx[t] = t;
 
@@ -370,7 +410,9 @@ bool run_case(ggml_backend_t backend, const CaseSpec & cs, const uint8_t * dev_l
     std::memcpy(k_view->op_params, &dev_lut_k, sizeof(dev_lut_k));
     std::memcpy(v_view->op_params, &dev_lut_v, sizeof(dev_lut_v));
 
-    ggml_tensor * fa = ggml_flash_attn_ext(ctx, q, k_view, v_view, msk, kScale, 0.0f, 0.0f);
+    ggml_tensor * sel_t = cs.mode == MaskMode::sel ? ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_sel, n_q) : nullptr;
+    ggml_tensor * fa = cs.mode == MaskMode::sel ? ggml_flash_attn_ext_sel(ctx, q, k_view, v_view, sel_t, kScale)
+                                                : ggml_flash_attn_ext(ctx, q, k_view, v_view, msk, kScale, 0.0f, 0.0f);
     // build_attn_mha carries the LUT pointers onto the flash-attn node (op_params bytes 32/40).
     std::memcpy((char *) fa->op_params + 32, &dev_lut_k, sizeof(dev_lut_k));
     std::memcpy((char *) fa->op_params + 40, &dev_lut_v, sizeof(dev_lut_v));
@@ -396,6 +438,9 @@ bool run_case(ggml_backend_t backend, const CaseSpec & cs, const uint8_t * dev_l
     ggml_backend_tensor_set(q_f32,   Qf.data(),   0, ggml_nbytes(q_f32));
     ggml_backend_tensor_set(rows,    idx.data(),  0, ggml_nbytes(rows));
     ggml_backend_tensor_set(msk,     mask.data(), 0, ggml_nbytes(msk));
+    if (sel_t) {
+        ggml_backend_tensor_set(sel_t, sel_rows.data(), 0, ggml_nbytes(sel_t));
+    }
 
     const ggml_status st = ggml_backend_graph_compute(backend, gf);
     ggml_backend_synchronize(backend);
@@ -421,7 +466,7 @@ bool run_case(ggml_backend_t backend, const CaseSpec & cs, const uint8_t * dev_l
     // ---- host reference (decoded cache) ----
     // Q: fp16-rounded, as the kernel reads it.
     std::vector<double> Qd((size_t) kHeadDim * n_q * kNHeadQ);
-    for (size_t i = 0; i < Qd.size(); ++i) Qd[i] = fp16_round(Qf[i]);
+    for (size_t i = 0; i < Qd.size(); ++i) Qd[i] = cs.mode == MaskMode::sel ? bf16_round(Qf[i]) : fp16_round(Qf[i]);
 
     const std::vector<double> ref_dec = attn_ref_dec(Qd, kb, vb, lut_k_f, lut_v_f, mask, n_kv, n_q);
     const Metrics md = compare(got, ref_dec);
@@ -533,7 +578,9 @@ int main() {
     }
 
     bool all_pass = true;
+    const char * only_sel = std::getenv("PM4_ONLY_SEL");
     for (const CaseSpec & cs : kCases) {
+        if (only_sel && only_sel[0] == '1' && cs.mode != MaskMode::sel) continue;
         all_pass &= run_case(backend, cs, dev_k, dev_v, lut_k_f, lut_v_f);
     }
 

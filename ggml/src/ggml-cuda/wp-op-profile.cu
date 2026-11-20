@@ -130,6 +130,15 @@ std::string make_key(const ggml_tensor * node, int n_fused) {
     } else {
         snprintf(buf, sizeof(buf), "%s%s %s", op, n_fused > 1 ? "+f" : "", strip_layer(node->name).c_str());
     }
+    // WP_OP_PROFILE_SHAPES=1: key matmul-like ops by shape too, [N x K] weight times M rows
+    static const bool shapes = [] { const char * e = getenv("WP_OP_PROFILE_SHAPES"); return e != nullptr && e[0] == '1'; }();
+    if (shapes && node->src[0] != nullptr && node->src[1] != nullptr &&
+        (node->op == GGML_OP_MUL_MAT || node->op == GGML_OP_MUL_MAT_ID || node->op == GGML_OP_FP8_MUL_MAT ||
+         node->op == GGML_OP_FP8_QUANT_ROT)) {
+        const size_t len = strlen(buf);
+        snprintf(buf + len, sizeof(buf) - len, " [N%lld K%lld M%lld]",
+                 (long long) node->src[0]->ne[1], (long long) node->src[0]->ne[0], (long long) node->ne[1]);
+    }
     return std::string(buf);
 }
 

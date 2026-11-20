@@ -38,7 +38,21 @@ void ggml_cuda_op_mean(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     cudaStreamCaptureStatus iscapturing;
     CUDA_CHECK(cudaStreamIsCapturing(stream, &iscapturing));
 #endif // USE_CUDA_GRAPH
-    if ((nrows == 1) &&
+    if (ggml_cuda_capture_same_algo() && nrows == 1 && ncols > 65536) {
+        // GGML_CUDA_CAPTURE_SAME_ALGO=1: the device-wide reduction is chosen by a capture-independent
+        // predicate (the graphs-disabled eager rule), so eager and captured calls agree.
+        size_t           tmp_size = 0;
+        ggml_cuda_pool & pool     = ctx.pool();
+
+        DeviceReduce::Sum(nullptr, tmp_size, src0_d, dst_d, ncols, stream);
+
+        ggml_cuda_pool_alloc<uint8_t> tmp_alloc(pool, tmp_size);
+        DeviceReduce::Sum(tmp_alloc.ptr, tmp_size, src0_d, dst_d, ncols, stream);
+
+        divide_by_count<float><<<1, 1, 0, stream>>>(dst_d, ncols);
+        return;
+    }
+    if (!ggml_cuda_capture_same_algo() && (nrows == 1) &&
 #ifdef USE_CUDA_GRAPH
             // Determine if CUDA graphs are effectively disabled for this context
             // (no graph instance exists and we're not capturing, OR graphs are explicitly enabled)

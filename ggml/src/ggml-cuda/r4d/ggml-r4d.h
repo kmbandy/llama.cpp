@@ -14,6 +14,9 @@
 
 #ifdef GGML_HIP_R4D
 #include "r4d.h"   // r4d/r4d.h -- already wraps its declarations in extern "C"
+// gqa 12, page 1, turbo4kv, one row per query (r4d_attn_paged_h256_gqa12_bs1.hip, ggml glue)
+extern "C" int  r4d_attn_decode_h256_gqa12_bs1_turbo4kv(const R4DArgs* a, hipStream_t stream);
+extern "C" long r4d_attn_decode_h256_gqa12_bs1_scratch_bytes(const R4DArgs* a);
 #endif
 
 // True iff the R4D kernels were compiled into this build (GGML_HIP_R4D) AND the current HIP

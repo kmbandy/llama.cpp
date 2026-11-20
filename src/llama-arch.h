@@ -765,6 +765,8 @@ enum llm_tensor {
     LLM_TENSOR_HC_FFN_DOWN_INJECT,  // qwen4exp
     LLM_TENSOR_ATTN_QKV_GATE,       // qwen4exp
     LLM_TENSOR_SSM_BETA_ALPHA_CAT,  // qwen4exp
+    LLM_TENSOR_FFN_GATE_UP_SHEXP_MERGED, // qwen4exp: WP_QWEN4EXP_FFN_MERGE
+    LLM_TENSOR_FFN_GATE_INP_MERGED,      // qwen4exp: WP_QWEN4EXP_FFN_MERGE
     LLM_TENSOR_PLE_KEY,        // qwen4exp
     LLM_TENSOR_PLE_VALUE,      // qwen4exp
     LLM_TENSOR_PLE_NORM_KEY,   // qwen4exp

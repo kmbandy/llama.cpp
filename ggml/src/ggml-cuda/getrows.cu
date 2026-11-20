@@ -1,4 +1,5 @@
 #include "getrows.cuh"
+#include "xgate.cuh"
 #include "dequantize.cuh"
 #include "convert.cuh"
 #include "ml8.cuh"
@@ -77,7 +78,7 @@ static __global__ void k_get_rows_float(
         /*const int64_t ne10,*/ const int64_t ne11, const uint3 ne12_fdv, /*const int64_t ne13,*/
         /*const size_t s0,*/ const size_t s1, const size_t s2, const size_t s3,
         /*const size_t nb00,*/ const size_t nb01, const size_t nb02, const size_t nb03,
-        const size_t s10, const size_t s11, const size_t s12/*, const size_t s13*/) {
+        const size_t s10, const size_t s11, const size_t s12/*, const size_t s13*/) { XGATE_SCOPE();  // GGML_HIP_XGATE
 
     ggml_cuda_pdl_lc();
     const src0_t  * GGML_CUDA_RESTRICT src0 = src0_ptr;

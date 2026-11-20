@@ -86,6 +86,11 @@ void argsort_f32_i32_cuda_cub(ggml_cuda_pool & pool,
     CUDA_CHECK(cudaStreamIsCapturing(stream, &capture_status));
     is_capturing = (capture_status != cudaStreamCaptureStatusNone);
 #endif  // USE_CUDA_GRAPH
+    // GGML_CUDA_CAPTURE_SAME_ALGO=1: always use the radix segmented sort (the only segmented variant
+    // capturable), in eager and captured calls alike, so the sort algorithm (and tie order) is fixed.
+    if (ggml_cuda_capture_same_algo()) {
+        is_capturing = true;
+    }
 
     if (order == GGML_SORT_ORDER_ASC) {
         if (nrows == 1) {

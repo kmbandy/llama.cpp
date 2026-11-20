@@ -344,6 +344,9 @@ struct llama_hparams {
     uint32_t indexer_kpool_row = 3;
     // pools are consecutive cells in sequence order, not runs of consecutive positions
     bool     indexer_kpool_by_order = false;
+    // the pooled key overwrites its block's last raw row (indexer_kpool_row 1): half the cache, but a pool cannot be
+    // re-pooled once complete, so edits that regroup complete pools are refused, see llama_memory_hybrid_idx::seq_rm
+    bool     indexer_kpool_inplace = false;
     // MSA
     uint32_t indexer_block_size  = 0;
     uint32_t indexer_local_blocks = 0;

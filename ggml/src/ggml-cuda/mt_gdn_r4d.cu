@@ -1282,7 +1282,10 @@ bool ggml_cuda_op_gated_delta_net_r4d(ggml_backend_cuda_context & ctx, ggml_tens
         cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
         const bool is_capturing = cudaStreamIsCapturing(stream, &cap) == cudaSuccess
                                    && cap != cudaStreamCaptureStatusNone;
-        if (is_capturing) {
+        // GGML_CUDA_CAPTURE_SAME_ALGO=1: do not defer. The warm-up here is host-only (dims
+        // query + assert, no stream work), so it is safe under capture, and the captured call
+        // must run the same R4D kernels the eager call runs instead of baking the native fallback.
+        if (is_capturing && !ggml_cuda_capture_same_algo()) {
             r4d_gdn_log_reject_once("capture_warmup_deferral",
                                      "first-ever call landed inside HIP graph capture; deferring warm-up");
             return false;
@@ -1487,7 +1490,8 @@ bool ggml_cuda_gdn_r4d_prefix(
         cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
         const bool is_capturing = cudaStreamIsCapturing(stream, &cap) == cudaSuccess
                                    && cap != cudaStreamCaptureStatusNone;
-        if (is_capturing) {
+        // GGML_CUDA_CAPTURE_SAME_ALGO=1: see ggml_cuda_op_gated_delta_net_r4d -- no deferral.
+        if (is_capturing && !ggml_cuda_capture_same_algo()) {
             r4d_gdn_log_reject_once("prefix_capture_warmup_deferral",
                                      "first-ever call landed inside HIP graph capture; deferring warm-up");
             return false;

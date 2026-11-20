@@ -24,6 +24,8 @@
 #include <thread>
 #include <vector>
 
+#include "pipe-span-trace.h"
+
 namespace pipe_thread_pool_detail {
 
 class pool {
@@ -80,12 +82,16 @@ public:
             for (size_t j = 1; j < n_jobs; ++j) {
                 const size_t b0 = j * per;
                 const size_t b1 = std::min(n, b0 + per);
-                job_queue_.push_back([&fn, b0, b1]() { fn(b0, b1); });
+                job_queue_.push_back([&fn, b0, b1]() {
+                    pipe_span::Scope span_task(pipe_span::S_POOL_TASK, -1, 0, (int64_t) (b1 - b0));
+                    fn(b0, b1);
+                });
             }
         }
         cv_worker_.notify_all();
         fn(0, std::min(n, per));
         {
+            pipe_span::Scope span_wait(pipe_span::S_POOL_WAIT, -1, 0, (int64_t) pending_.load(std::memory_order_relaxed));
             std::unique_lock<std::mutex> lock(mutex_);
             cv_done_.wait(lock, [this]() { return pending_.load(std::memory_order_relaxed) == 0; });
         }
@@ -104,8 +110,10 @@ private:
     }
 
     void worker_loop() {
+        pipe_span::ThreadGuard span_role(pipe_span::ROLE_POOL);
         while (true) {
             std::function<void()> job;
+            pipe_span::set_state(pipe_span::S_POOL_IDLE, -1, 0, 0);
             {
                 std::unique_lock<std::mutex> lock(mutex_);
                 cv_worker_.wait(lock, [this]() { return stop_ || !job_queue_.empty(); });

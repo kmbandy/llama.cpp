@@ -661,6 +661,308 @@ static void launch_gated_delta_net_chunked(
 #undef GGML_CUDA_GDN_LAUNCH_CHUNKED
 }
 
+// ---------------------------------------------------------------------------------------
+// GGML_CUDA_GDN_VERIFY_FAST: S_v == 128, scalar-gate, 2 <= n_tokens <= 16 verify kernel. Same UT-transform
+// algebra and the same exp clamp as gated_delta_net_chunked_cuda (read that comment), restructured:
+//   * one CTA = NW warps of one (head, seq); the Gram blocks A/P and the staged k/q/g/beta are computed
+//     ONCE per CTA and shared by CPW columns per warp (the original redoes them in each of the S_v/4 CTAs
+//     of a (head, seq) and syncs 3x before the first state byte is requested);
+//   * the CPW state columns are requested at kernel entry (before the staging/Gram phases), so the 512 B
+//     column loads are in flight while the Gram blocks are computed;
+//   * each lane owns 4 consecutive rows of a column: 16 B state loads/stores, a warp moves a full 512 B
+//     column row per instruction; snapshot stores are non-temporal (write-only data);
+//   * the (head, seq) gate prefix sum is recomputed per thread from LDS (no tid==0 serial phase / barrier).
+// Results equal the original kernel up to fp32 summation order (rows are grouped 4-per-lane here).
+// Needs 16 B aligned q/k rows and state pointers (checked by the launcher, which falls back otherwise).
+// ---------------------------------------------------------------------------------------
+template <int TM, int NW, int CPW, bool keep_rs_t>
+__global__ void __launch_bounds__(32 * NW, 2)
+gated_delta_net_verify_fast_cuda(const float * q,
+                                 const float * k,
+                                 const float * v,
+                                 const float * g,
+                                 const float * beta,
+                                 const float * curr_state,
+                                 float *       dst,
+                                 float *       state,
+                                 int64_t       H,
+                                 int64_t       n_tokens,
+                                 int64_t       sq1,
+                                 int64_t       sq2,
+                                 int64_t       sq3,
+                                 int64_t       sv1,
+                                 int64_t       sv2,
+                                 int64_t       sv3,
+                                 int64_t       sb1,
+                                 int64_t       sb2,
+                                 int64_t       sb3,
+                                 const uint3   neqk1_magic,
+                                 const uint3   rq3_magic,
+                                 float         scale,
+                                 int64_t       state_slot_stride,
+                                 int           K) {
+    constexpr int S_v = 128;
+    static_assert(TM >= 2 && TM <= GGML_CUDA_GDN_CHUNK_MAX, "chunk width out of range");
+    static_assert(S_v % (NW * CPW) == 0, "columns per CTA must divide S_v");
+    constexpr int cols_per_cta = NW * CPW;
+
+    const uint32_t h_idx    = blockIdx.x;
+    const uint32_t sequence = blockIdx.y;
+    const int      lane     = threadIdx.x;               // 0..31, owns rows 4*lane .. 4*lane+3
+    const int      wid      = threadIdx.y;
+    const int      tid      = wid * 32 + lane;
+    constexpr int  nthreads = 32 * NW;
+    const int      nt       = (int) n_tokens;
+    const int      col0     = blockIdx.z * cols_per_cta + wid * CPW; // this warp's first column
+
+    const uint32_t iq1 = fastmodulo(h_idx, neqk1_magic);
+    const uint32_t iq3 = fastdiv(sequence, rq3_magic);
+
+    __shared__ __align__(16) float sh_k[TM * S_v];
+    __shared__ __align__(16) float sh_q[TM * S_v];
+    __shared__ float sh_gl[TM];
+    __shared__ float sh_bt[TM];
+    __shared__ float sh_A[TM * TM];
+    __shared__ float sh_P[TM * TM];
+
+    ggml_cuda_pdl_sync();
+
+    // ---- state columns requested first: they overlap with the staging and Gram phases ----
+    const int64_t state_in_offset  = ((int64_t) sequence * H + h_idx) * S_v * S_v;
+    const float * s_in             = curr_state + state_in_offset;
+    float4 s4[CPW];
+#pragma unroll
+    for (int c = 0; c < CPW; c++) {
+        s4[c] = *(const float4 *) (s_in + (int64_t) (col0 + c) * S_v + lane * 4);
+    }
+
+    // ---- stage k, q (16 B), beta, gate ----
+    for (int e = tid; e < nt * (S_v / 4); e += nthreads) {
+        const int t  = e / (S_v / 4);
+        const int i4 = e - t * (S_v / 4);
+        const float * k_t = k + iq3 * sq3 + (int64_t) t * sq2 + iq1 * sq1;
+        const float * q_t = q + iq3 * sq3 + (int64_t) t * sq2 + iq1 * sq1;
+        *(float4 *) (sh_k + t * S_v + i4 * 4) = *(const float4 *) (k_t + i4 * 4);
+        *(float4 *) (sh_q + t * S_v + i4 * 4) = *(const float4 *) (q_t + i4 * 4);
+    }
+    for (int i = tid; i < TM * TM; i += nthreads) {
+        sh_A[i] = 0.0f;
+        sh_P[i] = 0.0f;
+    }
+    for (int t = tid; t < nt; t += nthreads) {
+        const int64_t gb = (int64_t) sequence * sb3 + (int64_t) t * sb2 + h_idx * sb1;
+        sh_gl[t] = g[gb];
+        sh_bt[t] = beta[gb];
+    }
+    __syncthreads();
+
+    // inclusive prefix sum of the raw log decay, per thread (nt <= TM adds, LDS broadcast reads)
+    float G[TM];
+    {
+        float acc = 0.0f;
+#pragma unroll
+        for (int t = 0; t < TM; t++) {
+            if (t < nt) {
+                acc += sh_gl[t];
+            }
+            G[t] = acc;
+        }
+    }
+
+    // ---- Gram blocks: pairs (t, j<=t), one warp-wide reduction per pair, NW pairs in flight ----
+    const int npairs = (nt * (nt + 1)) / 2;
+    for (int p = wid; p < npairs; p += NW) {
+        int t = 0;
+        int j = p;
+        while (j > t) {
+            j -= t + 1;
+            t++;
+        }
+        const float4 kt = *(const float4 *) (sh_k + t * S_v + lane * 4);
+        const float4 kj = *(const float4 *) (sh_k + j * S_v + lane * 4);
+        const float4 qt = *(const float4 *) (sh_q + t * S_v + lane * 4);
+        float pkk = kt.x * kj.x; pkk += kt.y * kj.y; pkk += kt.z * kj.z; pkk += kt.w * kj.w;
+        float pkq = kj.x * qt.x; pkq += kj.y * qt.y; pkq += kj.z * qt.z; pkq += kj.w * qt.w;
+        const float2 red = warp_reduce_sum<32>(make_float2(pkk, pkq));
+        if (lane == 0) {
+            // G[t]-G[j] from the LDS gate (t, j are not compile-time here)
+            float Gt = 0.0f, Gj = 0.0f;
+            for (int u = 0; u <= t; u++) {
+                Gt += sh_gl[u];
+                if (u == j) { Gj = Gt; }
+            }
+            const float e = expf(fminf(Gt - Gj, GGML_CUDA_GDN_EXP_CLAMP));
+            if (j < t) {
+                sh_A[t * TM + j] = sh_bt[t] * e * red.x;
+            }
+            sh_P[t * TM + j] = e * red.y;
+        }
+    }
+    __syncthreads();
+
+    // per-token constants, identical on every lane
+    float ct_[TM];
+    float gam_[TM];
+#pragma unroll
+    for (int t = 0; t < TM; t++) {
+        ct_[t]  = expf(fminf(G[t], GGML_CUDA_GDN_EXP_CLAMP));
+        gam_[t] = expf(fminf(t < nt ? sh_gl[t] : 0.0f, GGML_CUDA_GDN_EXP_CLAMP));
+    }
+
+    float * attn_data = dst + ((int64_t) sequence * n_tokens * H + h_idx) * S_v;
+    float * st_out    = state + ((int64_t) sequence * H + h_idx) * S_v * S_v;
+
+#pragma unroll
+    for (int c = 0; c < CPW; c++) {
+        const int col = col0 + c;
+        const float4 s = s4[c];
+
+        float u [TM];
+        float ob[TM];
+#pragma unroll
+        for (int t = 0; t < TM; t++) {
+            float pu = 0.0f;
+            float pw = 0.0f;
+            if (t < nt) {
+                const float4 kt = *(const float4 *) (sh_k + t * S_v + lane * 4);
+                const float4 qt = *(const float4 *) (sh_q + t * S_v + lane * 4);
+                pu = s.x * kt.x; pu += s.y * kt.y; pu += s.z * kt.z; pu += s.w * kt.w;
+                pw = s.x * qt.x; pw += s.y * qt.y; pw += s.z * qt.z; pw += s.w * qt.w;
+            }
+            const float2 red = warp_reduce_sum<32>(make_float2(pu, pw));
+            if (t < nt) {
+                const float vt = v[(int64_t) sequence * sv3 + (int64_t) t * sv2 + h_idx * sv1 + col];
+                u [t] = sh_bt[t] * (vt - ct_[t] * red.x);
+                ob[t] = ct_[t] * red.y;
+            } else {
+                u [t] = 0.0f;
+                ob[t] = 0.0f;
+            }
+        }
+
+        float d[TM];
+#pragma unroll
+        for (int t = 0; t < TM; t++) {
+            float acc = u[t];
+#pragma unroll
+            for (int j = 0; j < TM; j++) {
+                if (j < t) {
+                    acc -= sh_A[t * TM + j] * d[j];
+                }
+            }
+            d[t] = acc;
+        }
+
+        // outputs: lane t < nt writes token t (parallel lanes instead of lane 0 looping)
+#pragma unroll
+        for (int t = 0; t < TM; t++) {
+            if (t < nt) {
+                float o = ob[t];
+#pragma unroll
+                for (int j = 0; j < TM; j++) {
+                    if (j <= t) {
+                        o += sh_P[t * TM + j] * d[j];
+                    }
+                }
+                if (lane == 0) {
+                    attn_data[(int64_t) t * S_v * H + col] = o * scale;
+                }
+            }
+        }
+
+        // state updates (+ snapshots), registers only
+        float4 sr = s;
+#pragma unroll
+        for (int t = 0; t < TM; t++) {
+            if (t < nt) {
+                const float4 kt = *(const float4 *) (sh_k + t * S_v + lane * 4);
+                sr.x = gam_[t] * sr.x + kt.x * d[t];
+                sr.y = gam_[t] * sr.y + kt.y * d[t];
+                sr.z = gam_[t] * sr.z + kt.z * d[t];
+                sr.w = gam_[t] * sr.w + kt.w * d[t];
+                if constexpr (keep_rs_t) {
+                    const int target_slot = nt - 1 - t;
+                    if (target_slot >= 0 && target_slot < K) {
+                        float4 * snap = (float4 *) (st_out + target_slot * state_slot_stride + (int64_t) col * S_v + lane * 4);
+                        __builtin_nontemporal_store(sr.x, (float *) snap + 0);
+                        __builtin_nontemporal_store(sr.y, (float *) snap + 1);
+                        __builtin_nontemporal_store(sr.z, (float *) snap + 2);
+                        __builtin_nontemporal_store(sr.w, (float *) snap + 3);
+                    }
+                }
+            }
+        }
+        if constexpr (!keep_rs_t) {
+            *(float4 *) (st_out + (int64_t) col * S_v + lane * 4) = sr;
+        }
+    }
+}
+
+static bool ggml_cuda_gdn_verify_fast_enabled() {
+    static const bool enabled = []() {
+        const char * s = std::getenv("GGML_CUDA_GDN_VERIFY_FAST");
+        return s != nullptr && std::atoi(s) != 0;
+    }();
+    return enabled;
+}
+
+// returns false (nothing launched) when the shape / alignment is outside the fast kernel's contract
+template <bool keep_rs_t>
+static bool launch_gated_delta_net_verify_fast(
+        const float * q_d, const float * k_d, const float * v_d,
+        const float * g_d, const float * b_d, const float * s_d,
+        float * dst_d, float * state_d,
+        int64_t S_v,   int64_t H, int64_t n_tokens, int64_t n_seqs,
+        int64_t sq1,   int64_t sq2, int64_t sq3,
+        int64_t sv1,   int64_t sv2, int64_t sv3,
+        int64_t sb1,   int64_t sb2, int64_t sb3,
+        int64_t neqk1, int64_t rq3,
+        float scale, int64_t state_slot_stride, int K, cudaStream_t stream) {
+    const auto & dev = ggml_cuda_info().devices[ggml_cuda_get_device()];
+    if (S_v != 128 || dev.warp_size != 32 || n_tokens < 2 || n_tokens > GGML_CUDA_GDN_CHUNK_MAX) {
+        return false;
+    }
+    auto al16 = [](const void * p) { return ((uintptr_t) p & 15) == 0; };
+    if (!al16(q_d) || !al16(k_d) || !al16(s_d) || !al16(state_d) ||
+        (sq1 | sq2 | sq3 | state_slot_stride) % 4 != 0) {
+        return false;
+    }
+
+    constexpr int NW = 8;
+    // split the 128 columns of a (head, seq) over ZS CTAs: enough CTAs to cover the SMs twice
+    int zs = 2;
+    while (zs < 8 && H * n_seqs * zs < 2 * dev.nsm) {
+        zs *= 2;
+    }
+    const uint3 neqk1_magic = init_fastdiv_values(neqk1);
+    const uint3 rq3_magic   = init_fastdiv_values(rq3);
+    const int   tm          = gdn_chunk_width(n_tokens);
+
+#define GGML_CUDA_GDN_VF_LAUNCH(TMV, CPWV)                                                           \
+    {                                                                                                \
+        const ggml_cuda_kernel_launch_params lp(dim3(H, n_seqs, zs), dim3(32, NW, 1), 0, stream);    \
+        ggml_cuda_kernel_launch(gated_delta_net_verify_fast_cuda<(TMV), NW, (CPWV), keep_rs_t>, lp,  \
+            q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H, n_tokens, sq1, sq2, sq3,                \
+            sv1, sv2, sv3, sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K);      \
+    }
+#define GGML_CUDA_GDN_VF_CPW(TMV)                                                                    \
+    switch (zs) {                                                                                    \
+        case 2:  GGML_CUDA_GDN_VF_LAUNCH(TMV, 8); break;                                             \
+        case 4:  GGML_CUDA_GDN_VF_LAUNCH(TMV, 4); break;                                             \
+        default: GGML_CUDA_GDN_VF_LAUNCH(TMV, 2); break;                                             \
+    }
+    switch (tm) {
+        case  2: GGML_CUDA_GDN_VF_CPW( 2); break;
+        case  4: GGML_CUDA_GDN_VF_CPW( 4); break;
+        case  8: GGML_CUDA_GDN_VF_CPW( 8); break;
+        case 16: GGML_CUDA_GDN_VF_CPW(16); break;
+        default: return false;
+    }
+#undef GGML_CUDA_GDN_VF_CPW
+#undef GGML_CUDA_GDN_VF_LAUNCH
+    return true;
+}
+
 // Chunk width for the long-sequence prefill kernel below. Independent of
 // GGML_CUDA_GDN_CHUNK_MAX (that one bounds the MTP-verify chunked kernel's *compiled*
 // unroll width and stays 16). 64 is the standard FLA chunk_gated_delta_rule width.
@@ -2428,6 +2730,14 @@ static void ggml_cuda_op_gated_delta_net_impl(
                               ggml_cuda_gdn_r4d_decode(dst, dst_d, state_d, state_slot_stride, K, stream);
     if (r4d_dec_done) {
         // handled
+    } else if (use_chunked && ggml_cuda_gdn_verify_fast_enabled() &&
+               (keep_rs ? launch_gated_delta_net_verify_fast<true>(q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d,
+                              S_v, H, n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
+                              sb1, sb2, sb3, neqk1, rq3, scale, state_slot_stride, K, stream)
+                        : launch_gated_delta_net_verify_fast<false>(q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d,
+                              S_v, H, n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
+                              sb1, sb2, sb3, neqk1, rq3, scale, state_slot_stride, K, stream))) {
+        // handled by the GGML_CUDA_GDN_VERIFY_FAST kernel
     } else if (use_chunked) {
         if (keep_rs) {
             launch_gated_delta_net_chunked<true>(q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d,

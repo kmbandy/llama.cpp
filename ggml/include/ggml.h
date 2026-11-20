@@ -432,6 +432,14 @@ extern "C" {
         GGML_OP_RWKV_WKV7,
         GGML_OP_SOLVE_TRI,
         GGML_OP_GATED_DELTA_NET,
+        GGML_OP_GDN_MIX,
+        GGML_OP_MOE_ROUTE_POST,
+        GGML_OP_MOE_TAIL,
+        GGML_OP_QSA_POOL_QPREP,
+        GGML_OP_QSA_SCORE,
+        GGML_OP_QSA_SELECT_MASK,
+        GGML_OP_QSA_PROLOGUE,
+        GGML_OP_QSA_EPILOGUE,
         GGML_OP_TURBO_WHT,
         GGML_OP_LIGHTNING_INDEXER,
         GGML_OP_DSV4_HC_COMB,
@@ -612,6 +620,23 @@ extern "C" {
         // see ggml_tp_allreduce(). CUDA/HIP only.
         GGML_OP_TP_ALLREDUCE,
 
+        // ml8_4 wire pack of an f32 activation matrix, on the GPU, see ggml_ml8_wire_pack(). CUDA/HIP only.
+        GGML_OP_ML8_WIRE_PACK,
+
+        // Device-side flag gate / signal for the ring pager (HIP only), see ggml_wp_flag_gate() and
+        // ggml_wp_flag_signal(). mode GATE: read the expected generation from *gen_done at run time, spin until
+        // *flag >= expect, then pass src through. mode SIGNAL: atomically add 1 to a host-visible consumed counter
+        // and, if present, to a host-visible gen_done counter. Appended last so existing op ids are unchanged.
+        GGML_OP_WP_FLAG_GATE,
+
+        // Remote-issue publish (HIP only), see ggml_wp_issue_publish(). Appended after WP_FLAG_GATE.
+        GGML_OP_WP_ISSUE_PUBLISH,
+
+        // Hyper-connection read, qwen4exp (WP_QWEN4EXP_HC_FUSE), see ggml_hc_read_down() / ggml_hc_read_mix().
+        // CPU reference only until the CUDA/HIP kernels land; both appended after WP_ISSUE_PUBLISH.
+        GGML_OP_HC_READ_DOWN,
+        GGML_OP_HC_READ_MIX,
+
         GGML_OP_COUNT,
     };
 
@@ -688,6 +713,9 @@ extern "C" {
         //    A MUL_MAT / MUL_MAT_ID with such a src0 produces dst rows [first n | second n] (what a stock [gate;up]
         //    matrix would), quantizing the activations only once.
         GGML_TENSOR_FLAG_MXFP4_RADIANCE_PAIR = 128,
+        // ...GGML_TYPE_ML8_FP8 bytes already in radiance fp8a8 layout (wq, then ws; see ml8-radiance-convert).
+        //    Uploaded raw (no trfeed pack) and registered as converted by ggml-cuda; needs MT_ML8_FP8_RADIANCE=1.
+        GGML_TENSOR_FLAG_ML8_RADIANCE_PRE = 256,
     };
 
     enum ggml_tri_type {
@@ -1486,6 +1514,49 @@ extern "C" {
             float               * slot,
             struct ggml_wait_ctrl * ctrl,
             int32_t               timeout_ms);
+
+    // GGML_OP_WP_FLAG_GATE, GATE mode: returns a tensor with src's type and shape (src must be contiguous,
+    // 4-byte element types, nbytes % 4 == 0). At run time the device computes expect = (system-scope acquire
+    // load of *gen_done) + 1, then spins until the uint64 at `flag` (device memory, written by the copy stream)
+    // is >= expect, then copies src into dst. gen_done is host-pinned coherent memory, one word per layer, and
+    // is NOT baked into the graph: the gate reads its generation when it executes, so a graph holding this node
+    // may be replayed/reused across executions. On timeout the device stores 1 into *fail (if non-NULL,
+    // host-pinned) and copies anyway. HIP only. gen_done must be non-NULL.
+    GGML_API struct ggml_tensor * ggml_wp_flag_gate(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * src,
+            uint64_t            * flag,
+            uint64_t            * gen_done,
+            int32_t               timeout_ms,
+            uint64_t            * fail);
+
+    // GGML_OP_WP_FLAG_GATE, SIGNAL mode: dep is a pure ordering edge (src[0], never read). The device atomically
+    // adds 1 to the host-pinned uint64 `consumed` (system scope). If gen_done is non-NULL, it then atomically adds
+    // 1 to the host-pinned uint64 `gen_done` (system-scope release, after the consumed increment), so gen_done
+    // counts completed executions of the layer. Pass gen_done only on the LAST consumer of a layer in a graph
+    // execution. Returns an I32 [1] tensor that nothing reads; callers must ggml_build_forward_expand() it. HIP only.
+    GGML_API struct ggml_tensor * ggml_wp_flag_signal(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * dep,
+            uint64_t            * consumed,
+            uint64_t            * gen_done);
+
+    // GGML_OP_WP_ISSUE_PUBLISH (HIP only): copies packed (I8 [row bytes, n_tokens]), ids (I32) and weights (F32)
+    // into host-mapped ring memory, then bumps the device epoch and release-stores it in the ready word.
+    // Returns F32 [n_embd, packed->ne[1]]; only dst[0] is zeroed by the op. ring_params points at seven
+    // pointer-sized words (56 B):
+    //   words 0..5: ring_packed, ring_ids, ring_wts, dev_seq (device u64), ready (host u64), ctrl (ggml_wait_ctrl).
+    //   word 6:     uint64 tag, stored by value in a pointer-sized slot. If tag != 0 the device release-stores
+    //               tag into ctrl->pad[3] and n_tokens (packed->ne[1]) into ctrl->pad[4] before it bumps the
+    //               epoch and writes ready, so a poller that sees ready == epoch also sees the header.
+    //               tag == 0 publishes no header (ctrl->pad[3]/[4] untouched).
+    GGML_API struct ggml_tensor * ggml_wp_issue_publish(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * packed,
+            struct ggml_tensor  * ids,
+            struct ggml_tensor  * wts,
+            int64_t               n_embd,
+            const void          * ring_params);
 
     // a - x
     // b - dy
@@ -2528,6 +2599,26 @@ extern "C" {
             float                 max_bias,
             float                 logit_softcap);
 
+    // same as ggml_flash_attn_ext, but each query attends to its own selected set of K/V cells and
+    // there is no mask: qwen4exp QSA sparse attention, one table row per query (radiance's design)
+    // q:   [n_embd_k, n_batch, n_head,    ne3]
+    // k:   [n_embd_k, n_kv,    n_head_kv, ne3]
+    // v:   [n_embd_v, n_kv,    n_head_kv, ne3]
+    // sel: [n_sel,    n_batch*ne3] I32, the cells (of the query's stream ne3) the query attends to;
+    //      entries < 0 or >= n_kv are dead and skipped. Order does not matter, duplicates do.
+    // op_params i32 12 is 1 for this mode (GGML_FLASH_ATTN_EXT_SEL); only backends that implement it
+    // may claim the node.
+    #define GGML_FLASH_ATTN_EXT_SEL_PARAM 12
+    GGML_API struct ggml_tensor * ggml_flash_attn_ext_sel(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * q,
+            struct ggml_tensor  * k,
+            struct ggml_tensor  * v,
+            struct ggml_tensor  * sel,
+            float                 scale);
+
+    GGML_API bool ggml_flash_attn_ext_is_sel(const struct ggml_tensor * a);
+
     GGML_API enum ggml_prec ggml_flash_attn_ext_get_prec(
             const struct ggml_tensor * a);
 
@@ -2748,6 +2839,188 @@ extern "C" {
             struct ggml_tensor  * state,
             int64_t               K);
 
+    // fused qwen4exp GatedDeltaNet token mixer (decode), replaces the ggml op chain between the
+    // qkv/z/beta/alpha projections and the ssm_out matmul (gate/beta, conv + conv-state gather, q/k l2 norm,
+    // delta-rule scan on the gathered recurrent state, gated rmsnorm and output gate). Gated by LLAMA_GDN_MIX_FUSED.
+    //   qkv        [C,   n_seq_tokens, n_seqs] f32  (row stride nb[1], token stride nb[2])
+    //   z          [VD,  n_seq_tokens*n_seqs]  f32  (row stride nb[1]);  VD = HV*NVH
+    //   beta_raw   [1,   NVH, n_seq_tokens, n_seqs] f32 (pre-sigmoid)
+    //   alpha      [NVH, n_seq_tokens, n_seqs] f32 (pre-bias, pre-softplus)
+    //   conv_w     [CK, C] f32;  dt [NVH] f32;  ssm_a [NVH] f32;  norm_w [HV] f32
+    //   conv_state [(CK-1)*C, n_seqs] f32 gathered conv rows (nb[1] row stride)
+    //   ssm_state  [HK*HK*NVH, n_seqs] f32 gathered recurrent rows (nb[1] row stride)
+    // dst is a flat F32 [ out | conv_state_new | ssm_state_new ]:
+    //   out [VD, n_seq_tokens*n_seqs], then n_seqs rows of (CK-1)*C, then n_seqs rows of HK*HK*NVH.
+    // op params: i32 [0] n_seq_tokens, [1] n_kh (ssm_n_group), [2] hk (ssm_d_state), [3] hv; f32 [4] eps.
+    GGML_API struct ggml_tensor * ggml_gdn_mix(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * qkv,
+            struct ggml_tensor  * z,
+            struct ggml_tensor  * beta_raw,
+            struct ggml_tensor  * alpha,
+            struct ggml_tensor  * conv_w,
+            struct ggml_tensor  * dt,
+            struct ggml_tensor  * ssm_a,
+            struct ggml_tensor  * norm_w,
+            struct ggml_tensor  * conv_state,
+            struct ggml_tensor  * ssm_state,
+            int32_t               n_seq_tokens,
+            int32_t               n_kh,
+            int32_t               hk,
+            float                 eps);
+
+    // GGML_OP_GDN_MIX, speculative-decode replay (LLAMA_GDN_REPLAY, cparams.n_rs_seq > 0). Two nodes per layer:
+    //
+    // (1) ggml_gdn_mix_replay_state: re-applies each seq's first n_replay[s] logged tokens of its previous ubatch to
+    //     the gathered input state (the scan of ggml_gdn_mix, no conv/output). op params: i32 [1] n_kh, [2] hk,
+    //     [5] k_log (log rows per seq), [6] = 1 (mode).
+    //       state    [HK*HK*NVH, n_seqs] f32 gathered recurrent rows
+    //       log      [row, k_log*n_seqs] f32 gathered log rows (row = HK*n_kh + HK*NVH + 2*NVH; row s*k_log + t)
+    //       n_replay [n_seqs] i32
+    //     dst: [HK*HK*NVH, n_seqs] f32, the replayed state.
+    //
+    // (2) ggml_gdn_mix_replay: ggml_gdn_mix with the replay outputs. op params: [5] = k_log (K conv slots and
+    //     K_log snapshot slots), [6] = 0. ssm_state is the output of (1). dst is a flat F32
+    //       [ out VD*T*n_seqs | conv slots K*n_seqs*(CS*C) (slot-major: slot s, seq i at (s*n_seqs+i)*CS*C) |
+    //         group0 n_seqs*D | group1 n_seqs*D | log n_seqs*L*row ]
+    //     with K = k_log, L = min(T, K), D = HK*HV*NVH. group0 = final state; group1 = the state K tokens back
+    //     when T > K (otherwise unused: the graph uses the output of (1)). Conv slot s = conv_input columns
+    //     [max(0, T - s), +CS) with conv_input = [old state | tokens]. log rows hold, per seq and token of the last
+    //     L tokens, k (n_kh heads of HK, post l2 norm), v (HV*NVH, post silu), g (NVH), beta (NVH, post sigmoid).
+    //     The replay (1) must read the log before the log rows of (2) are written (they are a data dependency).
+    GGML_API struct ggml_tensor * ggml_gdn_mix_replay_state(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * state,
+            struct ggml_tensor  * log,
+            struct ggml_tensor  * n_replay,
+            int32_t               n_kh,
+            int32_t               hk,
+            int32_t               k_log);
+
+    GGML_API struct ggml_tensor * ggml_gdn_mix_replay(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * qkv,
+            struct ggml_tensor  * z,
+            struct ggml_tensor  * beta_raw,
+            struct ggml_tensor  * alpha,
+            struct ggml_tensor  * conv_w,
+            struct ggml_tensor  * dt,
+            struct ggml_tensor  * ssm_a,
+            struct ggml_tensor  * norm_w,
+            struct ggml_tensor  * conv_state,
+            struct ggml_tensor  * ssm_state,
+            int32_t               n_seq_tokens,
+            int32_t               n_kh,
+            int32_t               hk,
+            float                 eps,
+            int32_t               k_log);
+
+    // fused qwen4exp MoE routing (ML8 decode path), replaces soft_max -> top_k -> get_rows -> sum_rows -> clamp -> div
+    // and the shared-expert gate sigmoid. Gated by LLAMA_MOE_ROUTE_FUSED. The router logits are the router mul_mat
+    // output, so the router weights are not re-read here.
+    //   logits [E, T] f32 (row-contiguous);  shlog [1, T] f32 (shared gate logit, element stride nb[0] = 4)
+    // dst is a flat F32 tensor of 2*K*T + T words: [ ids (K*T i32) | weights (K*T f32) | sg (T f32) ]. ids[t][k] is
+    // the k-th expert in descending softmax order (ggml argsort DESC tie order), weights[t][k] the normalised route
+    // weights, sg[t] = sigmoid(shlog[t]). Read the three parts with the views below.
+    // op params: i32 [0] n_expert_used (K), [1] T. The CUDA backend supports E == 512 and K == 10 only.
+    GGML_API struct ggml_tensor * ggml_moe_route_post(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * logits,
+            struct ggml_tensor  * shlog,
+            int32_t               n_expert_used);
+
+    GGML_API struct ggml_tensor * ggml_moe_route_post_ids(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * route);     // I32 [K, T] view
+
+    GGML_API struct ggml_tensor * ggml_moe_route_post_weights(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * route);     // F32 [K, T] view
+
+    GGML_API struct ggml_tensor * ggml_moe_route_post_shgate(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * route);     // F32 [1, T] view
+
+    // fused qwen4exp MoE tail (decode): out = shexp * sg + float(moe), sg broadcast over the embedding. Gated by
+    // LLAMA_MOE_ROUTE_FUSED. Replaces cast(bf16 -> f32), mul(shexp, sg) and add(shexp, moe).
+    //   moe [N, T] bf16 (or f32);  shexp [N, T] f32;  sg [1, T] f32 (sigmoid already applied)
+    GGML_API struct ggml_tensor * ggml_moe_tail(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * moe,
+            struct ggml_tensor  * shexp,
+            struct ggml_tensor  * sg);
+
+    // Fused qwen4exp QSA (k-pool lightning indexer and attention prologue/epilogue), decode. Replaces the op chains
+    // described in ggml-cuda/qsa-fused.cuh and scratch INTEGRATION.txt. Gated by LLAMA_QSA_FUSED.
+    // Pool-query path, in order: qprep (writes the index K cache rows in place and returns the indexer queries),
+    // then score, then select_mask. The score op takes qprep's output as a src, which keeps the order.
+    //   qprep: kproj [128, T] f32; qproj [128, 4, T] f32; cache [128, N] f16 (written in place, row = cell);
+    //          k_idxs [T] i64; pos4 [4*T] i32 (section-major); mem_tok [5*n_new] i32: [0, 4*n_new) new-token index of
+    //          each member (-1 for old cells), then [4*n_new, 5*n_new) the rep cell of each entry (-1 for a pad entry);
+    //          mem_cell [4*n_new] i32; ppos4 [4*ppos_stride] i32 (section-major, stride ppos_stride); wk, wq [128] f32.
+    //          (GGML_MAX_SRC is 10: the rep cells travel inside mem_tok.)
+    //          dst: qout f32 [128, 4, T].  op params: i32 [0] n_new, [1] n_rot, [2..5] sections, [6] ppos_stride;
+    //          f32 [7] freq_base, [8] eps.
+    //   score: cache [128, N] f16; pool_cells [n_pool] i32; qout [128, 4, T]; pool_vis [2T] f32 (starts, then ends);
+    //          dst f32 [n_pool, T], -inf where not visible.  op params: i32 [0] n_pool.
+    //   select_mask: score [n_pool, T] f32; pool_idxs [4, n_pool] i32; tail [3, T] i32;
+    //          dst f16 [n_kv, T]: 0 on kept cells, -inf elsewhere.  op params: i32 [0] n_kv.
+    //   prologue: qfull [12288, T] f32 (wq output); kfull [512, T] f32 (wk output); wqn, wkn [256] f32; pos4 [4*T] i32;
+    //          dst: one flat f32 [12800*T]: qrot [256, 24, T] | gate [6144, T] | krot [256, 2, T] (sections contiguous).
+    //          op params: i32 [0] n_rot, [1..4] sections; f32 [5] freq_base, [6] eps.
+    //   epilogue: attn [6144, T] f32 (contiguous), gate [6144, T] f32 (contiguous); dst f32 [6144, T] = attn * sigmoid(gate).
+    GGML_API struct ggml_tensor * ggml_qsa_pool_qprep(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * kproj,
+            struct ggml_tensor  * qproj,
+            struct ggml_tensor  * cache,
+            struct ggml_tensor  * k_idxs,
+            struct ggml_tensor  * pos4,
+            struct ggml_tensor  * mem_tok,
+            struct ggml_tensor  * mem_cell,
+            struct ggml_tensor  * ppos4,
+            struct ggml_tensor  * wk,
+            struct ggml_tensor  * wq,
+            int32_t               n_new,
+            int32_t               ppos_stride,
+            float                 freq_base,
+            int32_t               n_rot,
+            const int32_t         sections[4],
+            float                 eps);
+
+    GGML_API struct ggml_tensor * ggml_qsa_score(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * cache,
+            struct ggml_tensor  * pool_cells,
+            struct ggml_tensor  * qout,
+            struct ggml_tensor  * pool_vis,
+            int32_t               n_pool);
+
+    GGML_API struct ggml_tensor * ggml_qsa_select_mask(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * score,
+            struct ggml_tensor  * pool_idxs,
+            struct ggml_tensor  * tail_idxs,
+            int32_t               n_kv);
+
+    // returns the packed f32 [12800*T]; views: qrot = [0, 6144*T), gate = [6144*T, 12288*T), krot = [12288*T, 12800*T)
+    GGML_API struct ggml_tensor * ggml_qsa_prologue(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * qfull,
+            struct ggml_tensor  * kfull,
+            struct ggml_tensor  * wqn,
+            struct ggml_tensor  * wkn,
+            struct ggml_tensor  * pos4,
+            int32_t               n_rot,
+            const int32_t         sections[4],
+            float                 freq_base,
+            float                 eps);
+
+    GGML_API struct ggml_tensor * ggml_qsa_epilogue(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * attn,
+            struct ggml_tensor  * gate);
+
     // DFlash2 block-causal dynamic depthwise conv (one op for the draft's mul/add/pad chain):
     //   hidden  [H, T]            T = block_size * n_blocks, contiguous
     //   dynamic [n_groups*ks*2, T] per-token coefficients, layout [n_groups, ks, 2, T]
@@ -2770,6 +3043,27 @@ extern "C" {
     // exchange goes through host shared memory configured by the GGML_TP_* env
     // vars (see ggml-cuda/tp-allreduce.cu). Supported only by the CUDA/HIP backend.
     GGML_API struct ggml_tensor * ggml_tp_allreduce(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * a);
+
+    // ml8_4 wire pack (the expert-dispatch wire format, 18 bytes per 32 values, bit-identical to the
+    // spine's CPU/GPU expert pack), run on the backend that holds `a`. a is contiguous f32 [n_embd, n_tokens]
+    // with n_embd % 32 == 0; the result is GGML_TYPE_I8 [n_embd/32*18, n_tokens]: one packed row per token,
+    // row-major, no padding. CUDA/HIP only (no CPU implementation: the CPU backend reports it unsupported).
+    // GGML_OP_ML8_WIRE_PACK mode, op_params[0] (int32). 0 = ml8_4 blocks (ggml_ml8_wire_pack), 1 = bf16 values.
+    enum ggml_ml8_wire_mode {
+        GGML_ML8_WIRE_MODE_ML8_4 = 0,
+        GGML_ML8_WIRE_MODE_BF16  = 1,
+    };
+
+    GGML_API struct ggml_tensor * ggml_ml8_wire_pack(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * a);
+
+    // Same as ggml_ml8_wire_pack() for the bf16 expert wire (PIPE_HIDDEN_BF16): the result is GGML_TYPE_I8
+    // [n_embd*2, n_tokens], row r = n_embd little-endian bf16 values, round-to-nearest-even with NaN quieting,
+    // bit-identical to ggml_fp32_to_bf16_row(). CUDA/HIP only, like ggml_ml8_wire_pack().
+    GGML_API struct ggml_tensor * ggml_bf16_wire_pack(
             struct ggml_context * ctx,
             struct ggml_tensor  * a);
 
@@ -2837,6 +3131,33 @@ extern "C" {
             struct ggml_tensor  * x,
             struct ggml_tensor  * gate,
             float                 scale);
+
+    // Hyper-connection read split in two (qwen4exp WP_QWEN4EXP_HC_FUSE). Per token t, with n = res->ne[0],
+    // hc = res->ne[1], HN = n*hc, lr = w_down->ne[1]:
+    //   xn = norm_w * res / rms_per_stream(res, eps)  (flat index k = s*n + i, all hc streams)
+    //   dst[j] = silu((1/hc) * w_down^T xn) for j < lr; dst[lr + c] = (1/hc) * w_inject^T xn for c < hc.
+    //   inject_activated: dst[lr + c] = 2 * sigmoid((1/hc) * w_inject^T xn) instead (the graph then skips its own
+    //   sigmoid and scale-2 on the inject). Set by qwen4exp when WP_HC_FUSE_IMPL=radiance.
+    // res: f32 [n, hc, T] (views ok); norm_w: f32 [n, hc]; w_down: [HN, lr]; w_inject: [HN, hc] (any dequant type).
+    // Returns f32 [lr + hc, T].
+    GGML_API struct ggml_tensor * ggml_hc_read_down(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * res,
+            struct ggml_tensor  * norm_w,
+            struct ggml_tensor  * w_down,
+            struct ggml_tensor  * w_inject,
+            float                 eps,
+            bool                  inject_activated);
+
+    // Second half: mixed[i] = (1/hc) * sum_s sigmoid(w_up^T d)[s*n+i] * xn[s*n+i], with d = down[0:lr] (silu applied).
+    // down: f32 [lr + hc, T] from ggml_hc_read_down; res, norm_w as above; w_up: [lr, HN]. Returns f32 [n, T].
+    GGML_API struct ggml_tensor * ggml_hc_read_mix(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * down,
+            struct ggml_tensor  * res,
+            struct ggml_tensor  * norm_w,
+            struct ggml_tensor  * w_up,
+            float                 eps);
 
     // hc_post: x [n_embd, n_tokens], residual [n_embd, hc, n_tokens],
     //          post [hc, n_tokens], comb [dst_hc, src_hc, n_tokens]

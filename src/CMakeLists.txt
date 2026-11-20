@@ -12,9 +12,12 @@ file(GLOB LLAMA_MEMORY_TIER_SOURCES "memory-tier/*.cpp")
 
 add_library(llama-expert-dispatch STATIC
             pipeline/pipe-channel.cpp
+            pipeline/pipe-doorbell.cpp
             pipeline/pipe-dense-segment-client.cpp
             pipeline/pipe-dense-segment-manifest.cpp
+            pipeline/pipe-async-issue.cpp
             pipeline/pipe-expert-dispatch-graph.cpp
+            pipeline/pipe-local-experts.cpp
             pipeline/pipe-expert-dispatcher.cpp
             pipeline/pipe-expert-shm.cpp
             pipeline/pipe-hash-oracle.cpp
@@ -33,6 +36,12 @@ target_include_directories(llama-expert-dispatch PUBLIC
 target_include_directories(llama-expert-dispatch PRIVATE ../vendor ../vendor/hash)
 target_compile_features(llama-expert-dispatch PUBLIC cxx_std_17)
 target_link_libraries(llama-expert-dispatch PUBLIC ggml)
+# pipe-doorbell.cpp registers the shm segment with hipHostRegister (WP_DOORBELL). HIP headers are needed
+# only for that file, so the HIP runtime is linked here, not PUBLIC.
+if (GGML_HIP)
+    find_package(hip REQUIRED)
+    target_link_libraries(llama-expert-dispatch PRIVATE hip::host)
+endif()
 set_target_properties(llama-expert-dispatch PROPERTIES POSITION_INDEPENDENT_CODE ON)
 
 set(LLAMA_CORE_SOURCES

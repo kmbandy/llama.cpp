@@ -23,6 +23,7 @@
 // rejected with PIPE_ERROR and close. A pipeline assembled from an
 // inconsistent stage set must fail at connect, never produce output.
 
+#include <array>
 #include <cstdint>
 #include <stdexcept>
 #include <string>
@@ -31,6 +32,7 @@
 
 #include "llama-pipeline.h"
 #include "pipe-expert-shm.h"
+#include "pipe-doorbell.h"
 
 // ---------------------------------------------------------------------------
 // wire constants
@@ -265,6 +267,22 @@ enum pipe_frame_type : uint32_t {
     // request frames only when WP_SCORE_SUMMARY=1 on the spine. An older worker
     // rejects this unknown type, so the knob must stay off until workers are rebuilt.
     PIPE_EXPERT_SCORE_SUMMARY         = 28,
+    // WP_DISPATCH_DEVICE_PLANE (same-GPU HIP IPC slots; default off, nothing sends these unless gated on).
+    // Spine -> worker: the spine's request slots as IPC handles. See pipe_expert_devplane_attach.
+    PIPE_EXPERT_DEVPLANE_ATTACH       = 29,
+    // Worker -> spine: attach accepted (slots opened) or refused with a reason. Same seq_id as the attach.
+    PIPE_EXPERT_DEVPLANE_ATTACH_ACK   = 30,
+    // Spine -> worker: a stream chunk whose activations are in the spine's device slot. Same five-u32
+    // prefix as PIPE_EXPERT_DISPATCH_CHUNK, then a pipe_expert_devplane_req body (no activation bytes).
+    PIPE_EXPERT_DEVPLANE_CHUNK        = 31,
+    // Spine -> worker: a plain (non-stream) request whose activations are in the device slot.
+    PIPE_EXPERT_DEVPLANE_REQ          = 32,
+    // WP_DOORBELL: spine -> worker, once per connection (and again to replace the table with a larger one).
+    // Carries the shm segment name, its size, the slot table and swiglu_clamp. See pipe_expert_doorbell_attach.
+    PIPE_EXPERT_DOORBELL_ATTACH       = 33,
+    // Worker -> spine: attach accepted or refused with a reason. Same seq_id as the attach. The spine uses the
+    // socket path for the whole connection unless this is accepted.
+    PIPE_EXPERT_DOORBELL_ATTACH_ACK   = 34,
 };
 
 enum pipe_role : uint32_t {
@@ -409,6 +427,11 @@ struct pipe_expert_hello {
     uint32_t             shm_tokens   = 0;
     // Empty for clients and workers with WP_LOCAL_SHM disabled.
     std::string          shm_name;
+    // WP_DISPATCH_DEVICE_PLANE optional tail. Encoded only when devplane_flags != 0 or pci_bus_id is non-empty,
+    // so a default-off HELLO is byte-identical to the pre-devplane encoding. Decoding an old HELLO (no tail)
+    // leaves both at their defaults.
+    uint32_t             devplane_flags = 0;   // bit 0: this endpoint can serve device-plane slots
+    std::string          pci_bus_id;           // "dddd:bb:dd.f" of the endpoint's GPU; empty when unknown
 };
 
 struct pipe_expert_hello_ack {
@@ -443,17 +466,55 @@ struct pipe_expert_dispatch_req {
     // already-rounded activation, so the probe compares two equally-wrong paths.
     // Costs 2x bytes on the request path; decode is page-in bound, so measure
     // rather than assume that costs anything.
-    std::vector<float>                  activations;
+    // mutable: filled on first activation_data() when the decode was deferred (activations_lazy_n)
+    mutable std::vector<float>          activations;
+    // > 0: the f32 decode of the packed ml8_4 activation was deferred (WP_WORKER_WIRE_GPU_UNPACK, the device
+    // dequantizes the packed bytes itself); activation_data() decodes this many values on first use.
+    size_t                              activations_lazy_n = 0;
+    void materialize_activations() const;   // pipe-protocol.cpp
     // Set only by the local shm decoder on little-endian hosts. The ring owns
     // this storage until the worker finishes the request.
     const float *                       activations_view = nullptr;
     size_t                              activations_view_size = 0;
 
+    // WP_DISPATCH_DEVICE_PLANE (item 6): the rows live in a spine-owned device slot, not in this struct. devplane_base
+    // is this worker's IPC mapping of the slot (set by the frame loop); devplane_row0 is the slot row of this request's
+    // first token; devplane_count is n_tokens * n_embd. activation_data() must never be reached for these requests.
+    bool                                devplane = false;
+    uint32_t                            devplane_slot = 0;
+    uint32_t                            devplane_row0 = 0;
+    size_t                              devplane_count = 0;
+    const void *                        devplane_base = nullptr;
+
     const float * activation_data() const {
-        return activations_view != nullptr ? activations_view : activations.data();
+        if (devplane) {
+            throw std::logic_error("pipe: activation_data() called on a device-plane request (rows are in the device slot)");
+        }
+        if (activations_view != nullptr) {
+            return activations_view;
+        }
+        if (activations_lazy_n != 0 && activations.size() != activations_lazy_n) {
+            materialize_activations();
+        }
+        return activations.data();
     }
     size_t activation_size() const {
-        return activations_view != nullptr ? activations_view_size : activations.size();
+        if (devplane) {
+            return devplane_count;
+        }
+        return activations_view != nullptr ? activations_view_size
+                                           : (activations_lazy_n != 0 ? activations_lazy_n : activations.size());
+    }
+
+    // WP_WORKER_WIRE_GPU_UNPACK=1 with an ml8_4 wire: the activation's packed wire bytes as received, so the
+    // worker can upload those (0.5625 B/value) and dequantize on the device instead of uploading the f32
+    // copy above (4 B/value; 63 MB per 8k-token layer, 23 ms over the 9070 XT's TB3 link). The f32 copy is
+    // still decoded for the CPU consumers. View into the shm ring (owned as activations_view is) or a copy.
+    const uint8_t *                     activations_ml8_4_view = nullptr;
+    std::vector<uint8_t>                activations_ml8_4;
+    const uint8_t * activation_ml8_4() const {
+        return activations_ml8_4_view != nullptr ? activations_ml8_4_view
+                                                 : (activations_ml8_4.empty() ? nullptr : activations_ml8_4.data());
     }
 
     // *** ADDED 2026-08-05 -- THIS WAS A CORRECTNESS BUG. ***
@@ -486,6 +547,71 @@ struct pipe_expert_dispatch_begin {
 
 struct pipe_expert_dispatch_acts {
     std::vector<float> activations;
+};
+
+// WP_DOORBELL: PIPE_EXPERT_DOORBELL_ATTACH payload (type 33). Byte-explicit, little-endian:
+//   u32 tag "DBA1"
+//   u32 name_len;  u8 name[name_len]     POSIX shm name, leading '/'
+//   u64 shm_size                         segment size in bytes (page multiple)
+//   f32 swiglu_clamp                     static per connection
+//   u32 table_len; u8 table[table_len]   pipe_doorbell_encode_table() blob (see pipe-doorbell.h)
+// Decoding checks the name, the table blob, and every slot against shm_size (pipe_doorbell_validate_table).
+// Attaching and mapping the segment is the worker's job; this struct carries only what it needs to do so.
+struct pipe_expert_doorbell_attach {
+    std::string                      shm_name;
+    uint64_t                         shm_size = 0;
+    float                            swiglu_clamp = 0.0f;
+    std::vector<pipe_doorbell_slot>  slots;
+};
+
+// PIPE_EXPERT_DOORBELL_ATTACH_ACK payload (type 34):
+//   u32 tag "DBA2"; u32 accepted (0/1); u32 reason_len; u8 reason[reason_len]
+struct pipe_expert_doorbell_attach_ack {
+    bool        accepted = false;
+    std::string reason;
+};
+
+// WP_DISPATCH_DEVICE_PLANE: PIPE_EXPERT_DEVPLANE_ATTACH payload (type 29):
+//   u32 tag            "DPA1"
+//   u32 n_slots        1..PIPE_DEVPLANE_MAX_SLOTS
+//   u32 max_tokens     slot capacity in tokens (the spine's max ubatch)
+//   u32 n_embd
+//   u32 handle_bytes   always 64 (hipIpcMemHandle_t)
+//   repeated n_slots: u8 handle[handle_bytes]   slot index = position
+// The spine owns the slot allocations; the worker opens each handle on its own device.
+constexpr uint32_t PIPE_DEVPLANE_MAX_SLOTS   = 8;
+constexpr uint32_t PIPE_DEVPLANE_HANDLE_BYTES = 64;
+struct pipe_expert_devplane_attach {
+    uint32_t                                  max_tokens = 0;
+    uint32_t                                  n_embd     = 0;
+    std::vector<std::array<uint8_t, 64>>      handles;   // one per slot; handles.size() == n_slots
+};
+
+// PIPE_EXPERT_DEVPLANE_ATTACH_ACK payload (type 30):
+//   u32 tag "DPA2"; u32 accepted (0/1); u32 reason_len; u8 reason[reason_len]
+struct pipe_expert_devplane_attach_ack {
+    bool        accepted = false;
+    std::string reason;
+};
+
+// PIPE_EXPERT_DEVPLANE_REQ (type 32) and the body of PIPE_EXPERT_DEVPLANE_CHUNK (type 31):
+// the regular dispatch-request header and assignments, with activation_bytes == 0, then
+//   u32 slot        index into the attach's handles
+//   u32 row_offset  first row of the slot holding this request's n_tokens activation rows
+// Chunk frames prepend the five-u32 chunk prefix (pipe_expert_devplane_chunk).
+struct pipe_expert_devplane_req {
+    pipe_expert_dispatch_req request;   // request.activations stays empty; n_tokens/assignments/swiglu_clamp/layer set
+    uint32_t                 slot       = 0;
+    uint32_t                 row_offset = 0;
+};
+
+struct pipe_expert_devplane_chunk {
+    uint32_t                 chunk_index = 0;
+    uint32_t                 chunk_count = 0;
+    uint32_t                 total_tokens = 0;
+    uint32_t                 token_start = 0;
+    uint32_t                 token_end = 0;
+    pipe_expert_devplane_req request;
 };
 
 // WP_DISPATCH_STREAM. The token range is half-open [token_start, token_end).
@@ -862,6 +988,14 @@ std::vector<uint8_t> pipe_encode_expert_shm_ref(const pipe_expert_shm_ref & p);
 std::vector<uint8_t> pipe_encode_expert_dispatch_begin(const pipe_expert_dispatch_begin & p);
 std::vector<uint8_t> pipe_encode_expert_dispatch_acts(const pipe_expert_dispatch_acts & p);
 std::vector<uint8_t> pipe_encode_expert_dispatch_chunk(const pipe_expert_dispatch_chunk & p);
+// WP_DISPATCH_DEVICE_PLANE encoders/decoders (types 29, 30, 31 body, 32 body). Default off: nothing calls them yet.
+std::vector<uint8_t> pipe_encode_expert_devplane_attach(const pipe_expert_devplane_attach & p);
+std::vector<uint8_t> pipe_encode_expert_devplane_attach_ack(const pipe_expert_devplane_attach_ack & p);
+std::vector<uint8_t> pipe_encode_expert_devplane_req(const pipe_expert_devplane_req & p);
+std::vector<uint8_t> pipe_encode_expert_devplane_chunk(const pipe_expert_devplane_chunk & p);
+// WP_DOORBELL encoders/decoders (types 33, 34). Default off: nothing calls them unless WP_DOORBELL=1.
+std::vector<uint8_t> pipe_encode_expert_doorbell_attach(const pipe_expert_doorbell_attach & p);
+std::vector<uint8_t> pipe_encode_expert_doorbell_attach_ack(const pipe_expert_doorbell_attach_ack & p);
 
 // ---------------------------------------------------------------------------
 // prepacked expert-dispatch encoding (WP_DISPATCH_STREAM / plan_requests()
@@ -990,6 +1124,13 @@ pipe_token     pipe_decode_token     (const uint8_t * buf, size_t len);
 pipe_error     pipe_decode_error     (const uint8_t * buf, size_t len);
 pipe_expert_hello pipe_decode_expert_hello(const uint8_t * buf, size_t len);
 pipe_expert_hello_ack pipe_decode_expert_hello_ack(const uint8_t * buf, size_t len);
+pipe_expert_devplane_attach     pipe_decode_expert_devplane_attach(const uint8_t * buf, size_t len);
+pipe_expert_devplane_attach_ack pipe_decode_expert_devplane_attach_ack(const uint8_t * buf, size_t len);
+// No n_embd: the body carries no activations; the caller validates slot and row_offset against its slot size.
+pipe_expert_devplane_req        pipe_decode_expert_devplane_req(const uint8_t * buf, size_t len);
+pipe_expert_devplane_chunk      pipe_decode_expert_devplane_chunk(const uint8_t * buf, size_t len);
+pipe_expert_doorbell_attach     pipe_decode_expert_doorbell_attach(const uint8_t * buf, size_t len);
+pipe_expert_doorbell_attach_ack pipe_decode_expert_doorbell_attach_ack(const uint8_t * buf, size_t len);
 // reuse_activations (WP_WORKER_ACT_POOL=1 callers only): when non-null, its
 // contents are moved into the returned request's `activations` BEFORE the
 // resize() that sizes it for this frame, so a buffer with enough existing

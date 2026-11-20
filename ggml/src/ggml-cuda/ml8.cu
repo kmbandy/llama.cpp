@@ -2,6 +2,7 @@
 // See ml8.cuh for the contract and motivation. MAD-223 Phase G.4.d.
 
 #include "ml8.cuh"
+#include "xgate.cuh"
 #include "ml8_3.cuh"       // ML8_3 in-place pack/unpack + dispatch (ml8_3_common.cu)
 #include "unary.cuh"
 
@@ -793,6 +794,61 @@ static void ml8_4_radiance_cache_clear_all(void) {
     g_ml8_4_radiance_cache_count.store(0, std::memory_order_relaxed);
 }
 
+// MT_ML8_FP8_RADIANCE=1 (default off): ML8_FP8 dense GEMMs on the prefill path
+// go to radiance's fp8a8 tiled GEMM (r4d-fp8a8/, adapter ml8fp8_radiance.h)
+// instead of the trfeed block-scale kernel. Per-weight radiance-layout copy
+// (fragment-order e4m3 + bf16 128x128 scales), built on first use from the
+// trfeed repack and freed by ggml_cuda_ml8_clear_cache() below.
+#if defined(GGML_HIP_R4D_FP8A8)
+#include "r4d-fp8a8/ml8fp8_radiance.h"
+#endif
+// Converted-weight registry (MT_ML8_FP8_RADIANCE). A converted ML8_FP8 weight's own
+// device bytes now hold radiance's layout: wq at data[0, K*N), bf16 block scales at
+// data[K*N, K*N + (N/128)*(K/128)*2). Nothing may read it as ML8_FP8/trfeed afterwards;
+// ggml_cuda_ml8_fp8_get_or_repack returns nullptr for it. Entries are dropped when the
+// tensor's data is rewritten (ggml_cuda_ml8_inplace_set) or its range is forgotten
+// (ggml_cuda_ml8_inplace_forget_range). Not cleared by ggml_cuda_ml8_clear_cache,
+// because the registry state must outlive cache teardown.
+struct ml8_fp8_conv_t {
+    int32_t N;
+    int32_t K;
+    bool    checked;   // MT_ML8_FP8_RADIANCE_CHECK: first-call comparison done
+    // Device buffer holding wq + ws when the padded radiance layout does not fit in the weight's
+    // own storage (K or N not a multiple of 128). nullptr = in place at the weight's data.
+    void *  rad = nullptr;
+};
+static std::mutex g_ml8_fp8_conv_mu;
+static std::unordered_map<const void *, ml8_fp8_conv_t> g_ml8_fp8_conv;
+
+static bool ml8_fp8_is_converted(const void * data) {
+    std::lock_guard<std::mutex> lock(g_ml8_fp8_conv_mu);
+    return g_ml8_fp8_conv.find(data) != g_ml8_fp8_conv.end();
+}
+
+// True only when the weight was converted IN PLACE (its own bytes are radiance-format now).
+static bool ml8_fp8_is_converted_in_place(const void * data) {
+    std::lock_guard<std::mutex> lock(g_ml8_fp8_conv_mu);
+    auto it = g_ml8_fp8_conv.find(data);
+    return it != g_ml8_fp8_conv.end() && it->second.rad == nullptr;
+}
+
+static void ml8_fp8_forget_converted_range(const void * base, size_t size) {
+    const char * lo = (const char *) base;
+    const char * hi = lo + size;
+    std::lock_guard<std::mutex> lock(g_ml8_fp8_conv_mu);
+    for (auto it = g_ml8_fp8_conv.begin(); it != g_ml8_fp8_conv.end(); ) {
+        const char * p = (const char *) it->first;
+        if (p >= lo && p < hi) {
+            if (it->second.rad != nullptr) {
+                cudaFree(it->second.rad);
+            }
+            it = g_ml8_fp8_conv.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
 // Forward decl: ml8_expand_cache_clear_all() is defined much later in this
 // file (it needs ml8_expand_cache_entry, declared alongside the ML8_4
 // prefill expander below) but must be invoked from
@@ -1012,6 +1068,11 @@ static const ml8_weight_repack_t * ggml_cuda_ml8_fp8_get_or_repack(
         return nullptr;
     }
     if (w->type != GGML_TYPE_ML8_FP8) {
+        return nullptr;
+    }
+    // MT_ML8_FP8_RADIANCE converted this weight in place: its bytes are radiance's
+    // layout, not trfeed's. See g_ml8_fp8_conv above.
+    if (ml8_fp8_is_converted(w->data)) {
         return nullptr;
     }
 
@@ -1740,6 +1801,10 @@ static const ml8_weight_repack_t * ggml_cuda_fp8_b128_get_or_repack(
 }
 
 bool ggml_cuda_ml8_inplace_eligible(const ggml_tensor * t) {
+    // Pre-converted radiance bytes (GGUF-marked) are uploaded raw, never trfeed-packed.
+    if (t != nullptr && (t->flags & GGML_TENSOR_FLAG_ML8_RADIANCE_PRE)) {
+        return false;
+    }
     static const bool disabled = [] {
         const char * e = getenv("WP_ML8_INPLACE");
         return e != nullptr && atoi(e) == 0;
@@ -1836,6 +1901,7 @@ void ggml_cuda_ml8_inplace_alias(const void * src_data, const void * dst_data) {
 }
 
 void ggml_cuda_ml8_inplace_forget_range(const void * base, size_t size) {
+    ml8_fp8_forget_converted_range(base, size);
     const char * lo = (const char *) base;
     const char * hi = lo + size;
     std::lock_guard<std::mutex> lock(g_ml8_inplace_mu);
@@ -1863,6 +1929,8 @@ void ggml_cuda_ml8_inplace_set(
     size_t        stride_data) {
 
     GGML_ASSERT(ggml_cuda_ml8_inplace_eligible(t));
+    // New bytes are being written into this tensor: any radiance conversion of the old ones is void.
+    ml8_fp8_forget_converted_range(t->data, ggml_nbytes(t));
     const bool    is_ml8_4    = t->type == GGML_TYPE_ML8_4;
     const bool    is_ml8_3    = t->type == GGML_TYPE_ML8_3;
     const bool    is_fp8_b128 = t->type == GGML_TYPE_FP8_B128;
@@ -1964,6 +2032,11 @@ void ggml_cuda_ml8_inplace_get(
     void *              data,
     size_t              offset,
     size_t              size) {
+
+    // A radiance-converted ML8_FP8 weight has no trfeed/ML8 bytes to unpack back to block form.
+    GGML_ASSERT(!ml8_fp8_is_converted_in_place(t->data) &&
+                "ggml_cuda_ml8_inplace_get: MT_ML8_FP8_RADIANCE converted this ML8_FP8 weight in place; "
+                "its bytes are radiance-format and cannot be read back as ML8_FP8");
 
     ml8_weight_repack_t info;
     size_t nbytes;
@@ -5554,6 +5627,452 @@ static __global__ void fp8_quant_pack_kernel(
     qs[g * G + tid] = fp8_quant_rot_f32_to_e4m3(v * inv_scale);
 }
 
+// G=32 fast path for fp8_quant_pack_kernel<32> (kind NONE, the prefill activation quant).
+// Same bytes as the template: identical amax (fmaxf over |x|, order-independent, same NaN
+// behaviour), identical scale expression (amax / 448.0f real division, eps clamp), identical
+// inv_scale multiply and fp8_quant_rot_f32_to_e4m3 rounding, identical output layout
+// (row: K e4m3 bytes, then K/32 f32 scales).
+// Why the template was slow: one 32-thread block per (row, 32-group) -- 327k one-wave blocks
+// at M=4096,K=2560 -- each doing a scalar 4-byte load, a 5-level __syncthreads LDS tree and a
+// single-byte store per thread. The cost was block dispatch and barrier latency, not bandwidth.
+// Here a warp owns 4 consecutive groups (128 contiguous floats): each lane loads one float4,
+// the group amax is an 8-lane shuffle butterfly (xor 4,2,1; no LDS, no barrier), and each lane
+// writes one packed uint32 (4 e4m3 bytes), so a warp stores 128 contiguous bytes. Block = 8
+// warps = 32 groups of one row. Requires K % 32 == 0 (asserted by the caller).
+// The radiance requant (ml8fp8_rad_requant_act_kernel, r4d-fp8a8/ml8fp8_radiance.hip) folded into the
+// pack below. Both helpers are copies of its expressions: the e4m3 decode of r4d_fp8::e4m3 (r4d_fp8_wmma.h)
+// and its f32_to_e4m3 (clamp to +-448, then the hardware cvt_pk_fp8 RNE). Do not change one without the other.
+static __device__ __forceinline__ float rad_e4m3_decode(uint32_t b) {
+#if __has_builtin(__builtin_amdgcn_cvt_f32_fp8)
+    return __builtin_amdgcn_cvt_f32_fp8(b, 0);
+#else
+    const uint32_t sign = (b & 0x80u) << 24;
+    const uint32_t ex   = (b >> 3) & 0x0Fu;
+    const uint32_t mn   = b & 0x07u;
+    const float nrm = __uint_as_float(((ex + 120u) << 23) | (mn << 20));
+    const float sub = (float)mn * (1.0f / 512.0f);
+    return __uint_as_float(__float_as_uint(ex ? nrm : sub) | sign);
+#endif
+}
+static __device__ __forceinline__ uint8_t rad_f32_to_e4m3(float v) {
+    v = fminf(fmaxf(v, -448.0f), 448.0f);
+    return (uint8_t) (__builtin_amdgcn_cvt_pk_fp8_f32(v, 0.0f, 0, false) & 0xFF);
+}
+
+// rq != nullptr (WP_RAD_FUSED_LINEAR=2, M <= 64, kind NONE): the same launch also writes the radiance
+// plane of its own output: rq [n_rows][Kp] e4m3 and rs [n_rows][Kp/128] f32, Kp = round128(K). A warp
+// owns K block kb = blockIdx.y*8 + warp (its four groups), so the block scale is a warp max over the
+// four group scales. The launch must then cover ceil((Kp/128)/8) y blocks; warps past Kp/128 return.
+static __global__ void __launch_bounds__(256)
+fp8_quant_pack32_kernel(
+    const float * __restrict__ x,   // [n_rows, K] row-major, post-rotation
+    int8_t      * __restrict__ y,   // [n_rows, K + 4*n_groups]
+    int K, int n_groups,
+    uint8_t * __restrict__ rq, float * __restrict__ rs, int Kp) { XGATE_SCOPE();  // GGML_HIP_XGATE
+
+    const int row     = blockIdx.x;
+    const int warp    = threadIdx.x >> 5;
+    const int lane    = threadIdx.x & 31;
+    const int sub     = lane >> 3;                 // group within this warp's 4
+    const int q       = lane & 7;                  // float4 within the 32-float group
+    const int g       = blockIdx.y * 32 + warp * 4 + sub;
+    const bool valid  = g < n_groups;
+    const bool rad    = rq != nullptr;
+    const int kb      = blockIdx.y * 8 + warp;     // the warp's 128-K block (rad only)
+
+    float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
+    if (valid) {
+        const float4 * grp4 = reinterpret_cast<const float4 *>(x + (size_t) row * (size_t) K + (size_t) g * 32);
+        v = grp4[q];
+    }
+    float a = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
+    // The 8 lanes of one group are lane/8 == sub, i.e. xor-offsets 4,2,1 stay inside the group.
+    a = fmaxf(a, __shfl_xor(a, 4));
+    a = fmaxf(a, __shfl_xor(a, 2));
+    a = fmaxf(a, __shfl_xor(a, 1));
+    // Same as fp8_quant_pack_kernel: real division by 448, eps clamp, reciprocal multiply.
+    const float scale     = fmaxf(a / ML8_FP8_E4M3_MAX, ML8_ACT_SCALE_EPS);
+    const float inv_scale = 1.0f / scale;
+    if (rad && kb >= Kp / 128) {
+        return;   // warp-uniform: no barrier or shuffle follows
+    }
+
+    uint32_t packed = 0;
+    if (valid) {
+        const int row_out = K + n_groups * (int) sizeof(float);
+        uint8_t * row_base = (uint8_t *) (y + (size_t) row * (size_t) row_out);
+        // qs byte offset of (g, q) is g*32 + 4q: a 4-byte aligned uint32 (row_out is a multiple of 4).
+        packed =
+              (uint32_t) fp8_quant_rot_f32_to_e4m3(v.x * inv_scale)
+            | ((uint32_t) fp8_quant_rot_f32_to_e4m3(v.y * inv_scale) << 8)
+            | ((uint32_t) fp8_quant_rot_f32_to_e4m3(v.z * inv_scale) << 16)
+            | ((uint32_t) fp8_quant_rot_f32_to_e4m3(v.w * inv_scale) << 24);
+        reinterpret_cast<uint32_t *>(row_base)[g * 8 + q] = packed;
+        if (q == 0) {
+            reinterpret_cast<float *>(row_base + K)[g] = scale;
+        }
+    }
+    if (!rad) {
+        return;
+    }
+
+    // Radiance requant, ml8fp8_rad_requant_act_kernel's arithmetic in the same order: the block scale is
+    // max(0, the four group scales), with a padding group contributing 0 (gs = 0), so the max is a warp
+    // max over the four subs (xor 8 and 16 after this lane's own value). inv = 1/mx; a lane's four codes
+    // are its four k of group `sub` (k = kb*128 + 4*lane .. +3), e4m3(decode(c) * scale * inv). The
+    // dword layout matches the requant's: qrow[kb*32 + lane].
+    const float gs = valid ? scale : 0.0f;
+    float mx = fmaxf(0.0f, gs);
+    mx = fmaxf(mx, __shfl_xor(mx, 8));
+    mx = fmaxf(mx, __shfl_xor(mx, 16));
+    const float inv = mx > 0.0f ? 1.0f / mx : 0.0f;
+    uint32_t rp = 0;
+    if (valid) {
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const float vv = rad_e4m3_decode((packed >> (8 * j)) & 0xFFu) * scale;
+            rp |= (uint32_t) rad_f32_to_e4m3(vv * inv) << (8 * j);
+        }
+    }
+    reinterpret_cast<uint32_t *>(rq + (size_t) row * (size_t) Kp)[kb * 32 + lane] = rp;
+    if (lane == 0) {
+        rs[(size_t) row * (size_t) (Kp / 128) + kb] = mx > 0.0f ? mx : 1.0f;
+    }
+}
+
+// Declared again here (ml8fp8_radiance.h is included further down): the producer for the radiance plane.
+extern "C" bool ml8fp8_radiance_act_plane_begin(const void * key, int M, int K, cudaStream_t stream,
+                                                uint8_t ** a_fp8, float ** a_scl);
+
+// The G=32 pack launch of GGML_OP_FP8_QUANT_ROT (kind NONE also writes the radiance plane of its output
+// when the adapter takes it: WP_RAD_FUSED_LINEAR=2, M <= 64; see ml8fp8_radiance_act_plane_begin). A
+// declined plane is the plain launch. Shared by the op and ml8_qrot_pack32_bench.
+static void ml8_qrot_pack32_launch(const float * x, int8_t * y, int n_rows, int K, int n_groups, int kind,
+                                   cudaStream_t stream) {
+    uint8_t * rq = nullptr;
+    float *   rs = nullptr;
+    int       Kp = 0;
+    unsigned  grid_y = (unsigned) ((n_groups + 31) / 32);
+    if (kind == GGML_FP8_QUANT_ROT_KIND_NONE &&
+        ml8fp8_radiance_act_plane_begin((const void *) y, n_rows, K, stream, &rq, &rs)) {
+        Kp = ((K + 127) / 128) * 128;
+        grid_y = (unsigned) ((Kp / 128 + 7) / 8);
+    } else {
+        rq = nullptr;
+        rs = nullptr;
+    }
+    const dim3 grid32((unsigned) n_rows, grid_y, 1);
+    fp8_quant_pack32_kernel<<<grid32, 256, 0, stream>>>(x, y, K, n_groups, rq, rs, Kp);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+// Test entry for the fuse harness (ggml/src/ggml-cuda/r4d-fp8a8 bench): the op's G=32 kind-NONE launch on
+// x [M][K] f32 -> y [M][K + K/8] (qrot bytes), with the plane registered for y when the gate is 2.
+extern "C" void ml8_qrot_pack32_bench(const float * x, int8_t * y, int M, int K, cudaStream_t stream) {
+    ml8_qrot_pack32_launch(x, y, M, K, K / 32, GGML_FP8_QUANT_ROT_KIND_NONE, stream);
+}
+
+// G=32 fused decode path for GGML_OP_FP8_QUANT_ROT (kind KRONECKER / BLOCK_HADAMARD, n_rows <= 64).
+// One block of 256 threads per row; the K-float row lives in dynamic LDS. It replaces the chain
+// memcpy(z) -> mt_turbo_fp8_fwht -> [ml8_h_a_left_multiply_kernel] -> fp8_quant_pack32_kernel
+// (3-4 launches per call) with one launch, and reproduces its arithmetic in the same order:
+//  * FWHT: per b-length segment, strides 1,2,..,B/2 ascending; each butterfly writes
+//    lower' = lower + upper and upper' = lower - upper (the reference's `a + b` / `b - a` with
+//    b = the lower partner), then `v * rsqrtf((float) B)` -- rsqrtf of a template constant, the
+//    same constant-folding situation as mt_turbo_fp8_fwht_kernel<D>.
+//  * H_a^T (KRONECKER only): identical loop nest and `s += h_a[i*a+k] * z_col[i]` expression as
+//    ml8_h_a_left_multiply_kernel, per column l (= b index). Column l is owned by one thread, so the
+//    in-place write-back is race-free (all reads of the column precede its writes).
+//  * quant: 8 lanes per 32-float group, float4-per-lane amax then xor 4/2/1 shuffles (as
+//    fp8_quant_pack32_kernel), the same scale / inv_scale expressions, fp8_quant_rot_f32_to_e4m3,
+//    and the same row layout [K e4m3 bytes][K/32 f32 scales].
+// Input is the contiguous f32 x (the chain's memcpy assumes the same contiguity; the dispatcher asserts it).
+// Optional per-row PROLOGUE, applied while the row is loaded into LDS (before the FWHT):
+//  NORM      : rms_norm(x, eps) * w              (RMS_NORM -> MUL(w), f32 x)
+//  ADD_NORM  : s = x + x2 (written to sum_out), rms_norm(s, eps) * w   (ADD -> RMS_NORM -> MUL(w))
+//  GLU       : silu(x) * g, x / g with their own row strides            (SWIGLU split)
+// The PLAIN kind is the original kernel, unchanged. Reduction for the rms sum: per-thread partials
+// in ascending index order, warp_reduce_sum<32>, then the 8 wave partials summed in order (the
+// G=0 fused V4 kernel uses the same shape of reduction with its own thread mapping, so the two are
+// not bit-identical in general; the difference is fp32 last-bit rounding of the sum of squares).
+constexpr int ML8_QROT_G32_PRO_PLAIN    = 0;
+constexpr int ML8_QROT_G32_PRO_NORM     = 1;
+constexpr int ML8_QROT_G32_PRO_ADD_NORM = 2;
+constexpr int ML8_QROT_G32_PRO_GLU      = 3;
+// MT_ML8_QROT_PROLOGUE_EXT producers (see ggml_cuda_op_fp8_quant_rot_fused_ext):
+//  SILU        : silu(x)                                   (UNARY SILU -> quant)
+//  MUL         : x * g                                     (MUL -> quant, attention gate / any f32 product)
+//  MUL_SIGMOID : x * sigmoid(g)                            (SIGMOID -> MUL -> quant)
+constexpr int ML8_QROT_G32_PRO_SILU        = 4;
+constexpr int ML8_QROT_G32_PRO_MUL         = 5;
+constexpr int ML8_QROT_G32_PRO_MUL_SIGMOID = 6;
+
+struct ml8_qrot_g32_pro {
+    const float * x2      = nullptr;  // ADD_NORM: second addend, [n_rows, K] contiguous
+    float       * sum_out = nullptr;  // ADD_NORM: a + b, [n_rows, K] (the ADD's dst)
+    const float * g       = nullptr;  // GLU / MUL / MUL_SIGMOID: second operand
+    int64_t       g_rs    = 0;        // GLU / MUL / MUL_SIGMOID: g row stride (elements)
+    const float * norm_w  = nullptr;  // NORM / ADD_NORM: [K]
+    float         eps     = 0.0f;     // NORM / ADD_NORM
+};
+
+template <int B, int PRO>
+static __global__ void __launch_bounds__(256)
+fp8_quant_rot_g32_rows_kernel(
+    const float * __restrict__ x,     // [n_rows, x_rs] row-major (x_rs = K except strided GLU operands)
+    const float * __restrict__ h_a,   // [a, a] row-major; read only when kron
+    int8_t      * __restrict__ y,     // [n_rows, K + 4*n_groups]
+    int a_dim, int K, int n_groups, int kron, int64_t x_rs, ml8_qrot_g32_pro pro) {
+
+    extern __shared__ float s_row[];  // K floats
+    __shared__ float s_red[8];        // one partial per wave (256 threads)
+    const int row = blockIdx.x;
+    const int tid = threadIdx.x;
+
+    const float * xr = x + (size_t) row * (size_t) x_rs;
+    if constexpr (PRO == ML8_QROT_G32_PRO_GLU) {
+        const float * gr = pro.g + (size_t) row * (size_t) pro.g_rs;
+        for (int i = tid; i < K; i += 256) {
+            s_row[i] = ggml_cuda_op_silu_single(xr[i]) * gr[i];
+        }
+    } else if constexpr (PRO == ML8_QROT_G32_PRO_ADD_NORM) {
+        const float * x2r = pro.x2 + (size_t) row * (size_t) K;
+        float       * sr  = pro.sum_out + (size_t) row * (size_t) K;
+        for (int i = tid; i < K; i += 256) {
+            const float s = xr[i] + x2r[i];
+            sr[i] = s;
+            s_row[i] = s;
+        }
+    } else if constexpr (PRO == ML8_QROT_G32_PRO_SILU) {
+        for (int i = tid; i < K; i += 256) {
+            s_row[i] = ggml_cuda_op_silu_single(xr[i]);
+        }
+    } else if constexpr (PRO == ML8_QROT_G32_PRO_MUL) {
+        const float * gr = pro.g + (size_t) row * (size_t) pro.g_rs;
+        for (int i = tid; i < K; i += 256) {
+            s_row[i] = xr[i] * gr[i];
+        }
+    } else if constexpr (PRO == ML8_QROT_G32_PRO_MUL_SIGMOID) {
+        const float * gr = pro.g + (size_t) row * (size_t) pro.g_rs;
+        for (int i = tid; i < K; i += 256) {
+            // same expression as unary.cu op_sigmoid, so the product matches the separate SIGMOID then MUL
+            s_row[i] = xr[i] * (1.0f / (1.0f + expf(-gr[i])));
+        }
+    } else {
+        for (int i = tid; i < K; i += 256) {
+            s_row[i] = xr[i];
+        }
+    }
+    __syncthreads();
+
+    if constexpr (PRO == ML8_QROT_G32_PRO_NORM || PRO == ML8_QROT_G32_PRO_ADD_NORM) {
+        float ss = 0.0f;
+        for (int i = tid; i < K; i += 256) {
+            const float t = s_row[i];
+            ss += t * t;
+        }
+        ss = warp_reduce_sum<32>(ss);
+        if ((tid & 31) == 0) {
+            s_red[tid >> 5] = ss;
+        }
+        __syncthreads();
+        float tot = 0.0f;
+        #pragma unroll
+        for (int w = 0; w < 8; w++) {
+            tot += s_red[w];
+        }
+        const float rms = rsqrtf(tot / (float) K + pro.eps);
+        for (int i = tid; i < K; i += 256) {
+            s_row[i] = s_row[i] * rms * pro.norm_w[i];
+        }
+        __syncthreads();
+    }
+
+    // FWHT over each B-length segment (segments are B-aligned, so the global pair indexing below
+    // never crosses a segment boundary). Pair p of stride s: lo = (p/s)*2s + p%s, up = lo + s.
+    for (int stride = 1; stride < B; stride <<= 1) {
+        for (int p = tid; p < (K >> 1); p += 256) {
+            const int lo  = ((p & ~(stride - 1)) << 1) | (p & (stride - 1));
+            const int up  = lo + stride;
+            const float vlo = s_row[lo];
+            const float vup = s_row[up];
+            s_row[lo] = vlo + vup;
+            s_row[up] = vlo - vup;
+        }
+        __syncthreads();
+    }
+    const float scale_fwht = rsqrtf((float) B);
+    for (int i = tid; i < K; i += 256) {
+        s_row[i] = s_row[i] * scale_fwht;
+    }
+    __syncthreads();
+
+    // H_a^T left-multiply, column-by-column (see ml8_h_a_left_multiply_kernel): Y[k][l] = sum_i H_a[i,k] * Z[i][l].
+    if (kron) {
+        for (int l = tid; l < B; l += 256) {
+            float z_col[16];
+            for (int i = 0; i < a_dim; i++) {
+                z_col[i] = s_row[i * B + l];
+            }
+            for (int k = 0; k < a_dim; k++) {
+                float s = 0.0f;
+                for (int i = 0; i < a_dim; i++) {
+                    s += h_a[i * a_dim + k] * z_col[i];
+                }
+                s_row[k * B + l] = s;
+            }
+        }
+        __syncthreads();
+    }
+
+    // Per-32-group quantize, 8 threads per group (one float4 each), 32 groups per pass.
+    const int sub = tid >> 3;   // group within this pass
+    const int q   = tid & 7;    // float4 within the 32-float group
+    const int row_out = K + n_groups * (int) sizeof(float);
+    uint8_t * row_base = (uint8_t *) (y + (size_t) row * (size_t) row_out);
+    float   * scales   = (float *) (row_base + K);
+    for (int g0 = 0; g0 < n_groups; g0 += 32) {
+        const int  g     = g0 + sub;
+        const bool valid = g < n_groups;
+        float v[4] = { 0.f, 0.f, 0.f, 0.f };
+        if (valid) {
+            #pragma unroll
+            for (int j = 0; j < 4; j++) {
+                v[j] = s_row[g * 32 + q * 4 + j];
+            }
+        }
+        float a = fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3])));
+        a = fmaxf(a, __shfl_xor(a, 4));
+        a = fmaxf(a, __shfl_xor(a, 2));
+        a = fmaxf(a, __shfl_xor(a, 1));
+        const float scale     = fmaxf(a / ML8_FP8_E4M3_MAX, ML8_ACT_SCALE_EPS);
+        const float inv_scale = 1.0f / scale;
+        if (!valid) {
+            continue;
+        }
+        const uint32_t packed =
+              (uint32_t) fp8_quant_rot_f32_to_e4m3(v[0] * inv_scale)
+            | ((uint32_t) fp8_quant_rot_f32_to_e4m3(v[1] * inv_scale) << 8)
+            | ((uint32_t) fp8_quant_rot_f32_to_e4m3(v[2] * inv_scale) << 16)
+            | ((uint32_t) fp8_quant_rot_f32_to_e4m3(v[3] * inv_scale) << 24);
+        reinterpret_cast<uint32_t *>(row_base)[g * 8 + q] = packed;
+        if (q == 0) {
+            scales[g] = scale;
+        }
+    }
+}
+
+template <int B, int PRO>
+static void ml8_qrot_g32_rows_launch(
+        cudaStream_t stream, const float * x, int64_t x_rs, const float * h_a, int8_t * y,
+        int a_dim, int K, int n_rows, int kron, const ml8_qrot_g32_pro & pro) {
+    const size_t lds_bytes = (size_t) K * sizeof(float);
+    fp8_quant_rot_g32_rows_kernel<B, PRO><<<dim3((unsigned) n_rows, 1, 1), dim3(256, 1, 1), lds_bytes, stream>>>(
+        x, h_a, y, a_dim, K, K / 32, kron, x_rs, pro);
+}
+
+// b_dim dispatch for the G=32 row kernel (the plain path and the fused prologue paths share it).
+template <int PRO>
+static void ml8_qrot_g32_rows_run(
+        cudaStream_t stream, int b_dim, const float * x, int64_t x_rs, const float * h_a, int8_t * y,
+        int a_dim, int K, int n_rows, int kron, const ml8_qrot_g32_pro & pro) {
+    switch (b_dim) {
+        case 16:   ml8_qrot_g32_rows_launch<16,   PRO>(stream, x, x_rs, h_a, y, a_dim, K, n_rows, kron, pro); break;
+        case 32:   ml8_qrot_g32_rows_launch<32,   PRO>(stream, x, x_rs, h_a, y, a_dim, K, n_rows, kron, pro); break;
+        case 64:   ml8_qrot_g32_rows_launch<64,   PRO>(stream, x, x_rs, h_a, y, a_dim, K, n_rows, kron, pro); break;
+        case 128:  ml8_qrot_g32_rows_launch<128,  PRO>(stream, x, x_rs, h_a, y, a_dim, K, n_rows, kron, pro); break;
+        case 256:  ml8_qrot_g32_rows_launch<256,  PRO>(stream, x, x_rs, h_a, y, a_dim, K, n_rows, kron, pro); break;
+        case 512:  ml8_qrot_g32_rows_launch<512,  PRO>(stream, x, x_rs, h_a, y, a_dim, K, n_rows, kron, pro); break;
+        case 1024: ml8_qrot_g32_rows_launch<1024, PRO>(stream, x, x_rs, h_a, y, a_dim, K, n_rows, kron, pro); break;
+        default:   GGML_ABORT("fp8_quant_rot g32 fused: unsupported b_dim");
+    }
+}
+
+// MT_ML8_QROT_G32_FUSED (default ON; "0" restores the chain). ggml_cuda_ml8_qrot_g32_fused_set()
+// overrides the env for in-process A/B tests (test-ml8-qrot-g32-exact): 0 = chain, 1 = fused, -1 = env.
+static int g_ml8_qrot_g32_fused_override = -1;
+
+void ggml_cuda_ml8_qrot_g32_fused_set(int enable) {
+    g_ml8_qrot_g32_fused_override = enable < 0 ? -1 : (enable != 0 ? 1 : 0);
+}
+
+static bool ml8_qrot_g32_fused_enabled() {
+    if (g_ml8_qrot_g32_fused_override >= 0) {
+        return g_ml8_qrot_g32_fused_override != 0;
+    }
+    static const bool env_on = [] {
+        const char * e = std::getenv("MT_ML8_QROT_G32_FUSED");
+        return !(e != nullptr && e[0] != '\0' && std::atoi(e) == 0);
+    }();
+    return env_on;
+}
+
+// MT_ML8_QROT_G32_PROLOGUE (default ON; "0" makes the RMS_NORM / ADD / GLU fusions decline G=32 again).
+// Requires MT_ML8_QROT_G32_FUSED as well (the prologue is a variant of that single-launch kernel).
+static bool ml8_qrot_g32_prologue_enabled() {
+    static const bool env_on = [] {
+        const char * e = std::getenv("MT_ML8_QROT_G32_PROLOGUE");
+        return !(e != nullptr && e[0] != '\0' && std::atoi(e) == 0);
+    }();
+    return env_on;
+}
+
+// MT_ML8_QROT_PROLOGUE_EXT (default OFF; "1" enables): SILU / MUL / SIGMOID->MUL producers folded into the G=32
+// quant prologue (ggml_cuda_op_fp8_quant_rot_fused_ext). ggml_cuda_ml8_qrot_prologue_ext_set() overrides the env
+// for in-process A/B tests (test-ml8-qrot-g32-exact): 0 = off, 1 = on, -1 = env.
+static int g_ml8_qrot_prologue_ext_override = -1;
+// launches that absorbed a producer (test observability: the byte-exact harness checks this moved)
+static std::atomic<int64_t> g_ml8_qrot_prologue_ext_count{0};
+
+void ggml_cuda_ml8_qrot_prologue_ext_set(int enable) {
+    g_ml8_qrot_prologue_ext_override = enable < 0 ? -1 : (enable != 0 ? 1 : 0);
+}
+
+int64_t ggml_cuda_ml8_qrot_prologue_ext_count() {
+    return g_ml8_qrot_prologue_ext_count.load();
+}
+
+bool ggml_cuda_ml8_qrot_prologue_ext_enabled() {
+    if (g_ml8_qrot_prologue_ext_override >= 0) {
+        return g_ml8_qrot_prologue_ext_override != 0;
+    }
+    static const bool env_on = [] {
+        const char * e = std::getenv("MT_ML8_QROT_PROLOGUE_EXT");
+        return e != nullptr && e[0] != '\0' && std::atoi(e) != 0;
+    }();
+    return env_on;
+}
+
+static bool ml8_qrot_g32_overlaps(const ggml_tensor * p, const ggml_tensor * q) {
+    const char * p0 = (const char *) p->data;
+    const char * q0 = (const char *) q->data;
+    return p0 < q0 + ggml_nbytes(q) && q0 < p0 + ggml_nbytes(p);
+}
+
+// Shape gate for the G=32 single-launch path with a prologue (fused RMS_NORM / ADD_NORM / GLU entry points).
+// Mirrors the plain G=32 branch in ggml_cuda_op_fp8_quant_rot (decode-sized, K in LDS) and additionally
+// declines anything the plain path would assert on instead of falling back. dst layout: [K + 4*K/32] per row.
+static bool ml8_qrot_g32_prologue_applicable(const ggml_tensor * dst, int64_t K, int64_t n_rows) {
+    if (!ml8_qrot_g32_fused_enabled() || !ml8_qrot_g32_prologue_enabled()) {
+        return false;
+    }
+    const int32_t * pp    = (const int32_t *) dst->op_params;
+    const int32_t   a_dim = pp[0], b_dim = pp[1], kind = pp[2], G_raw = pp[3];
+    if (G_raw != 32 || kind == GGML_FP8_QUANT_ROT_KIND_NONE || n_rows > 64 || K > 16384 || K % 32 != 0) {
+        return false;
+    }
+    if (b_dim < 16 || b_dim > 1024 || (b_dim & (b_dim - 1)) != 0 || (int64_t) a_dim * b_dim != K ||
+        dst->ne[0] != K + (K / 32) * (int64_t) sizeof(float)) {
+        return false;
+    }
+    const ggml_tensor * h_a = dst->src[1];
+    if (kind == GGML_FP8_QUANT_ROT_KIND_KRONECKER) {
+        return a_dim <= 16 && h_a != nullptr && h_a->type == GGML_TYPE_F32 && ggml_is_contiguous(h_a) &&
+               h_a->ne[0] == a_dim && h_a->ne[1] == a_dim;
+    }
+    return h_a == nullptr;   // BLOCK_HADAMARD
+}
+
 // MAD-305 Phase 5 (round 3) — GGML_OP_FP8_QUANT_ROT "per-row" mode (G=0, no
 // longer an alias of 128; this is the HIP side of the contract the CPU op
 // already landed). Unlike fp8_quant_pack_kernel's per-(row,group) grid (whose
@@ -6562,6 +7081,25 @@ bool ggml_cuda_op_fp8_quant_rot_fused_norm(
     const ggml_tensor * h_a = dst->src[1];
     const int32_t * pp    = (const int32_t *) dst->op_params;
     const int32_t   a_dim = pp[0], b_dim = pp[1], kind = pp[2], G_raw = pp[3];
+    if (G_raw == 32) {
+        // G=32 decode: RMS_NORM*w as the LDS prologue of the single-launch row kernel (f32 row only)
+        const int64_t K      = x->ne[0];
+        const int64_t n_rows = x->ne[1] * x->ne[2] * x->ne[3];
+        if (!act_f32 || !ml8_qrot_g32_prologue_applicable(dst, K, n_rows) ||
+            (n_rows > 1 && ml8_qrot_g32_overlaps(dst, x))) {
+            return false;
+        }
+        const bool kron = kind == GGML_FP8_QUANT_ROT_KIND_KRONECKER;
+        ml8_qrot_g32_pro pro;
+        pro.norm_w = (const float *) w->data;
+        memcpy(&pro.eps, rms_norm->op_params, sizeof(float));
+        ggml_set_op_params_i32(dst, ML8_QROT_OP_PARAM_FLAGS, 0);
+        ml8_qrot_g32_rows_run<ML8_QROT_G32_PRO_NORM>(ctx.stream(), b_dim, (const float *) x->data, K,
+            kron ? (const float *) dst->src[1]->data : nullptr, (int8_t *) dst->data,
+            a_dim, (int) K, (int) n_rows, kron, pro);
+        CUDA_CHECK(cudaGetLastError());
+        return true;
+    }
     if (G_raw != 0 || kind == GGML_FP8_QUANT_ROT_KIND_NONE) {
         return false;
     }
@@ -6638,6 +7176,25 @@ bool ggml_cuda_op_fp8_quant_rot_fused_add_norm(
     const int32_t   a_dim = pp[0], b_dim = pp[1], kind = pp[2], G_raw = pp[3];
     const int64_t   K      = add->ne[0];
     const int64_t   n_rows = add->ne[1] * add->ne[2] * add->ne[3];
+    if (G_raw == 32) {
+        // G=32 decode: ADD + RMS_NORM*w as the LDS prologue (sum written to the ADD's dst, as the G=0 path does)
+        if (!ml8_qrot_g32_prologue_applicable(dst, K, n_rows) || ml8_qrot_g32_overlaps(dst, a) ||
+            ml8_qrot_g32_overlaps(dst, b) || ml8_qrot_g32_overlaps(dst, add)) {
+            return false;
+        }
+        const bool kron = kind == GGML_FP8_QUANT_ROT_KIND_KRONECKER;
+        ml8_qrot_g32_pro pro;
+        pro.x2      = (const float *) b->data;
+        pro.sum_out = (float *) add->data;
+        pro.norm_w  = (const float *) w->data;
+        memcpy(&pro.eps, rms_norm->op_params, sizeof(float));
+        ggml_set_op_params_i32(dst, ML8_QROT_OP_PARAM_FLAGS, 0);
+        ml8_qrot_g32_rows_run<ML8_QROT_G32_PRO_ADD_NORM>(ctx.stream(), b_dim, (const float *) a->data, K,
+            kron ? (const float *) dst->src[1]->data : nullptr, (int8_t *) dst->data,
+            a_dim, (int) K, (int) n_rows, kron, pro);
+        CUDA_CHECK(cudaGetLastError());
+        return true;
+    }
     if (G_raw != 0 || kind == GGML_FP8_QUANT_ROT_KIND_NONE || (int64_t) a_dim * b_dim != K ||
         dst->ne[0] != K + (int64_t) sizeof(float) || n_rows > ggml_cuda_ml8_4_decode_band_max_m()) {
         return false;
@@ -6719,14 +7276,16 @@ bool ggml_cuda_op_fp8_quant_rot_fused_glu(ggml_backend_cuda_context & ctx, const
         return false;
     };
     int64_t xa_rs = 0, xg_rs = 0;
-    if (glu->type != GGML_TYPE_F32 || !ggml_are_same_shape(xa, xg) || !row_stride(xa, xa_rs) || !row_stride(xg, xg_rs) ||
-        K % 4 != 0 || n_rows > ggml_cuda_ml8_4_decode_band_max_m()) {
-        return false;
-    }
     const int32_t * pp    = (const int32_t *) dst->op_params;
     const int32_t   a_dim = pp[0], b_dim = pp[1], kind = pp[2], G_raw = pp[3];
-    if (G_raw != 0 || kind != GGML_FP8_QUANT_ROT_KIND_BLOCK_HADAMARD || (int64_t) a_dim * b_dim != K ||
-        dst->ne[0] != K + (int64_t) sizeof(float)) {
+    const bool      g32   = G_raw == 32;   // G=32 decode: silu*g as the LDS prologue of the row kernel
+    if (glu->type != GGML_TYPE_F32 || !ggml_are_same_shape(xa, xg) || !row_stride(xa, xa_rs) || !row_stride(xg, xg_rs) ||
+        K % 4 != 0 || (!g32 && n_rows > ggml_cuda_ml8_4_decode_band_max_m())) {
+        return false;
+    }
+    if (g32 ? !ml8_qrot_g32_prologue_applicable(dst, K, n_rows)
+            : (G_raw != 0 || kind != GGML_FP8_QUANT_ROT_KIND_BLOCK_HADAMARD || (int64_t) a_dim * b_dim != K ||
+               dst->ne[0] != K + (int64_t) sizeof(float))) {
         return false;
     }
     auto overlaps = [](const ggml_tensor * p, const ggml_tensor * q) {
@@ -6742,11 +7301,457 @@ bool ggml_cuda_op_fp8_quant_rot_fused_glu(ggml_backend_cuda_context & ctx, const
     uint8_t * out_qs    = (uint8_t *) dst->data;
     float   * out_scale = (float *) ((uint8_t *) dst->data + (size_t) n_rows * (size_t) K);
     ggml_set_op_params_i32(dst, ML8_QROT_OP_PARAM_FLAGS, 0);
+    if (g32) {
+        const bool kron = kind == GGML_FP8_QUANT_ROT_KIND_KRONECKER;
+        ml8_qrot_g32_pro pro;
+        pro.g    = (const float *) xg->data;
+        pro.g_rs = xg_rs;
+        ml8_qrot_g32_rows_run<ML8_QROT_G32_PRO_GLU>(ctx.stream(), b_dim, (const float *) xa->data, xa_rs,
+            kron ? (const float *) dst->src[1]->data : nullptr, (int8_t *) out_qs,
+            a_dim, (int) K, (int) n_rows, kron, pro);
+        CUDA_CHECK(cudaGetLastError());
+        return true;
+    }
     if (!ml8_launch_qrot_v3_glu(ctx.stream(), (const float *) xa->data, xa_rs, (const float *) xg->data, xg_rs,
                                 out_qs, out_scale, (int) K, a_dim, b_dim, (int) n_rows)) {
         return false;
     }
     CUDA_CHECK(cudaGetLastError());
+    return true;
+}
+
+// [n_rows, K] f32 operand readable as n_rows rows of K floats: contiguous, or a 2-D view with ne[0] == K and a
+// row stride (the hc SILU input is a view of the w_down matmul output). rs = row stride in elements.
+static bool ml8_qrot_g32_row_src(const ggml_tensor * t, int64_t K, int64_t n_rows, int64_t & rs) {
+    if (t == nullptr || t->type != GGML_TYPE_F32 || t->nb[0] != sizeof(float) || ggml_nelements(t) != K * n_rows) {
+        return false;
+    }
+    if (ggml_is_contiguous(t)) {
+        rs = K;
+        return true;
+    }
+    if (t->ne[0] == K && t->ne[2] == 1 && t->ne[3] == 1 && t->nb[1] % sizeof(float) == 0) {
+        rs = (int64_t) (t->nb[1] / sizeof(float));
+        return true;
+    }
+    return false;
+}
+
+// MT_ML8_QROT_PROLOGUE_EXT: fold a single-reader elementwise producer into the G=32 FP8_QUANT_ROT launch as its LDS
+// prologue, so the producer's own launch disappears. dst is the FP8_QUANT_ROT whose src[0] is the producer output
+// p = [K, n_rows] f32; the caller guarantees p is the only reader of the producer and that no node between the producer
+// and dst touches dst's memory (ggml_cuda_try_fuse). Per element the fp32 math is the producer's own expression, in the
+// same order, so the quantized bytes equal producer-then-quant:
+//   ML8_QROT_EXT_SILU        : p = silu(a)          (a: producer's src[0], strided rows allowed)
+//   ML8_QROT_EXT_MUL         : p = a * b            (a, b: same shape as p)
+//   ML8_QROT_EXT_MUL_SIGMOID : p = a * sigmoid(b)   (b: the SIGMOID's src[0]; sigmoid as unary.cu op_sigmoid)
+// b is ignored for SILU. Declines (returns false) for anything the G=32 prologue path does not cover.
+bool ggml_cuda_op_fp8_quant_rot_fused_ext(ggml_backend_cuda_context & ctx, int mode,
+        const ggml_tensor * a, const ggml_tensor * b, ggml_tensor * dst) {
+    if (!ggml_cuda_ml8_qrot_prologue_ext_enabled() || dst == nullptr || dst->op != GGML_OP_FP8_QUANT_ROT) {
+        return false;
+    }
+    const ggml_tensor * p = dst->src[0];
+    if (p == nullptr || a == nullptr || p->type != GGML_TYPE_F32) {
+        return false;
+    }
+    const int64_t K      = p->ne[0];
+    const int64_t n_rows = ggml_nrows(p);
+    if (!ml8_qrot_g32_prologue_applicable(dst, K, n_rows) || !ggml_are_same_shape(a, p)) {
+        return false;
+    }
+    if (mode != ML8_QROT_EXT_SILU && (b == nullptr || !ggml_are_same_shape(b, p))) {
+        return false;
+    }
+    int64_t a_rs = 0, b_rs = 0;
+    if (!ml8_qrot_g32_row_src(a, K, n_rows, a_rs)) {
+        return false;
+    }
+    if (mode != ML8_QROT_EXT_SILU && !ml8_qrot_g32_row_src(b, K, n_rows, b_rs)) {
+        return false;
+    }
+    // a row's block loads all of its inputs before storing, but other rows may still read a/b: no aliasing with dst
+    if (ml8_qrot_g32_overlaps(dst, a) || (mode != ML8_QROT_EXT_SILU && ml8_qrot_g32_overlaps(dst, b))) {
+        return false;
+    }
+    const int32_t * pp    = (const int32_t *) dst->op_params;
+    const int32_t   a_dim = pp[0], b_dim = pp[1], kind = pp[2];
+    const bool      kron  = kind == GGML_FP8_QUANT_ROT_KIND_KRONECKER;
+    const float *   h_a   = kron ? (const float *) dst->src[1]->data : nullptr;
+    ggml_set_op_params_i32(dst, ML8_QROT_OP_PARAM_FLAGS, 0);
+    ml8_qrot_g32_pro pro;
+    if (mode == ML8_QROT_EXT_SILU) {
+        ml8_qrot_g32_rows_run<ML8_QROT_G32_PRO_SILU>(ctx.stream(), b_dim, (const float *) a->data, a_rs, h_a,
+            (int8_t *) dst->data, a_dim, (int) K, (int) n_rows, kron, pro);
+    } else if (mode == ML8_QROT_EXT_MUL) {
+        pro.g    = (const float *) b->data;
+        pro.g_rs = b_rs;
+        ml8_qrot_g32_rows_run<ML8_QROT_G32_PRO_MUL>(ctx.stream(), b_dim, (const float *) a->data, a_rs, h_a,
+            (int8_t *) dst->data, a_dim, (int) K, (int) n_rows, kron, pro);
+    } else {
+        pro.g    = (const float *) b->data;
+        pro.g_rs = b_rs;
+        ml8_qrot_g32_rows_run<ML8_QROT_G32_PRO_MUL_SIGMOID>(ctx.stream(), b_dim, (const float *) a->data, a_rs, h_a,
+            (int8_t *) dst->data, a_dim, (int) K, (int) n_rows, kron, pro);
+    }
+    CUDA_CHECK(cudaGetLastError());
+    g_ml8_qrot_prologue_ext_count.fetch_add(1);
+    return true;
+}
+
+// ═════════════════════════════════════════════════════════════════════════
+// GGML_CUDA_HC_NORM_QROT_FUSE / GGML_CUDA_QROT_SILU_FUSE (both default off): decode-path launch-count cuts for the
+// qwen4exp hyper-connection (HC) chain. The hc_down / hc_inject / hc_up ML8_FP8 weights carry no rotation sidecar, so
+// their FP8_QUANT_ROT is a plain G=32, kind NONE per-group quantize (fp8_quant_pack32_kernel), which folds into the
+// producer's epilogue with no LDS row buffer.
+// ═════════════════════════════════════════════════════════════════════════
+
+static std::atomic<int64_t> g_hc_norm_qrot_count{0};
+static std::atomic<int64_t> g_qrot_silu_count{0};
+
+bool ggml_cuda_hc_norm_qrot_fuse_enabled() {
+    static const bool on = [] {
+        const char * e = std::getenv("GGML_CUDA_HC_NORM_QROT_FUSE");
+        return e != nullptr && std::strcmp(e, "1") == 0;
+    }();
+    return on;
+}
+
+bool ggml_cuda_qrot_silu_fuse_enabled() {
+    static const bool on = [] {
+        const char * e = std::getenv("GGML_CUDA_QROT_SILU_FUSE");
+        return e != nullptr && std::strcmp(e, "1") == 0;
+    }();
+    return on;
+}
+
+int64_t ggml_cuda_hc_norm_qrot_count() { return g_hc_norm_qrot_count.load(); }
+int64_t ggml_cuda_qrot_silu_count()    { return g_qrot_silu_count.load(); }
+
+// G=32 quantize of the 4 consecutive floats a lane holds, lanes 8g..8g+7 of a wave forming one 32-float group:
+// the fp8_quant_pack32_kernel expressions (amax over |v| with xor 4/2/1 shuffles, real division by 448, eps clamp,
+// reciprocal multiply, fp8_quant_rot_f32_to_e4m3). Every lane of the wave must call it (shuffles); lanes without
+// data pass zeros. Returns the packed 4 e4m3 bytes; *scale_out gets the group scale.
+static __device__ __forceinline__ uint32_t ml8_g32_quant4(const float4 v, float * scale_out) {
+    float a = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
+    a = fmaxf(a, __shfl_xor(a, 4));
+    a = fmaxf(a, __shfl_xor(a, 2));
+    a = fmaxf(a, __shfl_xor(a, 1));
+    const float scale     = fmaxf(a / ML8_FP8_E4M3_MAX, ML8_ACT_SCALE_EPS);
+    const float inv_scale = 1.0f / scale;
+    *scale_out = scale;
+    return  (uint32_t) fp8_quant_rot_f32_to_e4m3(v.x * inv_scale)
+         | ((uint32_t) fp8_quant_rot_f32_to_e4m3(v.y * inv_scale) << 8)
+         | ((uint32_t) fp8_quant_rot_f32_to_e4m3(v.z * inv_scale) << 16)
+         | ((uint32_t) fp8_quant_rot_f32_to_e4m3(v.w * inv_scale) << 24);
+}
+
+// One block of BS threads per (stream idst, token it); thread t owns floats [4t, 4t+4) of the n_embd row (t < n_embd/4).
+//   w   = gate_out * sigmoid(gate_in * logits[idst, it])           (dsv4_hc_post_f32<false, true>'s expression)
+//   res = x[:, it] * w + residual[:, idst, it]                      -> res_dst  (DSV4_HC_POST)
+//   xn  = (res * rsqrt(mean(res^2) + eps)) * norm_w[:, idst]        -> xn_dst   (RMS_NORM -> MUL)
+//   q   = G=32 e4m3 quant of xn, row it, K offset idst*n_embd       -> q_dst    (FP8_QUANT_ROT, kind NONE)
+// The sum of squares uses rms_norm_f32<BS, vpt=1, vec=true>'s per-thread expression and block_reduce<SUM, BS>, with
+// the same BS the rms_norm dispatcher picks for this row width, so xn matches the unfused RMS_NORM+MUL bit for bit
+// (when that took its vector path), and q matches FP8_QUANT_ROT of that xn.
+template <int BS>
+static __global__ void __launch_bounds__(BS)
+ml8_hc_post_norm_qrot_kernel(
+        const float * x, const float * residual, const float * logits, const float * __restrict__ norm_w,
+        float * res_dst, float * xn_dst, int8_t * q_dst,
+        const int n_embd, const int hc,
+        const int64_t sx1, const int64_t sr1, const int64_t sr2, const int64_t sl0, const int64_t sl1,
+        const int64_t sw1, const int64_t sd1, const int64_t sd2, const int64_t sn1, const int64_t sn2,
+        const int64_t q_row_bytes, const int K,
+        const float gate_in, const float gate_out, const float eps) {
+    __shared__ float s_sum[32];
+
+    const int  idst  = blockIdx.x % hc;
+    const int  it    = blockIdx.x / hc;
+    const int  tid   = threadIdx.x;
+    const bool valid = tid < n_embd / 4;
+
+    float p = logits[idst*sl0 + it*sl1];
+    p = gate_out * (1.0f / (1.0f + expf(-(gate_in * p))));
+
+    float4 v   = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    float  tmp = 0.0f;
+    if (valid) {
+        const float4 xv = reinterpret_cast<const float4 *>(x + it*sx1)[tid];
+        const float4 rv = reinterpret_cast<const float4 *>(residual + idst*sr1 + it*sr2)[tid];
+        float s;
+        s = xv.x * p; s += rv.x; v.x = s;
+        s = xv.y * p; s += rv.y; v.y = s;
+        s = xv.z * p; s += rv.z; v.z = s;
+        s = xv.w * p; s += rv.w; v.w = s;
+        reinterpret_cast<float4 *>(res_dst + idst*sd1 + it*sd2)[tid] = v;
+        tmp += v.x*v.x + v.y*v.y + v.z*v.z + v.w*v.w;
+    }
+    tmp = block_reduce<block_reduce_method::SUM, BS>(tmp, s_sum);
+    const float scale = rsqrtf(tmp / n_embd + eps);
+
+    float4 r = make_float4(scale*v.x, scale*v.y, scale*v.z, scale*v.w);
+    if (valid) {
+        const float4 m = reinterpret_cast<const float4 *>(norm_w + idst*sw1)[tid];
+        r.x *= m.x;
+        r.y *= m.y;
+        r.z *= m.z;
+        r.w *= m.w;
+        reinterpret_cast<float4 *>(xn_dst + idst*sn1 + it*sn2)[tid] = r;
+    } else {
+        r = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    }
+
+    float qscale;
+    const uint32_t packed = ml8_g32_quant4(r, &qscale);
+    if (valid) {
+        uint8_t * row = (uint8_t *) q_dst + (int64_t) it * q_row_bytes;
+        const int e0  = idst * n_embd + 4 * tid;   // element index within the K-wide quant row
+        reinterpret_cast<uint32_t *>(row)[e0 / 4] = packed;
+        if ((tid & 7) == 0) {
+            reinterpret_cast<float *>(row + K)[e0 / 32] = qscale;
+        }
+    }
+}
+
+static bool ml8_ptr_aligned16(const void * p) {
+    return ((uintptr_t) p % 16) == 0;
+}
+
+static bool ml8_tensors_overlap(const ggml_tensor * a, const ggml_tensor * b) {
+    if (a == nullptr || b == nullptr || a->data == nullptr || b->data == nullptr) {
+        return false;
+    }
+    const char * a0 = (const char *) a->data;
+    const char * b0 = (const char *) b->data;
+    return a0 < b0 + ggml_nbytes(b) && b0 < a0 + ggml_nbytes(a);
+}
+
+// G=32, kind NONE FP8_QUANT_ROT reading a [K, n_rows] f32 row set: the quant op shape this file's fused epilogues emit
+static bool ml8_qrot_g32_none_ok(const ggml_tensor * qrot, int64_t K, int64_t n_rows) {
+    if (qrot == nullptr || qrot->op != GGML_OP_FP8_QUANT_ROT || qrot->type != GGML_TYPE_I8 || !ggml_is_contiguous(qrot)) {
+        return false;
+    }
+    const int32_t * pp = (const int32_t *) qrot->op_params;
+    if (pp[2] != GGML_FP8_QUANT_ROT_KIND_NONE || pp[3] != 32 || qrot->src[1] != nullptr || qrot->src[2] != nullptr) {
+        return false;
+    }
+    const ggml_tensor * x = qrot->src[0];
+    if (x == nullptr || x->type != GGML_TYPE_F32 || !ggml_is_contiguous(x) || x->ne[0] != K || ggml_nrows(x) != n_rows) {
+        return false;
+    }
+    return K % 32 == 0 && qrot->ne[0] == K + (K / 32) * (int64_t) sizeof(float) && ggml_nrows(qrot) == n_rows;
+}
+
+bool ggml_cuda_op_hc_post_norm_qrot(ggml_backend_cuda_context & ctx,
+        const ggml_tensor * scale_in, const ggml_tensor * sigmoid, const ggml_tensor * scale_out,
+        ggml_tensor * hc_post, const ggml_tensor * rms, ggml_tensor * mul, ggml_tensor * qrot) {
+    if (sigmoid == nullptr || scale_out == nullptr || hc_post == nullptr || rms == nullptr || mul == nullptr ||
+        qrot == nullptr || hc_post->src[3] != nullptr) {
+        return false;
+    }
+    if (scale_in != nullptr && ggml_get_op_params_f32(scale_in, 1) != 0.0f) {
+        return false;
+    }
+    if (ggml_get_op_params_f32(scale_out, 1) != 0.0f) {
+        return false;
+    }
+    const ggml_tensor * x        = hc_post->src[0];
+    const ggml_tensor * residual = hc_post->src[1];
+    const ggml_tensor * logits   = scale_in ? scale_in->src[0] : sigmoid->src[0];
+    if (mul->src[0] != rms && mul->src[1] != rms) {
+        return false;
+    }
+    const ggml_tensor * norm_w = mul->src[0] == rms ? mul->src[1] : mul->src[0];
+
+    const int64_t n_embd   = x->ne[0];
+    const int64_t n_tokens = x->ne[1];
+    const int64_t hc       = residual->ne[1];
+    const int64_t K        = n_embd * hc;
+
+    // types and shapes: weights [hc, nt], residual/res/xn [n_embd, hc, nt], x [n_embd, nt], norm_w [n_embd, hc]
+    for (const ggml_tensor * t : { x, residual, logits, norm_w, (const ggml_tensor *) hc_post, rms,
+                                   (const ggml_tensor *) mul, sigmoid, scale_out }) {
+        if (t->type != GGML_TYPE_F32 || t->nb[0] != sizeof(float)) {
+            return false;
+        }
+    }
+    if (scale_in != nullptr && (scale_in->type != GGML_TYPE_F32 || !ggml_are_same_shape(scale_in, sigmoid))) {
+        return false;
+    }
+    if (logits->ne[0] != hc || logits->ne[1] != n_tokens || logits->ne[2] != 1 || logits->ne[3] != 1 ||
+        !ggml_are_same_shape(sigmoid, scale_out) || sigmoid->ne[0] != hc || sigmoid->ne[1] != n_tokens) {
+        return false;
+    }
+    if (x->ne[2] != 1 || x->ne[3] != 1 || residual->ne[0] != n_embd || residual->ne[2] != n_tokens || residual->ne[3] != 1) {
+        return false;
+    }
+    if (!ggml_is_contiguous(hc_post) || !ggml_are_same_shape(hc_post, residual) || !ggml_are_same_shape(rms, hc_post) ||
+        !ggml_is_contiguous(mul) || !ggml_are_same_shape(mul, rms)) {
+        return false;
+    }
+    if (norm_w->ne[0] != n_embd || norm_w->ne[1] != hc || norm_w->ne[2] != 1 || norm_w->ne[3] != 1) {
+        return false;
+    }
+    // decode band, whole 32-groups per stream, and the rms_norm vector-path block sizes (n_embd/4 <= 1024)
+    const int64_t n4 = n_embd / 4;
+    if (n_tokens < 1 || n_tokens > 64 || hc < 1 || hc > 16 || n_embd % 32 != 0 || n4 > 1024) {
+        return false;
+    }
+    if (!ml8_qrot_g32_none_ok(qrot, K, n_tokens)) {
+        return false;
+    }
+    // the quant input must be the mul's bytes in row-major [K, nt] order
+    if (qrot->src[0]->data != mul->data) {
+        return false;
+    }
+    // float4 access: 16-byte bases and row strides
+    const int64_t sx1 = x->nb[1] / sizeof(float);
+    const int64_t sr1 = residual->nb[1] / sizeof(float), sr2 = residual->nb[2] / sizeof(float);
+    const int64_t sw1 = norm_w->nb[1] / sizeof(float);
+    const int64_t sd1 = hc_post->nb[1] / sizeof(float), sd2 = hc_post->nb[2] / sizeof(float);
+    const int64_t sn1 = mul->nb[1] / sizeof(float), sn2 = mul->nb[2] / sizeof(float);
+    if (!ml8_ptr_aligned16(x->data) || !ml8_ptr_aligned16(residual->data) || !ml8_ptr_aligned16(norm_w->data) ||
+        !ml8_ptr_aligned16(hc_post->data) || !ml8_ptr_aligned16(mul->data) || !ml8_ptr_aligned16(qrot->data) ||
+        x->nb[1] % 16 != 0 || residual->nb[1] % 16 != 0 || residual->nb[2] % 16 != 0 || norm_w->nb[1] % 16 != 0 ||
+        hc_post->nb[1] % 16 != 0 || hc_post->nb[2] % 16 != 0 || mul->nb[1] % 16 != 0 || mul->nb[2] % 16 != 0) {
+        return false;
+    }
+    // other blocks may still read x/residual/logits/norm_w while one block writes: no aliasing with any output
+    // (hc_post and mul against the inputs are checked by the caller's fusion memory-range check)
+    for (const ggml_tensor * t : { x, residual, logits, norm_w, (const ggml_tensor *) hc_post, (const ggml_tensor *) mul }) {
+        if (ml8_tensors_overlap(qrot, t)) {
+            return false;
+        }
+    }
+
+    const float gate_in  = scale_in ? ggml_get_op_params_f32(scale_in, 0) : 1.0f;
+    const float gate_out = ggml_get_op_params_f32(scale_out, 0);
+    const float eps      = ggml_get_op_params_f32(rms, 0);
+
+    ggml_set_op_params_i32(qrot, ML8_QROT_OP_PARAM_FLAGS, 0);
+
+    const dim3 grid((unsigned) (hc * n_tokens), 1, 1);
+    cudaStream_t stream = ctx.stream();
+#define ML8_HC_NQ_LAUNCH(BS)                                                                                      \
+    ml8_hc_post_norm_qrot_kernel<BS><<<grid, BS, 0, stream>>>(                                                    \
+        (const float *) x->data, (const float *) residual->data, (const float *) logits->data,                   \
+        (const float *) norm_w->data, (float *) hc_post->data, (float *) mul->data, (int8_t *) qrot->data,        \
+        (int) n_embd, (int) hc, sx1, sr1, sr2,                                                                    \
+        (int64_t) (logits->nb[0] / sizeof(float)), (int64_t) (logits->nb[1] / sizeof(float)),                   \
+        sw1, sd1, sd2, sn1, sn2, (int64_t) qrot->nb[1], (int) K, gate_in, gate_out, eps)
+    // same block-size table as rms_norm_f32_dispatch's vector path (vpt = 1)
+    if (n4 <= 32) {
+        ML8_HC_NQ_LAUNCH(32);
+    } else if (n4 <= 128) {
+        ML8_HC_NQ_LAUNCH(128);
+    } else if (n4 <= 256) {
+        ML8_HC_NQ_LAUNCH(256);
+    } else if (n4 <= 512) {
+        ML8_HC_NQ_LAUNCH(512);
+    } else {
+        ML8_HC_NQ_LAUNCH(1024);
+    }
+#undef ML8_HC_NQ_LAUNCH
+    CUDA_CHECK(cudaGetLastError());
+
+    static bool logged = false;
+    if (!logged) {
+        logged = true;
+        fprintf(stderr, "[hc-norm-qrot] fused hc_post+rms_norm*w+fp8 quant: n_embd=%lld hc=%lld rows=%lld pre_scale=%d\n",
+                (long long) n_embd, (long long) hc, (long long) n_tokens, scale_in != nullptr ? 1 : 0);
+    }
+    g_hc_norm_qrot_count.fetch_add(1);
+    return true;
+}
+
+// [SCALE ->] SILU -> G=32 quant. Grid (rows, ceil(n_groups/32)), 8 waves x 4 groups per block, lane layout of
+// fp8_quant_pack32_kernel; the producer is evaluated per element with scale_unary_scale_f32's / op_silu's expression.
+template <bool has_scale>
+static __global__ void __launch_bounds__(256)
+ml8_qrot_g32_silu_kernel(const float * __restrict__ x, const int64_t x_rs, const float s0, const float b0,
+                         int8_t * __restrict__ y, const int K, const int n_groups) {
+    const int  row   = blockIdx.x;
+    const int  warp  = threadIdx.x >> 5;
+    const int  lane  = threadIdx.x & 31;
+    const int  sub   = lane >> 3;
+    const int  q     = lane & 7;
+    const int  g     = blockIdx.y * 32 + warp * 4 + sub;
+    const bool valid = g < n_groups;
+
+    float4 v = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    if (valid) {
+        const float * src = x + (int64_t) row * x_rs + (int64_t) g * 32 + 4 * q;
+        float u[4];
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            if constexpr (has_scale) {
+                const float t = s0 * src[k] + b0;
+                u[k] = ggml_cuda_op_silu_single(t);
+            } else {
+                u[k] = ggml_cuda_op_silu_single(src[k]);
+            }
+        }
+        v = make_float4(u[0], u[1], u[2], u[3]);
+    }
+    float scale;
+    const uint32_t packed = ml8_g32_quant4(v, &scale);
+    if (!valid) {
+        return;
+    }
+    const int row_out = K + n_groups * (int) sizeof(float);
+    uint8_t * row_base = (uint8_t *) (y + (size_t) row * (size_t) row_out);
+    reinterpret_cast<uint32_t *>(row_base)[g * 8 + q] = packed;
+    if (q == 0) {
+        reinterpret_cast<float *>(row_base + K)[g] = scale;
+    }
+}
+
+bool ggml_cuda_op_qrot_g32_scale_silu(ggml_backend_cuda_context & ctx,
+        const ggml_tensor * scale, const ggml_tensor * silu, ggml_tensor * qrot) {
+    if (silu == nullptr || qrot == nullptr || qrot->src[0] != silu || silu->type != GGML_TYPE_F32) {
+        return false;
+    }
+    const ggml_tensor * src = scale ? scale->src[0] : silu->src[0];
+    if (src == nullptr || (scale != nullptr && (scale->type != GGML_TYPE_F32 || silu->src[0] != scale))) {
+        return false;
+    }
+    const int64_t K      = silu->ne[0];
+    const int64_t n_rows = ggml_nrows(silu);
+    if (!ml8_qrot_g32_none_ok(qrot, K, n_rows) || !ggml_are_same_shape(src, silu) || n_rows > 65535) {
+        return false;
+    }
+    int64_t rs = 0;
+    if (!ml8_qrot_g32_row_src(src, K, n_rows, rs)) {
+        return false;
+    }
+    // one block reads only its own row's groups, but other blocks may still read src
+    if (ml8_tensors_overlap(qrot, src)) {
+        return false;
+    }
+    const float s0 = scale ? ggml_get_op_params_f32(scale, 0) : 1.0f;
+    const float b0 = scale ? ggml_get_op_params_f32(scale, 1) : 0.0f;
+
+    ggml_set_op_params_i32(qrot, ML8_QROT_OP_PARAM_FLAGS, 0);
+
+    const int  n_groups = (int) (K / 32);
+    const dim3 grid((unsigned) n_rows, (unsigned) ((n_groups + 31) / 32), 1);
+    if (scale) {
+        ml8_qrot_g32_silu_kernel<true><<<grid, 256, 0, ctx.stream()>>>(
+            (const float *) src->data, rs, s0, b0, (int8_t *) qrot->data, (int) K, n_groups);
+    } else {
+        ml8_qrot_g32_silu_kernel<false><<<grid, 256, 0, ctx.stream()>>>(
+            (const float *) src->data, rs, s0, b0, (int8_t *) qrot->data, (int) K, n_groups);
+    }
+    CUDA_CHECK(cudaGetLastError());
+
+    static bool logged = false;
+    if (!logged) {
+        logged = true;
+        fprintf(stderr, "[qrot-silu] fused %ssilu+fp8 quant: K=%lld rows=%lld\n", scale ? "scale+" : "",
+                (long long) K, (long long) n_rows);
+    }
+    g_qrot_silu_count.fetch_add(1);
     return true;
 }
 
@@ -7036,6 +8041,33 @@ void ggml_cuda_op_fp8_quant_rot(
         return;
     }
 
+    // G=32 fused decode path (MT_ML8_QROT_G32_FUSED): one launch instead of the chain below
+    // (memcpy + mt_turbo_fp8_fwht + [ml8_h_a_left_multiply_kernel] + fp8_quant_pack32_kernel).
+    // Limited to small n_rows (decode) and K that fits the LDS row buffer. Same contiguity
+    // requirement as the chain (ggml_is_contiguous(x) asserted above).
+    if (G_raw == 32 && kind != GGML_FP8_QUANT_ROT_KIND_NONE && x->type == GGML_TYPE_F32 &&
+        n_rows <= 64 && K <= 16384 && ml8_qrot_g32_fused_enabled()) {
+        GGML_ASSERT(b_dim >= 16 && b_dim <= 1024 && (b_dim & (b_dim - 1)) == 0);
+        GGML_ASSERT(a_dim > 0 && (int64_t) a_dim * (int64_t) b_dim == K);
+        const bool kron = kind == GGML_FP8_QUANT_ROT_KIND_KRONECKER;
+        if (kron) {
+            GGML_ASSERT(h_a != nullptr && h_a->type == GGML_TYPE_F32 && ggml_is_contiguous(h_a));
+            GGML_ASSERT(a_dim <= 16 && "a_dim must fit the H_a^T register array");
+            GGML_ASSERT(h_a->ne[0] == a_dim && h_a->ne[1] == a_dim);
+        } else {
+            GGML_ASSERT(kind == GGML_FP8_QUANT_ROT_KIND_BLOCK_HADAMARD && h_a == nullptr);
+        }
+        const float * xf  = (const float *) x->data;
+        const float * haf = kron ? (const float *) h_a->data : nullptr;
+        int8_t *      out = (int8_t *) dst->data;
+        const int     nr  = (int) n_rows;
+        const int     Ki  = (int) K;
+        ml8_qrot_g32_rows_run<ML8_QROT_G32_PRO_PLAIN>(stream, b_dim, xf, Ki, haf, out, a_dim, Ki, nr, kron,
+                                                      ml8_qrot_g32_pro{});
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
+
     const float * rotated_src = (const float *) x->data;
     ggml_cuda_pool_alloc<float> z_buf(ctx.pool());
 
@@ -7096,12 +8128,13 @@ void ggml_cuda_op_fp8_quant_rot(
         return;
     }
 
-    const dim3 grid((unsigned) n_rows, (unsigned) n_groups, 1);
-    const dim3 block((unsigned) G_raw, 1, 1);
     if (G_raw == 32) {
-        fp8_quant_pack_kernel<32><<<grid, block, 0, stream>>>(
-            rotated_src, (int8_t *) dst->data, (int) K, (int) n_groups);
+        // 8 warps x 4 groups per block (see fp8_quant_pack32_kernel).
+        ml8_qrot_pack32_launch(rotated_src, (int8_t *) dst->data, (int) n_rows, (int) K, (int) n_groups,
+                               (int) kind, stream);
     } else {
+        const dim3 grid((unsigned) n_rows, (unsigned) n_groups, 1);
+        const dim3 block((unsigned) G_raw, 1, 1);
         fp8_quant_pack_kernel<128><<<grid, block, 0, stream>>>(
             rotated_src, (int8_t *) dst->data, (int) K, (int) n_groups);
     }
@@ -7111,6 +8144,884 @@ void ggml_cuda_op_fp8_quant_rot(
 // ═════════════════════════════════════════════════════════════════════════
 // FP8_B128 phase 2 — GGML_OP_FP8_MUL_MAT (design 4(b)).
 // ═════════════════════════════════════════════════════════════════════════
+
+// ML8_FP8 weight with few output rows (N <= 16, N % 16 != 0: the hc_*_inject [10240 -> 4] projections), which the
+// rdna4 trfeed GEMM cannot tile. Same math as the CPU reference ggml_compute_forward_fp8_mul_mat (grouped activation
+// contract): per 32-group, sum_i (e4m3(w)*w_scale) * e4m3(a) in i order, times the group's activation scale, summed
+// over groups. One block per activation row; threads stride the groups and every thread accumulates all N outputs, so
+// the row's activation bytes are read once. Only the cross-group summation order differs from the CPU.
+template <int NMAX>
+static __global__ void ml8_fp8_mul_mat_small_n_kernel(
+        const block_ml8_fp8 * __restrict__ w, const int8_t * __restrict__ a, float * __restrict__ y,
+        const int N, const int n_groups, const int64_t a_row_bytes) {
+    const int64_t m = blockIdx.x;
+    const uint8_t * a_qs    = (const uint8_t *) (a + m * a_row_bytes);
+    const float   * a_scale = (const float *) (a + m * a_row_bytes + (int64_t) n_groups * QK_ML8_FP8);
+
+    float acc[NMAX];
+#pragma unroll
+    for (int n = 0; n < NMAX; ++n) {
+        acc[n] = 0.0f;
+    }
+
+    for (int g = threadIdx.x; g < n_groups; g += blockDim.x) {
+        float av[QK_ML8_FP8];
+#pragma unroll
+        for (int i = 0; i < QK_ML8_FP8; ++i) {
+            av[i] = ggml_cuda_e4m3fn_to_fp32(a_qs[(int64_t) g * QK_ML8_FP8 + i]);
+        }
+        const float as = a_scale[g];
+#pragma unroll
+        for (int n = 0; n < NMAX; ++n) {
+            if (n < N) {
+                const block_ml8_fp8 & b = w[(int64_t) n * n_groups + g];
+                const float ws = __half2float(b.scale);
+                float gsum = 0.0f;
+#pragma unroll
+                for (int i = 0; i < QK_ML8_FP8; ++i) {
+                    gsum += (ggml_cuda_e4m3fn_to_fp32(b.qs[i]) * ws) * av[i];
+                }
+                acc[n] += gsum * as;
+            }
+        }
+    }
+
+    __shared__ float red[NMAX][32];
+    const int lane = threadIdx.x % WARP_SIZE;
+    const int warp = threadIdx.x / WARP_SIZE;
+#pragma unroll
+    for (int n = 0; n < NMAX; ++n) {
+        const float v = warp_reduce_sum(acc[n]);
+        if (lane == 0) {
+            red[n][warp] = v;
+        }
+    }
+    __syncthreads();
+    const int n_warps = blockDim.x / WARP_SIZE;
+    if (threadIdx.x < N) {
+        float sum = 0.0f;
+        for (int w_i = 0; w_i < n_warps; ++w_i) {
+            sum += red[threadIdx.x][w_i];
+        }
+        y[m * N + threadIdx.x] = sum;
+    }
+}
+
+// MT_ML8_FP8_SMALL_N_V1=1 selects the v1 kernel above; default is v2. Read once.
+static bool ml8_fp8_small_n_use_v1() {
+    static const bool use_v1 = [] {
+        const char * e = std::getenv("MT_ML8_FP8_SMALL_N_V1");
+        return e != nullptr && std::atoi(e) != 0;
+    }();
+    return use_v1;
+}
+
+// v2: same math and output contract as v1, different work mapping. One block per activation row (256 threads = 8
+// warps). Warp w walks groups g = w, w+8, ...; lane i owns element i of each 32-element group, so the activation bytes
+// and each weight block's qs bytes are read coalesced across the warp, and the block's fp16 scale is a broadcast.
+// Each lane accumulates its products in f32; the warp then reduces across lanes and the warps via shared memory.
+template <int NMAX>
+static __global__ void ml8_fp8_mul_mat_small_n_v2_kernel(
+        const block_ml8_fp8 * __restrict__ w, const int8_t * __restrict__ a, float * __restrict__ y,
+        const int N, const int n_groups, const int64_t a_row_bytes) { XGATE_SCOPE();  // GGML_HIP_XGATE
+    const int64_t m = blockIdx.x;
+    const uint8_t * a_qs    = (const uint8_t *) (a + m * a_row_bytes);
+    const float   * a_scale = (const float *) (a + m * a_row_bytes + (int64_t) n_groups * QK_ML8_FP8);
+
+    const int lane    = threadIdx.x % WARP_SIZE;
+    const int warp    = threadIdx.x / WARP_SIZE;
+    const int n_warps = blockDim.x / WARP_SIZE;
+
+    float acc[NMAX];
+#pragma unroll
+    for (int n = 0; n < NMAX; ++n) {
+        acc[n] = 0.0f;
+    }
+
+    // warp-uniform loop: all 32 lanes of a warp share g, so the shuffle reduction below is well-defined
+    for (int g = warp; g < n_groups; g += n_warps) {
+        const float av = ggml_cuda_e4m3fn_to_fp32(a_qs[(int64_t) g * QK_ML8_FP8 + lane]);
+        const float as = a_scale[g];
+#pragma unroll
+        for (int n = 0; n < NMAX; ++n) {
+            if (n < N) {
+                const block_ml8_fp8 & b = w[(int64_t) n * n_groups + g];
+                const float ws = __half2float(b.scale);
+                acc[n] += (ggml_cuda_e4m3fn_to_fp32(b.qs[lane]) * ws) * av * as;
+            }
+        }
+    }
+
+    __shared__ float red[NMAX][32];
+#pragma unroll
+    for (int n = 0; n < NMAX; ++n) {
+        const float v = warp_reduce_sum(acc[n]);
+        if (lane == 0) {
+            red[n][warp] = v;
+        }
+    }
+    __syncthreads();
+    if (threadIdx.x < N) {
+        float sum = 0.0f;
+        for (int w_i = 0; w_i < n_warps; ++w_i) {
+            sum += red[threadIdx.x][w_i];
+        }
+        y[m * N + threadIdx.x] = sum;
+    }
+}
+
+#if defined(GGML_HIP_R4D_FP8A8)
+#include <cmath>
+#include <memory>
+#include <unordered_set>
+// MT_ML8_FP8_RADIANCE=1 (default 0). A dense ML8_FP8 weight is converted IN PLACE to
+// radiance's fp8a8 layout on its first matching call (see g_ml8_fp8_conv). Every later call
+// of that weight runs radiance, for any M (nt_m16 for M <= 64, the 128x128 tile above).
+// The converted layout fits the weight's own storage, so no second copy is kept; the trfeed
+// repack copy (cache-copy path) is freed after conversion.
+static int ml8_fp8_radiance_mode() {
+    static const int mode = [] {
+        const char * e = std::getenv("MT_ML8_FP8_RADIANCE");
+        return e ? std::atoi(e) : 0;
+    }();
+    return mode;
+}
+
+// MT_ML8_FP8_RADIANCE_VRAM_RESERVE_MB (default 2048): free VRAM that must remain after any
+// allocation this path makes (conversion temporaries, GEMM scratch).
+static size_t ml8_fp8_rad_reserve_bytes() {
+    static const size_t bytes = [] {
+        const char * e = std::getenv("MT_ML8_FP8_RADIANCE_VRAM_RESERVE_MB");
+        const long long mb = e ? std::atoll(e) : 2048;
+        return (size_t) (mb < 0 ? 0 : mb) << 20;
+    }();
+    return bytes;
+}
+
+// MT_ML8_FP8_RADIANCE_PAD (default 1): convert weights whose K or N is not a multiple of 128
+// (padded radiance layout). 0 keeps them on trfeed.
+static bool ml8_fp8_radiance_pad_enabled() {
+    static const bool on = [] {
+        const char * e = std::getenv("MT_ML8_FP8_RADIANCE_PAD");
+        return e == nullptr || e[0] != '0';
+    }();
+    return on;
+}
+
+// MT_ML8_FP8_RADIANCE_SKIP: '|'-separated weight-name substrings kept on trfeed (e.g.
+// "attn_output|ssm_out": weights whose activations carry outliers that the per-128 activation
+// requant loses). Unset = convert everything else the shape rules allow.
+// WP_HC_FUSE_IMPL=radiance: the hc_{attn,ffn}_* mixing weights feed only the bf16 radiance HC read
+// (hc-fuse/radiance/), so they skip the fp8a8 plane conversion (VRAM).
+static bool ml8_fp8_hc_radiance_impl() {
+#if defined(GGML_HIP_R4D_HC)
+    const char * e = std::getenv("WP_HC_FUSE_IMPL");
+    return e != nullptr && std::strcmp(e, "radiance") == 0;
+#else
+    return false;
+#endif
+}
+
+static bool ml8_fp8_radiance_skipped(const char * name) {
+    // WP_HC_DOWN_RADIANCE=1 (opt-in, read once): hc_{attn,ffn}_down weights are exempt from the
+    // hc radiance-impl skip, so their unfused-chain GEMM can use radiance in decode. They are
+    // always converted into their own buffer (never in place), see ml8_fp8_radiance_try.
+    static const bool hc_down_radiance = [] {
+        const char * e = std::getenv("WP_HC_DOWN_RADIANCE");
+        return e != nullptr && std::strcmp(e, "1") == 0;
+    }();
+    if (ml8_fp8_hc_radiance_impl() && (std::strstr(name, "hc_attn_") != nullptr || std::strstr(name, "hc_ffn_") != nullptr)) {
+        const bool is_hc_down = std::strstr(name, "hc_attn_down") != nullptr || std::strstr(name, "hc_ffn_down") != nullptr;
+        if (!(hc_down_radiance && is_hc_down)) {
+            return true;
+        }
+    }
+    static const std::vector<std::string> pats = [] {
+        std::vector<std::string> v;
+        const char * e = std::getenv("MT_ML8_FP8_RADIANCE_SKIP");
+        std::string s = e ? e : "";
+        size_t p = 0;
+        while (p <= s.size()) {
+            const size_t q = s.find('|', p);
+            std::string t = s.substr(p, q == std::string::npos ? std::string::npos : q - p);
+            if (!t.empty()) v.push_back(t);
+            if (q == std::string::npos) break;
+            p = q + 1;
+        }
+        return v;
+    }();
+    for (const std::string & t : pats) {
+        if (std::strstr(name, t.c_str()) != nullptr) return true;
+    }
+    return false;
+}
+
+// WARN once per distinct (shape, reason) that radiance declines.
+static void ml8_fp8_rad_decline(const std::string & shape, const char * why) {
+    static std::mutex mu;
+    static std::unordered_set<std::string> seen;
+    std::lock_guard<std::mutex> lock(mu);
+    if (!seen.insert(shape + " | " + why).second) {
+        return;
+    }
+    fprintf(stderr, "[ml8-fp8-radiance] WARN: declined %s: %s; using trfeed path\n", shape.c_str(), why);
+    fflush(stderr);
+}
+
+// Device-memory guard: true iff `need` more bytes fit with the reserve still free. Never
+// allocates host or managed memory; a failed query is a decline.
+static bool ml8_fp8_rad_vram_ok(size_t need, const std::string & shape) {
+    size_t fr = 0, tot = 0;
+    if (cudaMemGetInfo(&fr, &tot) != cudaSuccess) {
+        (void) cudaGetLastError();
+        ml8_fp8_rad_decline(shape, "cudaMemGetInfo failed");
+        return false;
+    }
+    if (fr >= need + ml8_fp8_rad_reserve_bytes()) {
+        return true;
+    }
+    ml8_fp8_rad_decline(shape, "VRAM guard: not enough free device memory for conversion temporaries "
+                               "above MT_ML8_FP8_RADIANCE_VRAM_RESERVE_MB (weight stays on trfeed)");
+    return false;
+}
+
+static float ml8_fp8_rad_f16(uint16_t h) {
+    const int s = h >> 15, ex = (h >> 10) & 31, m = h & 1023;
+    float v = ex ? std::ldexp(1.0f + m / 1024.0f, ex - 15) : std::ldexp(m / 1024.0f, -14);
+    return s ? -v : v;
+}
+
+// Host-side view of a weight's fp16 [K/32][N] scales: how far the 32-wide scales sit below
+// their 128x128 block max (the requant's precision budget), and non-finite counts.
+static std::string ml8_fp8_rad_scale_stats(const std::vector<uint16_t> & hs, int32_t N, int32_t K) {
+    size_t n_ent = 0, below16 = 0, below256 = 0, nonfin = 0;
+    const int nkb = K / 128, nrb = N / 128;
+    for (uint16_t h : hs) nonfin += ((h >> 10) & 31) == 31;
+    for (int rb = 0; rb < nrb; ++rb) {
+        for (int kb = 0; kb < nkb; ++kb) {
+            float bmax = 0.0f;
+            for (int g = kb * 4; g < kb * 4 + 4; ++g)
+                for (int n = rb * 128; n < rb * 128 + 128; ++n) {
+                    const float s = ml8_fp8_rad_f16(hs[(size_t) g * N + n]);
+                    if (std::isfinite(s)) bmax = std::max(bmax, s);
+                }
+            for (int g = kb * 4; g < kb * 4 + 4; ++g)
+                for (int n = rb * 128; n < rb * 128 + 128; ++n) {
+                    const float s = ml8_fp8_rad_f16(hs[(size_t) g * N + n]);
+                    ++n_ent;
+                    below16 += bmax > 0.0f && s < bmax / 16.0f;
+                    below256 += bmax > 0.0f && s < bmax / 256.0f;
+                }
+        }
+    }
+    char buf[256];
+    std::snprintf(buf, sizeof(buf), "32-scales below blockmax/16 %.2f%%, /256 %.2f%%, nonfinite %zu",
+                  100.0 * (double) below16 / (double) (n_ent ? n_ent : 1),
+                  100.0 * (double) below256 / (double) (n_ent ? n_ent : 1), nonfin);
+    return buf;
+}
+
+// MT_ML8_FP8_RADIANCE_CHECK=1 (debug): on the conversion call of each weight, run today's
+// trfeed GEMM on the same qrot output first (the weight's trfeed bytes are gone afterwards),
+// then compare radiance's output with it and log one WARN per weight.
+static bool ml8_fp8_radiance_check_enabled() {
+    static const bool on = [] {
+        const char * e = std::getenv("MT_ML8_FP8_RADIANCE_CHECK");
+        return e != nullptr && std::atoi(e) == 1;
+    }();
+    return on;
+}
+
+struct ml8_fp8_rad_check_t {
+    std::unique_ptr<ggml_cuda_pool_alloc<float>> ref;   // trfeed output, device
+    std::vector<float> yt;                               // trfeed output, host
+    std::string        scales;
+    std::string        facts;
+};
+
+static void ml8_fp8_rad_check_before(ggml_backend_cuda_context & ctx, cudaStream_t stream,
+                                     const ggml_tensor * w, const ggml_tensor * a,
+                                     const ml8_weight_repack_t * repack, int32_t M, int32_t K, int32_t N,
+                                     bool in_place, ml8_fp8_rad_check_t & st) {
+    const int32_t n_groups = K / QK_ML8_FP8;
+    char buf[512];
+    std::snprintf(buf, sizeof(buf),
+        "weight=%s %s b_packed_is_w_data=%d repack_layout=%d (RDNA4=%d) | qrot op=%s kind=%d G=%d gate=%d "
+        "out_dense=%d out_nb1=%zu out_ne0=%lld",
+        in_place ? "in-place-registry" : "cache-copy-repack", w->name, (int) (repack->b_packed == w->data),
+        (int) repack->layout, (int) ML8_FP8_GEMM_LAYOUT_RDNA4, ggml_op_name(a->op),
+        (int) ggml_get_op_params_i32(a, 2), (int) ggml_get_op_params_i32(a, 3), (int) (a->src[2] != nullptr),
+        (int) ggml_is_contiguous(a), (size_t) a->nb[1], (long long) a->ne[0]);
+    st.facts = buf;
+
+    st.ref = std::make_unique<ggml_cuda_pool_alloc<float>>(ctx.pool(), (size_t) M * (size_t) N);
+    const hipError_t rc = rdna4_gemm_ml8fp8_blockscale(a->data, (int) a->nb[1], repack->b_packed,
+                                                       repack->b_scale, st.ref->get(), M, N, K, stream);
+    GGML_ASSERT(rc == hipSuccess && "ml8-fp8-radiance-check: trfeed reference GEMM failed");
+
+    const size_t ny = (size_t) M * (size_t) N;
+    st.yt.resize(ny);
+    std::vector<uint16_t> hs((size_t) n_groups * (size_t) N);
+    std::vector<uint8_t>  ha(ggml_nbytes(a));
+    CUDA_CHECK(cudaMemcpyAsync(st.yt.data(), st.ref->get(), ny * sizeof(float), cudaMemcpyDeviceToHost, stream));
+    CUDA_CHECK(cudaMemcpyAsync(hs.data(), repack->b_scale, hs.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost, stream));
+    CUDA_CHECK(cudaMemcpyAsync(ha.data(), a->data, ha.size(), cudaMemcpyDeviceToHost, stream));
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+
+    size_t nf_act = 0;
+    const int ng = (int) n_groups;
+    for (int64_t m = 0; m < M; ++m) {
+        for (int g = 0; g < ng; ++g) {
+            float s;
+            std::memcpy(&s, ha.data() + (size_t) m * a->nb[1] + (size_t) K + (size_t) g * 4, 4);
+            nf_act += !std::isfinite(s);
+        }
+    }
+    st.scales = ml8_fp8_rad_scale_stats(hs, N, K);
+    char abuf[128];
+    std::snprintf(abuf, sizeof(abuf), " | qrot output 32-scales nonfinite %zu", nf_act);
+    st.scales += abuf;
+}
+
+static void ml8_fp8_rad_check_after(cudaStream_t stream, const ggml_tensor * dst, const ggml_tensor * w,
+                                    int32_t M, int32_t K, int32_t N, ml8_fp8_rad_check_t & st) {
+    const size_t ny = (size_t) M * (size_t) N;
+    std::vector<float> yr(ny);
+    CUDA_CHECK(cudaMemcpyAsync(yr.data(), dst->data, ny * sizeof(float), cudaMemcpyDeviceToHost, stream));
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+
+    size_t nf_rad = 0, nf_ref = 0;
+    double maxref = 0.0, maxdiff = 0.0, sse = 0.0, ssr = 0.0;
+    size_t worst = 0;
+    for (size_t i = 0; i < ny; ++i) {
+        nf_rad += !std::isfinite(yr[i]);
+        nf_ref += !std::isfinite(st.yt[i]);
+        const double r = st.yt[i];
+        const double d = std::isfinite(yr[i]) ? std::fabs((double) yr[i] - r) : INFINITY;
+        if (std::isfinite(r)) maxref = std::max(maxref, std::fabs(r));
+        if (!(d <= maxdiff)) { maxdiff = d; worst = i; }
+        sse += d * d;
+        ssr += r * r;
+    }
+    const size_t wr = worst / (size_t) N, wc = worst % (size_t) N;
+    fprintf(stderr, "[ml8-fp8-radiance-check] facts %s N=%d K=%d M=%d: %s\n",
+            w->name, N, K, M, st.facts.c_str());
+    fprintf(stderr,
+        "[ml8-fp8-radiance-check] WARN %s N=%d K=%d M=%d: max|rad-ref|/max|ref|=%.3e rms=%.3e "
+        "worst=(row %zu, col %zu) rad=%g ref=%g | nonfinite rad=%zu ref=%zu | %s\n",
+        w->name, N, K, M, maxdiff / (maxref > 0.0 ? maxref : 1.0),
+        std::sqrt(sse / (ssr > 0.0 ? ssr : 1.0)), wr, wc, (double) yr[worst], (double) st.yt[worst],
+        nf_rad, nf_ref, st.scales.c_str());
+    fflush(stderr);
+}
+
+// Returns true iff radiance computed dst (caller must return). false = the existing trfeed
+// path runs (only for a weight that has not been converted; a converted weight never falls back).
+static bool ml8_fp8_radiance_try_impl(ggml_backend_cuda_context & ctx, cudaStream_t stream,
+                                 ggml_tensor * dst, const ggml_tensor * w, const ggml_tensor * a,
+                                 int32_t M, int32_t K, int32_t N) {
+    if (ml8_fp8_radiance_mode() == 0) {
+        return false;
+    }
+    const std::string shape = std::string(w->name) + " N=" + std::to_string(N) +
+                              " K=" + std::to_string(K) + " M=" + std::to_string(M);
+    const bool converted = ml8_fp8_is_converted(w->data);
+
+    // The conversion allocates and synchronizes, which a capturing stream (HIP graph capture) forbids:
+    // an unconverted weight stays on trfeed for a captured call and converts on its next eager call.
+    if (!converted) {
+        cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
+        if (cudaStreamIsCapturing(stream, &capture) != cudaSuccess || capture != cudaStreamCaptureStatusNone) {
+            return false;
+        }
+    }
+
+    // Activation preconditions: the qrot's own output, the per-32 e4m3 + f32-scale rows.
+    const char * why = nullptr;
+    // A scheduler input copy of the qrot feeding this weight (name "<backend>#<w'>.qrot#<n>", op NONE, same bytes;
+    // w' may be a sibling weight, e.g. ffn_gate/ffn_up share one memoized qrot named after whichever built it). The
+    // memo shares a qrot only between identical recipes (kind, rotation, G), and a converted weight was converted only
+    // by a KIND_NONE, G=32, ungated qrot, so the copy on this weight's input edge carries exactly the activation
+    // radiance takes. Happens when the qrot runs on another device than its consumer (multi-device split graphs, e.g.
+    // seq lanes with the spine on one GPU and experts on another). The layout checks below still apply.
+    bool qrot_copy = false;
+    if (converted && a->op == GGML_OP_NONE && a->type == GGML_TYPE_I8) {
+        const char * q = strstr(a->name, ".qrot#");
+        qrot_copy = q != nullptr && strchr(a->name, '#') != nullptr && strchr(a->name, '#') < q;
+    }
+    if (qrot_copy) {
+        // fall through to the layout checks below
+    } else if (a->op != GGML_OP_FP8_QUANT_ROT) {
+        why = "activation is not a GGML_OP_FP8_QUANT_ROT node";
+    } else if (ggml_get_op_params_i32(a, 2) != GGML_FP8_QUANT_ROT_KIND_NONE || ggml_get_op_params_i32(a, 3) != 32) {
+        why = "qrot is not kind NONE with G=32 (rotated activation)";
+    } else if (a->src[2] != nullptr) {
+        why = "gated qrot";
+    }
+    if (why != nullptr) {
+        // reported below
+    } else if (!ggml_is_contiguous(a) || a->ne[0] != K + (K / 32) * 4 ||
+               (int64_t) a->ne[1] * a->ne[2] * a->ne[3] != (int64_t) M) {
+        why = "qrot output is not dense [K + K/8, M]";
+    } else if (!ml8fp8_radiance_accepts(M, K, N)) {
+        why = "K is not a multiple of 32 or N is not a multiple of 16";
+    } else if ((K % 128 != 0 || N % 128 != 0) && !ml8_fp8_radiance_pad_enabled()) {
+        why = "padded shape and MT_ML8_FP8_RADIANCE_PAD=0";
+    } else if (!converted && ml8_fp8_radiance_skipped(w->name)) {
+        why = "name matches MT_ML8_FP8_RADIANCE_SKIP";
+    }
+    if (why != nullptr) {
+        if (converted) {
+            GGML_ABORT("ml8-fp8-radiance: converted weight %s called with an activation radiance cannot take (%s); "
+                       "its trfeed bytes are gone, so there is no fallback [activation op=%s name='%s' type=%s ne0=%lld]",
+                       w->name, why, ggml_op_desc(a), a->name, ggml_type_name(a->type), (long long) a->ne[0]);
+        }
+        ml8_fp8_rad_decline(shape, why);
+        return false;
+    }
+
+    // Radiance layout sizes, padded to 128 (K, N not multiples of 128 are padded with zeros).
+    const size_t wq_bytes = ml8fp8_radiance_wq_bytes(N, K);
+    const size_t ws_bytes = ml8fp8_radiance_ws_bytes(N, K);
+    const size_t sbytes   = ml8fp8_radiance_scratch_bytes(M, K, N);
+    // The trfeed weight's own storage: K*N e4m3 bytes + (K/32)*N fp16 scales. The radiance layout
+    // is written over it only when it fits; otherwise it lives in its own device buffer.
+    const size_t trfeed_bytes = (size_t) K * (size_t) N + (size_t) (K / 32) * (size_t) N * sizeof(uint16_t);
+    const bool   fits_in_place = wq_bytes + ws_bytes <= trfeed_bytes;
+
+    if (!converted) {
+        // An hc weight feeding the HC radiance read needs its original bytes: it may only be
+        // converted into its own buffer. Declined before any allocation or write.
+        if (ml8_fp8_hc_radiance_impl() &&
+            (std::strstr(w->name, "hc_attn_") != nullptr || std::strstr(w->name, "hc_ffn_") != nullptr) &&
+            fits_in_place) {
+            ml8_fp8_rad_decline(shape, "hc weight would be converted in place (the HC radiance read needs its original bytes)");
+            return false;
+        }
+        // Conversion temporaries: the radiance repack target (wq + ws) and, for a cache-copy
+        // weight, the trfeed cache copy built by get_or_repack below. Checked before any allocation.
+        if (!ml8_fp8_rad_vram_ok(2 * wq_bytes + ws_bytes + sbytes, shape)) {
+            return false;
+        }
+        const ml8_weight_repack_t * repack = ggml_cuda_ml8_fp8_get_or_repack(stream, w);
+        if (repack == nullptr || repack->layout != ML8_FP8_GEMM_LAYOUT_RDNA4) {
+            ml8_fp8_rad_decline(shape, "no RDNA4 trfeed repack to convert from");
+            return false;
+        }
+        const bool in_place = ggml_cuda_ml8_inplace_is_packed(w->data);
+        const bool check = ml8_fp8_radiance_check_enabled();
+        ml8_fp8_rad_check_t chk;
+        if (check) {
+            ml8_fp8_rad_check_before(ctx, stream, w, a, repack, M, K, N, in_place, chk);
+        }
+
+        void * rad_buf = nullptr;
+        if (fits_in_place) {
+            ggml_cuda_pool_alloc<uint8_t> wq_tmp(ctx.pool(), wq_bytes);
+            ggml_cuda_pool_alloc<uint8_t> ws_tmp(ctx.pool(), ws_bytes);
+            if (!ml8fp8_radiance_repack(repack->b_packed, repack->b_scale, N, K, wq_tmp.get(), ws_tmp.get(), stream)) {
+                ml8_fp8_rad_decline(shape, "radiance weight repack declined");
+                return false;
+            }
+            // The repack has read the trfeed bytes (stream-ordered); now overwrite them. The radiance
+            // layout is wq then ws; ws lands on the trfeed fp16 scale plane, which is smaller than
+            // it is (K*N/16 bytes vs ws_bytes), and an in-place weight's own packed bytes end there.
+            CUDA_CHECK(cudaMemcpyAsync(w->data, wq_tmp.get(), wq_bytes, cudaMemcpyDeviceToDevice, stream));
+            CUDA_CHECK(cudaMemcpyAsync((uint8_t *) w->data + wq_bytes, ws_tmp.get(), ws_bytes, cudaMemcpyDeviceToDevice, stream));
+        } else {
+            // Padded layout (K or N not a multiple of 128): larger than the trfeed bytes, so it gets
+            // its own device buffer, kept until the weight's range is forgotten. The repack writes it
+            // directly (its sources are the trfeed bytes, a different allocation).
+            if (cudaMalloc(&rad_buf, wq_bytes + ws_bytes) != cudaSuccess) {
+                (void) cudaGetLastError();
+                ml8_fp8_rad_decline(shape, "cudaMalloc for the padded radiance weight failed");
+                return false;
+            }
+            if (!ml8fp8_radiance_repack(repack->b_packed, repack->b_scale, N, K, rad_buf,
+                                        (uint8_t *) rad_buf + wq_bytes, stream)) {
+                cudaFree(rad_buf);
+                ml8_fp8_rad_decline(shape, "radiance weight repack declined");
+                return false;
+            }
+        }
+
+        if (!in_place) {
+            // Cache-copy weight: its trfeed copy is no longer needed.
+            std::lock_guard<std::mutex> lock(g_ml8_fp8_cache_mu);
+            auto it = g_ml8_fp8_cache.find(w->data);
+            if (it != g_ml8_fp8_cache.end()) {
+                cudaFree(it->second.info.b_packed);
+                cudaFree(it->second.info.b_scale);
+                g_ml8_fp8_cache.erase(it);
+            }
+        }
+        {
+            std::lock_guard<std::mutex> lock(g_ml8_fp8_conv_mu);
+            g_ml8_fp8_conv[w->data] = ml8_fp8_conv_t{ N, K, false, rad_buf };
+        }
+
+        const uint8_t * wq_p = rad_buf != nullptr ? (const uint8_t *) rad_buf : (const uint8_t *) w->data;
+        ggml_cuda_pool_alloc<uint8_t> scratch(ctx.pool(), sbytes);
+        const bool ok = ml8fp8_radiance_gemm(M, K, N, (const uint8_t *) a->data, (int) a->nb[1],
+                                             wq_p, wq_p + wq_bytes, (float *) dst->data,
+                                             scratch.get(), sbytes, stream);
+        GGML_ASSERT(ok && "ml8fp8_radiance_gemm declined after its shape check");
+        if (check) {
+            ml8_fp8_rad_check_after(stream, dst, w, M, K, N, chk);
+            std::lock_guard<std::mutex> lock(g_ml8_fp8_conv_mu);
+            g_ml8_fp8_conv[w->data].checked = true;
+        }
+        static bool engaged = false;   // read and written under g_ml8_fp8_conv_mu
+        {
+            std::lock_guard<std::mutex> lock(g_ml8_fp8_conv_mu);
+            if (!engaged) {
+                engaged = true;
+                fprintf(stderr, "[ml8-fp8-radiance] WARN: engaged: first weight converted in place (%s); "
+                                "radiance fp8a8 GEMM active for all M\n", shape.c_str());
+                fflush(stderr);
+            }
+        }
+        return true;
+    }
+
+    // Converted weight: radiance only. Its wq is at data[0, wq_bytes) and ws right after it, or,
+    // for a padded layout, in the registry's own buffer.
+    void * rad_buf = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(g_ml8_fp8_conv_mu);
+        auto it = g_ml8_fp8_conv.find(w->data);
+        if (it != g_ml8_fp8_conv.end()) {
+            rad_buf = it->second.rad;
+        }
+    }
+    const uint8_t * wq_p = rad_buf != nullptr ? (const uint8_t *) rad_buf : (const uint8_t *) w->data;
+    // No VRAM guard here: the scratch comes from the backend pool, which usually already holds it
+    // cached (cudaMemGetInfo does not see pool-cached memory as free), and a converted weight has
+    // no trfeed fallback. The guard protects conversions only.
+    ggml_cuda_pool_alloc<uint8_t> scratch(ctx.pool(), sbytes);
+    const bool ok = ml8fp8_radiance_gemm(M, K, N, (const uint8_t *) a->data, (int) a->nb[1], wq_p,
+                                         wq_p + wq_bytes, (float *) dst->data,
+                                         scratch.get(), sbytes, stream);
+    GGML_ASSERT(ok && "ml8fp8_radiance_gemm declined after its shape check");
+    return true;
+}
+
+// WP_HIP_GRAPH_RADIANCE_EAGER_FIRST=1 (default off): a HIP graph is never captured over an
+// ML8_FP8 weight that radiance could still convert (it would bake the trfeed kernel, and a later
+// eager conversion in place would make the replayed graph read radiance bytes as trfeed). Weights
+// whose eager attempt declined are recorded here and are then capturable (trfeed forever).
+static std::mutex g_ml8_fp8_rad_declined_mu;
+static std::unordered_set<const void *> g_ml8_fp8_rad_declined;
+
+static bool ml8_fp8_radiance_try(ggml_backend_cuda_context & ctx, cudaStream_t stream,
+                                 ggml_tensor * dst, const ggml_tensor * w, const ggml_tensor * a,
+                                 int32_t M, int32_t K, int32_t N) {
+    const bool r = ml8_fp8_radiance_try_impl(ctx, stream, dst, w, a, M, K, N);
+    if (!r && ml8_fp8_radiance_mode() != 0 && !ml8_fp8_is_converted(w->data)) {
+        cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
+        if (cudaStreamIsCapturing(stream, &capture) == cudaSuccess && capture == cudaStreamCaptureStatusNone) {
+            std::lock_guard<std::mutex> lock(g_ml8_fp8_rad_declined_mu);
+            g_ml8_fp8_rad_declined.insert(w->data);
+        }
+    }
+    return r;
+}
+
+// Conversion only (no GEMM): the converter body of ml8_fp8_radiance_try for a weight that is not
+// converted yet. Used by the hc-fuse entry points (ggml-cuda/hc-fuse), which never run a mul_mat
+// on their weights. Allocates and syncs: eager only.
+static bool ml8_fp8_radiance_convert_only(ggml_backend_cuda_context & ctx, cudaStream_t stream,
+                                          const ggml_tensor * w) {
+    const int32_t N = (int32_t) w->ne[1];
+    const int32_t K = (int32_t) w->ne[0];
+    const std::string shape = std::string(w->name) + " N=" + std::to_string(N) + " K=" + std::to_string(K);
+    const size_t wq_bytes = ml8fp8_radiance_wq_bytes(N, K);
+    const size_t ws_bytes = ml8fp8_radiance_ws_bytes(N, K);
+    const size_t trfeed_bytes = (size_t) K * (size_t) N + (size_t) (K / 32) * (size_t) N * sizeof(uint16_t);
+    const bool   fits_in_place = wq_bytes + ws_bytes <= trfeed_bytes;
+
+    if (!ml8_fp8_rad_vram_ok(2 * wq_bytes + ws_bytes, shape)) {
+        return false;
+    }
+    const ml8_weight_repack_t * repack = ggml_cuda_ml8_fp8_get_or_repack(stream, w);
+    if (repack == nullptr || repack->layout != ML8_FP8_GEMM_LAYOUT_RDNA4) {
+        ml8_fp8_rad_decline(shape, "no RDNA4 trfeed repack to convert from");
+        return false;
+    }
+    const bool in_place = ggml_cuda_ml8_inplace_is_packed(w->data);
+
+    void * rad_buf = nullptr;
+    if (fits_in_place) {
+        ggml_cuda_pool_alloc<uint8_t> wq_tmp(ctx.pool(), wq_bytes);
+        ggml_cuda_pool_alloc<uint8_t> ws_tmp(ctx.pool(), ws_bytes);
+        if (!ml8fp8_radiance_repack(repack->b_packed, repack->b_scale, N, K, wq_tmp.get(), ws_tmp.get(), stream)) {
+            ml8_fp8_rad_decline(shape, "radiance weight repack declined");
+            return false;
+        }
+        CUDA_CHECK(cudaMemcpyAsync(w->data, wq_tmp.get(), wq_bytes, cudaMemcpyDeviceToDevice, stream));
+        CUDA_CHECK(cudaMemcpyAsync((uint8_t *) w->data + wq_bytes, ws_tmp.get(), ws_bytes, cudaMemcpyDeviceToDevice, stream));
+    } else {
+        if (cudaMalloc(&rad_buf, wq_bytes + ws_bytes) != cudaSuccess) {
+            (void) cudaGetLastError();
+            ml8_fp8_rad_decline(shape, "cudaMalloc for the padded radiance weight failed");
+            return false;
+        }
+        if (!ml8fp8_radiance_repack(repack->b_packed, repack->b_scale, N, K, rad_buf,
+                                    (uint8_t *) rad_buf + wq_bytes, stream)) {
+            cudaFree(rad_buf);
+            ml8_fp8_rad_decline(shape, "radiance weight repack declined");
+            return false;
+        }
+    }
+
+    if (!in_place) {
+        std::lock_guard<std::mutex> lock(g_ml8_fp8_cache_mu);
+        auto it = g_ml8_fp8_cache.find(w->data);
+        if (it != g_ml8_fp8_cache.end()) {
+            cudaFree(it->second.info.b_packed);
+            cudaFree(it->second.info.b_scale);
+            g_ml8_fp8_cache.erase(it);
+        }
+    }
+    {
+        std::lock_guard<std::mutex> lock(g_ml8_fp8_conv_mu);
+        g_ml8_fp8_conv[w->data] = ml8_fp8_conv_t{ N, K, false, rad_buf };
+    }
+    return true;
+}
+#endif // GGML_HIP_R4D_FP8A8
+
+// ---- hc-fuse entry points (ggml-cuda/hc-fuse/hc-fuse.cu) -----------------------------------
+// The fused HC read ops (GGML_OP_HC_READ_DOWN / _MIX) read their ML8_FP8 weights in radiance's
+// fp8a8 layout (N >= 16), converted by the same code as the mul_mat path. Four entry points:
+//   enabled():  MT_ML8_FP8_RADIANCE is set (deterministic, env only).
+//   eligible(): deterministic (env, type, shape, name rules); the same gate the conversion applies.
+//   lookup():   converted pointers if the weight is already converted. No side effects.
+//   ensure():   lookup, converting on first use. Eager only (allocates, syncs).
+bool ggml_cuda_ml8_fp8_radiance_enabled(void) {
+#if defined(GGML_HIP_R4D_FP8A8)
+    return ml8_fp8_radiance_mode() != 0;
+#else
+    return false;
+#endif
+}
+
+bool ggml_cuda_ml8_fp8_radiance_eligible(const ggml_tensor * w);
+// True iff a graph may be captured over this FP8_MUL_MAT node (see g_ml8_fp8_rad_declined).
+// Opt-in via WP_HIP_GRAPH_RADIANCE_EAGER_FIRST=1; otherwise always true (old behaviour).
+bool ggml_cuda_ml8_fp8_radiance_capture_ok(const ggml_tensor * node) {
+#if defined(GGML_HIP_R4D_FP8A8)
+    static const bool on = [] {
+        const char * e = std::getenv("WP_HIP_GRAPH_RADIANCE_EAGER_FIRST");
+        return e != nullptr && e[0] == '1';
+    }();
+    if (!on || ml8_fp8_radiance_mode() == 0 || node->op != GGML_OP_FP8_MUL_MAT) {
+        return true;
+    }
+    const ggml_tensor * w = node->src[0];
+    if (w == nullptr || w->type != GGML_TYPE_ML8_FP8 || !ggml_cuda_ml8_fp8_radiance_eligible(w)) {
+        return true;
+    }
+    if (ml8_fp8_is_converted(w->data)) {
+        return true;
+    }
+    std::lock_guard<std::mutex> lock(g_ml8_fp8_rad_declined_mu);
+    return g_ml8_fp8_rad_declined.count(w->data) != 0;
+#else
+    GGML_UNUSED(node);
+    return true;
+#endif
+}
+
+bool ggml_cuda_ml8_fp8_radiance_eligible(const ggml_tensor * w) {
+#if defined(GGML_HIP_R4D_FP8A8)
+    if (w->type != GGML_TYPE_ML8_FP8 || ml8_fp8_radiance_mode() == 0) {
+        return false;
+    }
+    const int64_t K = w->ne[0], N = w->ne[1];
+    if (K % 32 != 0 || N % 16 != 0) {
+        return false;
+    }
+    if ((K % 128 != 0 || N % 128 != 0) && !ml8_fp8_radiance_pad_enabled()) {
+        return false;
+    }
+    if (ml8_fp8_radiance_skipped(w->name)) {
+        return false;
+    }
+    return ml8fp8_radiance_accepts(1, (int) K, (int) N);
+#else
+    GGML_UNUSED(w);
+    return false;
+#endif
+}
+
+bool ggml_cuda_ml8_fp8_radiance_lookup(const ggml_tensor * w, const uint8_t ** wq, const uint8_t ** ws) {
+#if defined(GGML_HIP_R4D_FP8A8)
+    std::lock_guard<std::mutex> lock(g_ml8_fp8_conv_mu);
+    auto it = g_ml8_fp8_conv.find(w->data);
+    if (it == g_ml8_fp8_conv.end()) {
+        return false;
+    }
+    const size_t wq_bytes = ml8fp8_radiance_wq_bytes(it->second.N, it->second.K);
+    const uint8_t * base = it->second.rad != nullptr ? (const uint8_t *) it->second.rad : (const uint8_t *) w->data;
+    *wq = base;
+    *ws = base + wq_bytes;
+    return true;
+#else
+    GGML_UNUSED(w); GGML_UNUSED(wq); GGML_UNUSED(ws);
+    return false;
+#endif
+}
+
+bool ggml_cuda_ml8_fp8_radiance_ensure(ggml_backend_cuda_context & ctx, const ggml_tensor * w,
+                                       const uint8_t ** wq, const uint8_t ** ws) {
+#if defined(GGML_HIP_R4D_FP8A8)
+    if (ggml_cuda_ml8_fp8_radiance_lookup(w, wq, ws)) {
+        return true;
+    }
+    if (!ggml_cuda_ml8_fp8_radiance_eligible(w)) {
+        return false;
+    }
+    if (!ml8_fp8_radiance_convert_only(ctx, ctx.stream(), w)) {
+        return false;
+    }
+    return ggml_cuda_ml8_fp8_radiance_lookup(w, wq, ws);
+#else
+    GGML_UNUSED(ctx); GGML_UNUSED(w); GGML_UNUSED(wq); GGML_UNUSED(ws);
+    return false;
+#endif
+}
+
+// ---- offline converter / pre-converted load (tools/ml8-radiance-convert) ----------------------
+// A weight converted in place (wq + ws fit the trfeed storage K*N + (K/32)*N*2) keeps its own GGUF
+// payload: radiance bytes at data[0, wq+ws), zero-filled to the tensor size. A padded weight
+// (K or N not a multiple of 128) needs more bytes: its radiance bytes ship as an auxiliary GGUF
+// tensor (the loader hands them to ggml_cuda_ml8_fp8_radiance_aux_provide by weight name) and
+// its own payload stays the original ML8 bytes.
+bool ggml_cuda_ml8_fp8_radiance_offline_plan(const ggml_tensor * w, size_t * wq_bytes, size_t * ws_bytes, bool * in_place) {
+    if (!ggml_cuda_ml8_fp8_radiance_eligible(w) || w->ne[2] != 1 || w->ne[3] != 1) {
+        return false;
+    }
+    const int32_t K = (int32_t) w->ne[0];
+    const int32_t N = (int32_t) w->ne[1];
+    const size_t wq = ml8fp8_radiance_wq_bytes(N, K);
+    const size_t ws = ml8fp8_radiance_ws_bytes(N, K);
+    const size_t trfeed = (size_t) K * (size_t) N + (size_t) (K / 32) * (size_t) N * sizeof(uint16_t);
+    if (wq_bytes) *wq_bytes = wq;
+    if (ws_bytes) *ws_bytes = ws;
+    if (in_place) *in_place = wq + ws <= trfeed;
+    return true;
+}
+
+// Converts one raw GGUF ML8_FP8 weight (host bytes, ggml_nbytes(w)) to radiance layout on `device`.
+// Uses the loader's own upload (ggml_cuda_ml8_inplace_set, the trfeed pack) and the runtime's
+// converter body (ml8_fp8_radiance_convert_only), so the bytes are the runtime's bytes.
+// out receives wq then ws (plan's sizes). For in-place weights out may alias raw.
+bool ggml_cuda_ml8_fp8_radiance_offline_convert(int device, const ggml_tensor * w, const void * raw, void * out) {
+#if defined(GGML_HIP_R4D_FP8A8)
+    size_t wq_bytes = 0, ws_bytes = 0;
+    if (!ggml_cuda_ml8_fp8_radiance_offline_plan(w, &wq_bytes, &ws_bytes, nullptr)) {
+        return false;
+    }
+    static std::unique_ptr<ggml_backend_cuda_context> ctx;
+    if (!ctx) {
+        ctx = std::make_unique<ggml_backend_cuda_context>(device);
+    }
+    GGML_ASSERT(ctx->device == device && "ggml_cuda_ml8_fp8_radiance_offline_convert: one device per process");
+    ggml_cuda_set_device(device);
+    const size_t nbytes = ggml_nbytes(w);
+    void * dev = nullptr;
+    CUDA_CHECK(cudaMalloc(&dev, nbytes));
+    ggml_tensor t = *w;
+    t.data = dev;
+    t.buffer = nullptr;
+    t.view_src = nullptr;
+    t.view_offs = 0;
+    t.flags &= ~GGML_TENSOR_FLAG_ML8_RADIANCE_PRE;
+    cudaStream_t st = ctx->stream();
+    if (ggml_cuda_ml8_inplace_eligible(&t)) {
+        ggml_cuda_ml8_inplace_set(st, &t, raw, 0, nbytes, 1, nbytes, nbytes);
+    } else {
+        CUDA_CHECK(cudaMemcpyAsync(dev, raw, nbytes, cudaMemcpyHostToDevice, st));
+    }
+    bool ok = ml8_fp8_radiance_convert_only(*ctx, st, &t);
+    if (ok) {
+        const uint8_t * wq = nullptr;
+        const uint8_t * ws = nullptr;
+        ok = ggml_cuda_ml8_fp8_radiance_lookup(&t, &wq, &ws) && ws == wq + wq_bytes;
+        if (ok) {
+            CUDA_CHECK(cudaStreamSynchronize(st));
+            CUDA_CHECK(cudaMemcpy(out, wq, wq_bytes + ws_bytes, cudaMemcpyDeviceToHost));
+        }
+    }
+    CUDA_CHECK(cudaStreamSynchronize(st));
+    ggml_cuda_ml8_inplace_forget_range(dev, nbytes);   // also drops the registry entry (and a padded rad buffer) and staging
+    (void) cudaFree(dev);
+    return ok;
+#else
+    GGML_UNUSED(device); GGML_UNUSED(w); GGML_UNUSED(raw); GGML_UNUSED(out);
+    return false;
+#endif
+}
+
+// Aux radiance bytes of padded pre-converted weights, by weight name. Provided by the loader before
+// upload; consumed (erased) by preconverted_note when the weight is first set.
+static std::mutex g_ml8_rad_aux_mu;
+static std::unordered_map<std::string, std::pair<const void *, size_t>> g_ml8_rad_aux;
+
+void ggml_cuda_ml8_fp8_radiance_aux_provide(const char * name, const void * host, size_t bytes) {
+    std::lock_guard<std::mutex> lock(g_ml8_rad_aux_mu);
+    g_ml8_rad_aux[name] = { host, bytes };
+}
+
+// Called by the CUDA buffer's set_tensor paths after a plain copy. A tensor flagged
+// GGML_TENSOR_FLAG_ML8_RADIANCE_PRE is registered as converted so ml8_fp8_radiance_try runs it
+// directly: in place (its payload holds wq then ws) or from its provided aux bytes (padded).
+// Called on the tensor's device (the set paths set it).
+void ggml_cuda_ml8_fp8_radiance_preconverted_note(const ggml_tensor * w) {
+#if defined(GGML_HIP_R4D_FP8A8)
+    if (!(w->flags & GGML_TENSOR_FLAG_ML8_RADIANCE_PRE)) {
+        return;
+    }
+    GGML_ASSERT(w->type == GGML_TYPE_ML8_FP8 && ml8_fp8_radiance_mode() != 0 &&
+                "pre-converted ML8_FP8 weight needs MT_ML8_FP8_RADIANCE=1");
+    const int32_t N = (int32_t) w->ne[1];
+    const int32_t K = (int32_t) w->ne[0];
+    const size_t  wq = ml8fp8_radiance_wq_bytes(N, K);
+    const size_t  ws = ml8fp8_radiance_ws_bytes(N, K);
+
+    const void * aux_host = nullptr;
+    size_t       aux_bytes = 0;
+    bool         has_aux = false;
+    {
+        std::lock_guard<std::mutex> lock(g_ml8_rad_aux_mu);
+        auto it = g_ml8_rad_aux.find(w->name);
+        if (it != g_ml8_rad_aux.end()) {
+            aux_host = it->second.first;
+            aux_bytes = it->second.second;
+            has_aux = true;
+            g_ml8_rad_aux.erase(it);
+        }
+    }
+    std::lock_guard<std::mutex> lock(g_ml8_fp8_conv_mu);
+    if (has_aux) {
+        GGML_ASSERT(aux_bytes == wq + ws && "ml8 radiance aux size does not match the weight's shape");
+        void * rad = nullptr;
+        CUDA_CHECK(cudaMalloc(&rad, aux_bytes));
+        CUDA_CHECK(cudaMemcpy(rad, aux_host, aux_bytes, cudaMemcpyHostToDevice));
+        g_ml8_fp8_conv[w->data] = ml8_fp8_conv_t{ N, K, false, rad };
+        return;
+    }
+    if (g_ml8_fp8_conv.find(w->data) != g_ml8_fp8_conv.end()) {
+        return;   // already registered by an earlier chunk of this upload
+    }
+    const size_t trfeed = (size_t) K * (size_t) N + (size_t) (K / 32) * (size_t) N * sizeof(uint16_t);
+    GGML_ASSERT(wq + ws <= trfeed && "pre-converted padded ML8_FP8 weight has no aux radiance bytes");
+    g_ml8_fp8_conv[w->data] = ml8_fp8_conv_t{ N, K, false, nullptr };
+#else
+    GGML_UNUSED(w);
+#endif
+}
 
 void ggml_cuda_op_fp8_mul_mat(
     ggml_backend_cuda_context & ctx,
@@ -7146,13 +9057,38 @@ void ggml_cuda_op_fp8_mul_mat(
         const int32_t M = (int32_t) (a->ne[1] * a->ne[2] * a->ne[3]);
 
         GGML_ASSERT(K % QK_ML8_FP8 == 0);            // scale group width == 32
-        GGML_ASSERT(N % 16 == 0);
         const int32_t n_groups = K / QK_ML8_FP8;
         GGML_ASSERT(a->ne[0] == K + n_groups * (int32_t) sizeof(float));
         GGML_ASSERT(dst->ne[0] == N);
         GGML_ASSERT((int64_t) dst->ne[1] * dst->ne[2] * dst->ne[3] == (int64_t) M);
 
         cudaStream_t stream = ctx.stream();
+
+        if (N % 16 != 0) {
+            // few output rows, see ml8_fp8_mul_mat_small_n_kernel; such weights are never packed in place
+            GGML_ASSERT(N <= 16);
+            GGML_ASSERT(!ggml_cuda_ml8_inplace_is_packed(w->data));
+            if (ml8_fp8_small_n_use_v1()) {
+                ml8_fp8_mul_mat_small_n_kernel<16><<<M, 256, 0, stream>>>(
+                    (const block_ml8_fp8 *) w->data, (const int8_t *) a->data, (float *) dst->data,
+                    N, n_groups, (int64_t) a->nb[1]);
+            } else {
+                ml8_fp8_mul_mat_small_n_v2_kernel<16><<<M, 1024, 0, stream>>>(
+                    (const block_ml8_fp8 *) w->data, (const int8_t *) a->data, (float *) dst->data,
+                    N, n_groups, (int64_t) a->nb[1]);
+            }
+            CUDA_CHECK(cudaGetLastError());
+            return;
+        }
+        GGML_ASSERT(N % 16 == 0);
+
+#if defined(GGML_HIP_R4D_FP8A8)
+        // MT_ML8_FP8_RADIANCE=1: radiance for this weight, converting it in place on first use.
+        // Must run before get_or_repack: a converted weight's bytes are radiance's layout.
+        if (ml8_fp8_radiance_try(ctx, stream, dst, w, a, M, K, N)) {
+            return;
+        }
+#endif
 
         // ggml_cuda_ml8_fp8_get_or_repack checks the in-place registry first
         // (the common case: a converter-produced weight already packed at
@@ -7174,10 +9110,15 @@ void ggml_cuda_op_fp8_mul_mat(
         const int stride_am_bytes = (int) a->nb[1];
         GGML_ASSERT(stride_am_bytes == (int) a->ne[0]);
 
-        const hipError_t rc = rdna4_gemm_ml8fp8_blockscale(
+        // Optional split-K scratch for the M<=32 decode path (0 bytes = no split).
+        const size_t sk = rdna4_gemm_ml8fp8_blockscale_scratch_bytes(M, N, K);
+        ggml_cuda_pool_alloc<uint8_t> sk_buf(ctx.pool());
+        if (sk) sk_buf.alloc(sk);
+
+        const hipError_t rc = rdna4_gemm_ml8fp8_blockscale_ex(
             a->data, stride_am_bytes, repack->b_packed, repack->b_scale,
-            (float *) dst->data, M, N, K, stream);
-        GGML_ASSERT(rc == hipSuccess && "rdna4_gemm_ml8fp8_blockscale dispatch failed");
+            (float *) dst->data, M, N, K, sk_buf.get(), sk, stream);
+        GGML_ASSERT(rc == hipSuccess && "rdna4_gemm_ml8fp8_blockscale_ex dispatch failed");
         return;
     }
 
@@ -8232,6 +10173,10 @@ bool ggml_cuda_ml8_inplace_is_packed(const void *) { return false; }
 bool ggml_cuda_ml8_inplace_get_rows(ggml_backend_cuda_context &, ggml_tensor *) { return false; }
 void ggml_cuda_ml8_inplace_alias(const void *, const void *) {}
 void ggml_cuda_ml8_inplace_forget_range(const void *, size_t) {}
+bool ggml_cuda_ml8_fp8_radiance_offline_plan(const ggml_tensor *, size_t *, size_t *, bool *) { return false; }
+bool ggml_cuda_ml8_fp8_radiance_offline_convert(int, const ggml_tensor *, const void *, void *) { return false; }
+void ggml_cuda_ml8_fp8_radiance_aux_provide(const char *, const void *, size_t) {}
+void ggml_cuda_ml8_fp8_radiance_preconverted_note(const ggml_tensor *) {}
 void ggml_cuda_ml8_quantize_activations(ggml_backend_cuda_context &, ggml_tensor *, bool) { GGML_ABORT("ggml_cuda_ml8_quantize_activations: HIP only (unreachable on CUDA: ml8 inplace/quant paths are gated off)"); }
 void ggml_cuda_ml8_quantize_activations_generic(ggml_backend_cuda_context &, ggml_tensor *) { GGML_ABORT("ggml_cuda_ml8_quantize_activations_generic: HIP only (unreachable on CUDA: ml8 inplace/quant paths are gated off)"); }
 void ggml_cuda_op_ml8_mul_mat(ggml_backend_cuda_context &, ggml_tensor *) { GGML_ABORT("ml8_mul_mat: HIP only"); }

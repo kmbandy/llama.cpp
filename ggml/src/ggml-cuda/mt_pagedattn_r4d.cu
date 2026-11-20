@@ -772,7 +772,9 @@ bool ggml_cuda_op_paged_attn_mt_r4d(ggml_backend_cuda_context & ctx, ggml_tensor
         cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
         const bool is_capturing = cudaStreamIsCapturing(stream, &cap) == cudaSuccess
                                    && cap != cudaStreamCaptureStatusNone;
-        if (is_capturing) {
+        // GGML_CUDA_CAPTURE_SAME_ALGO=1: do not defer. The warm-up below is host-only, and the
+        // captured call must run the same R4D kernels as the eager call (no baked fallback).
+        if (is_capturing && !ggml_cuda_capture_same_algo()) {
             // Defer: let this graph fall back to the existing paths. A later eager call (e.g. the
             // ggml-cuda.cu "eager warm-up visit" pattern already used for PAGED_ATTN_MT, or simply
             // this op's first ever non-captured invocation) will warm R4D up for good.

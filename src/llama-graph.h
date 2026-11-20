@@ -371,6 +371,17 @@ public:
     bool s_in_place = false;
     // LLAMA_GDN_REPLAY delta-net state read in place through s_copy_s_main, see gdn_states_in_place()
     bool s_gdn_in_place = false;
+
+    // decode sequence lane window: set only by decode sequence lanes, 0 = whole ubatch
+    // the lane's index tensors (s_copy, s_copy_main, s_copy_s, s_copy_s_main, n_replay, gdn_log_idx) are already
+    // views offset by seq0, so only head-relative addressing and counts change here
+    uint32_t seq0 = 0;
+    uint32_t nseq = 0;
+
+    // head row of the lane's first sequence
+    uint32_t lane_head() const;
+
+    bool lane_active() const { return nseq != 0; }
 };
 
 class llm_graph_input_cross_embd : public llm_graph_input_i {
@@ -1450,6 +1461,22 @@ struct llm_graph_amax_src1 {
     ggml_tensor * scale_s; // scale to undo on the matmul result, or nullptr
 };
 
+// LLAMA_MOE_ROUTE_FUSED (default off): fused ML8 MoE routing and tail, see ggml_moe_route_post / ggml_moe_tail.
+// Enabled by the env var LLAMA_MOE_ROUTE_FUSED=1 (read once).
+bool llm_moe_route_fused_enabled();
+
+// Shared-expert input for the fused MoE tail. The caller sets shexp (ffn_shexp, [N, T] f32, before the gate) and
+// shexp_logits (shared gate logits, [1, T] f32). If the fused path is taken, build_moe_ffn_ml8 sets out to the final
+// FFN output (moe + sigmoid-gated shexp, [N, T] f32), and the caller must use it instead of its own shexp gate and add.
+// Dispatch mode (generic build_moe_ffn with expert_dispatch, shexp == nullptr): only the routing is fused. build_moe_ffn
+// sets sg to the sigmoid of shexp_logits ([1, T] f32, from ggml_moe_route_post); the caller multiplies its own shexp by it.
+struct llm_moe_shexp_fuse {
+    ggml_tensor * shexp        = nullptr;
+    ggml_tensor * shexp_logits = nullptr;
+    ggml_tensor * out          = nullptr;
+    ggml_tensor * sg           = nullptr;
+};
+
 struct llm_graph_context {
     const llama_model & model;
 
@@ -1519,15 +1546,43 @@ struct llm_graph_context {
     // building shexp (wait + add). DS4 and qwen4exp set this.
     bool moe_dispatch_split_shexp = false;
 
-    // WP_SPINE_ROW_GROUPS (S5/S6): row group (0 = A, 1 = B) being emitted by the trunk
-    // builder, or -1. Selects the group dispatch op keys and tags cb() names _gA/_gB.
+    // WP_SPINE_ROW_GROUPS (S5/S6): row group (0 = A .. 3 = D) being emitted by the trunk
+    // builder, or -1. Selects the group dispatch op keys and tags cb() names _gA/_gB/_gC/_gD.
     mutable int32_t row_group_idx = -1;
+    // WP_SPINE_ROW_GROUPS: number of row groups G of the graph this builder emits (0 when not row-grouped).
+    mutable int32_t row_group_count = 0;
+    // WP_SPINE_ROW_GROUPS lane B (qwen4exp prefill): the recurrent states of this ubatch's single sequence were
+    // already advanced by lane A, whose writes precede lane B in graph order. build_rs then reads the sequence's
+    // own cell (the head row) as it stands: no zero-row clear (that would wipe lane A's state on a new sequence)
+    // and no gather from the copy-source cell.
+    mutable bool rs_read_head = false;
 
-    ggml_tensor * shexp_after_issue(ggml_tensor * cur, int il);
+    // w_hint: a shared-expert weight; with WP_SHEXP_SPINE_PIN=1 its GPU becomes the shexp input's backend (see .cpp)
+    ggml_tensor * shexp_after_issue(ggml_tensor * cur, int il, const ggml_tensor * w_hint = nullptr);
 
     ggml_tensor * complete_moe_dispatch(ggml_tensor * moe_or_issued,
                                         ggml_tensor * shexp,
                                         int           il);
+
+    // WP_LOCAL_EXPERT_OWNER: masked ML8 node over the locally owned experts of one issue (x, selected and
+    // weights are that issue's chunk). Ordered after the issue via after_issue. Built by build_moe_ffn's
+    // split path; its F32 output is parked in local_expert_partials and added to shexp by complete_moe_dispatch.
+    // group / chunk_index: the build_issue() args of the issue op this node pairs with (selects the offset slot).
+    // last_chunk: this chunk is the last one the graph builds for the layer (the chunk path's chunk 1, or the
+    // unchunked node). With row groups, the last consumer is also lane row_group_count - 1.
+    ggml_tensor * build_local_experts_partial(ggml_tensor * x,
+                                              ggml_tensor * selected,
+                                              ggml_tensor * weights,
+                                              int           il,
+                                              float         swiglu_clamp,
+                                              int32_t       group,
+                                              int32_t       chunk_index,
+                                              bool          last_chunk) const;
+
+    // key = il * 8 + (row_group_idx + 1), i.e. one 8-key block per layer for row_group_idx -1..3; mutable because build_moe_ffn is const.
+    mutable std::vector<std::pair<int64_t, ggml_tensor *>> local_expert_partials;
+    // WP_LOCAL_PHASED_FORK: dead-end SIGNAL nodes of the local node, expanded where its partial is consumed (POST)
+    mutable std::vector<std::pair<int64_t, ggml_tensor *>> local_expert_deferred;
 
     const llama_prec_policy * prec_policy;
 
@@ -1679,7 +1734,8 @@ struct llm_graph_context {
              ggml_tensor * down_exps_s = nullptr,
              ggml_tensor * selected_experts_in = nullptr,
              ggml_tensor * post_exp_norm = nullptr,
-                   float   post_exp_norm_eps = 1e-5f) const;
+                   float   post_exp_norm_eps = 1e-5f,
+             llm_moe_shexp_fuse * shf = nullptr) const;
 
     ggml_tensor * build_moe_ffn(
              ggml_tensor * cur,
@@ -1707,7 +1763,8 @@ struct llm_graph_context {
              ggml_tensor * down_exps_s = nullptr,
              ggml_tensor * selected_experts_in = nullptr,
              ggml_tensor * post_exp_norm = nullptr,
-                   float   post_exp_norm_eps = 1e-5f) const;
+                   float   post_exp_norm_eps = 1e-5f,
+             llm_moe_shexp_fuse * shf = nullptr) const;
 
     // ml8-4 MoE FFN (MAD-223 G.7). Same routing/aggregation as build_moe_ffn,
     // but each expert mul_mat_id is replaced with apply_input_xform + ml8_mul_mat_id
@@ -1736,7 +1793,9 @@ struct llm_graph_context {
                     bool   norm_w,
                    float   w_scale,
             llama_expert_gating_func_type gating_op,
-                     int   il) const;
+                     int   il,
+             ggml_tensor * logits_pre = nullptr,
+             llm_moe_shexp_fuse * shf = nullptr) const;
 
     //
     // inputs

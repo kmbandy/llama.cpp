@@ -789,6 +789,17 @@ bool HostArena::borrow(int page_idx, const void ** src_out, Handle * handle_out,
     return borrow_locked_(page_idx, src_out, handle_out, demand, prefill_hint, promoted_tag_out);
 }
 
+bool HostArena::try_borrow(int page_idx, const void ** src_out, Handle * handle_out, bool demand,
+                           bool prefill_hint, int * promoted_tag_out) {
+    std::lock_guard<std::mutex> lock(mu_);
+    if (promoted_tag_out != nullptr) { *promoted_tag_out = -1; }
+    auto it = by_page_.find(page_idx);
+    if (it == by_page_.end() || entries_[it->second].state != State::Resident) {
+        return false;   // miss or Reading: nothing taken, no counter moved
+    }
+    return borrow_locked_(page_idx, src_out, handle_out, demand, prefill_hint, promoted_tag_out);
+}
+
 HostArena::TryAcquire HostArena::try_acquire_nonblocking(int page_idx, const void ** src_out,
                                                          void ** data_out, Handle * handle_out,
                                                          int * promoted_tag_out) {

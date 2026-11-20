@@ -1,4 +1,4 @@
-// test-ml8-moe-ffn - ml8-4 fused MoE FFN (GGML_OP_ML8_MOE_FFN), CPU only.
+// test-ml8-moe-ffn - ml8-4 fused MoE FFN (GGML_OP_ML8_MOE_FFN), CPU, plus GPU for the masked op.
 //
 // (a) Packer round-trip (ml8-moe-layout.h, moe_v1): every code, scale and LUT byte.
 // (b) CPU op vs an independent reference that reads the ORIGINAL block_ml8_4 (LUT values via
@@ -6,10 +6,14 @@
 //     error against an ideal double-precision reference (no activation quant, no bf16) as well
 //     (print only).
 // (c) Output is bit-identical for 1 and 4 threads.
+// (d) GPU only: ggml_ml8_moe_ffn_masked (expert_mask). All-ones mask == unmasked op (bit-identical),
+//     all-zeros mask == exact zero, M + ~M == full (bf16 tolerance), a token with all top-k experts
+//     masked gives a zero row. Skipped (not failed) when no GPU device supports the masked op.
 // Both activation paths are covered: bf16 (act_mode 2 / auto decode) and fp8 (act_mode 1 / auto
 // prefill). The reference picks the same path by ml8_moe_pick_bf16_act.
 
 #include "ggml.h"
+#include "ggml-backend.h"
 #include "ggml-cpu.h"
 #include "ggml-ml8.h"
 #include "ggml-impl.h"
@@ -153,6 +157,55 @@ static Role make_role(int K, int N, int n_as) {
                         K, N, r.blob[e].data());
     }
     return r;
+}
+
+// Test data for one case. Generated in the order run_case has always used: gate, up, down roles,
+// h_a matrices, x, ids, rw, then the arena. Shared by the CPU and GPU cases.
+struct Data {
+    Role gate, up, down;
+    std::vector<float>   Ha_gu, Ha_dn;
+    std::vector<float>   x;
+    std::vector<int32_t> ids;
+    std::vector<float>   rw;
+    std::vector<uint8_t> arena_host;   // all expert blobs, each 256-B aligned
+    std::vector<int64_t> og, ou, od;   // per-expert byte offsets into arena_host
+};
+
+static Data make_data(const Cfg & c) {
+    Data d;
+    d.gate = make_role(c.n_embd, c.n_ff, c.n_as);
+    d.up   = make_role(c.n_embd, c.n_ff, c.n_as);
+    d.down = make_role(c.n_ff, c.n_embd, c.n_as);
+
+    if (c.a_gu) d.Ha_gu = c.a_gu == 1 ? std::vector<float>{ 1.0f } : random_orth(c.a_gu);
+    if (c.a_dn) d.Ha_dn = c.a_dn == 1 ? std::vector<float>{ 1.0f } : random_orth(c.a_dn);
+
+    // Inputs. x is stored as F32 or BF16; the reference sees the stored values.
+    d.x.resize((size_t) c.T * c.n_embd);
+    for (auto & v : d.x) v = frand(-1.0f, 1.0f);
+    if (c.x_bf16) {
+        for (auto & v : d.x) v = ggml_compute_bf16_to_fp32(GGML_FP32_TO_BF16(v));
+    }
+    d.ids.resize((size_t) c.T * c.top_k);
+    for (auto & v : d.ids) v = (int32_t) (g_rng() % (unsigned) c.n_as);
+    d.rw.resize((size_t) c.T * c.top_k);
+    for (auto & v : d.rw) v = frand(0.0f, 1.0f);
+
+    // All expert blobs go into one arena (each 256-B aligned); the op gets arena + byte offsets.
+    d.og.resize((size_t) c.n_as);
+    d.ou.resize((size_t) c.n_as);
+    d.od.resize((size_t) c.n_as);
+    auto place = [&](const std::vector<std::vector<uint8_t>> & blobs, std::vector<int64_t> & off) {
+        for (int e = 0; e < c.n_as; e++) {
+            d.arena_host.resize((d.arena_host.size() + 255) & ~(size_t) 255, 0);
+            off[e] = (int64_t) d.arena_host.size();
+            d.arena_host.insert(d.arena_host.end(), blobs[e].begin(), blobs[e].end());
+        }
+    };
+    place(d.gate.blob, d.og);
+    place(d.up.blob, d.ou);
+    place(d.down.blob, d.od);
+    return d;
 }
 
 // Naive rotation in double: y = unflatten(H_a^T X H_b), H_b[j][l] = (-1)^popcount(j&l) / sqrt(b).
@@ -360,38 +413,19 @@ static bool run_case(const char * name, const Cfg & c) {
                 name, c.n_embd, c.n_ff, c.n_as, c.top_k, c.T, c.x_bf16 ? "bf16" : "f32",
                 c.a_gu, c.b_gu, c.a_dn, c.b_dn, c.clamp, c.act_mode, bf16_act ? "bf16 act" : "fp8 act");
 
-    Role gate = make_role(c.n_embd, c.n_ff, c.n_as);
-    Role up   = make_role(c.n_embd, c.n_ff, c.n_as);
-    Role down = make_role(c.n_ff, c.n_embd, c.n_as);
-
-    std::vector<float> Ha_gu, Ha_dn;
-    if (c.a_gu) Ha_gu = c.a_gu == 1 ? std::vector<float>{ 1.0f } : random_orth(c.a_gu);
-    if (c.a_dn) Ha_dn = c.a_dn == 1 ? std::vector<float>{ 1.0f } : random_orth(c.a_dn);
-
-    // Inputs. x is stored as F32 or BF16; the reference sees the stored values.
-    std::vector<float> x((size_t) c.T * c.n_embd);
-    for (auto & v : x) v = frand(-1.0f, 1.0f);
-    if (c.x_bf16) {
-        for (auto & v : x) v = ggml_compute_bf16_to_fp32(GGML_FP32_TO_BF16(v));
-    }
-    std::vector<int32_t> ids((size_t) c.T * c.top_k);
-    for (auto & v : ids) v = (int32_t) (g_rng() % (unsigned) c.n_as);
-    std::vector<float> rw((size_t) c.T * c.top_k);
-    for (auto & v : rw) v = frand(0.0f, 1.0f);
-
-    // All expert blobs go into one arena (each 256-B aligned); the op gets arena + byte offsets.
-    std::vector<uint8_t> arena_host;
-    std::vector<int64_t> og((size_t) c.n_as), ou((size_t) c.n_as), od((size_t) c.n_as);
-    auto place = [&](const std::vector<std::vector<uint8_t>> & blobs, std::vector<int64_t> & off) {
-        for (int e = 0; e < c.n_as; e++) {
-            arena_host.resize((arena_host.size() + 255) & ~(size_t) 255, 0);
-            off[e] = (int64_t) arena_host.size();
-            arena_host.insert(arena_host.end(), blobs[e].begin(), blobs[e].end());
-        }
-    };
-    place(gate.blob, og);
-    place(up.blob, ou);
-    place(down.blob, od);
+    const Data d = make_data(c);
+    const Role & gate = d.gate;
+    const Role & up   = d.up;
+    const Role & down = d.down;
+    const std::vector<float> & Ha_gu = d.Ha_gu;
+    const std::vector<float> & Ha_dn = d.Ha_dn;
+    const std::vector<float> & x = d.x;
+    const std::vector<int32_t> & ids = d.ids;
+    const std::vector<float> & rw = d.rw;
+    const std::vector<uint8_t> & arena_host = d.arena_host;
+    const std::vector<int64_t> & og = d.og;
+    const std::vector<int64_t> & ou = d.ou;
+    const std::vector<int64_t> & od = d.od;
 
     // Graph.
     struct ggml_init_params ip {};
@@ -461,6 +495,227 @@ static bool run_case(const char * name, const Cfg & c) {
     return err_ref < 1e-3;
 }
 
+// ---------------------------------------------------------------------------
+// (d) GPU: ggml_ml8_moe_ffn_masked (expert_mask). The CPU backend asserts on a mask, so these cases
+// run only on a GPU device whose backend supports the op; otherwise they print SKIP and do not fail.
+// ---------------------------------------------------------------------------
+enum class GpuStatus { OK, UNSUPPORTED, ERROR };
+
+static double bf16_bits_to_f64(uint16_t b) {
+    return (double) ggml_compute_bf16_to_fp32(ggml_bf16_t{ b });
+}
+
+// One graph run. mask == nullptr: plain ggml_ml8_moe_ffn; otherwise ggml_ml8_moe_ffn_masked with
+// *mask (I32 [n_as], nonzero = compute). Output is the bf16 [n_embd, T] result as raw bits.
+static GpuStatus gpu_run(ggml_backend_t be, const Cfg & c, const Data & d,
+                         const std::vector<int32_t> * mask, std::vector<uint16_t> & out) {
+    const int64_t NA = c.n_as;
+
+    ggml_init_params ip{};
+    ip.mem_size   = 16u * 1024u * 1024u;   // tensor and graph metadata only
+    ip.mem_buffer = nullptr;
+    ip.no_alloc   = true;
+    ggml_context * ctx = ggml_init(ip);
+    if (!ctx) {
+        return GpuStatus::ERROR;
+    }
+
+    ggml_tensor * tx  = ggml_new_tensor_2d(ctx, c.x_bf16 ? GGML_TYPE_BF16 : GGML_TYPE_F32, c.n_embd, c.T);
+    ggml_tensor * tid = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, c.top_k, c.T);
+    ggml_tensor * trw = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, c.top_k, c.T);
+    ggml_tensor * ar  = ggml_new_tensor_1d(ctx, GGML_TYPE_I8, (int64_t) d.arena_host.size());
+    ggml_tensor * pg  = ggml_new_tensor_1d(ctx, GGML_TYPE_I64, NA);
+    ggml_tensor * pu  = ggml_new_tensor_1d(ctx, GGML_TYPE_I64, NA);
+    ggml_tensor * pd  = ggml_new_tensor_1d(ctx, GGML_TYPE_I64, NA);
+    ggml_tensor * mk  = mask ? ggml_new_tensor_1d(ctx, GGML_TYPE_I32, NA) : nullptr;
+    ggml_tensor * hgu = c.a_gu ? ggml_new_tensor_2d(ctx, GGML_TYPE_F32, c.a_gu, c.a_gu) : nullptr;
+    ggml_tensor * hdn = c.a_dn ? ggml_new_tensor_2d(ctx, GGML_TYPE_F32, c.a_dn, c.a_dn) : nullptr;
+
+    ggml_tensor * y = mask
+        ? ggml_ml8_moe_ffn_masked(ctx, tx, tid, trw, ar, pg, pu, pd, mk, hgu, hdn,
+                                  c.n_embd, c.n_ff, c.n_as, c.top_k, c.clamp,
+                                  c.a_gu, c.b_gu, c.a_dn, c.b_dn)
+        : ggml_ml8_moe_ffn(ctx, tx, tid, trw, ar, pg, pu, pd, hgu, hdn,
+                           c.n_embd, c.n_ff, c.n_as, c.top_k, c.clamp,
+                           c.a_gu, c.b_gu, c.a_dn, c.b_dn);
+    ggml_ml8_moe_ffn_set_act_mode(y, c.act_mode);
+
+    ggml_cgraph * gf = ggml_new_graph(ctx);
+    ggml_build_forward_expand(gf, y);
+
+    ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, be);
+    if (!buf) {
+        ggml_free(ctx);
+        return GpuStatus::ERROR;
+    }
+    if (c.x_bf16) {
+        std::vector<ggml_bf16_t> xb(d.x.size());
+        for (size_t i = 0; i < d.x.size(); i++) xb[i] = GGML_FP32_TO_BF16(d.x[i]);
+        ggml_backend_tensor_set(tx, xb.data(), 0, xb.size() * sizeof(ggml_bf16_t));
+    } else {
+        ggml_backend_tensor_set(tx, d.x.data(), 0, d.x.size() * sizeof(float));
+    }
+    ggml_backend_tensor_set(tid, d.ids.data(), 0, d.ids.size() * sizeof(int32_t));
+    ggml_backend_tensor_set(trw, d.rw.data(), 0, d.rw.size() * sizeof(float));
+    ggml_backend_tensor_set(ar,  d.arena_host.data(), 0, d.arena_host.size());
+    ggml_backend_tensor_set(pg,  d.og.data(), 0, (size_t) NA * sizeof(int64_t));
+    ggml_backend_tensor_set(pu,  d.ou.data(), 0, (size_t) NA * sizeof(int64_t));
+    ggml_backend_tensor_set(pd,  d.od.data(), 0, (size_t) NA * sizeof(int64_t));
+    if (hgu) ggml_backend_tensor_set(hgu, d.Ha_gu.data(), 0, d.Ha_gu.size() * sizeof(float));
+    if (hdn) ggml_backend_tensor_set(hdn, d.Ha_dn.data(), 0, d.Ha_dn.size() * sizeof(float));
+    if (mk)  ggml_backend_tensor_set(mk, mask->data(), 0, (size_t) NA * sizeof(int32_t));
+
+    GpuStatus st = GpuStatus::OK;
+    if (!ggml_backend_supports_op(be, y)) {
+        st = GpuStatus::UNSUPPORTED;
+    } else if (ggml_backend_graph_compute(be, gf) != GGML_STATUS_SUCCESS) {
+        st = GpuStatus::ERROR;
+    } else {
+        out.resize((size_t) c.T * c.n_embd);
+        ggml_backend_tensor_get(y, out.data(), 0, out.size() * sizeof(uint16_t));
+    }
+    ggml_backend_buffer_free(buf);
+    ggml_free(ctx);
+    return st;
+}
+
+// bf16 output is rounded once per token; M + ~M is compared to full after three independent bf16
+// roundings (~2-4e-3 rel. Frobenius), so the CPU-vs-reference tolerance of 1e-3 does not apply here.
+// 1e-2 still rejects any wrong mask (O(1) error).
+static const double kTolSumBf16 = 1e-2;
+
+// Runs the four masked-op checks for one shape. Sets unsupported when the backend lacks the op.
+static void run_gpu_suite(ggml_backend_t be, const char * tag, Cfg c) {
+    // Forced bf16 activation path for every GPU case: the auto pick depends on the slot count, which
+    // the mask changes, so auto would compare different numerics.
+    c.act_mode = 2;
+    std::printf("# gpu case %s: n_embd=%d n_ff=%d n_as=%d top_k=%d T=%d x=%s gu=(a=%d,b=%d) dn=(a=%d,b=%d) clamp=%.1f act_mode=%d\n",
+                tag, c.n_embd, c.n_ff, c.n_as, c.top_k, c.T, c.x_bf16 ? "bf16" : "f32",
+                c.a_gu, c.b_gu, c.a_dn, c.b_dn, c.clamp, c.act_mode);
+
+    const Data d = make_data(c);
+    const size_t NA   = (size_t) c.n_as;
+    const size_t NOUT = (size_t) c.T * c.n_embd;
+
+    // A skip ends only this shape: the first call is the unmasked op, so an unsupported unmasked
+    // op means the shape is rejected; an unsupported masked op (with unmasked OK) means the mask is.
+    auto run = [&](const std::vector<int32_t> * mask, std::vector<uint16_t> & out) -> bool {
+        const GpuStatus st = gpu_run(be, c, d, mask, out);
+        if (st == GpuStatus::UNSUPPORTED) {
+            std::printf("  [%s] SKIP: %s GGML_OP_ML8_MOE_FFN not supported by the GPU backend for this shape\n",
+                        tag, mask ? "masked" : "unmasked");
+            return false;
+        }
+        if (st == GpuStatus::ERROR) {
+            CHECK(false, "%s: GPU graph run failed", tag);
+            return false;
+        }
+        return true;
+    };
+
+    // Unmasked reference output for this shape.
+    std::vector<uint16_t> full;
+    if (!run(nullptr, full)) return;
+
+    // 1. All-ones mask: bit-identical to the unmasked op.
+    {
+        const std::vector<int32_t> ones(NA, 1);
+        std::vector<uint16_t> o;
+        if (!run(&ones, o)) return;
+        size_t diff = 0;
+        for (size_t i = 0; i < NOUT; i++) diff += o[i] != full[i];
+        std::printf("  [%s] all-ones mask vs unmasked: %zu/%zu words differ\n", tag, diff, NOUT);
+        CHECK(diff == 0, "%s: all-ones mask not bit-identical to unmasked (%zu words differ)", tag, diff);
+    }
+
+    // 2. All-zeros mask: every token fully masked, so the output is exactly zero.
+    {
+        const std::vector<int32_t> zeros(NA, 0);
+        std::vector<uint16_t> o;
+        if (!run(&zeros, o)) return;
+        size_t nz = 0;
+        for (size_t i = 0; i < NOUT; i++) nz += (o[i] & 0x7FFF) != 0;   // +0 and -0 both count as zero
+        std::printf("  [%s] all-zeros mask: %zu/%zu nonzero words\n", tag, nz, NOUT);
+        CHECK(nz == 0, "%s: all-zeros mask output not exactly zero (%zu nonzero)", tag, nz);
+    }
+
+    // 3. Random mask M and its complement: out(M) + out(~M) must match out(full).
+    {
+        std::vector<int32_t> M(NA), Mc(NA);
+        for (size_t e = 0; e < NA; e++) {
+            M[e]  = (g_rng() & 1) ? 1 : 0;
+            Mc[e] = 1 - M[e];
+        }
+        std::vector<uint16_t> oM, oC;
+        if (!run(&M, oM) || !run(&Mc, oC)) return;
+        std::vector<double> sum(NOUT), fv(NOUT);
+        double max_abs = 0.0, max_out = 0.0;
+        for (size_t i = 0; i < NOUT; i++) {
+            sum[i] = bf16_bits_to_f64(oM[i]) + bf16_bits_to_f64(oC[i]);
+            fv[i]  = bf16_bits_to_f64(full[i]);
+            max_abs = std::max(max_abs, std::fabs(sum[i] - fv[i]));
+            max_out = std::max(max_out, std::fabs(fv[i]));
+        }
+        const double rel = rel_frob(sum, fv);
+        std::printf("  [%s] M + ~M vs full: max abs err %.3e (max |out| %.3e), rel Frobenius %.3e (tol %.0e)\n",
+                    tag, max_abs, max_out, rel, kTolSumBf16);
+        CHECK(rel < kTolSumBf16, "%s: M + ~M vs full rel Frobenius %.3e", tag, rel);
+    }
+
+    // 4. Token t0 with every top-k expert masked: its output row must be exactly zero.
+    {
+        const int t0 = (int) (g_rng() % (unsigned) c.T);
+        std::vector<int32_t> P(NA, 1);
+        for (int k = 0; k < c.top_k; k++) {
+            P[(size_t) d.ids[(size_t) t0 * c.top_k + k]] = 0;
+        }
+        std::vector<uint16_t> o;
+        if (!run(&P, o)) return;
+        size_t row_nz = 0, other_nz = 0;
+        for (int t = 0; t < c.T; t++) {
+            for (int n = 0; n < c.n_embd; n++) {
+                const bool nz = (o[(size_t) t * c.n_embd + n] & 0x7FFF) != 0;
+                if (t == t0) row_nz += nz; else other_nz += nz;
+            }
+        }
+        std::printf("  [%s] token %d fully masked: %zu nonzero words in its row; %zu nonzero in other rows\n",
+                    tag, t0, row_nz, other_nz);
+        CHECK(row_nz == 0, "%s: fully masked token %d row not zero (%zu nonzero)", tag, t0, row_nz);
+        CHECK(other_nz > 0, "%s: vacuous check, no other row is nonzero", tag);
+    }
+}
+
+static void run_gpu_masked_cases() {
+    std::printf("# ml8 MoE FFN masked op (GPU only)\n");
+    ggml_backend_t gpu = nullptr;
+    ggml_backend_dev_t gdev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU);
+    if (gdev) {
+        gpu = ggml_backend_dev_init(gdev, nullptr);
+    }
+    if (!gpu) {
+        std::printf("  SKIP: no GPU device\n");
+        return;
+    }
+    std::printf("  device: %s (%s)\n", ggml_backend_dev_name(gdev), ggml_backend_dev_description(gdev));
+
+    // The HIP support check (ml8-moe-op.cu) fixes n_embd 2560, n_ff 640, rot (a=5,b=512 | a=5,b=128),
+    // n_as <= 1024, top_k <= 16. Both shapes below satisfy it; the second has few experts and small top_k.
+    {
+        // Real Flash-Next shape: n_as 512, top_k 10 (host RAM ~4 GB for the weights).
+        Cfg c{};
+        c.n_embd = 2560; c.n_ff = 640; c.n_as = 512; c.top_k = 10; c.T = 4;
+        c.x_bf16 = true; c.a_gu = 5; c.b_gu = 512; c.a_dn = 5; c.b_dn = 128; c.clamp = 7.0f;
+        run_gpu_suite(gpu, "flash-next", c);
+    }
+    {
+        Cfg c{};
+        c.n_embd = 2560; c.n_ff = 640; c.n_as = 16; c.top_k = 4; c.T = 17;
+        c.x_bf16 = true; c.a_gu = 5; c.b_gu = 512; c.a_dn = 5; c.b_dn = 128; c.clamp = 7.0f;
+        run_gpu_suite(gpu, "flash-next-n16", c);
+    }
+    ggml_backend_free(gpu);
+}
+
 int main() {
     std::printf("# ml8 moe_v1 packer round-trip\n");
     test_pack_roundtrip(2560, 640);
@@ -494,6 +749,8 @@ int main() {
         c.act_mode = 1;   // forced fp8
         run_case("flash-next-fp8", c);
     }
+
+    run_gpu_masked_cases();
 
     if (g_fail) {
         std::printf("FAILED: %d check(s)\n", g_fail);

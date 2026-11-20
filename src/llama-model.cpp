@@ -2131,6 +2131,26 @@ static int wp_select_paging_device_index(const llama_model_params & params, cons
     return 0;
 }
 
+// Index of the device with the most free VRAM, skipping `exclude` (-1 = none). Ties keep list order.
+// Returns `exclude` when no other device exists.
+static int wp_most_free_device(const std::vector<llama_device> & devices, int exclude) {
+    int best = exclude;
+    size_t best_free = 0;
+    for (size_t i = 0; i < devices.size(); ++i) {
+        if ((int) i == exclude) {
+            continue;
+        }
+        size_t free = 0;
+        size_t total = 0;
+        ggml_backend_dev_memory(devices[i].dev, &free, &total);
+        if (best < 0 || best == exclude || free > best_free) {
+            best = (int) i;
+            best_free = free;
+        }
+    }
+    return best;
+}
+
 static std::vector<int> wp_select_resident_device_indices(const llama_model_params & params,
                                                           const std::vector<llama_device> & devices,
                                                           int paging_idx) {
@@ -2169,12 +2189,8 @@ static std::vector<int> wp_select_resident_device_indices(const llama_model_para
         }
         return result;
     }
-    for (size_t i = 0; i < devices.size(); ++i) {
-        if ((int) i != paging_idx) {
-            return { (int) i };
-        }
-    }
-    return { paging_idx };
+    // auto: the non-paging device with the most free VRAM (list order breaks ties).
+    return { wp_most_free_device(devices, paging_idx) };
 }
 
 // Default VRAM headroom kept free on the FFN-island device before the
@@ -2243,7 +2259,18 @@ static int wp_select_ffn_island_device_index(const llama_model_params & params,
         if (resident_indices.empty()) {
             return WP_NO_FFN_ISLAND;
         }
+        // auto: the resident device with the most free VRAM (list order breaks ties).
         idx = resident_indices[0];
+        size_t best_free = 0;
+        for (int r : resident_indices) {
+            size_t free = 0;
+            size_t total = 0;
+            ggml_backend_dev_memory(devices[r].dev, &free, &total);
+            if (r == resident_indices[0] || free > best_free) {
+                idx = r;
+                best_free = free;
+            }
+        }
     } else {
         idx = wp_find_device_index_by_name(devices, requested);
         if (idx < 0) {
@@ -4181,7 +4208,8 @@ void llama_model_base::load_tensors_hadamard() {
             __func__, hdmd.rot.size() + hdmd.inv.size(), hdmd.inv.size(), rotations.size(), sign_tensors.size());
 }
 
-ggml_tensor * llama_model_base::create_tensor(llama_model_loader & ml, const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne, int flags) {
+ggml_tensor * llama_model_base::create_tensor(llama_model_loader & ml, const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne, int flags,
+                                              const std::vector<std::string> * concat_parts) {
     // Pipeline band: tensors outside the owned band are simply not created.
     // The arch loaders store the nullptr and the band-aware graph builders
     // never touch unowned layers, so this is the single funnel through which
@@ -4205,7 +4233,7 @@ ggml_tensor * llama_model_base::create_tensor(llama_model_loader & ml, const LLM
     }
     return ml.create_tensor(
         hparams, &pimpl->cpu_buft_list, pimpl->dev_input.buft_list, pimpl->dev_output.buft_list, buft_list_layer,
-        tn, ne, flags);
+        tn, ne, flags, concat_parts);
 }
 
 std::string llama_model::arch_name() const {

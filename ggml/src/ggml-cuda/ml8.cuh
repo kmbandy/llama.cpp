@@ -505,6 +505,40 @@ bool ggml_cuda_op_fp8_quant_rot_fused_add_norm(
 // GLU(SwiGLU split) -> FP8_QUANT_ROT in one launch (decode-sized f32 rows, block Hadamard b 128)
 bool ggml_cuda_op_fp8_quant_rot_fused_glu(ggml_backend_cuda_context & ctx, const ggml_tensor * glu, ggml_tensor * dst);
 
+// MT_ML8_QROT_PROLOGUE_EXT (default off): producer folded into a G=32 FP8_QUANT_ROT launch. See ml8.cu.
+enum ml8_qrot_ext_mode {
+    ML8_QROT_EXT_SILU        = 0,  // p = silu(a)
+    ML8_QROT_EXT_MUL         = 1,  // p = a * b
+    ML8_QROT_EXT_MUL_SIGMOID = 2,  // p = a * sigmoid(b)
+};
+bool ggml_cuda_op_fp8_quant_rot_fused_ext(ggml_backend_cuda_context & ctx, int mode,
+    const ggml_tensor * a, const ggml_tensor * b, ggml_tensor * dst);
+bool ggml_cuda_ml8_qrot_prologue_ext_enabled();
+// test-only override: 0 = off, 1 = on, -1 = follow MT_ML8_QROT_PROLOGUE_EXT
+void ggml_cuda_ml8_qrot_prologue_ext_set(int enable);
+// process-wide count of quant launches that absorbed a producer (test observability)
+int64_t ggml_cuda_ml8_qrot_prologue_ext_count();
+
+// GGML_CUDA_HC_NORM_QROT_FUSE=1 (default off): the qwen4exp hc_combine that closes a sublayer plus the grouped
+// rms_norm*w that opens the next build_hc_mix plus the G=32, kind NONE FP8_QUANT_ROT of that normed row, in one launch:
+//   [SCALE(gate_in) ->] SIGMOID -> SCALE(gate_out) -> DSV4_HC_POST -> RMS_NORM -> MUL(norm_w) [-> RESHAPE] -> FP8_QUANT_ROT
+// hc_post and mul are written (they have readers outside the chain), the quant dst is written early (the caller has
+// checked that no node between mul and the quant touches the quant's memory). scale_in may be null (chain starts at the
+// SIGMOID). Returns false (nothing launched) for anything it does not cover.
+bool ggml_cuda_hc_norm_qrot_fuse_enabled();
+bool ggml_cuda_op_hc_post_norm_qrot(ggml_backend_cuda_context & ctx,
+    const ggml_tensor * scale_in, const ggml_tensor * sigmoid, const ggml_tensor * scale_out,
+    ggml_tensor * hc_post, const ggml_tensor * rms, ggml_tensor * mul, ggml_tensor * qrot);
+int64_t ggml_cuda_hc_norm_qrot_count();
+
+// GGML_CUDA_QROT_SILU_FUSE=1 (default off): [SCALE ->] SILU -> FP8_QUANT_ROT(G=32, kind NONE) in one launch (the hc_up
+// input: silu(hc_down(xn)/hc)). scale may be null (SILU only). Same per-element expressions as scale_unary_scale_f32 /
+// op_silu and the same quant as fp8_quant_pack32_kernel, so the quant bytes equal the unfused chain's.
+bool ggml_cuda_qrot_silu_fuse_enabled();
+bool ggml_cuda_op_qrot_g32_scale_silu(ggml_backend_cuda_context & ctx,
+    const ggml_tensor * scale, const ggml_tensor * silu, ggml_tensor * qrot);
+int64_t ggml_cuda_qrot_silu_count();
+
 bool ggml_cuda_op_fp8_quant_rot_fused_norm(
     ggml_backend_cuda_context & ctx,
     const ggml_tensor * rms_norm, const ggml_tensor * mul, ggml_tensor * dst);

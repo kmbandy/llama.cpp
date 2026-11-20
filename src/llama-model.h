@@ -410,6 +410,11 @@ struct llama_layer {
     struct ggml_tensor * ffn_gate_inp_shexp = nullptr;
     struct ggml_tensor * ffn_gate_shexp     = nullptr;
     struct ggml_tensor * ffn_down_shexp     = nullptr;
+    // WP_QWEN4EXP_FFN_MERGE: merged weights, null unless the loader built them (old path otherwise).
+    // ffn_gate_up_shexp_merged: FP8 [n_embd, 2*n_ff_shexp], gate rows then up rows.
+    // ffn_gate_inp_merged: f32 [n_embd, n_expert + 1], router rows then shared-gate row.
+    struct ggml_tensor * ffn_gate_up_shexp_merged = nullptr;
+    struct ggml_tensor * ffn_gate_inp_merged      = nullptr;
     struct ggml_tensor * ffn_up_shexp       = nullptr;
 
     // ff adjugate experts (chexps)
@@ -1225,7 +1230,8 @@ struct llama_model_base : public llama_model {
     explicit llama_model_base(const llama_model_params & params);
     virtual ~llama_model_base() = default;
 
-    ggml_tensor * create_tensor(llama_model_loader & ml, const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne, int flags);
+    ggml_tensor * create_tensor(llama_model_loader & ml, const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne, int flags,
+                                const std::vector<std::string> * concat_parts = nullptr);
 
     // convenience overload of create_tensor that doesn't require llama_model_loader
     ggml_tensor * create_tensor(const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne, int flags);

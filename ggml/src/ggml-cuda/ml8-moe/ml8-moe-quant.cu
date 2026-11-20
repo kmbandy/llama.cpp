@@ -3,6 +3,8 @@
 
 #include "ml8-moe-quant.cuh"
 #include "ml8-moe-route-dev.cuh"
+#include <hip/hip_fp16.h>
+#include "../allreduce-ml8.cuh"   // ml8_4 wire block + centroids (WP_WORKER_FUSED_DECODE packed x)
 
 namespace ml8moe {
 
@@ -26,11 +28,25 @@ ml8q_rot_body(const Tin * __restrict__ x, const float * __restrict__ h_a,
 
     const int t = blockIdx.x;
     const int l = threadIdx.x;
-    const Tin * xr = x + (size_t) t * K;
-
+    if constexpr (std::is_same<Tin, wire4_x>::value) {
+        // Packed ml8_4 wire input: the same dequant as ml8_4_dequantize (centroid * scale, one multiply).
+        const uint8_t * base = reinterpret_cast<const uint8_t *>(x);
 #pragma unroll
-    for (int k = 0; k < A; k++) {
-        s_y[k * B + l] = to_f32(xr[k * B + l]);
+        for (int k = 0; k < A; k++) {
+            const size_t   e   = (size_t) t * K + k * B + l;
+            const uint8_t * blk = base + (e >> 5) * 18;
+            const int      j   = (int) (e & 31);
+            const uint16_t hb  = (uint16_t) (blk[0] | (blk[1] << 8));
+            const float    d   = ml8_4_scale_to_f32(hb);
+            const uint8_t  p   = blk[2 + (j >> 1)];
+            s_y[k * B + l] = ML8_4_CENTROIDS[(j & 1) ? (p >> 4) : (p & 0xF)] * d;
+        }
+    } else {
+        const Tin * xr = x + (size_t) t * K;
+#pragma unroll
+        for (int k = 0; k < A; k++) {
+            s_y[k * B + l] = to_f32(xr[k * B + l]);
+        }
     }
     if constexpr (KIND == ML8Q_ROT_KRON) {
         for (int idx = l; idx < A * A; idx += B) {
@@ -291,6 +307,19 @@ hipError_t rot_quant_x_route(const uint16_t * x, const float * h_a, uint8_t * aq
     if (T < 1) return hipErrorInvalidValue;
     return dispatch<uint16_t, 0>(x, h_a, aq, scales, nullptr, nullptr, T, ML8Q_A, ML8Q_B_X, kind, &r,
                                  stream);
+}
+
+hipError_t rot_bf16_x_route_w4(const wire4_x * x, const float * h_a, uint16_t * out_bf16, int T,
+                               ml8q_rot_kind kind, const ml8_moe::route_small_args & r, hipStream_t stream) {
+    if (T < 1) return hipErrorInvalidValue;
+    return dispatch<wire4_x, 1>(x, h_a, nullptr, nullptr, out_bf16, nullptr, T, ML8Q_A, ML8Q_B_X, kind, &r,
+                                stream);
+}
+
+hipError_t rot_quant_x_route_w4(const wire4_x * x, const float * h_a, uint8_t * aq, float * scales, int T,
+                                ml8q_rot_kind kind, const ml8_moe::route_small_args & r, hipStream_t stream) {
+    if (T < 1) return hipErrorInvalidValue;
+    return dispatch<wire4_x, 0>(x, h_a, aq, scales, nullptr, nullptr, T, ML8Q_A, ML8Q_B_X, kind, &r, stream);
 }
 
 }  // namespace ml8moe

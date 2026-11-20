@@ -14,6 +14,7 @@
 #include <cstring>
 #include <map>
 #include <set>
+#include <vector>
 #include <stdexcept>
 #include <unordered_map>
 
@@ -53,6 +54,9 @@ struct llama_model_loader {
         size_t   offs; // tensor data offset in the original file
 
         ggml_tensor * tensor;
+
+        // non-empty: synthetic weight with no GGUF entry, its bytes are the parts' bytes back to back (create_tensor)
+        std::vector<llama_tensor_weight> concat;
 
         llama_tensor_weight(ggml_tensor * tensor) : idx(0), offs(0), tensor(tensor) {}
 
@@ -169,6 +173,11 @@ struct llama_model_loader {
     llama_mmaps mappings;
 
     std::map<std::string, llama_tensor_weight, weight_name_comparer> weights_map;
+    // ML8_FP8 weights stored in radiance fp8a8 layout (tools/ml8-radiance-convert; GGUF key
+    // "ml8_fp8_radiance.tensors"). Their tensors get GGML_TENSOR_FLAG_ML8_RADIANCE_PRE in create_tensor.
+    std::set<std::string> ml8_radiance_pre;
+    // Radiance bytes of the padded pre-converted weights (kept alive while the loader lives; ggml-cuda copies them at upload).
+    std::vector<std::vector<uint8_t>> ml8_radiance_aux;
     std::unordered_map<std::string, llama_model_kv_override> kv_overrides;
     const llama_model_tensor_buft_override * tensor_buft_overrides;
 
@@ -283,9 +292,12 @@ struct llama_model_loader {
             bool required,
             bool allow_reshape) const;
 
+    // concat_parts: create tn as the row-concatenation of these GGUF tensors (same type and ne[0]),
+    // ne[1] may exceed the sum of their rows, the rest is pad. The parts are dropped from weights_map.
     struct ggml_tensor * create_tensor(
         const llama_hparams & hparams, const buft_list_t * buft_list_cpu, const buft_list_t * buft_list_input, const buft_list_t * buft_list_output,
-        const buft_list_t * buft_list_layer, const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne, int flags);
+        const buft_list_t * buft_list_layer, const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne, int flags,
+        const std::vector<std::string> * concat_parts = nullptr);
 
     void done_getting_tensors(bool partial = false, bool pipeline_band = false);
 

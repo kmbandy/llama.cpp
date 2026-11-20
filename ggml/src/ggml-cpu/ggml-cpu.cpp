@@ -429,6 +429,11 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
         return true;
     }
 
+    // per-query selection flash attention (qwen4exp QSA) has no CPU kernel
+    if (ggml_flash_attn_ext_is_sel(op)) {
+        return false;
+    }
+
     // check extra buffer types
     // note: only the first sources are checked for extra buffer types to reduce overhead, increase if necessary
     for (int i = 0; i < 4; i++) {
@@ -485,6 +490,15 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
             return ggml_get_op_params_i32(op, 0) == 1 || op->src[3]->ne[0] == 1;
         case GGML_OP_TP_ALLREDUCE:
             // Needs the GPU peer exchange; no CPU implementation.
+            return false;
+        case GGML_OP_ML8_WIRE_PACK:
+            // GPU-only (WP_ISSUE_GPU_PACK); the default branch would otherwise claim it.
+            return false;
+        case GGML_OP_WP_ISSUE_PUBLISH:
+            // GPU-only (HIP) publish of the remote-issue inputs; never placed on the CPU backend.
+            return false;
+        case GGML_OP_WP_FLAG_GATE:
+            // GPU-only device flag gate/signal (ring pager); never placed on the CPU backend.
             return false;
         case GGML_OP_WAIT_ADD:
             // Reference implementation exists for ggml_graph_compute() (unit

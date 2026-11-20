@@ -15,6 +15,13 @@ struct ggml_tensor;
 
 namespace wp_expert_worker {
 
+// MAD-LAB: set by the load-phase SIGTERM/SIGINT handler (install_load_phase_signal_handlers, called first
+// thing in main). A GPU process killed while it is still allocating VRAM wedges amdgpu/KFD until a reboot,
+// so a stop request during load is deferred: run() checks this once the worker is built and exits cleanly
+// (no stop snapshot) instead of dying mid-allocation.
+int  load_phase_term_signal();
+void install_load_phase_signal_handlers();
+
 struct ResourcePage {
     int      layer = -1;
     uint64_t size  = 0;

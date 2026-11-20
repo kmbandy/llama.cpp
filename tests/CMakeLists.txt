@@ -185,6 +185,7 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     # these tests are disabled on Windows because they use internal functions not exported with LLAMA_API (when building with shared libraries)
     llama_build_and_test(test-unicode.cpp  LABEL behavior  LINK llama)
     llama_build_and_test(test-sampling.cpp  LABEL behavior  LINK llama)
+    llama_build_and_test(test-sampling-fast-topk.cpp  LABEL behavior)
     llama_build_and_test(test-spec-sampling.cpp  LABEL behavior)
     llama_build_and_test(test-reasoning-budget.cpp  LABEL behavior)
     llama_build_and_test(test-grammar-parser.cpp  LABEL behavior  LINK llama)
@@ -432,6 +433,18 @@ if (GGML_HIP)
     # Needs two GPUs; built but not registered with ctest (run by hand, see the source header).
     set(LLAMA_TEST_NAME test-ar-chunk-q8)
     llama_build(test-ar-chunk-q8.hip.cpp LINK ggml ggml-hip)
+    unset(LLAMA_TEST_NAME)
+endif()
+if (GGML_HIP)
+    # WP_FLAG_GATE HIP kernel: pass / timeout / fail-word / timeout-cap behaviour. Needs the GPU, so it is built but
+    # not registered with ctest: run it by hand (see the source header).
+    set(LLAMA_TEST_NAME test-wp-flag-gate)
+    llama_build(test-wp-flag-gate.cpp LINK ggml ggml-hip)
+    unset(LLAMA_TEST_NAME)
+    # WP_FLAG_GATE stress harness (sleep|spin|host, stall injection, copy-queue park, canary latency). Needs the GPU:
+    # built but not registered with ctest. Run by hand; see the source header for command lines.
+    set(LLAMA_TEST_NAME test-wp-gate-stress)
+    llama_build(test-wp-gate-stress.cpp LINK ggml ggml-hip)
     unset(LLAMA_TEST_NAME)
 endif()
 if (GGML_HIP)
@@ -1023,6 +1036,7 @@ if (GGML_HIP)
     # weights: HIP vs CPU outputs, plus fire counters vs the environment-derived expectation. RX 9070 XT only.
     llama_build_and_test(test-ml8-3-gpu-fuse.cpp)
     target_include_directories(test-ml8-3-gpu-fuse PRIVATE ${CMAKE_SOURCE_DIR}/ggml/src)
+    llama_build_and_test(test-ml8-qrot-g32-exact.cpp)
     # OCP e4m3fn device codecs (verbatim copies of the production __device__ helpers): every decoder over
     # all 256 bytes and every encoder over midpoints/saturation/random vs the exact reference. RX 9070 XT only.
     enable_language(HIP)

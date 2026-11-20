@@ -13,6 +13,8 @@
 
 #include "ml8-moe-route.cuh"
 #include "ml8-moe-route-dev.cuh"
+#include <hip/hip_fp16.h>
+#include "../allreduce-ml8.cuh"   // ml8_4_quantize / block_ml8_4_wire (fused combine + wire pack)
 
 namespace ml8_moe {
 namespace {
@@ -42,10 +44,8 @@ __device__ __forceinline__ uint16_t f32_to_bf16_rne(float f) {
 // ------------------------------------------------------------------ small path (S <= 1024)
 //
 // One workgroup; the body lives in ml8-moe-route-dev.cuh (shared with the fused rotate+sort kernel).
-__global__ __launch_bounds__(kSortThreads) void route_small_kernel(
-    const int32_t* __restrict__ ids, int32_t* __restrict__ sorted, int32_t* __restrict__ off,
-    int32_t* __restrict__ inv, int32_t* __restrict__ n_invalid, int S, int n_as) {
-    dev::route_small_device<kSortThreads>(route_small_args{ids, sorted, off, inv, n_invalid, S, n_as});
+__global__ __launch_bounds__(kSortThreads) void route_small_kernel(route_small_args ra) {
+    dev::route_small_device<kSortThreads>(ra);
 }
 
 // ------------------------------------------------------------------ large path (S > 1024)
@@ -160,6 +160,18 @@ __global__ __launch_bounds__(kTile) void route_place_kernel(
     inv[i]      = pos;
 }
 
+// ------------------------------------------------------------------ expert mask
+//
+// One thread per slot. Reads only device memory; the mask is indexed by the (valid) expert id.
+__global__ __launch_bounds__(kSortThreads) void route_mask_ids_kernel(
+    const int32_t* __restrict__ ids, const int32_t* __restrict__ mask, int32_t* __restrict__ out,
+    int S, int n_as) {
+    const int i = blockIdx.x * kSortThreads + threadIdx.x;
+    if (i >= S) return;
+    const int32_t v = ids[i];
+    out[i] = (expert_ok(v, n_as) && mask[v] != 0) ? v : -1;
+}
+
 // ------------------------------------------------------------------ combine
 //
 // One block per token, one thread per 8 columns (blockDim = n_embd / 8). Each thread first issues the
@@ -223,6 +235,93 @@ __global__ __launch_bounds__(1024) void route_combine_kernel(
     *reinterpret_cast<uint4*>(dst + (size_t)t * n_embd + c) = make_uint4(q[0], q[1], q[2], q[3]);
 }
 
+
+// ---------------------------------------------------------------- combine + cast + ml8_4 pack
+//
+// WP_WORKER_FUSED_DECODE. Same combine as route_combine_kernel (add == nullptr), then in the same block:
+//   - result_f32[t][c] = float(bf16 bits)   (what the separate bf16 -> f32 cast kernel wrote), and
+//   - packed[t * n_embd/32 + b] = ml8_4_quantize(result_f32[t][32b .. 32b+31])  (what ggml_cuda_ar_codec_pack_ml8_4
+//     wrote), by the very same ml8_4_quantize device function.
+// With flag != nullptr the last block to finish (device counter, self-resetting) publishes `seq` to flag after a
+// system-scope fence, so a host that polls flag sees every packed byte (zero-copy host target).
+__global__ __launch_bounds__(1024) void route_combine_pack_kernel(
+    const uint16_t* __restrict__ y, const int32_t* __restrict__ inv,
+    const float* __restrict__ route_w, float* __restrict__ result_f32,
+    block_ml8_4_wire* __restrict__ packed, uint32_t* flag, uint32_t* counter, uint32_t seq,
+    int T, int top_k, int n_embd) {
+    extern __shared__ float s_row[];   // n_embd floats
+    const int t   = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int c   = tid * 8;
+    {
+#pragma clang fp contract(off)
+        const int32_t* irow = inv + (size_t)t * top_k;
+        const float*   wrow = route_w + (size_t)t * top_k;
+
+        int32_t r[kRouteMaxTopK];
+        float   w[kRouteMaxTopK];
+        uint4   v[kRouteMaxTopK];
+#pragma unroll
+        for (int k = 0; k < kRouteMaxTopK; ++k) {
+            r[k] = k < top_k ? irow[k] : -1;
+        }
+#pragma unroll
+        for (int k = 0; k < kRouteMaxTopK; ++k) {
+            w[k] = k < top_k ? wrow[k] : 0.0f;
+        }
+#pragma unroll
+        for (int k = 0; k < kRouteMaxTopK; ++k) {
+            v[k] = r[k] >= 0 ? *reinterpret_cast<const uint4*>(y + (size_t)r[k] * n_embd + c)
+                             : make_uint4(0u, 0u, 0u, 0u);
+        }
+
+        float acc[8];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) acc[i] = 0.0f;
+#pragma unroll
+        for (int k = 0; k < kRouteMaxTopK; ++k) {
+            if (r[k] < 0) continue;
+            const float x[8] = {
+                bf16_bits_to_f32(v[k].x & 0xffffu), bf16_bits_to_f32(v[k].x >> 16),
+                bf16_bits_to_f32(v[k].y & 0xffffu), bf16_bits_to_f32(v[k].y >> 16),
+                bf16_bits_to_f32(v[k].z & 0xffffu), bf16_bits_to_f32(v[k].z >> 16),
+                bf16_bits_to_f32(v[k].w & 0xffffu), bf16_bits_to_f32(v[k].w >> 16),
+            };
+#pragma unroll
+            for (int i = 0; i < 8; ++i) acc[i] = __fmaf_rn(w[k], x[i], acc[i]);
+        }
+        float o[8];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            o[i] = bf16_bits_to_f32((uint32_t)f32_to_bf16_rne(acc[i]));
+            s_row[c + i] = o[i];
+        }
+        float4* dst4 = reinterpret_cast<float4*>(result_f32 + (size_t)t * n_embd + c);
+        dst4[0] = make_float4(o[0], o[1], o[2], o[3]);
+        dst4[1] = make_float4(o[4], o[5], o[6], o[7]);
+    }
+    __syncthreads();
+    const int nb = n_embd / QK_ML8_WIRE;
+    if (tid < nb) {
+        float vv[QK_ML8_WIRE];
+        for (int j = 0; j < QK_ML8_WIRE; ++j) vv[j] = s_row[tid * QK_ML8_WIRE + j];
+        ml8_4_quantize(vv, &packed[(size_t)t * nb + tid]);
+    }
+    if (flag != nullptr) {
+        __threadfence_system();
+        __syncthreads();
+        if (tid == 0) {
+            const uint32_t prev = atomicAdd(counter, 1u);
+            if (prev == (uint32_t)T - 1u) {
+                __threadfence_system();
+                atomicExch(counter, 0u);
+                *reinterpret_cast<volatile uint32_t*>(flag) = seq;
+                __threadfence_system();
+            }
+        }
+    }
+}
+
 }  // namespace
 
 // ------------------------------------------------------------------ host entry points
@@ -238,7 +337,8 @@ size_t ml8_moe_route_scratch_bytes(int T, int top_k, int n_as) {
 
 hipError_t ml8_moe_route_sort(const int32_t* ids, int32_t* sorted, int32_t* off, int32_t* inv,
                               int32_t* n_invalid, void* scratch, size_t scratch_bytes, int T,
-                              int top_k, int n_as, hipStream_t stream) {
+                              int top_k, int n_as, hipStream_t stream, const int32_t* mask,
+                              int32_t* tile_e, int32_t* tile_lt, int32_t* n_tiles) {
     if (T < 0 || top_k < 1 || top_k > kRouteMaxTopK || n_as < 1 || n_as > kRouteMaxExperts)
         return hipErrorInvalidValue;
     const long long S64 = (long long)T * top_k;
@@ -246,10 +346,16 @@ hipError_t ml8_moe_route_sort(const int32_t* ids, int32_t* sorted, int32_t* off,
     const int S = (int)S64;
 
     if (S <= kRouteSmallSlots) {
-        hipLaunchKernelGGL(route_small_kernel, dim3(1), dim3(kSortThreads), 0, stream,
-                           ids, sorted, off, inv, n_invalid, S, n_as);
+        route_small_args ra{ids, sorted, off, inv, n_invalid, S, n_as};
+        ra.mask    = mask;
+        ra.tile_e  = tile_e;
+        ra.tile_lt = tile_lt;
+        ra.n_tiles = n_tiles;
+        hipLaunchKernelGGL(route_small_kernel, dim3(1), dim3(kSortThreads), 0, stream, ra);
         return hipGetLastError();
     }
+    // The mask and tile list are small-path only.
+    if (mask || tile_e || tile_lt || n_tiles) return hipErrorInvalidValue;
 
     const size_t need = ml8_moe_route_scratch_bytes(T, top_k, n_as);
     if (!scratch || scratch_bytes < need) return hipErrorInvalidValue;
@@ -266,6 +372,16 @@ hipError_t ml8_moe_route_sort(const int32_t* ids, int32_t* sorted, int32_t* off,
     return hipGetLastError();
 }
 
+hipError_t ml8_moe_mask_ids(const int32_t* ids, const int32_t* mask, int32_t* out, int S, int n_as,
+                            hipStream_t stream) {
+    if (S < 0 || n_as < 1 || n_as > kRouteMaxExperts || !ids || !mask || !out) return hipErrorInvalidValue;
+    if (S == 0) return hipSuccess;
+    const int n_blk = (S + kSortThreads - 1) / kSortThreads;
+    hipLaunchKernelGGL(route_mask_ids_kernel, dim3((unsigned)n_blk), dim3(kSortThreads), 0, stream,
+                       ids, mask, out, S, n_as);
+    return hipGetLastError();
+}
+
 hipError_t ml8_moe_combine(const uint16_t* y, const int32_t* inv, const float* route_w,
                            const float* add, uint16_t* dst, int T, int top_k, int n_embd,
                            hipStream_t stream) {
@@ -275,6 +391,19 @@ hipError_t ml8_moe_combine(const uint16_t* y, const int32_t* inv, const float* r
     if (n_embd > 8 * 1024) return hipErrorInvalidValue;
     hipLaunchKernelGGL(route_combine_kernel, dim3((unsigned)T), dim3((unsigned)(n_embd / 8)), 0, stream,
                        y, inv, route_w, add, dst, T, top_k, n_embd);
+    return hipGetLastError();
+}
+
+hipError_t ml8_moe_combine_pack(const uint16_t* y, const int32_t* inv, const float* route_w, float* result_f32,
+                                void* packed, uint32_t* flag, uint32_t* counter, uint32_t seq, int T, int top_k,
+                                int n_embd, hipStream_t stream) {
+    if (T < 0 || top_k < 1 || top_k > kRouteMaxTopK || n_embd <= 0 || (n_embd % 128) != 0)
+        return hipErrorInvalidValue;
+    if (T == 0) return hipSuccess;
+    if (n_embd > 8 * 1024 || !result_f32 || !packed || (flag && !counter)) return hipErrorInvalidValue;
+    hipLaunchKernelGGL(route_combine_pack_kernel, dim3((unsigned)T), dim3((unsigned)(n_embd / 8)),
+                       (size_t)n_embd * sizeof(float), stream, y, inv, route_w, result_f32,
+                       static_cast<block_ml8_4_wire*>(packed), flag, counter, seq, T, top_k, n_embd);
     return hipGetLastError();
 }
 

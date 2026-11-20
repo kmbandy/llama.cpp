@@ -1,4 +1,5 @@
 #include "ggml.h"
+#include "xgate.cuh"
 #include "common.cuh"
 #include "unary.cuh"
 #include "mmvf.cuh"
@@ -68,7 +69,7 @@ static __global__ void mul_mat_vec_f(
         const int ncols2, const int nrows, const uint3 nchannels_y, const int stride_row, const int stride_col_y2, const int stride_col_dst,
         const uint3 channel_ratio, const int stride_channel_x, const int stride_channel_y, const int stride_channel_dst,
         const uint3 sample_ratio, const int stride_sample_x, const int stride_sample_y, const int stride_sample_dst,
-        const int ids_stride) {
+        const int ids_stride) { XGATE_SCOPE();  // GGML_HIP_XGATE
     static_assert(!has_fusion         || nrows_per_block == 1, "fusion requires nrows_per_block == 1");
     static_assert(!is_multi_token_id  || nrows_per_block == 1, "multi-token MUL_MAT_ID requires nrows_per_block == 1");
 

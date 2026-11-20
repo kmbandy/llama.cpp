@@ -10,6 +10,7 @@
 #include "ngram-map.h"
 #include "ngram-mod.h"
 #include "sampling.h"
+#include "wp-spec-timers.h"
 
 #include "../src/llama-ext.h" // staging API: llama_set_embeddings_nextn / llama_get_embeddings_nextn_ith (used by MTP)
 #include "../src/llama-graph.h"
@@ -2070,6 +2071,8 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                     features = features_buf.data();
                 }
 
+                {
+                wp_spec_timers::scope tm_gather(wp_spec_timers::PH_INJECT_GATHER);
                 for (uint32_t k = 0; k < target_layer_ids_n; ++k) {
                     const float * layer = llama_get_embeddings_layer_inp(ctx_tgt, (uint32_t) target_layer_ids[k]);
                     if (!layer) {
@@ -2082,6 +2085,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                         const float * src = layer + (size_t) (i_batch_beg[seq_id] + offset + i) * n_embd_layer;
                         std::memcpy(dst, src, (size_t) n_embd_layer * sizeof(float));
                     }
+                }
                 }
 
                 if (!fused_enc) {
@@ -2163,7 +2167,11 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                 }
                 static const bool s_inject_phase = [] { const char * e = std::getenv("WP_SPEC_PHASE"); return e && e[0] != '0'; }();
                 const int64_t t_inj0 = s_inject_phase ? ggml_time_us() : 0;
-                const int32_t rc_dec = llama_decode(ctx_dft, batch_inject);
+                int32_t rc_dec = 0;
+                {
+                    wp_spec_timers::scope tm_inj(wp_spec_timers::PH_INJECT_DECODE);
+                    rc_dec = llama_decode(ctx_dft, batch_inject);
+                }
                 if (s_inject_phase) {
                     const int64_t t_inj1 = ggml_time_us();
                     llama_synchronize(ctx_dft);
@@ -2301,6 +2309,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         // Before llama_decode, so no dispatch is in flight on these sockets.
         // Advisory: cannot throw, cannot block, ignores its own failures.
         {
+            wp_spec_timers::scope tm_hint(wp_spec_timers::PH_DRAFT_HINT);
             std::vector<llama_token> known;
             known.reserve(n_seq + prev_draft_toks.size());
             size_t n_certain = 0;
@@ -2429,6 +2438,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         // exactly the greedy argmax chain.
         std::vector<char> seq_stochastic(n_seq, 0);
         bool noise_armed = false;
+        std::unique_ptr<wp_spec_timers::scope> tm_noise(new wp_spec_timers::scope(wp_spec_timers::PH_DRAFT_NOISE));
         if (sampling_stochastic && !services_mode) {
             int32_t n_blocks_noise = 0;
             for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
@@ -2467,10 +2477,15 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         }
 
         // decode all sequence's noise block in a single batch
+        tm_noise.reset();
         if (trace_hidden) {
             llama_set_embeddings_layer_inp(ctx_dft, 1, true);
         }
-        int ret = llama_decode(ctx_dft, batch);
+        int ret = 0;
+        {
+            wp_spec_timers::scope tm_dec(wp_spec_timers::PH_DRAFT_DECODE);
+            ret = llama_decode(ctx_dft, batch);
+        }
 
         if (noise_armed) {
             // the graph input flags whether it really consumed the noise; never trust a stochastic
@@ -2674,8 +2689,13 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
 
             if (is_dflash2 || is_lilicorr) {
                 // Both DFlash and LiliCorr greedily walk the candidate lattice.
-                const float * lattice = llama_get_embeddings_nextn(ctx_dft);
+                const float * lattice = nullptr;
+                {
+                    wp_spec_timers::scope tm_lat(wp_spec_timers::PH_DRAFT_LATTICE);
+                    lattice = llama_get_embeddings_nextn(ctx_dft);
+                }
                 GGML_ASSERT(lattice && "DFlash2 selector produced no lattice");
+                wp_spec_timers::scope tm_sel(wp_spec_timers::PH_DRAFT_SELECT);
 
                 // DFlash2 can instead sample each step and hand q to the verifier for rejection sampling
                 const bool sample = is_dflash2 && params.probabilistic && dp.result_q;
@@ -4927,6 +4947,30 @@ common_params common_base_params_to_speculative(const common_params & params) {
         // default to global devices value
         if (!params_spec.devices.empty()) {
             result.devices           = params_spec.devices;
+        } else if (params.devices.empty()) {
+            // MAD-LAB: no -devd and no --device: place the drafter on the GPU with the most free VRAM
+            // (runtime query, not device 0). The target's placement is not known here before load, so
+            // free VRAM is read at call time; the server calls this after the target is loaded.
+            ggml_backend_dev_t best      = nullptr;
+            size_t             best_free = 0;
+            for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+                ggml_backend_dev_t dev = ggml_backend_dev_get(i);
+                const enum ggml_backend_dev_type type = ggml_backend_dev_type(dev);
+                if (type != GGML_BACKEND_DEVICE_TYPE_GPU && type != GGML_BACKEND_DEVICE_TYPE_IGPU) {
+                    continue;
+                }
+                size_t free = 0, total = 0;
+                ggml_backend_dev_memory(dev, &free, &total);
+                if (best == nullptr || free > best_free) {
+                    best      = dev;
+                    best_free = free;
+                }
+            }
+            if (best != nullptr) {
+                result.devices = { best, nullptr }; // nullptr-terminated, as parse_device_list() builds it
+                LOG_INF("%s: no -devd or --device: drafter placed on %s (most free VRAM: %zu MiB)\n",
+                        __func__, ggml_backend_dev_name(best), best_free / 1024 / 1024);
+            }
         }
         result.model                 = params_spec.mparams;
         // MAD-LAB: sidecars belong to the target GGUF; a separate draft model
@@ -4943,7 +4987,7 @@ common_params common_base_params_to_speculative(const common_params & params) {
         // -sm through even though result.devices has just been replaced by the
         // draft's own -devd list. Under -sm tensor that makes
         // llama_prepare_model_devices() wrap the draft's devices in a SECOND Meta
-        // device -- a degenerate one-device Meta for `-devd ROCm0` -- with its own
+        // device -- a degenerate one-device Meta for a single-GPU `-devd` -- with its own
         // split-state userdata, distinct from the target's Meta device.
         //
         // Two different Meta devices in one scheduler is not a supported state. The

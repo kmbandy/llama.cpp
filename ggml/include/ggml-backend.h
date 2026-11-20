@@ -453,6 +453,19 @@ extern "C" {
     // Set a callback at the existing scheduler split boundaries.
     GGML_API void                 ggml_backend_sched_set_split_callback(ggml_backend_sched_t sched, ggml_backend_sched_split_callback callback, void * user_data);
 
+    // Process-wide timing hook for the single-schedule split loop (NULL = off, one branch per call).
+    // ev: 1 split begin, 2 launch begin, 3 launch returned, 4 sync begin, 5 sync end.
+    // split_id is -1 for a sync outside a split. is_gpu: 1 if the split or synced backend is not CPU.
+    enum ggml_sched_span_event {
+        GGML_SCHED_SPAN_SPLIT_BEGIN   = 1,
+        GGML_SCHED_SPAN_LAUNCH_BEGIN  = 2,
+        GGML_SCHED_SPAN_LAUNCHED      = 3,
+        GGML_SCHED_SPAN_SYNC_BEGIN    = 4,
+        GGML_SCHED_SPAN_SYNC_END      = 5,
+    };
+    typedef void (*ggml_backend_sched_span_hook_t)(int ev, int split_id, int n_splits, int is_gpu);
+    GGML_API void                 ggml_backend_sched_set_span_hook(ggml_backend_sched_span_hook_t hook);
+
     // Set a callback to be called when the inputs weights of a split are being copied
     GGML_API void                 ggml_backend_sched_set_copy_callback(ggml_backend_sched_t sched, ggml_backend_sched_copy_callback callback, void * user_data);
 

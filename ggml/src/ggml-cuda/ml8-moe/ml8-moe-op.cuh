@@ -12,3 +12,6 @@ bool ggml_cuda_ml8_moe_ffn_supported(const ggml_tensor * op);
 // Runs the op on ctx.stream(). Aborts on any launch failure. Capture safe: no host reads of
 // device data, no syncs.
 void ggml_cuda_ml8_moe_ffn(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+
+// WP_WORKER_FUSED_DECODE: true when T tokens x top_k experts take the small fused-route path.
+bool ggml_cuda_ml8_moe_fused_decode_ok(int T, int top_k, int n_as);

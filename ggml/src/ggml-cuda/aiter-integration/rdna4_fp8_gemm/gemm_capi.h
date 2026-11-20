@@ -48,6 +48,25 @@ hipError_t rdna4_gemm_ml8fp8_blockscale(const void* a_packed, int stride_am_byte
                                         const void* b_shuf, const void* b_scale_f16,
                                         float* c, int M, int N, int K, hipStream_t stream);
 
+// Same as rdna4_gemm_ml8fp8_blockscale, plus optional deterministic split-K for
+// M<=32 (decode). scratch must hold rdna4_gemm_ml8fp8_blockscale_scratch_bytes(M,N,K)
+// bytes of device memory; if scratch is null or too small, no split is used.
+hipError_t rdna4_gemm_ml8fp8_blockscale_ex(const void* a_packed, int stride_am_bytes,
+                                           const void* b_shuf, const void* b_scale_f16,
+                                           float* c, int M, int N, int K,
+                                           void* scratch, size_t scratch_bytes, hipStream_t stream);
+
+// Small-M (M<=16) decode kernel, always used when called directly. The _ex
+// entry routes M<=16 here when env MT_ML8FP8_SMALLM=1 (read once, default off);
+// no scratch needed (in-WG split-K + LDS reduce).
+hipError_t rdna4_gemm_ml8fp8_blockscale_smallm(const void* a_packed, int stride_am_bytes,
+                                               const void* b_shuf, const void* b_scale_f16,
+                                               float* c, int M, int N, int K, hipStream_t stream);
+
+// Bytes of split-K scratch the _ex call needs for (M,N,K); 0 if no split.
+// MT_ML8FP8_DECODE_SPLITK=0 disables the split (returns 0).
+size_t rdna4_gemm_ml8fp8_blockscale_scratch_bytes(int M, int N, int K);
+
 // One-time load-time repack: pre-shuffle the logical (transposed) e4m3 matrix
 // b_transposed[K,N] (row-major over K, N inner — the SAME convention as the
 // existing ML8_FP8 "triton" WEIGHT_FORMAT=0 b_packed layout) into the

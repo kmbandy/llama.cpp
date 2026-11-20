@@ -1406,15 +1406,49 @@ struct ggml_tensor_extra_gpu {
 struct ggml_cuda_graph;
 struct ggml_cuda_stream_context;
 
+// WP_ASYNC_GATE_DIAG=1: stream registry (ggml-cuda.cu). Records role, owning context, device, index and priority of a
+// stream once per (role, stream), and logs it. No-op when the diag is off.
+void ggml_cuda_wp_stream_register(const char * role, const void * owner, int device, int idx, cudaStream_t stream);
+
+// GGML_CUDA_CAPTURE_SAME_ALGO=1 (default off): every op whose algorithm is otherwise chosen by
+// "is the stream capturing right now?" or "was this the first-ever call?" must pick the SAME kernel
+// / algorithm / predicate whether it runs eagerly or inside a HIP/CUDA graph capture. Otherwise the
+// captured graph bakes whichever variant the capture-time call happened to take, forever.
+#include <cstdlib>
+static inline bool ggml_cuda_capture_same_algo() {
+    static const bool v = [] {
+        const char * e = std::getenv("GGML_CUDA_CAPTURE_SAME_ALGO");
+        return e != nullptr && e[0] == '1';
+    }();
+    return v;
+}
+
 struct ggml_backend_cuda_context {
     int device;
     std::string name;
+    // In-process expert engine gate (ggml_backend_cuda_external_work_enter).
+    // true = this context's graph capture never waits for in-flight external
+    // work. Set on the expert worker's own backends, which run that external
+    // work themselves and would otherwise wait on their own job.
+    bool capture_exempt = false;
     cudaEvent_t copy_event = nullptr;
     cudaStream_t wp_copy_stream = nullptr;
     cudaEvent_t wp_copy_latest_event = nullptr;
     bool wp_copy_initialized = false;
     bool wp_copy_enabled = false;
     bool wp_copy_pending = false;
+    // WP_COPY_SPLIT=N (2..4, default off): large wp copy-stream H2Ds are split over N lanes (the copy stream + N-1
+    // helper streams), forked from and joined back into the copy stream, so it stays one in-order stream to callers.
+    static constexpr int wp_lane_max = 4;
+    static constexpr int wp_lane_ev_ring = 32;
+    cudaStream_t wp_copy_lane[wp_lane_max] = {};
+    cudaEvent_t  wp_lane_ev[wp_lane_max][wp_lane_ev_ring] = {};
+    int          wp_lane_ev_next = 0;
+    int          wp_lanes = 0;   // 0: not set up / off
+    // WP_WORKER_FUSED_DECODE: one-shot side channel for a GGML_OP_ML8_MOE_FFN node with op_params[13] == 1
+    // (see ggml_backend_cuda_moe_fused_sink in ggml-cuda.h).
+    ggml_backend_cuda_moe_fused_sink moe_fused_sink = {};
+    bool moe_fused_armed = false;
     // GGML_MUL_MAT_PIN_KERNEL / WP_EXPERT_MM_PIN_KERNEL parsed once per context
     // (-1 = not yet parsed). Read on every pinned mul_mat, so never re-parse.
     int wp_pin_mmvq = -1;
@@ -1434,6 +1468,9 @@ struct ggml_backend_cuda_context {
     // when the computation is split across CPU/GPU (e.g., with --n-cpu-moe)
     std::unordered_map<const void *, std::unique_ptr<ggml_cuda_graph>> cuda_graphs;
     std::unordered_set<const void *> ttl_evicted_graph_keys;
+    // WP_HIP_GRAPH_EAGER_FIRST_ALL: every graph key ever visited under WP_HIP_GRAPHS. Lives on the
+    // context (not on ggml_cuda_graph) so TTL/LRU eviction of the graph object does not reset it.
+    std::unordered_set<const void *> wp_eager_first_seen;
 
 
     // MAD-XXX (2026-09-11): TTL/LRU eviction used to erase() straight out of
@@ -1511,6 +1548,7 @@ struct ggml_backend_cuda_context {
             } else {
                 CUDA_CHECK(cudaStreamCreateWithFlags(&streams[device][stream], cudaStreamNonBlocking));
             }
+            ggml_cuda_wp_stream_register("compute", this, device, stream, streams[device][stream]);
         }
         return streams[device][stream];
     }

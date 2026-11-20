@@ -418,7 +418,7 @@ static bool ml8_is_pow2(int v) {
     return v > 0 && (v & (v - 1)) == 0;
 }
 
-struct ggml_tensor * ggml_ml8_moe_ffn(
+struct ggml_tensor * ggml_ml8_moe_ffn_masked(
         struct ggml_context * ctx,
         struct ggml_tensor  * x,
         struct ggml_tensor  * ids,
@@ -427,6 +427,7 @@ struct ggml_tensor * ggml_ml8_moe_ffn(
         struct ggml_tensor  * off_gate,
         struct ggml_tensor  * off_up,
         struct ggml_tensor  * off_down,
+        struct ggml_tensor  * expert_mask,
         struct ggml_tensor  * h_a_gu,
         struct ggml_tensor  * h_a_dn,
         int                   n_embd,
@@ -439,6 +440,12 @@ struct ggml_tensor * ggml_ml8_moe_ffn(
         int                   rot_a_dn,
         int                   rot_b_dn) {
     GGML_ASSERT(x && ids && route_w && arena && off_gate && off_up && off_down);
+    if (expert_mask != NULL) {
+        GGML_ASSERT(expert_mask->type == GGML_TYPE_I32 && "ml8_moe_ffn: expert_mask must be I32");
+        GGML_ASSERT(ggml_is_contiguous(expert_mask));
+        GGML_ASSERT(expert_mask->ne[0] == n_as && expert_mask->ne[1] == 1 &&
+                    expert_mask->ne[2] == 1 && expert_mask->ne[3] == 1);
+    }
     GGML_ASSERT(x->type == GGML_TYPE_F32 || x->type == GGML_TYPE_BF16);
     GGML_ASSERT(ids->type == GGML_TYPE_I32);
     GGML_ASSERT(route_w->type == GGML_TYPE_F32);
@@ -482,6 +489,7 @@ struct ggml_tensor * ggml_ml8_moe_ffn(
     y->src[6] = off_down;
     y->src[7] = h_a_gu;
     y->src[8] = h_a_dn;
+    y->src[9] = expert_mask;
 
     ggml_set_op_params_i32(y, 0, ML8_MOE_V1_LAYOUT_VERSION);
     ggml_set_op_params_i32(y, 1, n_embd);
@@ -499,6 +507,31 @@ struct ggml_tensor * ggml_ml8_moe_ffn(
     ggml_set_op_params_i32(y, 11, h_a_dn ? 1 : 0);
     ggml_set_op_params_i32(y, 12, 0);   // act_mode: auto
     return y;
+}
+
+struct ggml_tensor * ggml_ml8_moe_ffn(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * x,
+        struct ggml_tensor  * ids,
+        struct ggml_tensor  * route_w,
+        struct ggml_tensor  * arena,
+        struct ggml_tensor  * off_gate,
+        struct ggml_tensor  * off_up,
+        struct ggml_tensor  * off_down,
+        struct ggml_tensor  * h_a_gu,
+        struct ggml_tensor  * h_a_dn,
+        int                   n_embd,
+        int                   n_ff,
+        int                   n_as,
+        int                   top_k,
+        float                 swiglu_clamp,
+        int                   rot_a_gu,
+        int                   rot_b_gu,
+        int                   rot_a_dn,
+        int                   rot_b_dn) {
+    return ggml_ml8_moe_ffn_masked(ctx, x, ids, route_w, arena, off_gate, off_up, off_down,
+                                   /*expert_mask=*/NULL, h_a_gu, h_a_dn, n_embd, n_ff, n_as, top_k,
+                                   swiglu_clamp, rot_a_gu, rot_b_gu, rot_a_dn, rot_b_dn);
 }
 
 void ggml_ml8_moe_ffn_set_act_mode(struct ggml_tensor * t, int mode) {

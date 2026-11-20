@@ -22,6 +22,7 @@ namespace ml8_moe {
 constexpr int kRouteMaxExperts = 1024;    // n_as upper bound
 constexpr int kRouteMaxTopK    = 16;      // top_k upper bound
 constexpr int kRouteSmallSlots = 1024;    // S = T * top_k <= this: one workgroup, no scratch
+constexpr int kRouteTileRows   = 16;      // rows per tile in the small-path tile list (MT=1 GEMM tile)
 
 // Scratch bytes ml8_moe_route_sort needs for (T, top_k, n_as). Zero when S <= kRouteSmallSlots or
 // the arguments are out of range. Scratch must be device memory of at least this size; it is
@@ -41,9 +42,22 @@ size_t ml8_moe_route_scratch_bytes(int T, int top_k, int n_as);
 //
 // Returns hipErrorInvalidValue for out-of-range T, top_k, n_as or too little scratch; otherwise the
 // result of the last launch (no synchronisation is performed).
+//   mask, tile_e, tile_lt, n_tiles  optional, small path only (S <= kRouteSmallSlots); see
+//              route_small_args. mask applies the ml8_moe_mask_ids rule in the count; the tile list is
+//              the kRouteTileRows-row tiling of the sorted runs. Passing them with S above the small
+//              limit returns hipErrorInvalidValue.
 hipError_t ml8_moe_route_sort(const int32_t* ids, int32_t* sorted, int32_t* off, int32_t* inv,
                               int32_t* n_invalid, void* scratch, size_t scratch_bytes, int T,
-                              int top_k, int n_as, hipStream_t stream);
+                              int top_k, int n_as, hipStream_t stream,
+                              const int32_t* mask = nullptr, int32_t* tile_e = nullptr,
+                              int32_t* tile_lt = nullptr, int32_t* n_tiles = nullptr);
+
+// Expert mask applied to the ids before routing (device only, no host reads, capture-safe):
+//   out[s] = (ids[s] valid && mask[ids[s]] != 0) ? ids[s] : -1
+// Masked-out slots then behave exactly like ids < 0 in the route sort and combine.
+//   ids   int32 [S];  mask int32 [n_as] (device);  out int32 [S] (device, may not alias ids)
+hipError_t ml8_moe_mask_ids(const int32_t* ids, const int32_t* mask, int32_t* out, int S, int n_as,
+                            hipStream_t stream);
 
 // Combine the expert outputs back to tokens:
 //
@@ -62,5 +76,14 @@ hipError_t ml8_moe_route_sort(const int32_t* ids, int32_t* sorted, int32_t* off,
 hipError_t ml8_moe_combine(const uint16_t* y, const int32_t* inv, const float* route_w,
                            const float* add, uint16_t* dst, int T, int top_k, int n_embd,
                            hipStream_t stream);
+
+// WP_WORKER_FUSED_DECODE: ml8_moe_combine (add == nullptr) + bf16 -> f32 cast + ml8_4 wire pack in one launch.
+//   result_f32  f32 [T][n_embd]   = float(dst of ml8_moe_combine), bit for bit
+//   packed      block_ml8_4_wire [T * n_embd / 32] = ml8_4_quantize of those f32 values (the standalone pack kernel's
+//               output); may be device-visible pinned host memory
+//   flag/counter/seq  optional completion flag (see route_combine_pack_kernel); counter must be 0 on entry
+hipError_t ml8_moe_combine_pack(const uint16_t* y, const int32_t* inv, const float* route_w, float* result_f32,
+                                void* packed, uint32_t* flag, uint32_t* counter, uint32_t seq, int T, int top_k,
+                                int n_embd, hipStream_t stream);
 
 }  // namespace ml8_moe

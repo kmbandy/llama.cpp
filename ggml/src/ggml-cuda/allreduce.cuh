@@ -119,3 +119,8 @@ void ggml_cuda_ar_dump_state(const char * reason);
 uint64_t mad_meta_gputime_mark(ggml_backend_t backend, long long device_hint, int kind, int phase,
                                 long long slot, long long subgraph, long long step, uint64_t row_id_in);
 
+// GGML_OP_ML8_WIRE_PACK: f32 device src [ne] -> ml8_4 wire blocks dst (ne / 32 blocks), on `stream`.
+void ggml_cuda_ml8_wire_pack_async(const float * d_src, void * d_dst, int64_t ne, cudaStream_t stream);
+
+// GGML_OP_ML8_WIRE_PACK, GGML_ML8_WIRE_MODE_BF16: f32 device src [ne] -> bf16 wire values dst (2 * ne bytes), on `stream`.
+void ggml_cuda_bf16_wire_pack_async(const float * d_src, void * d_dst, int64_t ne, cudaStream_t stream);

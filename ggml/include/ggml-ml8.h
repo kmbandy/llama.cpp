@@ -216,6 +216,34 @@ GGML_API struct ggml_tensor * ggml_ml8_moe_ffn(
         int                   rot_a_dn,
         int                   rot_b_dn);
 
+// Same as ggml_ml8_moe_ffn, plus an optional per-expert compute mask in src[9]: I32 [n_as] (contiguous),
+// nonzero = this expert is computed locally. Masked-out experts are treated exactly like ids < 0: their
+// slots are dropped on device before routing and their route_w is ignored. The mask is read on device
+// only (no host reads, capture-safe); its contents may change between graph launches. expert_mask NULL
+// is identical to ggml_ml8_moe_ffn. CPU reference (ggml_compute_forward_ml8_moe_ffn) does not support a
+// mask and aborts if one is set.
+GGML_API struct ggml_tensor * ggml_ml8_moe_ffn_masked(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * x,
+        struct ggml_tensor  * ids,
+        struct ggml_tensor  * route_w,
+        struct ggml_tensor  * arena,
+        struct ggml_tensor  * off_gate,
+        struct ggml_tensor  * off_up,
+        struct ggml_tensor  * off_down,
+        struct ggml_tensor  * expert_mask,
+        struct ggml_tensor  * h_a_gu,
+        struct ggml_tensor  * h_a_dn,
+        int                   n_embd,
+        int                   n_ff,
+        int                   n_as,
+        int                   top_k,
+        float                 swiglu_clamp,
+        int                   rot_a_gu,
+        int                   rot_b_gu,
+        int                   rot_a_dn,
+        int                   rot_b_dn);
+
 // FP8_B128 phase 2 (see ggml.h GGML_OP_FP8_QUANT_ROT / GGML_OP_FP8_MUL_MAT
 // doc comments and scripts/calibration/convert_fp8_rotated.py --format
 // fp8_b128 for the full design).

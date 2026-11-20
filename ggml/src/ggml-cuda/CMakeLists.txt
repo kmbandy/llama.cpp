@@ -116,6 +116,9 @@ if (CUDAToolkit_FOUND)
     list(APPEND GGML_HEADERS_CUDA "../../include/ggml-cuda.h")
 
     file(GLOB   GGML_SOURCES_CUDA "*.cu")
+    # hc-fuse/: GGML_OP_HC_READ_DOWN / _MIX (self-contained kernels + adapter)
+    file(GLOB   GGML_SOURCES_CUDA_HC_FUSE "hc-fuse/*.cu")
+    list(APPEND GGML_SOURCES_CUDA ${GGML_SOURCES_CUDA_HC_FUSE})
     file(GLOB   SRCS "template-instances/fattn-tile*.cu")
     # dkq640 tile kernels exceed Pascal (sm_61) shared memory limit (51456 > 49152 bytes)
     # Exclude when building natively for GTX 1070; Ampere+ can handle it

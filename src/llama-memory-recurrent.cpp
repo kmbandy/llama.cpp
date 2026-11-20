@@ -1,6 +1,7 @@
 #include "llama-memory-recurrent.h"
 
 #include "ggml-backend.h"
+#include "ggml-cpu.h"
 #include "llama-impl.h"
 #include "llama-io.h"
 #include "llama-batch.h"
@@ -940,6 +941,7 @@ void llama_memory_recurrent::state_write(llama_io_write_i & io, llama_seq_id seq
 
     std::vector<std::pair<uint32_t, uint32_t>> cell_ranges; // ranges, from inclusive, to exclusive
     std::vector<std::pair<uint32_t, uint32_t>> cell_ranges_data; // logical source row ranges
+    std::vector<gdn_save_row> gdn_rows; // LLAMA_GDN_REPLAY: per saved cell, its delta-net S row
     uint32_t cell_count = 0;
 
     // Count the number of cells with the specified seq_id
@@ -956,7 +958,6 @@ void llama_memory_recurrent::state_write(llama_io_write_i & io, llama_seq_id seq
                 if (seq_id != -1) {
                     GGML_ASSERT(seq_id >= 0 && (size_t) seq_id < rs_idx.size());
                     rs_idx_cur = rs_idx[seq_id];
-                    GGML_ASSERT((!gdn_replay || rs_idx_cur == 0) && "LLAMA_GDN_REPLAY: state save with a pending rollback");
                 } else {
                     bool has_rs_idx = false;
                     for (const llama_seq_id cell_seq_id : cell.seq_id) {
@@ -973,7 +974,22 @@ void llama_memory_recurrent::state_write(llama_io_write_i & io, llama_seq_id seq
                 }
             }
 
-            const uint32_t cell_id = rs_idx_cur * size + (cell.src >= 0 ? cell.src : (int32_t) i);
+            const uint32_t cell_src = cell.src >= 0 ? (uint32_t) cell.src : i;
+
+            if (gdn_replay) {
+                // the delta-net state has no snapshot plane: a pending rollback is replayed on the host from
+                // the base group and the logged tokens; the conv rows still use the rollback plane below
+                gdn_save_row row { cell_src, i, 0, false };
+                if (rs_idx_cur != 0) {
+                    const llama_seq_id seq = seq_id != -1 ? seq_id : *cell.seq_id.begin();
+                    GGML_ASSERT(rs_idx_cur <= gdn_n_logged[seq]);
+                    row.n_replay = gdn_n_logged[seq] - rs_idx_cur;
+                    row.replay   = true;
+                }
+                gdn_rows.push_back(row);
+            }
+
+            const uint32_t cell_id = rs_idx_cur * size + cell_src;
             if (cell_ranges_data.empty() || cell_ranges_data.back().second != cell_id) {
                 cell_ranges_data.emplace_back(cell_id, cell_id + 1);
             } else {
@@ -1014,7 +1030,7 @@ void llama_memory_recurrent::state_write(llama_io_write_i & io, llama_seq_id seq
     io.write(&cell_count, sizeof(cell_count));
 
     state_write_meta(io, cell_ranges, seq_id);
-    state_write_data(io, cell_ranges_data);
+    state_write_data(io, cell_ranges_data, gdn_replay ? &gdn_rows : nullptr);
 }
 
 void llama_memory_recurrent::state_read(llama_io_read_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {
@@ -1067,7 +1083,92 @@ void llama_memory_recurrent::state_write_meta(llama_io_write_i & io, const std::
     }
 }
 
-void llama_memory_recurrent::state_write_data(llama_io_write_i & io, const std::vector<std::pair<uint32_t, uint32_t>> & cell_ranges) const {
+bool llama_memory_recurrent::gdn_replay_row(int32_t il, uint32_t cell, uint32_t n_replay, ggml_type enc, std::vector<uint8_t> & out) const {
+    const ggml_tensor * s = s_l[il];
+    const ggml_tensor * l = l_l[il];
+    GGML_ASSERT(gdn_replay && s != nullptr && l != nullptr && cell < size);
+
+    const int64_t S  = hparams.ssm_d_state; // S_k == S_v
+    const int64_t Hk = hparams.ssm_n_group;
+    const int64_t Hv = hparams.ssm_dt_rank;
+    const int64_t D  = S * S * Hv;          // == n_embd_s (checked at init)
+    const uint32_t K_log = n_rs_seq + 1;
+
+    GGML_ASSERT(D == (int64_t) hparams.n_embd_s() && (int64_t) gdn_log_row == S * Hk + S * Hv + 2 * Hv);
+    GGML_ASSERT(n_replay < K_log);
+
+    // base group: the state before the logged tokens of this cell
+    std::vector<float> st(D);
+    {
+        std::vector<uint8_t> raw(ggml_row_size(s->type, D));
+        ggml_backend_tensor_get(s, raw.data(), (size_t) (size + cell) * ggml_row_size(s->type, D), raw.size());
+        if (s->type == GGML_TYPE_F32) {
+            memcpy(st.data(), raw.data(), raw.size());
+        } else {
+            ggml_get_type_traits(s->type)->to_float(raw.data(), st.data(), D);
+        }
+    }
+
+    if (n_replay > 0) {
+        // logged rows of this cell, one per token: [k (S*Hk) | v (S*Hv) | g (Hv) | b (Hv)]
+        std::vector<float> rows((size_t) n_replay * gdn_log_row);
+        ggml_backend_tensor_get(l, rows.data(), (size_t) (cell * K_log) * l->nb[1], rows.size() * sizeof(float));
+
+        const int64_t T = n_replay;
+        const size_t n_elem = 2 * S * Hk * T + S * Hv * T + 2 * Hv * T + D + S * Hv * (T + S);
+
+        ggml_init_params ip = { n_elem * sizeof(float) + 64 * ggml_tensor_overhead() + ggml_graph_overhead() + 4096, nullptr, false };
+        ggml_context * ctx = ggml_init(ip);
+        GGML_ASSERT(ctx != nullptr);
+
+        ggml_tensor * q  = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, S, Hk, T, 1);
+        ggml_tensor * k  = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, S, Hk, T, 1);
+        ggml_tensor * v  = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, S, Hv, T, 1);
+        ggml_tensor * g  = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 1, Hv, T, 1);
+        ggml_tensor * b  = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 1, Hv, T, 1);
+        ggml_tensor * s0 = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, S, S, Hv, 1);
+
+        // q only shapes the attention output, which is not kept
+        memset(q->data, 0, ggml_nbytes(q));
+        memcpy(s0->data, st.data(), D * sizeof(float));
+
+        for (int64_t t = 0; t < T; ++t) {
+            const float * r = rows.data() + t * gdn_log_row;
+            memcpy((float *) k->data + t * S * Hk, r,                              S * Hk * sizeof(float));
+            memcpy((float *) v->data + t * S * Hv, r + S * Hk,                     S * Hv * sizeof(float));
+            memcpy((float *) g->data + t * Hv,     r + S * Hk + S * Hv,            Hv * sizeof(float));
+            memcpy((float *) b->data + t * Hv,     r + S * Hk + S * Hv + Hv,       Hv * sizeof(float));
+        }
+
+        // the same delta-net recurrence the next graph replays into group 0; output = [attn (S*Hv*T) | state]
+        ggml_tensor * out = ggml_gated_delta_net(ctx, q, k, v, g, b, s0, 1);
+        ggml_cgraph * gf  = ggml_new_graph(ctx);
+        ggml_build_forward_expand(gf, out);
+
+        ggml_cplan plan = ggml_graph_plan(gf, 1, nullptr);
+        std::vector<uint8_t> work(plan.work_size);
+        plan.work_data = work.data();
+        GGML_ASSERT(ggml_graph_compute(gf, &plan) == GGML_STATUS_SUCCESS);
+
+        memcpy(st.data(), (const float *) out->data + S * Hv * T, D * sizeof(float));
+        ggml_free(ctx);
+    }
+
+    // encode as the saved row: f32 as is, otherwise the encoded type (state_write_type)
+    if (enc == GGML_TYPE_F32) {
+        out.resize(D * sizeof(float));
+        memcpy(out.data(), st.data(), out.size());
+    } else {
+        out.resize(ggml_row_size(enc, D));
+        const size_t n = ggml_quantize_chunk(enc, st.data(), out.data(), 0, 1, D, nullptr);
+        GGML_ASSERT(n == out.size());
+    }
+
+    return true;
+}
+
+void llama_memory_recurrent::state_write_data(llama_io_write_i & io, const std::vector<std::pair<uint32_t, uint32_t>> & cell_ranges,
+                                              const std::vector<gdn_save_row> * gdn_rows) const {
     const uint32_t s_trans = 0;
     const uint32_t n_layer = hparams.n_layer();
 
@@ -1129,11 +1230,24 @@ void llama_memory_recurrent::state_write_data(llama_io_write_i & io, const std::
             const uint64_t s_size_row_src = ggml_row_size(s_l[il]->type,  hparams.n_embd_s());
             io.write(&s_size_row, sizeof(s_size_row));
 
-            // Write each logical cell row range. With pending recurrent rollback,
-            // the logical current state may live in a rollback snapshot plane.
-            for (const auto & range : cell_ranges) {
-                const size_t range_size = range.second - range.first;
-                io.write_tensor_as(s_l[il], range.first * s_size_row_src, range_size, hparams.n_embd_s(), s_type_enc);
+            if (gdn_rows != nullptr) {
+                // LLAMA_GDN_REPLAY: one row per cell; a pending rollback is replayed on the host
+                for (const auto & row : *gdn_rows) {
+                    if (row.replay) {
+                        std::vector<uint8_t> buf;
+                        gdn_replay_row(il, row.cell, row.n_replay, s_type_enc, buf);
+                        io.write(buf.data(), buf.size());
+                    } else {
+                        io.write_tensor_as(s_l[il], row.s_row * s_size_row_src, 1, hparams.n_embd_s(), s_type_enc);
+                    }
+                }
+            } else {
+                // Write each logical cell row range. With pending recurrent rollback,
+                // the logical current state may live in a rollback snapshot plane.
+                for (const auto & range : cell_ranges) {
+                    const size_t range_size = range.second - range.first;
+                    io.write_tensor_as(s_l[il], range.first * s_size_row_src, range_size, hparams.n_embd_s(), s_type_enc);
+                }
             }
         }
     } else {
@@ -1532,6 +1646,21 @@ bool llama_memory_recurrent_context::gdn_states_in_place(uint32_t n_seqs, uint32
         return e != nullptr && atoi(e) != 0;
     }();
     if (!enabled || !mem->gdn_replay || is_full || get_n_rs() != n_seqs || n_seq_tokens > mem->n_rs_seq + 1) {
+        return false;
+    }
+    for (uint32_t i = 0; i < n_seqs; ++i) {
+        const uint32_t cell = mem->head + i;
+        if (mem->cells[cell].src0 != (int32_t) cell) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// decode sequence lanes split the ubatch's recurrent rows between lanes; each lane must only read and write
+// its own rows, which holds only when every cell is self-sourced and there are no extra copy rows
+bool llama_memory_recurrent_context::lane_safe(uint32_t n_seqs) const {
+    if (get_n_rs() != n_seqs) {
         return false;
     }
     for (uint32_t i = 0; i < n_seqs; ++i) {

@@ -252,6 +252,13 @@ public:
     // borrow promoted a still-speculative (prefetched, unused) entry.
     bool borrow(int page_idx, const void ** src_out, Handle * handle_out, bool demand = true,
                bool prefill_hint = false, int * promoted_tag_out = nullptr);
+    // WP_RAM_HIT_INLINE: hit-only, never-waiting borrow. Succeeds only when
+    // page_idx is Resident right now, and then does exactly what borrow()
+    // does. Never reserves (no begin_read), never waits, never evicts. On
+    // false nothing is borrowed and no lookup counter moves, so the caller
+    // can fall back to the reader path without double counting a miss.
+    bool try_borrow(int page_idx, const void ** src_out, Handle * handle_out, bool demand = true,
+                    bool prefill_hint = false, int * promoted_tag_out = nullptr);
     // WP_WORKER_TWO_IN_FLIGHT (S5): one-lock, never-waiting borrow-or-reserve
     // for a lookahead acquisition. Hit: a demand borrow (handle = borrow token,
     // same accounting as borrow()). Reserved: the entry is Reading and owned by

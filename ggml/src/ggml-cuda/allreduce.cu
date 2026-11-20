@@ -1732,6 +1732,39 @@ GGML_BACKEND_API bool ggml_cuda_expert_wire_pack_ml8_4(const float * src, void *
     return ggml_cuda_expert_wire_pack_ml8_4_timed(src, dst, ne, nullptr);
 }
 
+// GGML_OP_ML8_WIRE_PACK (WP_ISSUE_GPU_PACK): the same ml8_4 pack kernel as the two expert-pack paths above, run
+// in-graph on `stream` over the whole [n_values] activation matrix. Blocks are independent 32-value groups and the
+// matrix is row-major with n_embd % 32 == 0, so this yields the same bytes as the per-chunk host-driven pack.
+void ggml_cuda_ml8_wire_pack_async(const float * d_src, void * d_dst, int64_t ne, cudaStream_t stream) {
+    ggml_cuda_ar_codec_pack_ml8_4<float>(d_src, d_dst, ne, stream);
+}
+
+// GGML_OP_ML8_WIRE_PACK, bf16 mode (WP_EXPERT_WIRE=bf16): the same bits as ggml_compute_fp32_to_bf16() in
+// ggml-impl.h, which is what the CPU encoder (pipe_expert_wire_pack_matrix -> ggml_fp32_to_bf16_row) writes:
+// round to nearest even on the upper 16 bits, NaN forced quiet (| 64). Grid-stride, so any ne fits the grid cap.
+static __global__ void ggml_cuda_wire_pack_bf16_kernel(const float * __restrict__ src, uint16_t * __restrict__ dst,
+                                                       int64_t n) {
+    for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n;
+         i += (int64_t) gridDim.x * blockDim.x) {
+        const uint32_t u = __float_as_uint(src[i]);
+        uint16_t h;
+        if ((u & 0x7fffffffu) > 0x7f800000u) {
+            h = (uint16_t) ((u >> 16) | 64u);
+        } else {
+            h = (uint16_t) ((u + (0x7fffu + ((u >> 16) & 1u))) >> 16);
+        }
+        dst[i] = h;
+    }
+}
+
+void ggml_cuda_bf16_wire_pack_async(const float * d_src, void * d_dst, int64_t ne, cudaStream_t stream) {
+    if (ne <= 0) {
+        return;
+    }
+    const int blocks = (int) std::min<int64_t>((ne + 255) / 256, 1024);
+    ggml_cuda_wire_pack_bf16_kernel<<<blocks, 256, 0, stream>>>(d_src, static_cast<uint16_t *>(d_dst), ne);
+}
+
 // src is already a device pointer (the worker's result tensor). One kernel,
 // then a download of the packed blocks. No upload of the float partial.
 extern "C" GGML_BACKEND_API bool ggml_cuda_expert_wire_pack_ml8_4_device(const float * src, void * dst, int64_t ne) {
@@ -1787,6 +1820,88 @@ extern "C" GGML_BACKEND_API bool ggml_cuda_expert_wire_pack_ml8_4_device(const f
         const int64_t nb = n / QK_ML8_WIRE;
         ggml_cuda_ar_codec_pack_ml8_4<float>(src + off, s.d_dst, n, s.stream);
         if (cudaMemcpyAsync(out + (off / QK_ML8_WIRE), s.d_dst, nb * sizeof(block_ml8_4_wire),
+                            cudaMemcpyDeviceToHost, s.stream) != cudaSuccess) {
+            return false;
+        }
+    }
+    return cudaStreamSynchronize(s.stream) == cudaSuccess;
+}
+
+// Device-side f32 -> bf16 bits, identical to ggml_compute_fp32_to_bf16 (ggml-impl.h):
+// NaN -> (bits >> 16) | 64, otherwise round-to-nearest-even.
+static __device__ __forceinline__ uint16_t ggml_cuda_expert_result_f32_to_bf16_bits(float f) {
+    const uint32_t bits = __float_as_uint(f);
+    if ((bits & 0x7fffffffu) > 0x7f800000u) {
+        return (uint16_t) ((bits >> 16) | 64u);
+    }
+    return (uint16_t) ((bits + (0x7fffu + ((bits >> 16) & 1u))) >> 16);
+}
+
+static __global__ void ggml_cuda_expert_result_bf16_kernel(const float * __restrict__ src, uint16_t * __restrict__ dst, int64_t n) {
+    const int64_t stride = (int64_t) gridDim.x * blockDim.x;
+    for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += stride) {
+        dst[i] = ggml_cuda_expert_result_f32_to_bf16_bits(src[i]);
+    }
+}
+
+// src is device f32 (the worker's result tensor). Converts to bf16 bits on the device and
+// downloads only the 2-byte values into h_dst (pinned or pageable host memory). Same
+// scratch/stream/mutex structure as ggml_cuda_expert_wire_pack_ml8_4_device. False on any
+// failure; the caller then falls back to the f32 readback.
+extern "C" GGML_BACKEND_API bool ggml_cuda_expert_result_bf16_device(const float * d_src, uint16_t * h_dst, int64_t ne) {
+    if (d_src == nullptr || h_dst == nullptr || ne <= 0) {
+        return false;
+    }
+#if defined(GGML_USE_HIP)
+    hipPointerAttribute_t attr;
+    if (hipPointerGetAttributes(&attr, d_src) != hipSuccess || attr.type != hipMemoryTypeDevice) {
+        return false;
+    }
+#else
+    cudaPointerAttributes attr;
+    if (cudaPointerGetAttributes(&attr, d_src) != cudaSuccess || attr.type != cudaMemoryTypeDevice) {
+        return false;
+    }
+#endif
+    const int dev = attr.device;
+    constexpr int64_t k_chunk = 1 << 20;
+    constexpr int     k_threads = 256;
+    constexpr int64_t k_max_blocks = 1024;
+    struct scratch {
+        int          dev    = -1;
+        cudaStream_t stream = nullptr;
+        uint16_t *   d_dst  = nullptr;
+    };
+    static std::mutex mu;
+    if (dev < 0 || dev >= GGML_CUDA_MAX_DEVICES) {
+        return false;
+    }
+    static scratch s_dev[GGML_CUDA_MAX_DEVICES];
+    scratch & s = s_dev[dev];
+    std::lock_guard<std::mutex> lock(mu);
+    if (s.stream == nullptr || s.dev != dev) {
+        if (s.d_dst != nullptr) { cudaFree(s.d_dst); s.d_dst = nullptr; }
+        if (s.stream != nullptr) { cudaStreamDestroy(s.stream); s.stream = nullptr; }
+        ggml_cuda_set_device(dev);
+        if (cudaStreamCreateWithFlags(&s.stream, cudaStreamNonBlocking) != cudaSuccess) {
+            return false;
+        }
+        if (cudaMalloc(reinterpret_cast<void **>(&s.d_dst), k_chunk * sizeof(uint16_t)) != cudaSuccess) {
+            cudaStreamDestroy(s.stream);
+            s.stream = nullptr;
+            return false;
+        }
+        s.dev = dev;
+    }
+    for (int64_t off = 0; off < ne; off += k_chunk) {
+        const int64_t n = std::min(k_chunk, ne - off);
+        const int64_t blocks = std::min(k_max_blocks, (n + k_threads - 1) / k_threads);
+        ggml_cuda_expert_result_bf16_kernel<<<(unsigned int) blocks, k_threads, 0, s.stream>>>(
+            d_src + off, s.d_dst, n);
+        if (cudaGetLastError() != cudaSuccess) {
+            return false;
+        }
+        if (cudaMemcpyAsync(h_dst + off, s.d_dst, n * sizeof(uint16_t),
                             cudaMemcpyDeviceToHost, s.stream) != cudaSuccess) {
             return false;
         }
@@ -1854,11 +1969,36 @@ std::mutex             g_expert_unpack_mu;
 expert_unpack_scratch  g_expert_unpack_scratch;
 } // namespace
 
-extern "C" GGML_BACKEND_API bool ggml_cuda_expert_wire_unpack_ml8_4_fold(
-        const uint8_t * packed, int64_t ne, bool accumulate) {
+// Switches the raw HIP device to `device` (physical ordinal, -1 = keep current) and restores the previous one on
+// scope exit. No-op when the device already matches, so the default path is unchanged.
+namespace {
+struct expert_unpack_device_guard {
+    int prev = -1;
+    explicit expert_unpack_device_guard(int device) {
+        if (cudaGetDevice(&prev) != cudaSuccess) {
+            prev = -1;
+        }
+        if (device >= 0 && device != prev) {
+            (void) cudaSetDevice(device);
+        } else {
+            prev = -1;   // nothing to restore
+        }
+    }
+    ~expert_unpack_device_guard() {
+        if (prev >= 0) {
+            (void) cudaSetDevice(prev);
+        }
+    }
+};
+} // namespace
+
+// device: physical HIP ordinal the dequant runs on (the expert card). -1 = the calling thread's current device.
+extern "C" GGML_BACKEND_API bool ggml_cuda_expert_wire_unpack_ml8_4_fold_on(
+        int device, const uint8_t * packed, int64_t ne, bool accumulate) {
     if (packed == nullptr || ne <= 0 || (ne % QK_ML8_WIRE) != 0) {
         return false;
     }
+    expert_unpack_device_guard guard(device);
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess) {
         return false;
@@ -1908,6 +2048,12 @@ extern "C" GGML_BACKEND_API bool ggml_cuda_expert_wire_unpack_ml8_4_fold(
     return cudaGetLastError() == cudaSuccess;
 }
 
+// Legacy entry point: dequant on the calling thread's current device.
+extern "C" GGML_BACKEND_API bool ggml_cuda_expert_wire_unpack_ml8_4_fold(
+        const uint8_t * packed, int64_t ne, bool accumulate) {
+    return ggml_cuda_expert_wire_unpack_ml8_4_fold_on(-1, packed, ne, accumulate);
+}
+
 // Sync the dedicated stream and D2H the first `ne` elements of the
 // accumulator into `dst` (host). Must follow one or more _fold() calls with
 // the same `ne`.
@@ -1920,6 +2066,8 @@ extern "C" GGML_BACKEND_API bool ggml_cuda_expert_wire_unpack_ml8_4_download(flo
     if (s.stream == nullptr || ne > s.cap) {
         return false;
     }
+    // the stream and accumulator belong to s.dev: run the D2H there, whatever device the caller has current
+    expert_unpack_device_guard guard(s.dev);
     if (cudaMemcpyAsync(dst, s.d_acc, (size_t) ne * sizeof(float),
                         cudaMemcpyDeviceToHost, s.stream) != cudaSuccess) {
         return false;
@@ -1927,6 +2075,198 @@ extern "C" GGML_BACKEND_API bool ggml_cuda_expert_wire_unpack_ml8_4_download(flo
     return cudaStreamSynchronize(s.stream) == cudaSuccess;
 }
 
+
+// Worker side of the same wire (WP_WORKER_WIRE_GPU_UNPACK): the request's packed ml8_4 activation goes up
+// as-is and is dequantized straight into the expert graph's f32 input tensor, on the backend's compute stream
+// so it orders with the previous graph that still reads the input and with the one that reads it next.
+// pad_bytes after the ne values are zeroed (the io_cols padding columns). packed may be pageable: the
+// pageable H2D stages synchronously, so the caller's bytes are free once this returns.
+extern "C" GGML_BACKEND_API bool ggml_backend_cuda_expert_wire_unpack_ml8_4_to(
+        ggml_backend_t backend, const void * packed, float * dst, int64_t ne, size_t pad_bytes) {
+    if (backend == nullptr || packed == nullptr || dst == nullptr || ne <= 0 || (ne % QK_ML8_WIRE) != 0) {
+        return false;
+    }
+    auto * cuda_ctx = static_cast<ggml_backend_cuda_context *>(backend->context);
+    struct scratch {
+        block_ml8_4_wire * d_src = nullptr;
+        int64_t            cap   = 0;   // blocks
+    };
+    static std::mutex mu;
+    static scratch    s_dev[GGML_CUDA_MAX_DEVICES];
+    if (cuda_ctx->device < 0 || cuda_ctx->device >= GGML_CUDA_MAX_DEVICES) {
+        return false;
+    }
+    std::lock_guard<std::mutex> lock(mu);
+    scratch & s = s_dev[cuda_ctx->device];
+    ggml_cuda_set_device(cuda_ctx->device);
+    cudaStream_t stream = cuda_ctx->stream();
+    const int64_t nb = ne / QK_ML8_WIRE;
+    if (nb > s.cap) {
+        const int64_t bucket  = 1 << 15;   // 1 Mi values
+        const int64_t new_cap = ((nb + bucket - 1) / bucket) * bucket;
+        block_ml8_4_wire * fresh = nullptr;
+        // the old scratch may still feed a queued kernel on this stream
+        if (cudaStreamSynchronize(stream) != cudaSuccess ||
+            cudaMalloc(reinterpret_cast<void **>(&fresh), (size_t) new_cap * sizeof(block_ml8_4_wire)) != cudaSuccess) {
+            return false;
+        }
+        if (s.d_src != nullptr) { cudaFree(s.d_src); }
+        s.d_src = fresh;
+        s.cap   = new_cap;
+    }
+    if (cudaMemcpyAsync(s.d_src, packed, (size_t) nb * sizeof(block_ml8_4_wire), cudaMemcpyHostToDevice, stream) != cudaSuccess) {
+        return false;
+    }
+    ggml_cuda_expert_wire_unpack_ml8_4_kernel<<<ggml_cuda_ar_codec_grid((int) nb), 256, 0, stream>>>(
+        s.d_src, dst, (int) nb, false);
+    if (pad_bytes > 0 && cudaMemsetAsync(dst + ne, 0, pad_bytes, stream) != cudaSuccess) {
+        return false;
+    }
+    return cudaGetLastError() == cudaSuccess;
+}
+
+// WP_WORKER_CHUNK_PIPELINE helpers (expert worker only). Everything below either enqueues on the backend's
+// COMPUTE stream or records/waits on an event; none of them synchronizes the stream.
+
+// Enqueue on the backend's compute stream: ml8_4 pack of the ne device f32 values at d_src into d_scratch
+// (device, >= ne/32*18 bytes), then D2H of the packed blocks into h_dst (pinned host, >= ne/32*18 bytes),
+// then record done_event (nullable) after the copy. Stream order makes later work on the same backend
+// wait for the pack and copy; the host must wait on done_event before reading h_dst.
+extern "C" GGML_BACKEND_API bool ggml_cuda_expert_wire_pack_ml8_4_enqueue(
+        ggml_backend_t backend, const float * d_src, void * d_scratch, void * h_dst, int64_t ne, void * done_event) {
+    if (backend == nullptr || d_src == nullptr || d_scratch == nullptr || h_dst == nullptr ||
+            ne <= 0 || (ne % QK_ML8_WIRE) != 0) {
+        return false;
+    }
+    auto * cuda_ctx = static_cast<ggml_backend_cuda_context *>(backend->context);
+    if (cuda_ctx->device < 0 || cuda_ctx->device >= GGML_CUDA_MAX_DEVICES) {
+        return false;
+    }
+    ggml_cuda_set_device(cuda_ctx->device);
+    cudaStream_t stream = cuda_ctx->stream();
+    const int64_t nb = ne / QK_ML8_WIRE;
+    auto * d_blocks = static_cast<block_ml8_4_wire *>(d_scratch);
+    ggml_cuda_ar_codec_pack_ml8_4<float>(d_src, d_blocks, ne, stream);
+    if (cudaMemcpyAsync(h_dst, d_blocks, (size_t) nb * sizeof(block_ml8_4_wire),
+                        cudaMemcpyDeviceToHost, stream) != cudaSuccess) {
+        return false;
+    }
+    if (done_event != nullptr && cudaEventRecord(static_cast<cudaEvent_t>(done_event), stream) != cudaSuccess) {
+        return false;
+    }
+    return true;
+}
+
+// WP_WORKER_FUSED_DECODE, non-zero-copy result: D2H of the packed blocks the fused combine kernel wrote into device
+// scratch, then record done_event. (Same copy and event as the tail of ggml_cuda_expert_wire_pack_ml8_4_enqueue.)
+extern "C" GGML_BACKEND_API bool ggml_cuda_expert_wire_d2h_enqueue(
+        ggml_backend_t backend, const void * d_src, void * h_dst, size_t nbytes, void * done_event) {
+    if (backend == nullptr || d_src == nullptr || h_dst == nullptr || nbytes == 0) {
+        return false;
+    }
+    auto * cuda_ctx = static_cast<ggml_backend_cuda_context *>(backend->context);
+    if (cuda_ctx->device < 0 || cuda_ctx->device >= GGML_CUDA_MAX_DEVICES) {
+        return false;
+    }
+    ggml_cuda_set_device(cuda_ctx->device);
+    cudaStream_t stream = cuda_ctx->stream();
+    if (cudaMemcpyAsync(h_dst, d_src, nbytes, cudaMemcpyDeviceToHost, stream) != cudaSuccess) {
+        return false;
+    }
+    if (done_event != nullptr && cudaEventRecord(static_cast<cudaEvent_t>(done_event), stream) != cudaSuccess) {
+        return false;
+    }
+    return true;
+}
+
+// WP_WORKER_RESULT_ZEROCOPY: single-flag completion for the pack. Written by a 1-thread kernel that is stream-ordered
+// after the pack kernel, so the packed bytes are visible in host memory before the flag.
+static __global__ void ggml_cuda_expert_wire_flag_kernel(volatile uint32_t * flag, uint32_t value) {
+    __threadfence_system();
+    *flag = value;
+    __threadfence_system();
+}
+
+// Zero-copy variant of ggml_cuda_expert_wire_pack_ml8_4_enqueue: the pack kernel writes the blocks directly into
+// h_dst_dev (device-visible address of pinned host memory, see ggml_backend_cuda_wp_host_dev_ptr), so there is no
+// device scratch, no D2H copy command and no event. A second tiny kernel then writes `seq` to flag_dev (also pinned).
+// The host polls the flag; it must wait until *flag == seq before reading the blocks.
+extern "C" GGML_BACKEND_API bool ggml_cuda_expert_wire_pack_ml8_4_enqueue_zc(
+        ggml_backend_t backend, const float * d_src, void * h_dst_dev, void * flag_dev, int64_t ne, uint32_t seq) {
+    if (backend == nullptr || d_src == nullptr || h_dst_dev == nullptr || flag_dev == nullptr ||
+            ne <= 0 || (ne % QK_ML8_WIRE) != 0) {
+        return false;
+    }
+    auto * cuda_ctx = static_cast<ggml_backend_cuda_context *>(backend->context);
+    if (cuda_ctx->device < 0 || cuda_ctx->device >= GGML_CUDA_MAX_DEVICES) {
+        return false;
+    }
+    ggml_cuda_set_device(cuda_ctx->device);
+    cudaStream_t stream = cuda_ctx->stream();
+    ggml_cuda_ar_codec_pack_ml8_4<float>(d_src, static_cast<block_ml8_4_wire *>(h_dst_dev), ne, stream);
+    ggml_cuda_expert_wire_flag_kernel<<<1, 1, 0, stream>>>(static_cast<volatile uint32_t *>(flag_dev), seq);
+    return cudaGetLastError() == cudaSuccess;
+}
+
+// Host spin on an event: cudaEventQuery loop instead of cudaEventSynchronize (which parks the thread in the runtime and
+// pays a wakeup). After spin_ns without completion it falls back to the blocking wait, so a stuck GPU does not burn a core.
+extern "C" GGML_BACKEND_API bool ggml_backend_cuda_pipe_event_wait_spin(void * ev, uint64_t spin_ns) {
+    if (ev == nullptr) {
+        return false;
+    }
+    const auto t0 = std::chrono::steady_clock::now();
+    for (;;) {
+        const cudaError_t err = cudaEventQuery(static_cast<cudaEvent_t>(ev));
+        if (err == cudaSuccess) {
+            return true;
+        }
+        if (err != cudaErrorNotReady) {
+            (void) cudaGetLastError();
+            return false;
+        }
+        if ((uint64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now() - t0).count() > spin_ns) {
+            break;
+        }
+    }
+    return cudaEventSynchronize(static_cast<cudaEvent_t>(ev)) == cudaSuccess;
+}
+
+// Event handles for the pipeline. Created with timing disabled; freed by the caller.
+extern "C" GGML_BACKEND_API void * ggml_backend_cuda_pipe_event_new(void) {
+    cudaEvent_t ev = nullptr;
+    if (cudaEventCreateWithFlags(&ev, cudaEventDisableTiming) != cudaSuccess) {
+        return nullptr;
+    }
+    return ev;
+}
+
+extern "C" GGML_BACKEND_API void ggml_backend_cuda_pipe_event_free(void * ev) {
+    if (ev != nullptr) {
+        cudaEventDestroy(static_cast<cudaEvent_t>(ev));
+    }
+}
+
+// Record ev on the backend's compute stream (completes when all work enqueued so far on it has run).
+extern "C" GGML_BACKEND_API bool ggml_backend_cuda_pipe_event_record(ggml_backend_t backend, void * ev) {
+    if (backend == nullptr || ev == nullptr) {
+        return false;
+    }
+    auto * cuda_ctx = static_cast<ggml_backend_cuda_context *>(backend->context);
+    if (cuda_ctx->device < 0 || cuda_ctx->device >= GGML_CUDA_MAX_DEVICES) {
+        return false;
+    }
+    ggml_cuda_set_device(cuda_ctx->device);
+    return cudaEventRecord(static_cast<cudaEvent_t>(ev), cuda_ctx->stream()) == cudaSuccess;
+}
+
+// Host-side wait for ev (cudaEventSynchronize). Blocks only the calling thread.
+extern "C" GGML_BACKEND_API bool ggml_backend_cuda_pipe_event_wait(void * ev) {
+    if (ev == nullptr) {
+        return false;
+    }
+    return cudaEventSynchronize(static_cast<cudaEvent_t>(ev)) == cudaSuccess;
+}
 
 // ml8-8r: scale-free E4M3. Elementwise, so it needs no block machinery -- and
 // rank symmetry still holds because both partials are rounded identically.

@@ -9,7 +9,19 @@
 #include <string>
 #include <vector>
 
+struct ggml_tensor;
+class pipe_doorbell_segment;
+
 namespace pipe_expert_dispatcher {
+
+// WP_DOORBELL ring plan, read from the same env as the graph (defined in pipe-expert-dispatch-graph.cpp).
+// depth = WP_WAIT_RING_SLOTS (ring entries); cap = tokens per ring entry. prereqs_ok: WP_ASYNC_ISSUE_DECODE and the
+// GPU-flag wait mode are on, the only publish path a doorbell layer takes; on false, *why names the missing knob.
+int64_t wp_doorbell_ring_depth();
+int64_t wp_doorbell_ring_cap_tokens();
+bool    wp_doorbell_prereqs_ok(std::string * why);
+// Entries of the shm tag -> layer table (OPAQUE block, layer -1, group 0, ring_index 0): int32 layer per publish tag.
+int64_t wp_doorbell_tag_slots();
 
 struct endpoint {
     std::string host;
@@ -176,11 +188,21 @@ struct deferral_stats {
 // spine process (no 34-hop loopback RPC). Factory may return nullptr to
 // keep the socket path. Called from llama-server via
 // wp_expert_worker::install_inproc_factory().
+//
+// Async contract (WP_TRUNK_INPROC_ASYNC_MIN_TOKENS): try_submit() hands the request to the
+// backend and returns at once with a ticket; collect() blocks until that job's partial is
+// ready. try_submit() returns false (request untouched) when the backend declines -- lanes
+// full, or a graph capture is open -- and the caller then uses dispatch(). dispatch() is
+// submit + collect and must be called with no ticket outstanding on the same request.
 class inproc_backend {
   public:
     virtual ~inproc_backend() = default;
     virtual pipe_expert_hello hello() = 0;
-    virtual pipe_expert_partial dispatch(const pipe_expert_dispatch_req & request) = 0;
+    // dispatch() CONSUMES the request (the engine moves its activations).
+    virtual pipe_expert_partial dispatch(pipe_expert_dispatch_req & request) = 0;
+    virtual bool try_submit(pipe_expert_dispatch_req & request, uint64_t & ticket,
+                            const char ** decline_reason) = 0;
+    virtual pipe_expert_partial collect(uint64_t ticket) = 0;
 };
 
 using inproc_backend_factory = std::unique_ptr<inproc_backend> (*)(const endpoint &);
@@ -205,8 +227,12 @@ class dispatcher {
 
     // layer_n_expert: per-layer expert count for layers narrower than the
     // model-wide n_expert (e.g. DeepSeek-V4.1 MTP stages); absent = n_expert.
+    // last_layer: last main-stack layer (n_layer-1); used only by WP_DISPATCH_ALLOW_LOCAL_ONLY=1, -1 = unknown.
     explicit dispatcher(const std::vector<endpoint> & endpoints,
-                        const std::map<int32_t, int32_t> & layer_n_expert = {});
+                        const std::map<int32_t, int32_t> & layer_n_expert = {},
+                        int32_t last_layer = -1,
+                        int32_t n_embd_hint = 0, int32_t n_ff_exp_hint = 0,
+                        int32_t n_expert_hint = 0, int32_t n_expert_used_hint = 0);
     ~dispatcher();
 
     dispatcher(const dispatcher &)             = delete;
@@ -239,6 +265,9 @@ class dispatcher {
     // awaits them and returns the folded partial. dispatch() is
     // begin+finish. Up to two explicit handles may be open; a third begin or
     // a finish with no matching handle throws.
+    // WP_ISSUE_OFFLOAD: begin_dispatch may run on one thread while finish_dispatch
+    // for the other open handle runs on another; that is allowed only when
+    // offload_safe() is true. Shared state is locked as noted in impl.
     dispatch_handle begin_dispatch(int32_t                           layer,
                                    uint64_t                          seq_id,
                                    uint32_t                          n_tokens,
@@ -248,7 +277,18 @@ class dispatcher {
                                    uint32_t                          chunk_index = 0,
                                    const std::vector<pipe_expert_assignment> * layer_assignments = nullptr,
                                    uint32_t                          layer_n_tokens = 0,
-                                   const char *                      caller_tag = "dispatcher::begin_dispatch");
+                                   const char *                      caller_tag = "dispatcher::begin_dispatch",
+                                   int32_t                           devplane_slot_index = -1,
+                                   int64_t                           devplane_row0 = 0,
+                                   const uint8_t *                   prepacked_activations = nullptr);
+    // WP_ISSUE_GPU_PACK: true when begin_dispatch can take activations already packed to the wire dtype
+    // (prepacked_activations, n_tokens * pipe_expert_wire_row_bytes(n_embd) bytes, row-major) instead of f32.
+    // False when any worker is in-process or shm (needs real f32 rows) or dedup_activations is latched.
+    // Equal to prepacked_wire_dtype_ok() && prepacked_topology_ok(); the split lets the graph report a wire-dtype-only
+    // rejection (AR_WIRE_DTYPE) separately from the topology reasons.
+    bool accepts_prepacked_activations(int32_t n_embd) const;
+    bool prepacked_wire_dtype_ok() const;
+    bool prepacked_topology_ok(int32_t n_embd) const;
     std::vector<float> finish_dispatch();
     std::vector<float> finish_dispatch(dispatch_handle handle);
     std::vector<float> finish_dispatch(dispatch_handle handle, dispatch_stats * stats);
@@ -259,6 +299,12 @@ class dispatcher {
     // value to decide whether to emit the two-handle dispatch topology.
     int dispatch_chunks() const;
     dispatch_stats stats_for(dispatch_handle handle) const;
+
+    // WP_DISPATCH_DEVICE_PLANE: the spine-side device slot for `slot` (0 = group 0 / non-lane, 1 = group 1), or
+    // nullptr when the plane is off or no worker engaged. A real buffer tensor on the spine's GPU, n_embd x
+    // devplane_max_tokens(). Engaged workers read rows from it through the IPC handle the attach frame sent.
+    ggml_tensor * devplane_slot(int32_t slot) const;
+    uint32_t      devplane_max_tokens() const;
 
     // Snapshot the transport timings for `layer`'s current dispatch. Zero when
     // WP_DS4_LAYER_TRACE is unset.
@@ -293,7 +339,28 @@ class dispatcher {
     const std::string &              model_identity() const;
     const std::vector<worker_info> & workers() const;
 
+    // WP_DOORBELL (default off): the shm segment shared with the single worker, once its DOORBELL_ATTACH was accepted.
+    // nullptr = socket path (flag off, or the attach refused; the reason is logged once at connect). Its ring blocks
+    // (WAIT_CTRL, WAIT_DATA, RING_PACKED, RING_IDS, RING_WTS, RING_VALID per ring entry) are allocated eagerly at
+    // connect. Owned by the dispatcher.
+    pipe_doorbell_segment *          doorbell_segment() const;
+    float                            doorbell_swiglu_clamp() const;
+
+    // WP_LOCAL_EXPERT_OWNER=<owner> (with WP_LOCAL_EXPERT_PLACEMENT=<file>, optional
+    // WP_LOCAL_EXPERT_PLACEMENT_DEFAULT=1): every (layer, expert) pair the placement
+    // assigns to <owner> is LOCAL. Local pairs are never planned, packed, or sent to a
+    // worker, and begin_dispatch() rejects them. Unset = feature off, nothing is local.
+    // Returns a per-layer host table with n_expert(layer) entries (1 = local, 0 = remote),
+    // or an empty vector when the feature is off or <layer> has no local pair. The
+    // reference stays valid for the dispatcher's lifetime; it is built once in build_routes().
+    bool                             local_experts_enabled() const;
+    const std::vector<uint8_t> &     local_expert_mask(int32_t layer) const;
+
     size_t                 in_flight_requests() const;
+    // WP_ISSUE_OFFLOAD: true when begin_dispatch (one thread) may interleave with
+    // finish_dispatch (another thread) on this dispatcher. False with deferral
+    // (WP_DEFER_K > 0), dedup activations, or any in-process worker.
+    bool                   offload_safe() const;
     const dispatch_stats & last_dispatch_stats() const;
     const deferral_stats & get_deferral_stats() const;
     int                    defer_k() const;
