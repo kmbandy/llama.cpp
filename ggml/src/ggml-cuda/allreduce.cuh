@@ -14,9 +14,11 @@ void ggml_cuda_ar_wait_logged(cudaStream_t stream, cudaEvent_t event, const char
 // Opaque pipeline context -- owns all pinned buffers, streams, and events.
 struct ggml_cuda_ar_pipeline;
 
-// Allocate a pipeline for n_devices GPUs.
-// devices[] holds the GPU device IDs in rank order.
-// Returns nullptr on allocation failure.
+// Allocate a pipeline for n_devices (2 or more) GPUs.
+// devices[] holds the ggml device IDs in rank order (virtual IDs under GGML_CUDA_DEVICES).
+// n_devices == 2 uses the duplex/copy/chunked protocols; n_devices > 2 uses the synchronous
+// staged n-party path (see ggml_cuda_ar_allreduce_nway in allreduce.cu).
+// Returns nullptr when the pipeline cannot be built (too few devices, peer/mapping/alloc failure).
 ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(
     const int * devices, size_t n_devices);
 
@@ -31,7 +33,8 @@ void ggml_cuda_ar_pipeline_free(ggml_cuda_ar_pipeline * pipeline);
 // two-ubatch overlap needs.  When the pipeline's transport cannot run a
 // given call asynchronously (legacy copy-engine transport, chunked-kernel
 // size class, oversize payload) begin() performs the whole reduce and marks
-// the op not pending; end() is then a no-op.
+// the op not pending; end() is then a no-op.  For n_devices > 2 every call
+// takes that synchronous route.
 struct ggml_cuda_ar_op {
     bool      pending   = false;
     int       slot      = -1;

@@ -489,7 +489,6 @@ static void test_bucket_rate() {
 }
 
 int main(int argc, char ** argv) {
-    const std::string real_blob = argc > 1 ? argv[1] : "/home/kmbandy/models/bge-small-en-v1.5-q8_0.gguf";
     const fs::path tmp = fs::temp_directory_path() / ("wp-thermal-test-" + std::to_string(::getpid()));
     fs::remove_all(tmp);
     fs::create_directories(tmp);
@@ -497,7 +496,9 @@ int main(int argc, char ** argv) {
     test_thresholds();
     test_sensor_files(tmp);
     test_discovery_fake_tree(tmp);
-    test_discovery_real(real_blob);
+    if (argc > 1) {
+        test_discovery_real(argv[1]);   // optional: a real blob file on this machine
+    }
     test_state_transitions();
     test_format_transition();
     test_aimd();

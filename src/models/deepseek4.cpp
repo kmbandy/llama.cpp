@@ -622,11 +622,11 @@ ggml_tensor * llama_model_deepseek4::graph::build_hc_sinkhorn(
     // backend splitter treats as per-row (ggml-backend-meta.cpp handle_per_row
     // asserts only axis != 0), but Sinkhorn couples BOTH ne0 and ne1 within a
     // token. Split across devices mid-chain, the coupling is severed and the
-    // result is silently wrong. Measured on ROCm0+ROCm1: the graph form decodes
+    // result is silently wrong. Measured on two GPUs: the graph form decodes
     // " 1.1.1.1.1..." while this fused op decodes coherent prose, at two
     // different pool sizes; single-device is fine either way. A single node
     // cannot be split mid-computation, which is the fix.
-    // The two forms agree to 1.2e-07 (CPU) and 1.5e-07 (ROCm0) when compared
+    // The two forms agree to 1.2e-07 (CPU) and 1.5e-07 (GPU) when compared
     // directly in one graph -- see the cmp harnesses in the session notes.
     static const bool use_fused = []() {
         const char * v = std::getenv("WP_DS4_FUSED_SINKHORN");

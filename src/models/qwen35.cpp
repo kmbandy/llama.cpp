@@ -971,7 +971,7 @@ ggml_tensor * llama_model_qwen35::graph::build_layer_ffn(ggml_tensor * cur, cons
     // between ffn_up/ffn_gate and ffn_down run in bf16. Extending bf16
     // through the rest of the graph (build_norm's RMS_NORM+MUL, Qcur/Kcur/
     // Vcur, the residual adds) was not completed in this pass; see the report.
-    // Default ON since 2026-10-16 (R9700, Qwen3.8-27B ml8-4: 16k prefill
+    // Default ON since 2026-10-16 (Qwen3.8-27B ml8-4: 16k prefill
     // 2700 -> 2765 t/s, NLL 2.5276 -> 2.5287 over 32 x 119 tokens);
     // LLAMA_ACT_BF16=0 keeps the FFN intermediates f32.
     static const bool act_bf16_env = [] {

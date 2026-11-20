@@ -321,22 +321,6 @@ __global__ void late_wait_kernel(const uint64_t * want, const uint64_t * have, c
     }
 }
 
-static long long ticks_per_ms(int device) {
-    static long long cache[16] = {};
-    if (device >= 0 && device < 16 && cache[device] != 0) {
-        return cache[device];
-    }
-    int khz = 0;
-    if (hipDeviceGetAttribute(&khz, hipDeviceAttributeWallClockRate, device) != hipSuccess || khz <= 0) {
-        (void) hipGetLastError();
-        khz = 100000;
-    }
-    if (device >= 0 && device < 16) {
-        cache[device] = khz;
-    }
-    return khz;
-}
-
 // WP_LOCAL_PHASED_VERIFY (debug, default 0): 1 = after the phased op, recompute the node with the stock op (after the
 // late wait) into scratch and count differing outputs; 2 = same, with the late wait BEFORE the early pass;
 // 3 = like 2 and every tile treated as late.
@@ -588,7 +572,7 @@ static bool ggml_cuda_wp_ml8_phased(ggml_backend_cuda_context & ctx, ggml_tensor
     // wall-clock query takes the PHYSICAL ordinal (ctx.device may be a virtual GGML_CUDA_DEVICES id); device is current here
     int phys_dev = 0;
     (void) hipGetDevice(&phys_dev);
-    const long long ticks_ms = wp_phase::ticks_per_ms(phys_dev);
+    const long long ticks_ms = wp_wall_clock_khz(phys_dev);
     auto late_wait = [&]() {
         wp_phase::late_wait_kernel<<<1, 1, 0, stream>>>(b.want, b.have, b.late, 2000ll * ticks_ms, wp_phase::g_dev_counters);
         CUDA_CHECK(cudaGetLastError());

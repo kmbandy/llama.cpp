@@ -199,14 +199,14 @@ struct ngram_env_config {
     int32_t     top_m = 0;
 };
 
-ngram_env_config get_ngram_env_config() {
+ngram_env_config get_ngram_env_config(int32_t n_expert) {
     ngram_env_config result;
     const char * value = std::getenv("WP_HINT_NGRAM");
     if (value == nullptr || value[0] == '\0') {
         return result;
     }
     result.path = value;
-    result.top_m = PREFETCH_HINT_MAX_EXPERTS;
+    result.top_m = hint_expert_cap(n_expert);
     const size_t comma = result.path.rfind(',');
     if (comma == std::string::npos || comma + 1 == result.path.size()) {
         return result;
@@ -217,7 +217,7 @@ ngram_env_config get_ngram_env_config() {
     const auto number = std::from_chars(begin, end, parsed);
     if (number.ec == std::errc() && number.ptr == end) {
         result.path.resize(comma);
-        result.top_m = std::min<int32_t>(PREFETCH_HINT_MAX_EXPERTS, std::max(0, parsed));
+        result.top_m = std::min<int32_t>(hint_expert_cap(n_expert), std::max(0, parsed));
     }
     return result;
 }
@@ -280,6 +280,17 @@ void routing_counts_dump() noexcept {
         std::fclose(f);
         std::rename(tmp.c_str(), path.c_str());
     } catch (...) {
+    }
+}
+
+// The routing and activation reads below use ggml_get_*_1d and raw data pointers, which are valid only for host
+// memory. The check runs once per op call (not per element) and throws, so the op latches a failure.
+static void require_host_tensors(const char * where, std::initializer_list<const ggml_tensor *> tensors) {
+    for (const ggml_tensor * t : tensors) {
+        if (t != nullptr && t->buffer != nullptr && !ggml_backend_buffer_is_host(t->buffer)) {
+            throw std::runtime_error(std::string(where) + ": tensor '" + ggml_get_name(t) +
+                                     "' is not in host memory (output is invalid)");
+        }
     }
 }
 
@@ -370,6 +381,14 @@ static inline int32_t op_context_key(int32_t layer, int32_t group, int32_t chunk
     return layer * 8 + (group >= 0 ? 2 + group : chunk_index);
 }
 
+// Batch-size bounds (token counts, not model shape). Decode and spec-verify batches are at most
+// k_pipe_decode_max_tokens; a larger batch is prefill-sized (wait ring, GPU wire pack, full wire view).
+static constexpr int64_t k_pipe_decode_max_tokens = 64;
+// Batches at or below this stay synchronous on the graph thread (the issue op is not offloaded).
+static constexpr int64_t k_issue_sync_max_tokens = 16;
+// Largest decode batch that gets a WP_SCORE_SUMMARY frame.
+static constexpr int64_t k_score_summary_max_tokens = 16;
+
 // Decode sequence lanes (WP_DECODE_SEQ_LANES, or its older name WP_SPINE_SEQ_LANES; 2..4, else 0 = off). Read once.
 // Must agree with build_trunk_seq_lanes (qwen4exp.cpp), which reads the same two names in the same order.
 static int32_t seq_lanes_env() {
@@ -384,12 +403,12 @@ static int32_t seq_lanes_env() {
     return v;
 }
 
-// Lanes per layer for the op's n_tokens. Small ops (n_tokens <= 64) use WP_SPINE_SEQ_LANES when it is set; all other
+// Lanes per layer for the op's n_tokens. Small ops (n_tokens <= k_pipe_decode_max_tokens) use WP_SPINE_SEQ_LANES when it is set; all other
 // ops use the row-group lanes (WP_SPINE_ROW_GROUPS, 2..4, default 2). Lanes 0..last-1 stash their routing for the
 // hint block; the last lane emits it once over the union of all lanes' rows, in lane order.
 static int32_t row_group_lanes(int64_t n_tokens) {
     const int32_t seq = seq_lanes_env();
-    if (seq != 0 && n_tokens <= 64) {
+    if (seq != 0 && n_tokens <= k_pipe_decode_max_tokens) {
         return seq;
     }
     static const int32_t v = [] {
@@ -398,6 +417,11 @@ static int32_t row_group_lanes(int64_t n_tokens) {
         return (n >= 2 && n <= 4) ? (int32_t) n : (int32_t) 2;
     }();
     return v;
+}
+
+// Most lanes any op can use: the small-op lanes when set, the row-group lanes otherwise (the larger of the two).
+static int32_t max_spine_lanes() {
+    return std::max(seq_lanes_env(), row_group_lanes(std::numeric_limits<int64_t>::max()));
 }
 
 // WP_ASYNC_DECODE_GATE_FIX: the decode-gate fields of a context as of its latest build. The graph thread writes it under
@@ -493,6 +517,12 @@ graph_dispatcher::graph_dispatcher(const std::string & endpoints,
     // First dispatcher in the process keeps WP_WAIT_RING_SLOTS; later ones (e.g. pipeline-streams stream B) use
     // WP_WAIT_RING_SLOTS_SECONDARY.
     wait_ring_depth_ = g_dispatcher_instances.fetch_add(1) == 0 ? wait_ring_depth() : wait_ring_depth_secondary();
+    if (wait_ring_depth_ > 0 && wait_ring_depth_ < 3 * (int64_t) max_spine_lanes()) {
+        const int64_t requested = wait_ring_depth_;
+        wait_ring_depth_ = 3 * (int64_t) max_spine_lanes();
+        LLAMA_LOG_WARN("expert dispatch: wait ring depth raised from %lld to %lld (3 x %d lanes)\n",
+                       (long long) requested, (long long) wait_ring_depth_, (int) max_spine_lanes());
+    }
     static std::once_flag chunks_log_once;
     std::call_once(chunks_log_once, [this] {
         LLAMA_LOG_WARN("expert dispatch: wp dispatch chunks=%d\n", remote.dispatch_chunks());
@@ -526,6 +556,12 @@ graph_dispatcher::graph_dispatcher(const std::string & endpoints,
         remote.n_expert_used() != n_expert_used) {
         throw std::runtime_error("expert dispatcher workers do not match the model MoE dimensions");
     }
+    // PREDICTED top-M: one token's worth of pages by default (the model's n_expert_used, read from the dispatcher).
+    {
+        const char * v = std::getenv("WP_PREFETCH_TOPM");
+        const long m = (v != nullptr && v[0] != '\0') ? strtol(v, nullptr, 10) : (long) remote.n_expert_used();
+        predicted_top_m_ = m > 0 ? (size_t) m : (size_t) 0;   // 0 = uncapped
+    }
     // PSCORE layer cap: the MoE layer count this dispatcher can see (host last_no_defer_layer, the worker-advertised
     // value, and the per-layer expert map). Sized here so no model layer count is a fixed constant.
     {
@@ -537,7 +573,7 @@ graph_dispatcher::graph_dispatcher(const std::string & endpoints,
     }
     pscore_routed_.reset(new std::atomic<uint64_t>[(size_t) pscore_layer_cap_ * (size_t) n_expert]());
 
-    const ngram_env_config ngram = get_ngram_env_config();
+    const ngram_env_config ngram = get_ngram_env_config(n_expert);
     if (ngram.top_m > 0 && !ngram.path.empty()) {
         try {
             std::unique_ptr<ngram_hint_table> table(new ngram_hint_table(ngram.path));
@@ -1062,7 +1098,7 @@ static bool async_decode_sized(int64_t n_tokens) {
     return async_issue_decode_on() && n_tokens >= 1 && n_tokens <= wait_slot_tokens();
 }
 
-// Gate for the GPU pack. Prefill only (n_tokens > 64): at or below that the f32 "full" wire view is still needed by
+// Gate for the GPU pack. Prefill only (n_tokens > k_pipe_decode_max_tokens): at or below that the f32 "full" wire view is still needed by
 // the hint/trace consumers, and the packed path does not carry it. Excludes the devplane copy (it reads f32 on the
 // GPU and keeps the f32 path), the scored op, and chunked issues (chunk views would need per-chunk packing).
 bool graph_dispatcher::issue_packable(const ggml_tensor * activations, int32_t chunk_count, bool devplane_engaged,
@@ -1071,7 +1107,7 @@ bool graph_dispatcher::issue_packable(const ggml_tensor * activations, int32_t c
                                       const ggml_tensor * weights, bool decode_sized, bool * wire_blocked) const {
     const bool shape_ok = issue_gpu_pack_enabled() && !devplane_engaged && score_probs_ == nullptr && chunk_count == 1 &&
            activations->type == GGML_TYPE_F32 && ggml_is_contiguous(activations) &&
-           (activations->ne[1] > 64 || decode_sized) && activations->ne[2] == 1 && activations->ne[3] == 1 &&
+           (activations->ne[1] > k_pipe_decode_max_tokens || decode_sized) && activations->ne[2] == 1 && activations->ne[3] == 1 &&
            (full_activations == nullptr || full_activations == activations) &&
            (full_selected == nullptr || full_selected == selected_experts) &&
            (full_weights == nullptr || full_weights == weights) && gpu_backend_present();
@@ -1506,7 +1542,8 @@ bool graph_dispatcher::async_publish_ok(op_context * context, int64_t n_tokens, 
     if (score_probs_ != nullptr) {
         return async_reject(AR_SCORED);
     }
-    if (remote.doorbell_segment() != nullptr) {
+    // WP_DOORBELL is a remote-worker channel: with no worker (all experts in-process) it is never engaged.
+    if (n_workers() > 0 && remote.doorbell_segment() != nullptr) {
         // WP_DOORBELL: the worker reads only decode publishes, and only with the clamp it got at attach.
         if (!decode || context->swiglu_clamp != remote.doorbell_swiglu_clamp()) {
             return async_reject(AR_OTHER);
@@ -1516,15 +1553,16 @@ bool graph_dispatcher::async_publish_ok(op_context * context, int64_t n_tokens, 
         if (!async_decode_sized(n_tokens)) {
             return async_reject(AR_OTHER);
         }
-    } else if (n_tokens <= 64) {
+    } else if (n_tokens <= k_pipe_decode_max_tokens) {
         return async_reject(AR_SMALL_BATCH);
     }
     if (ggml_backend_cuda_host_alloc_coherent == nullptr) {
         return async_reject(AR_NO_ALLOC);
     }
-    // WP_ISSUE_OFFLOAD is not required: the publish poller is the issue thread for this path. Only the remote's
-    // offload_safe() (the same socket-ownership condition the offload path relies on) is checked.
-    if (!remote.offload_safe()) {
+    // WP_ISSUE_OFFLOAD is not required: the publish poller is the issue thread for this path. The remote's
+    // offload_safe() (socket ownership, dedup, deferral) guards remote dispatch only. With no worker the chunk is
+    // local-only (no begin_dispatch, no socket), so the check is skipped; see remote_offload_ok().
+    if (!remote_offload_ok()) {
         return async_reject(AR_OFFLOAD_UNSAFE);
     }
     if (const char * v = std::getenv("WP_PREFILL_LAYER_AHEAD"); v != nullptr && v[0] == '1') {
@@ -1837,7 +1875,9 @@ void graph_dispatcher::async_consume(size_t lane_index, uint64_t epoch) {
         // the gate is still signalled so the stream does not stall to its timeout.
         const int32_t gate_slot = local_offset_slot(context->group, context->chunk_index);
         pipe_local_experts::provider * local = gate_fix_on() ? snap.local : pipe_local_experts::get_provider();
-        if (local != nullptr && local->has_layer(context->layer)) {
+        if (local != nullptr && local->has_layer(context->layer) && local_compute_backend_ == nullptr) {
+            latch_failure("WP_ASYNC_ISSUE_DECODE: no local compute backend for the local experts (output is invalid)");
+        } else if (local != nullptr && local->has_layer(context->layer)) {
             uint64_t gen = 0;
             {
                 std::lock_guard<std::mutex> lock(decode_mu_);
@@ -1950,7 +1990,9 @@ void graph_dispatcher::async_zero(size_t lane_index, uint64_t epoch) noexcept {
         // without a prepare, so the local node of this execution does not wait for its timeout. No pins were taken.
         try {
             pipe_local_experts::provider * local = fix ? snap.local : pipe_local_experts::get_provider();
-            if (local != nullptr && local->has_layer(ctx->layer)) {
+            if (local != nullptr && local->has_layer(ctx->layer) && local_compute_backend_ == nullptr) {
+                latch_failure("WP_ASYNC_ISSUE_DECODE: no local compute backend for the local experts (output is invalid)");
+            } else if (local != nullptr && local->has_layer(ctx->layer)) {
                 const int32_t gate_slot = local_offset_slot(ctx->group, ctx->chunk_index);
                 uint64_t gen = 0;
                 {
@@ -2152,7 +2194,7 @@ ggml_tensor * graph_dispatcher::build_issue(ggml_context * ctx,
     {   // WP_PUBLISH_WHY=1: decode-size gate inputs (first 8 decode-sized builds)
         static const bool why_on = [] { const char * e = std::getenv("WP_PUBLISH_WHY"); return e && e[0] == '1'; }();
         static std::atomic<int> why_n{ 0 };
-        if (why_on && !packed_issue && activations->ne[1] <= 64 && why_n.fetch_add(1) < 8) {
+        if (why_on && !packed_issue && activations->ne[1] <= k_pipe_decode_max_tokens && why_n.fetch_add(1) < 8) {
             std::fprintf(stderr, "WP_PUBLISH_WHY gate n=%lld decode_sized=%d issue_decode_on=%d slot_tokens=%lld blocked=%d\n",
                          (long long) activations->ne[1], (int) async_decode_sized(activations->ne[1]),
                          (int) async_issue_decode_on(), (long long) wait_slot_tokens(),
@@ -2183,7 +2225,7 @@ ggml_tensor * graph_dispatcher::build_issue(ggml_context * ctx,
                               full_selected_experts, full_weights, selected_experts, weights,
                               /*decode_sized=*/true, &wire_blocked);
         (void) async_reject(wire_blocked ? AR_WIRE_DTYPE
-                                         : (activations->ne[1] <= 64 ? AR_SMALL_BATCH : AR_NOT_PACKED));
+                                         : (activations->ne[1] <= k_pipe_decode_max_tokens ? AR_SMALL_BATCH : AR_NOT_PACKED));
     }
     if (packed_issue && async_publish_ok(context.get(), activations->ne[1], chunk_count, layer, group)) {
         g_async_built.fetch_add(1, std::memory_order_relaxed);
@@ -2362,7 +2404,7 @@ static int64_t wait_slot_tokens() {
 // slots keep WP_WAIT_SLOT_TOKENS.
 // WP_WAIT_RING_SLOT_TOKENS: token capacity of the shared prefill ring slots. Unset = WP_WAIT_SLOT_TOKENS (the
 // historical single capacity), so prefill-sized waits keep falling back to the CPU wait unless a config opts in
-// (the qwen4exp in-graph async-publish config sets 4096).
+// (the in-graph async-publish config sets 4096).
 static int64_t wait_ring_slot_tokens() {
     static const int64_t v = [] {
         const char * e = std::getenv("WP_WAIT_RING_SLOT_TOKENS");
@@ -2383,10 +2425,10 @@ static int32_t wait_timeout_ms() {
 
 // WP_WAIT_RING_SLOTS (default 6, 0 = off): prefill-sized waits (> 64 tokens) share a ring of slots instead of one
 // slot per (layer, group). The ring index is the (layer, group)'s position in build order mod depth, so the depth
-// bounds the dispatches in flight. The default 6 is 2 lanes x 3 layers; WP_WAIT_RING_SLOTS must be >= 3 x lanes
-// (lanes = 2..4, see WP_SPINE_ROW_GROUPS) or ring slots are reused while still in flight. Mode 2 reuses an entry only after the device acks its previous
-// epoch (ctrl->pad[2], see the gf_mode==2 path in compute_issue_impl). With WP_ASYNC_ISSUE_DECODE, decode-sized waits
-// use the ring as well (async_decode_sized); without it they keep the per-key slots.
+// bounds the dispatches in flight. The default 6 is 2 lanes x 3 layers. The constructor raises a non-zero depth to
+// 3 x max_spine_lanes(), so a slot is never reused while still in flight. Mode 2 reuses an entry only after the device
+// acks its previous epoch (ctrl->pad[2], see the gf_mode==2 path in compute_issue_impl). With WP_ASYNC_ISSUE_DECODE,
+// decode-sized waits use the ring as well (async_decode_sized); without it they keep the per-key slots.
 static int64_t wait_ring_depth() {
     static const int64_t v = [] {
         const char * e = std::getenv("WP_WAIT_RING_SLOTS");
@@ -2406,7 +2448,8 @@ static int64_t wait_ring_depth_secondary() {
     return v;
 }
 
-static constexpr int64_t k_wait_ring_min_tokens = 64;
+// Prefill-sized waits (n_tokens > this) use the wait ring.
+static constexpr int64_t k_wait_ring_min_tokens = k_pipe_decode_max_tokens;
 static constexpr int32_t k_wait_ring_key_base   = -(1 << 30);
 
 int64_t wp_doorbell_ring_depth() {
@@ -2797,7 +2840,7 @@ void graph_dispatcher::note_dispatched_experts(
             return;
         }
         // Rank by how many tokens in this ubatch actually used the expert, so a
-        // verify-batch union that exceeds PREFETCH_HINT_MAX_EXPERTS keeps the
+        // verify-batch union that exceeds hint_expert_cap() keeps the
         // ones shared across positions, not the lowest ids.
         struct ranked {
             int32_t expert_id;
@@ -2822,7 +2865,7 @@ void graph_dispatcher::note_dispatched_experts(
         if (ranked_experts.empty()) {
             return;
         }
-        const size_t cap = (size_t) PREFETCH_HINT_MAX_EXPERTS;
+        const size_t cap = (size_t) hint_expert_cap(remote.n_expert());
         if (ranked_experts.size() > cap) {
             std::nth_element(ranked_experts.begin(),
                              ranked_experts.begin() + (ptrdiff_t) cap,
@@ -2915,18 +2958,6 @@ float graph_dispatcher::predicted_conf_min() {
         }
         const float f = strtof(v, nullptr);
         return f > 0.0f ? std::min(f, 1.0f) : 0.0f;   // 0 = gate off
-    }();
-    return value;
-}
-
-size_t graph_dispatcher::predicted_top_m() {
-    static const size_t value = [] {
-        const char * v = std::getenv("WP_PREFETCH_TOPM");
-        if (v == nullptr || v[0] == '\0') {
-            return (size_t) 6;   // n_expert_used: one token's worth of pages
-        }
-        const long m = strtol(v, nullptr, 10);
-        return m > 0 ? (size_t) m : (size_t) 0;   // 0 = uncapped
     }();
     return value;
 }
@@ -3054,7 +3085,7 @@ int graph_dispatcher::router2_topm() {
         if (v == nullptr || v[0] == '\0') {
             return 0;
         }
-        return std::min<int32_t>(PREFETCH_HINT_MAX_EXPERTS, std::max(0, std::atoi(v)));
+        return std::min<int32_t>(hint_expert_cap(INT32_MAX), std::max(0, std::atoi(v)));
     }();
     return value;
 }
@@ -3106,22 +3137,21 @@ float graph_dispatcher::router2_pmin() {
     return value;
 }
 
-int graph_dispatcher::router2_lookahead() {
-    static const int value = [] {
+int graph_dispatcher::router2_lookahead() const {
+    static const int env_k = [] {
         const char * v = std::getenv("WP_HINT_ROUTER2_K");
         if (v == nullptr || v[0] == '\0') {
             return 4;   // was 1. K is a COUNT: targets L+2 .. L+K+1 are all scored.
         }
-        // Clamped only to the model's layer count -- 8 was a number I picked,
-        // and it was cutting off exactly the horizon that makes prefetch work.
         // Lead time IS the mechanism: at K=1 the target is ~10 ms out, which is
         // inside the window where the demand path already holds the page, so
         // every candidate skipped as VRAM-resident. K=7 produced the first host
         // landings this rig has ever recorded. Precision decays with distance,
         // which is what the top-M halving and the rising floor are for.
-        return std::min(128, std::max(1, std::atoi(v)));
+        return std::max(1, std::atoi(v));
     }();
-    return value;
+    // Targets past the last MoE layer have no router to score, so K is capped at the layer count.
+    return std::max(1, std::min(env_k, pscore_layer_cap_));
 }
 
 int graph_dispatcher::router2_dmin() {
@@ -3149,7 +3179,7 @@ int graph_dispatcher::router2_row_cap() {
         if (v == nullptr || v[0] == '\0') {
             return 0;   // 0 = each row gets its full top-M
         }
-        return std::min<int32_t>(PREFETCH_HINT_MAX_EXPERTS, std::max(0, std::atoi(v)));
+        return std::min<int32_t>(hint_expert_cap(INT32_MAX), std::max(0, std::atoi(v)));
     }();
     return value;
 }
@@ -3609,7 +3639,7 @@ void graph_dispatcher::trace_loop() {
     }
     const int32_t n_expert = remote.n_expert();
     const int32_t n_embd   = remote.n_embd();
-    int trace_k = 6;
+    int trace_k = std::max(1, std::min(64, (int) remote.n_expert_used()));   // default: one token's experts
     if (const char * v = std::getenv("WP_HINT_TRACE_K"); v != nullptr && v[0] != '\0') {
         trace_k = std::min(64, std::max(1, std::atoi(v)));
     }
@@ -3869,7 +3899,8 @@ void graph_dispatcher::predictor_loop() {
                 // At K=36 the old rule emitted 6,3,1,1,1... i.e. one expert against
                 // a layer needing six, which cannot prevent a single page-in.
                 // WP_HINT_ROUTER2_DEPTH_DECAY=1 restores the old behaviour for A/B.
-                const int32_t m = router2_topm_for_d(dist, s_depth_decay ? std::max(1, base_m >> d) : base_m);
+                const int32_t m = std::min<int32_t>(hint_expert_cap(n_expert),
+                                                    router2_topm_for_d(dist, s_depth_decay ? std::max(1, base_m >> d) : base_m));
                 // Clamp at 1.0 -- the bound of a PROBABILITY -- not at an
                 // arbitrary 0.99. The whole-expert pager hardcodes 0.99 here
                 // (wp-pager.cpp:838 and :960) and that ceiling silently
@@ -3889,7 +3920,7 @@ void graph_dispatcher::predictor_loop() {
                     // row5 10%).
                     tiers = router2_row_tiers(
                         rl.w.data(), rl.b.data(), job.activations.data(), job.n_tokens,
-                        n_expert, n_embd, m, router2_row_cap(), conf,
+                        n_expert, n_embd, m, std::min<int32_t>(hint_expert_cap(n_expert), router2_row_cap()), conf,
                         router2_margin_for_d(dist), router2_margin_late_for_d(dist),
                         router2_total_cap(), scratch);
                     for (const std::vector<int32_t> & tier : tiers) {
@@ -4295,7 +4326,7 @@ void graph_dispatcher::prefetch_layer_ahead(int32_t layer, uint32_t n_tokens) no
             return;
         }
         // One frame of the full expert set; send_prefetch_hints partitions by
-        // worker. Protocol allows more than PREFETCH_HINT_MAX_EXPERTS (that
+        // worker. Protocol allows more than hint_expert_cap() (that
         // cap is generation-side for decode). A whole-slice frame is how the
         // worker tells this apart from a decode CERTAIN hint and keeps it off
         // the 64-deep spec queue.
@@ -4338,8 +4369,8 @@ size_t graph_dispatcher::prefetch_ngram_for_tokens(const int32_t * tokens, size_
 
 // WP_ML8_PROBE=path: one record per listed layer of the expert input, the
 // selected expert ids, and the routing weights. Read-only. Unset does nothing.
-// WP_ML8_PROBE_LAYERS=0,19,39 (default) and WP_ML8_PROBE_TOKENS=32 (default)
-// keep the file to the rows the offline ml8-3 check actually scores.
+// WP_ML8_PROBE_LAYERS=l0,l1,... selects the layers; unset or empty = every layer.
+// WP_ML8_PROBE_TOKENS=32 (default) keeps the file to the rows the offline ml8-3 check actually scores.
 static void ml8_probe_maybe_dump(int32_t layer, const std::vector<float> & activations,
                                   const ggml_tensor * selected_experts, const ggml_tensor * weights,
                                   int64_t n_tokens, int64_t n_embd, int64_t n_expert_used) {
@@ -4358,7 +4389,7 @@ static void ml8_probe_maybe_dump(int32_t layer, const std::vector<float> & activ
     static const std::set<int32_t> layers = [] {
         std::set<int32_t> out;
         const char * p = std::getenv("WP_ML8_PROBE_LAYERS");
-        const std::string spec = (p != nullptr && p[0] != '\0') ? p : "0,19,39";
+        const std::string spec = (p != nullptr && p[0] != '\0') ? p : "";
         std::stringstream ss(spec);
         std::string item;
         while (std::getline(ss, item, ',')) {
@@ -4860,7 +4891,7 @@ void graph_dispatcher::end_decode() noexcept {
         "(workers=%zu)\n",
         // 3-way: n_tokens > 1 alone would call every speculative-verify batch a
         // prefill, and with DSpark on that is ~97% of them by count.
-        decode_n_tokens_ >= 64 ? "PREFILL" : (decode_n_tokens_ > 1 ? "verify" : "decode"),
+        decode_n_tokens_ >= k_pipe_decode_max_tokens ? "PREFILL" : (decode_n_tokens_ > 1 ? "verify" : "decode"),
         decode_n_tokens_,
         decode_layers_,
         decode_ns_pack_ * ns_to_ms,
@@ -4962,6 +4993,7 @@ void graph_dispatcher::compute(ggml_tensor *       dst,
         const dispatch_clock::time_point total_start =
             collect_stats ? dispatch_clock::now() : dispatch_clock::time_point{};
 
+        require_host_tensors("expert dispatch compute", { activations, selected_experts, weights });
         const int64_t n_embd        = activations->ne[0];
         const int64_t n_tokens      = activations->ne[1];
         const int64_t n_expert_used = selected_experts->ne[0];
@@ -5269,7 +5301,7 @@ bool graph_dispatcher::issue_offload_ok(const op_context * context, const ggml_t
     if (score_probs != nullptr || context->devplane_slot >= 0) {
         return false;   // scored and devplane issue ops keep their synchronous path
     }
-    if (activations->ne[1] <= 16) {
+    if (activations->ne[1] <= k_issue_sync_max_tokens) {
         return false;   // decode and spec verify stay synchronous
     }
     // Diagnostics that accumulate into shared counters or call non-thread-safe profilers stay synchronous.
@@ -5280,11 +5312,18 @@ bool graph_dispatcher::issue_offload_ok(const op_context * context, const ggml_t
     if (router2_topm() > 0 || prefill_layer_ahead || reuse_last_enabled() || score_summary_enabled()) {
         return false;
     }
-    return remote.offload_safe();
+    return remote_offload_ok();
+}
+
+bool graph_dispatcher::remote_offload_ok() const {
+    // Zero workers: no remote dispatch can run, so the socket-ownership and deferral/dedup conditions of
+    // offload_safe() do not apply. The in-process path is the same one that runs when offload_safe() is true.
+    return n_workers() == 0 || remote.offload_safe();
 }
 
 void graph_dispatcher::issue_post(op_context * context, ggml_tensor * dst, const ggml_tensor * activations,
                                   const ggml_tensor * selected_experts, const ggml_tensor * weights) {
+    require_host_tensors("expert dispatch issue post", { activations, selected_experts, weights });
     // Packed (GPU-pack) issues carry the I8 wire carrier [row bytes, n_tokens]: n_embd comes from the remote.
     const bool packed_post = context->wire_packed;
     const int64_t n_embd        = packed_post ? (int64_t) remote.n_embd() : activations->ne[0];
@@ -5553,6 +5592,7 @@ void graph_dispatcher::decode_early_wait(pipe_local_experts::provider * local) n
 
 void graph_dispatcher::local_prepare_issue(op_context * context, const ggml_tensor * selected_experts, bool decode,
                                            uint64_t decode_gen, std::function<void()> * defer) {
+    require_host_tensors("expert dispatch local prepare", { selected_experts });
     // WP_LOCAL_DEFER_RELEASE: this issue runs after the graph synced the GPU work that produced this layer's inputs,
     // which depends on every lower layer's local node. Those nodes are complete, so their pins can be fenced and
     // dropped now instead of by a CPU wait node. Decode publishes run on the poller: no walk over op_contexts there.
@@ -5789,6 +5829,7 @@ void graph_dispatcher::local_predict_prefetch(int32_t layer) {
 // linear in the graph; a side branch that skips local(L') would break it. Caveat: the synchronize waits for device
 // gates of this step that are published later on this thread, so it can stall to a gate timeout. Diagnostic only.
 void graph_dispatcher::release_lower_sync_prepares(op_context * context) {
+    GGML_ASSERT(context != nullptr && local_compute_backend_ != nullptr);
     ggml_backend_synchronize(local_compute_backend_);
     uint64_t n = 0;
     for (auto & kv : op_contexts) {
@@ -5900,6 +5941,7 @@ void graph_dispatcher::compute_issue_impl(ggml_tensor *       dst,
             throw std::runtime_error("expert dispatch custom op has no dispatcher");
         }
         owner = context->owner;
+        require_host_tensors("expert dispatch issue", { activations, selected_experts, weights, score_probs });
         context->local_only = false;
         if (dispatch_null_probe()) {
             // WP_DISPATCH_NULL timing probe: no plan, pack, send, offload, or open-dispatch state, so the
@@ -6322,7 +6364,7 @@ void graph_dispatcher::compute_issue_impl(ggml_tensor *       dst,
             // own rows are the request, and the per-layer hints (layer-ahead prefetch, routing notes) are emitted
             // by group A over A's rows, without the decode-sized A|B union the hint stash below builds.
             const bool rg_big = context->group >= 0 && context->chunk_count == 1 &&
-                                (full_tokens > 64 || context->async_decode_built) &&
+                                (full_tokens > k_pipe_decode_max_tokens || context->async_decode_built) &&
                                 full_activations == activations && full_selected == selected_experts &&
                                 full_weights == weights;
             const bool single_full = (context->chunk_count == 1 && context->group < 0 &&
@@ -6330,7 +6372,7 @@ void graph_dispatcher::compute_issue_impl(ggml_tensor *       dst,
                                       full_weights == weights) || rg_big;
             // WP_ASYNC_ISSUE_DECODE: a decode publish is packed (no f32 wire view); its hint/trace consumers are
             // rejected at build time (async_publish_ok), so the full wire view is skipped like a prefill ubatch's.
-            const bool skip_full_wire = single_full && (full_tokens > 64 || context->async_decode_built);
+            const bool skip_full_wire = single_full && (full_tokens > k_pipe_decode_max_tokens || context->async_decode_built);
             if (wire_packed && !skip_full_wire) {
                 throw std::logic_error("expert dispatch packed issue needs the single full view");
             }
@@ -6627,7 +6669,7 @@ void graph_dispatcher::compute_issue_impl(ggml_tensor *       dst,
         run_local_prep();
         // WP_SCORE_SUMMARY=1 only: per-worker score summary, queued AFTER this
         // layer's request on the same writer FIFO (see send_score_summary).
-        // Decode only (n_tokens <= 16), unchunked. The probs are read-only.
+        // Decode only (n_tokens <= k_score_summary_max_tokens), unchunked. The probs are read-only.
         // WP_SCORE_SUMMARY_NOSEND=1 (debug only): keep the scored issue op in the
         // graph but skip the frame send, to isolate "graph change" from "frame send"
         // in determinism investigations.
@@ -6636,7 +6678,7 @@ void graph_dispatcher::compute_issue_impl(ggml_tensor *       dst,
             const char * e = std::getenv("WP_SCORE_SUMMARY_NOSEND");
             return e != nullptr && e[0] == '1';
         }();
-        if (!score_summary_nosend && score_probs != nullptr && context->chunk_count == 1 && n_tokens <= 16 &&
+        if (!score_summary_nosend && score_probs != nullptr && context->chunk_count == 1 && n_tokens <= k_score_summary_max_tokens &&
                 score_probs->type == GGML_TYPE_F32 && score_probs->ne[0] > 0 && score_probs->ne[1] > 0 &&
                 score_probs->data != nullptr) {
             const int64_t n_e = score_probs->ne[0];

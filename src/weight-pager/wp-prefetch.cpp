@@ -252,8 +252,8 @@ bool PrefetchScheduler::submit(int page_idx, int fd_idx, uint64_t file_offset,
     // No flush here — io_uring SQEs are accumulated and submitted in batch
     // by tick() (PrefetchScheduler::tick → file_io.flush). Batching N
     // submissions into one io_uring_submit syscall saves N-1 syscall
-    // round-trips per layer; with N=16 active experts and 80 layers per
-    // token that's ~1280 saved syscalls/token. (MAD-88 Phase 9e.)
+    // round-trips per burst, which scales with the active expert count and
+    // layer count. (MAD-88 Phase 9e.)
     return true;
 }
 
@@ -271,7 +271,7 @@ bool PrefetchScheduler::submit_batch(const std::vector<PrefetchBatchRequest> & r
         if (page_to_slot_.find(r.page_idx) != page_to_slot_.end()) return false;
     }
     // Pre-flight also: detect duplicate page_idx within the batch itself.
-    // O(N^2) is fine — N here is the active-expert set (~8-16).
+    // O(N^2) is fine: N is the per-layer active-expert set (small).
     for (size_t i = 1; i < reqs.size(); ++i) {
         for (size_t j = 0; j < i; ++j) {
             if (reqs[i].page_idx == reqs[j].page_idx) return false;
@@ -408,8 +408,8 @@ void PrefetchScheduler::tick() {
     // 0. Flush any accumulated SQEs to the kernel. submit() no longer
     //    auto-flushes per-call (see Phase 9e comment in submit), so
     //    tick is the single submission point per layer's prefetch
-    //    burst. One io_uring_submit syscall covers all 16 active
-    //    expert reads instead of 16 separate calls.
+    //    burst. One io_uring_submit syscall covers the whole expert
+    //    read set instead of one call per read.
     file_io_->flush();
 
     // 1. Drain completions for OUR in-flight reads (non-blocking). try_take

@@ -154,26 +154,16 @@ static bool wp_ced_nan_trace_is_mask_name(const char * name) {
 static std::atomic<bool> wp_ced_nan_trace_row_dump_done{false};
 
 // One-shot (first matching tensor only): dump the per-row count of valid
-// (finite, i.e. non-masked) columns for a kq_mask tensor narrowed to the
-// CED window (ne[1] == 128), for every row -- to see whether the row that
-// later shows up NaN in attn_out_raw has a conspicuously different valid
-// count than its neighbors (e.g. suspiciously low, or an off-by-one at a
-// window edge), independent of and more detailed than the fully-masked-row
-// check above (which only catches the extreme case of exactly zero).
+// (finite, i.e. non-masked) columns for a kq_mask tensor, for every row --
+// to see whether the row that later shows up NaN in attn_out_raw has a
+// conspicuously different valid count than its neighbors. Layer filter:
+// WP_CED_NAN_TRACE_LAYER=<il> (unset = first kq_mask tensor seen). Only the
+// last 20 rows are printed.
 static void wp_ced_nan_trace_dump_row_counts(const struct ggml_tensor * t, const uint8_t * data) {
+    static const char * const layer_env = getenv("WP_CED_NAN_TRACE_LAYER");
     bool expected = false;
-    // Fires for kq_mask-20 (the CED seam layer) at WHATEVER width it has --
-    // 128 under the trim, or the full ubatch width (e.g. 898) with the trim
-    // off -- so the same absolute-position window can be compared trimmed
-    // vs. untrimmed. Only the last 20 rows (tail of the tensor) are dumped;
-    // under the trim that is local rows [108,128), which is absolute
-    // [ced_offset+108, ced_offset+128); untrimmed it is the same absolute
-    // rows directly (the last 20 of the full ubatch).
-    // Restrict to the real request's widths (898 untrimmed, 128 trimmed) so
-    // a graph_reserve() warmup/sizing pass (e.g. a 2048-token synthetic
-    // reservation ubatch) can't consume the one-shot dump before the actual
-    // prompt is served.
-    if (strncmp(t->name, "kq_mask-20", 10) != 0 || (t->ne[1] != 898 && t->ne[1] != 128) ||
+    if (strncmp(t->name, "kq_mask-", 8) != 0 ||
+        (layer_env != nullptr && strcmp(t->name + 8, layer_env) != 0) ||
         !wp_ced_nan_trace_row_dump_done.compare_exchange_strong(expected, true)) {
         return;
     }
@@ -1102,7 +1092,7 @@ static bool is_draft_ctx(const llama_cparams & cparams) {
 
 // OUTPUT-ROW / LM-head cap only: how many logit rows a draft-ctx graph ever
 // needs (governs draft_graph_n_outputs() below and, transitively, the
-// ROCm_Host logits arena). This is independent of the graph's TOKEN WIDTH
+// pinned host logits arena). This is independent of the graph's TOKEN WIDTH
 // (see draft_graph_n_tokens() below) -- a draft ctx can legitimately need to
 // run a wide attention/FFN pass over many input tokens (prompt catch-up)
 // while still only ever producing a handful of output rows from it
@@ -1140,7 +1130,7 @@ static uint32_t draft_graph_n_output_tokens(const llama_cparams & cparams, uint3
 // (n_max+1) stopped being an upper bound on the LIVE one (up to
 // cparams.n_ubatch, e.g. 2048): the first real prompt catch-up call had to
 // grow the compute buffer on the fly, which is what OOM'd on the tight
-// device ("allocating 488.00 MiB on device 1: cudaMalloc failed").
+// device ("allocating 488.00 MiB on device N: cudaMalloc failed").
 // common/speculative.cpp now reintroduces an n_ubatch cap for the draft ctx
 // (WP_MTP_DRAFT_UBATCH, default 256) specifically so this reserve and the
 // live graph width agree again -- size the reserve from that real cap
@@ -1162,7 +1152,7 @@ static uint32_t draft_graph_n_outputs(const llama_cparams & cparams, uint32_t n_
 // Worst-case pp reserve used to pass n_outputs == n_ubatch. On DS4 that
 // makes build_inp_out_ids take the identity path (n_outputs == n_tokens)
 // and materializes n_vocab*n_ubatch logits (~1 GiB) plus matching
-// ROCm_Host output/sampler arenas — parked for the life of the process.
+// pinned host output/sampler arenas - parked for the life of the process.
 // Runtime can grow via output_reserve/gallocr; n_outputs_max stays n_batch
 // so a DSpark prefill that really asks for 223 rows still fits the assert.
 // Keep n_outputs strictly below n_tokens so get_rows stays on.
@@ -1744,7 +1734,7 @@ llama_context::llama_context(
     cparams.tensor_split = model.split_mode() == LLAMA_SPLIT_MODE_TENSOR;
     if (cparams.tensor_split) {
         // the ml8-4 radiance activation-pipeline fusion (MT_ML8_4_RADIANCE_FUSE / _REDIRECT_YOUT, ggml-cuda.cu) gives
-        // wrong output on per-device shards (garbage text, zero draft acceptance on the R9700 + 9070 XT TP alias);
+        // wrong output on per-device shards (garbage text, zero draft acceptance on a two-GPU TP alias with mixed VRAM sizes);
         // it runs inside each device's sub-graph and cannot tell, so turn it off before the backend first reads it
         // WP_TP_RADIANCE=1 bypasses this force-off (bisect/debug only): the radiance env vars are left as set.
         const char * wp_tp_radiance = getenv("WP_TP_RADIANCE");
@@ -2087,7 +2077,7 @@ llama_context::llama_context(
             //   tp_is_rank0  the LEADER role: who samples, who mirrors batches and memory ops, and
             //                which operand is S_rank0 in the fixed-order add. Always device 0.
             //   do_listen    the SOCKET role: who binds and who dials. Set by the firewall, not by
-            //                the topology - mad-lab-main is default-deny inbound, so the only
+            //                the topology - the target host is default-deny inbound, so the only
             //                direction that connects is main dialling 2026. Rank 0 remains the
             //                leader either way; only the socket flips.
             tp_is_rank0 = (rank_first == 0);
@@ -2261,14 +2251,25 @@ llama_context::llama_context(
         backend_ptrs.clear();
         backend_buf_exp_size.clear();
 
+        // host buffer for CPU-backend state copies: first GPU device, else the first device
+        ggml_backend_dev_t host_buft_dev = nullptr;
+        for (const auto & d : model.devices) {
+            if (ggml_backend_dev_type(d.dev) == GGML_BACKEND_DEVICE_TYPE_GPU) {
+                host_buft_dev = d.dev;
+                break;
+            }
+        }
+        if (host_buft_dev == nullptr && !model.devices.empty()) {
+            host_buft_dev = model.devices[0].dev;
+        }
+
         for (auto & backend : backends) {
             auto * buft = ggml_backend_get_default_buffer_type(backend.get());
             auto backend_type = ggml_backend_dev_type(ggml_backend_get_device(backend.get()));
 
-            if (backend_type == GGML_BACKEND_DEVICE_TYPE_CPU && !model.devices.empty()) {
-                // use the host buffer of the first device CPU for faster transfer of the intermediate state
-                const auto & dev = model.devices[0];
-                auto * host_buft = ggml_backend_dev_host_buffer_type(dev.dev);
+            if (backend_type == GGML_BACKEND_DEVICE_TYPE_CPU && host_buft_dev != nullptr) {
+                // use the host buffer of a GPU device for faster transfer of the intermediate state
+                auto * host_buft = ggml_backend_dev_host_buffer_type(host_buft_dev);
                 if (host_buft) {
                     buft = host_buft;
                 }
@@ -2337,7 +2338,7 @@ llama_context::llama_context(
 
         // Weight-paging hetero split injects tensor_buft_overrides (experts vs
         // dense). Pipeline PP on that layout tries multi-device compute buffers
-        // that do not fit (measured ~94 GiB ROCm0 reserve fail). Force off.
+        // that do not fit (measured: ~94 GiB compute reserve fails on the first GPU). Force off.
         if (pipeline_parallel && model.wp_pager != nullptr) {
             pipeline_parallel = false;
             LLAMA_LOG_WARN("%s: pipeline parallelism disabled under weight-paging multi-device\n",
@@ -2499,7 +2500,7 @@ void llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
         }
 
         if (device_mismatch) {
-            // C4: under the WP two-card resident-dense router, a disabled FA
+            // C4: under the WP two-GPU resident-dense router, a disabled FA
             // means the non-FA path will try to allocate the full ~40 GB KQ
             // matrix on a GPU and OOM / fault. Refuse loudly instead of
             // silently falling through. See the attention-island design:
@@ -2709,7 +2710,7 @@ void llama_context::sched_reserve() {
     // DSpark/MTP token-path graphs include a full-vocab lm_head. Prefill uses
     // the embd-inject path (logits off). Reserving n_outputs == n_ubatch here
     // materializes 129280 * n_ubatch * 4 bytes of dead logits (~1 GiB at 2048)
-    // AND a matching ROCm_Host output arena that never shrinks. The 08-12
+    // AND a matching pinned host output arena that never shrinks. The 08-12
     // draft_graph_n_outputs cap only hit the draft ctx; the main spine still
     // reserved n_outputs == n_tokens and skipped get_rows. Same cap on main.
     // n_outputs_max stays n_batch so a live DSpark prefill can still grow.
@@ -3762,6 +3763,26 @@ ggml_tensor * llama_context::get_nextn_stage_device(int slot) const {
     return nextn_stage_dev[slot];
 }
 
+// Device whose host (pinned) buffer type the NextN/draft staging and checkpoint pools use: the device running
+// the last (NextN / final) layer, else the first GPU backend, else the first backend.
+static ggml_backend_dev_t wp_nextn_host_device(const llama_model & model, const std::vector<ggml_backend_ptr> & backends) {
+    const int n_layer = (int) model.hparams.n_layer();
+    if (n_layer > 0) {
+        ggml_backend_dev_t d = nullptr;
+        try { d = model.dev_layer(n_layer - 1); } catch (...) { d = nullptr; }
+        if (d != nullptr && ggml_backend_dev_type(d) == GGML_BACKEND_DEVICE_TYPE_GPU) {
+            return d;
+        }
+    }
+    for (const auto & b : backends) {
+        ggml_backend_dev_t d = ggml_backend_get_device(b.get());
+        if (d != nullptr && ggml_backend_dev_type(d) == GGML_BACKEND_DEVICE_TYPE_GPU) {
+            return d;
+        }
+    }
+    return backends.empty() ? nullptr : ggml_backend_get_device(backends[0].get());
+}
+
 bool llama_context::nextn_stage_pinned_ensure(ggml_backend_t backend0, uint32_t n_embd) {
     if (nextn_stage_pinned_buf[0] && nextn_stage_pinned_buf[1]) {
         return true; // already allocated (allocated-once, not grow-only in practice --
@@ -3773,7 +3794,8 @@ bool llama_context::nextn_stage_pinned_ensure(ggml_backend_t backend0, uint32_t 
     const size_t   nbytes = (size_t) cap * n_embd * sizeof(float);
 
     ggml_backend_dev_t device0 = ggml_backend_get_device(backend0);
-    ggml_backend_buffer_type_t host_buft = ggml_backend_dev_host_buffer_type(device0);
+    ggml_backend_dev_t host_dev = wp_nextn_host_device(model, backends);
+    ggml_backend_buffer_type_t host_buft = host_dev != nullptr ? ggml_backend_dev_host_buffer_type(host_dev) : nullptr;
     if (host_buft == nullptr) {
         LLAMA_LOG_WARN("%s: device %s has no pinned host buffer type -- falling back to the "
                         "pageable host handoff for this context\n",
@@ -4892,9 +4914,13 @@ struct wp_input_async_scope {
             return;
         }
         static const fn_t s_fn = []() -> fn_t {
-            for (const char * name : { "ROCm", "CUDA" }) {
-                if (ggml_backend_reg_t reg = ggml_backend_reg_by_name(name)) {
-                    return (fn_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_set_input_backend");
+            // Capability query: the first backend registry exporting the stream-based input hook.
+            for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+                ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_dev_get(i));
+                if (reg != nullptr) {
+                    if (void * fn = ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_set_input_backend")) {
+                        return (fn_t) fn;
+                    }
                 }
             }
             return nullptr;
@@ -7357,7 +7383,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         // WP_TP_PHASE=1: host time of the per-ubatch phases that sit between a
         // slot's last submitted step and its next graph's first kernel. While
         // they run the GPUs hold ~2 subgraph steps of queued work, so anything
-        // beyond that is idle on both cards (op-profile "GAPg>RMS_NORM").
+        // beyond that is idle on every GPU (op-profile "GAPg>RMS_NORM").
         static const bool tp_phase = getenv("WP_TP_PHASE") != nullptr;
 
         auto prepare_slot = [&](overlap_slot & slot, ggml_status & status) {
@@ -7804,7 +7830,7 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
 
     // Vocab logits are only needed for the decode/spec window. DSpark prefill
     // asks for hundreds of *embedding* rows; sizing logits by that request is
-    // what parked n_vocab*2048 on ROCm_Host after the sampling copies were cut.
+    // what parked n_vocab*2048 in host pinned memory after the sampling copies were cut.
     //
     // MAD-LAB: gate this on llm_arch_caps_lm_head_rows(), the SAME predicate the
     // graph uses in cap_lm_head_rows(). Capping unconditionally was a bug: only
@@ -7853,7 +7879,7 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
     // Sampling only runs on the decode/spec window (a handful of rows). Prefill
     // that asks for many logit rows still needs `logits`, not 3 extra vocab
     // copies — those are what turned a 1 GiB logits buffer into ~4 GiB of
-    // pinned ROCm_Host and parked it for the process lifetime.
+    // pinned host memory and parked it for the process lifetime.
     const bool has_sampling = !sampling.samplers.empty() &&
                               n_outputs_max <= (int64_t) k_draft_graph_tokens;
     if (has_sampling) {
@@ -8607,8 +8633,8 @@ llm_graph_cb llama_context::graph_get_cb(ggml_backend_sched_t sched_override) co
         if (ubatch.n_tokens < 32 || full_offload) {
             if (wp_hetero && backend_paging != nullptr) {
                 // Under WP router, layer-home is the resident/eGPU (FA+KV).
-                // Pinning every "norm" there yanks ffn_norm onto ROCm1 and then
-                // restages the whole MoE chain (ffn_moe_*) across TB3.
+                // Pinning every "norm" there yanks ffn_norm onto the other GPU and then
+                // restages the whole MoE chain (ffn_moe_*) across the link.
                 // Keep FFN-island activations on the paging GPU instead.
                 // Only FFN-island names. Do NOT pin generic hc_pre/hc_mixes/etc
                 // (shared by attn HC on the resident GPU).
@@ -9481,19 +9507,8 @@ llama_ckpt_async_handle_t llama_context::ckpt_async_capture(
     // (chain 177: 2515 ms then 1391 ms captures, then 64 ms). Sizing the whole
     // ring on the first grow moves all of it into warmup.
     if (!slot.buf || slot.cap < size) {
-        // Pinned host memory is registered with every GPU, so any GPU backend's host buft works; prefer a GPU
-        // over index 0 (identical when backend 0 is a GPU).
-        ggml_backend_dev_t dev0 = nullptr;
-        for (const auto & b : backends) {
-            ggml_backend_dev_t d = ggml_backend_get_device(b.get());
-            if (d != nullptr && ggml_backend_dev_type(d) == GGML_BACKEND_DEVICE_TYPE_GPU) {
-                dev0 = d;
-                break;
-            }
-        }
-        if (dev0 == nullptr) {
-            dev0 = ggml_backend_get_device(backends[0].get());
-        }
+        // Pinned host memory is registered with every GPU; use the device running the last (NextN) layer.
+        ggml_backend_dev_t dev0 = wp_nextn_host_device(model, backends);
         ggml_backend_buffer_type_t host_buft = dev0 != nullptr ? ggml_backend_dev_host_buffer_type(dev0) : nullptr;
         if (host_buft == nullptr) {
             return nullptr;

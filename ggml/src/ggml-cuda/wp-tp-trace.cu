@@ -270,7 +270,7 @@ void wp_tp_trace_log_gpu(int kind, long long ubatch_idx, long long slot, long lo
     std::lock_guard<std::mutex> lock(state().mu);
     init_once_locked_by_caller();
     // events are per-device objects: create/record them with THAT device current
-    // (an event created while device 0 is current and recorded on device 1's stream
+    // (an event created while device A is current and recorded on device B's stream
     // poisons the context: "invalid resource handle" on the next launch)
     ggml_cuda_set_device(device);
     ensure_device_inited_locked(device, stream);

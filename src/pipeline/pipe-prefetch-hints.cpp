@@ -47,8 +47,7 @@ uint64_t read_u64(std::ifstream & input) {
 }
 
 std::vector<int32_t> rank_top(const std::vector<double> & scores, int32_t top_m) {
-    top_m = std::min<int32_t>(PREFETCH_HINT_MAX_EXPERTS,
-                              std::max<int32_t>(0, std::min<int32_t>(top_m, (int32_t) scores.size())));
+    top_m = std::max<int32_t>(0, std::min<int32_t>(top_m, hint_expert_cap((int32_t) scores.size())));
     std::vector<int32_t> ranked(scores.size());
     std::iota(ranked.begin(), ranked.end(), 0);
     std::partial_sort(ranked.begin(), ranked.begin() + top_m, ranked.end(), [&scores](int32_t a, int32_t b) {
@@ -196,6 +195,15 @@ double router2_score_from_logits(const float * row_logits, const float * bias, i
 
 }  // namespace
 
+int32_t hint_expert_cap(int32_t n_expert) {
+    static const int32_t configured = [] {
+        const char * e = std::getenv("WP_HINT_MAX_EXPERTS");
+        const long   n = (e != nullptr && e[0] != '\0') ? std::strtol(e, nullptr, 10) : (long) PREFETCH_HINT_MAX_EXPERTS;
+        return (int32_t) std::max<long>(1, std::min<long>(n, INT32_MAX));
+    }();
+    return std::max<int32_t>(0, std::min<int32_t>(configured, n_expert));
+}
+
 float router2_margin() {
     static const float value = [] {
         const char * e = std::getenv("WP_HINT_ROUTER2_MARGIN");
@@ -266,7 +274,7 @@ float router2_margin_late_for_d(int32_t d) {
 int32_t router2_topm_for_d(int32_t d, int32_t base_top_m) {
     static const auto list = parse_by_d("WP_HINT_ROUTER2_TOPM_BY_D");
     if (d >= 1 && (size_t) d <= list.size() && list[(size_t) d - 1].first && list[(size_t) d - 1].second >= 1.0) {
-        return std::min<int32_t>(PREFETCH_HINT_MAX_EXPERTS, (int32_t) list[(size_t) d - 1].second);
+        return std::min<int32_t>(hint_expert_cap(INT32_MAX), (int32_t) list[(size_t) d - 1].second);
     }
     return base_top_m;
 }
@@ -317,9 +325,8 @@ std::vector<int32_t> router2_top_experts(const float *      weights,
         best_p = std::max(best_p, router2_score_from_logits(row_logits, bias, n_expert,
                                                             logits, scores, order));
         // WP_HINT_ROUTER2_MARGIN=x (default 0.15; 0 = off) keeps only experts whose score beats this
-        // token's (top_m+1)-th best by at least x. Offline on DS4.1 decode
-        // (~/ds4-runs/dsv41/pred/score3.py, L+2 top-6): no gate reads 26%
-        // useful at 44% miss recall, 0.2 reads 63% useful at 20% recall.
+        // token's (top_m+1)-th best by at least x. Tuned offline on decode traces of one DeepSeek-V4.1
+        // run (top-6 at L+2): no gate reads 26% useful at 44% miss recall, 0.2 reads 63% useful at 20%.
         const float margin = router2_margin();
         const int32_t n_sort = margin > 0.0f ? std::min(top_m + 1, n_expert) : top_m;
         std::partial_sort(order.begin(), order.begin() + n_sort, order.end(),
@@ -349,16 +356,17 @@ std::vector<int32_t> router2_top_experts(const float *      weights,
             kept.push_back(expert);
         }
     }
-    if (kept.size() > (size_t) PREFETCH_HINT_MAX_EXPERTS) {
+    const size_t kept_cap = (size_t) hint_expert_cap(n_expert);
+    if (kept.size() > kept_cap) {
         std::nth_element(kept.begin(),
-                         kept.begin() + PREFETCH_HINT_MAX_EXPERTS, kept.end(),
+                         kept.begin() + (ptrdiff_t) kept_cap, kept.end(),
                          [&hits](int32_t a, int32_t b) {
                              if (hits[(size_t) a] != hits[(size_t) b]) {
                                  return hits[(size_t) a] > hits[(size_t) b];
                              }
                              return a < b;
                          });
-        kept.resize((size_t) PREFETCH_HINT_MAX_EXPERTS);
+        kept.resize(kept_cap);
         std::sort(kept.begin(), kept.end());
     }
     // Caller receives its own copy -- scratch.kept is overwritten next call.

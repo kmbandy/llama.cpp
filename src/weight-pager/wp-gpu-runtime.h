@@ -49,7 +49,7 @@
 #define hipStreamCreateWithFlags      cudaStreamCreateWithFlags
 #define hipStreamDestroy              cudaStreamDestroy
 // NOTE: hipStreamGetDevice is deliberately NOT mapped. CUDA gained
-// cudaStreamGetDevice only in 12.8 (this box builds against 12.0), and the
+// cudaStreamGetDevice only in 12.8 (older toolkits lack it), and the
 // obvious substitute -- cudaGetDevice -- answers a DIFFERENT question: the
 // currently-active device rather than the stream's. At the one call site
 // (wp-eval-cb.cpp) the current device has already been set to target_device by

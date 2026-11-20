@@ -34,8 +34,11 @@ enum prep_origin : int {
 };
 inline thread_local int tl_prep_origin = PREP_SYNC_CPU;
 
-// Offset-table sets per layer and context. One set per issue op that can be pending at once (4 row groups x 2 chunks).
-constexpr int k_offset_slots = 8;
+// Offset-table sets per layer and context: one per issue op that can be pending at once. Capacity limits, not
+// model shapes: row groups are capped at 4 (WP_SPINE_ROW_GROUPS) and dispatch chunks at 2 (WP_DISPATCH_CHUNKS).
+constexpr int k_offset_groups = 4;
+constexpr int k_offset_chunks = 2;
+constexpr int k_offset_slots  = k_offset_groups * k_offset_chunks;
 // Concurrent contexts (server --pipeline-streams N) sharing the one provider. Each dispatcher owns a block of
 // k_offset_slots slots: provider slot = ctx_base * k_offset_slots + offset_slot(group, chunk).
 constexpr int k_max_contexts       = 4;
@@ -73,7 +76,9 @@ inline void release_ctx_base(int base) {
 // Offset-table slot of an issue op, and of the local node built next to it. Both sides call this with the
 // same (group, chunk_index) that build_issue() received. group -1 (no row group) counts as group 0.
 inline int offset_slot(int32_t group, int32_t chunk_index) {
-    return (group >= 0 ? group : 0) * 2 + chunk_index;
+    const int32_t g = group >= 0 ? group : 0;
+    GGML_ASSERT(g < k_offset_groups && chunk_index >= 0 && chunk_index < k_offset_chunks);
+    return g * k_offset_chunks + chunk_index;
 }
 
 // WP_LOCAL_PHASED=1 (default off): split the local node's work into the experts already resident (run at once) and
@@ -87,9 +92,11 @@ inline bool phased_knob() {
     }();
     return on;
 }
-// Nonzero key of (layer, provider slot); slot < k_total_offset_slots <= 64.
+// Nonzero key of (layer, provider slot). The stride is a fixed key-encoding width, checked against the slot count.
+constexpr int k_phase_slot_stride = 64;
+static_assert(k_total_offset_slots <= k_phase_slot_stride, "phase_key stride must cover every provider slot");
 inline int32_t phase_key(int il, int slot) {
-    return 1 + il * 64 + slot;
+    return 1 + il * k_phase_slot_stride + slot;
 }
 
 // WP_LOCAL_DEVTABLE=1 (default off): decode-sized local nodes read a per-layer device expert table built once by the
@@ -274,8 +281,8 @@ class provider {
     // offset-table updates the local node needs. May block the calling thread only for host reads.
     // Threading: may run on the WP_ISSUE_OFFLOAD issue thread, not the graph thread. Implementations must
     // be thread-safe against release() and against prepares of other layers.
-    // Ordering: prepare/release are called in graph order per layer. Several prepares (2 lanes, 2 chunks)
-    // may be outstanding before their releases. Each prepare has exactly one release. Two prepares with
+    // Ordering: prepare/release are called in graph order per layer. Several prepares (one per row group and
+    // chunk in flight) may be outstanding before their releases. Each prepare has exactly one release. Two prepares with
     // the same (layer, slot) never overlap: the next one comes after the wait of the previous one.
     // If prepare() throws, the provider must hold no pins for that key (no release() follows).
     virtual void prepare(int il, uint64_t key, int slot, const int32_t * ids, int64_t n_expert_used,

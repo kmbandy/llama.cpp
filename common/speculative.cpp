@@ -4934,6 +4934,44 @@ const std::vector<double> & common_speculative_get_synth_probs(const common_spec
     return spec->synth_probs;
 }
 
+// Pick the GPU/IGPU with the most free VRAM right now (runtime query). nullptr if there is none.
+static ggml_backend_dev_t common_pick_most_free_gpu(size_t & best_free) {
+    ggml_backend_dev_t best = nullptr;
+    best_free = 0;
+    for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+        ggml_backend_dev_t dev = ggml_backend_dev_get(i);
+        const enum ggml_backend_dev_type type = ggml_backend_dev_type(dev);
+        if (type != GGML_BACKEND_DEVICE_TYPE_GPU && type != GGML_BACKEND_DEVICE_TYPE_IGPU) {
+            continue;
+        }
+        size_t free = 0, total = 0;
+        ggml_backend_dev_memory(dev, &free, &total);
+        if (best == nullptr || free > best_free) {
+            best      = dev;
+            best_free = free;
+        }
+    }
+    return best;
+}
+
+// Resolve the default drafter device (no -devd, no --device) and STORE it in params.speculative.draft.devices.
+// Call this AFTER the target model is loaded: free VRAM is then measured with the target placed. The server
+// calls it once before building the drafter params, so both stream contexts use the same stored device.
+// common_base_params_to_speculative() before that point (the fit budget runs pre-load) only uses a
+// non-stored pre-load estimate (it can differ from the post-load pick).
+void common_resolve_drafter_devices(common_params & params) {
+    if (!params.speculative.has_dft() || !params.speculative.draft.devices.empty() || !params.devices.empty()) {
+        return;
+    }
+    size_t best_free = 0;
+    ggml_backend_dev_t best = common_pick_most_free_gpu(best_free);
+    if (best != nullptr) {
+        params.speculative.draft.devices = { best, nullptr }; // nullptr-terminated, as parse_device_list() builds it
+        LOG_INF("%s: no -devd or --device: drafter placed on %s (most free VRAM after target load: %zu MiB)\n",
+                __func__, ggml_backend_dev_name(best), best_free / 1024 / 1024);
+    }
+}
+
 common_params common_base_params_to_speculative(const common_params & params) {
     const bool has_draft = params.speculative.has_dft();
 
@@ -4944,32 +4982,15 @@ common_params common_base_params_to_speculative(const common_params & params) {
     result.pooling_type = LLAMA_POOLING_TYPE_UNSPECIFIED;
 
     if (has_draft) {
-        // default to global devices value
+        // default to global devices value (--device is inherited by result as-is)
         if (!params_spec.devices.empty()) {
             result.devices           = params_spec.devices;
         } else if (params.devices.empty()) {
-            // MAD-LAB: no -devd and no --device: place the drafter on the GPU with the most free VRAM
-            // (runtime query, not device 0). The target's placement is not known here before load, so
-            // free VRAM is read at call time; the server calls this after the target is loaded.
-            ggml_backend_dev_t best      = nullptr;
-            size_t             best_free = 0;
-            for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
-                ggml_backend_dev_t dev = ggml_backend_dev_get(i);
-                const enum ggml_backend_dev_type type = ggml_backend_dev_type(dev);
-                if (type != GGML_BACKEND_DEVICE_TYPE_GPU && type != GGML_BACKEND_DEVICE_TYPE_IGPU) {
-                    continue;
-                }
-                size_t free = 0, total = 0;
-                ggml_backend_dev_memory(dev, &free, &total);
-                if (best == nullptr || free > best_free) {
-                    best      = dev;
-                    best_free = free;
-                }
-            }
+            // not resolved yet (fit budget, pre-load): non-stored estimate; the server stores the post-load pick
+            size_t best_free = 0;
+            ggml_backend_dev_t best = common_pick_most_free_gpu(best_free);
             if (best != nullptr) {
-                result.devices = { best, nullptr }; // nullptr-terminated, as parse_device_list() builds it
-                LOG_INF("%s: no -devd or --device: drafter placed on %s (most free VRAM: %zu MiB)\n",
-                        __func__, ggml_backend_dev_name(best), best_free / 1024 / 1024);
+                result.devices = { best, nullptr };
             }
         }
         result.model                 = params_spec.mparams;
@@ -5154,14 +5175,14 @@ common_speculative_init_result::common_speculative_init_result(
     // really does build/execute a graph up to cparams.n_ubatch tokens wide
     // (2048) -- ~400x the reserved width -- so the backend scheduler has to
     // grow the compute buffer on the fly the first time that happens. On the
-    // tight card in this alias (6900XT, ~100 MiB free once the target's KV +
+    // tight device in this alias (little free VRAM once the target's KV +
     // weight split lands) that on-the-fly growth is exactly the observed
-    // "allocating 488.00 MiB on device 1: cudaMalloc failed" load abort.
+    // "allocating 488.00 MiB on device N: cudaMalloc failed" load abort.
     //
     // Fix: reintroduce an n_ubatch cap for the draft ctx -- big enough to
     // keep the catch-up sub-batch count sane (still far fewer than the
     // pre-38a88719e ~410/target-ubatch) while keeping the RESERVED compute
-    // buffer small enough to fit the tight card. draft_graph_n_tokens() is
+    // buffer small enough to fit the tight device. draft_graph_n_tokens() is
     // changed alongside this (llama-context.cpp) to size the reserve from
     // cparams.n_ubatch instead of n_outputs_max_per_seq, so the reserve and
     // the live graph width agree again -- no runtime buffer growth, no OOM.

@@ -1,6 +1,9 @@
 #include "wait-add.cuh"
 #include "wp-wts.cuh"
 #include "wp-flag-gate.cuh"   // ggml_cuda_flag_gate_mode / backoff (GGML_CUDA_FLAG_GATE_MODE)
+#if defined(GGML_USE_HIP)
+#include "wp-wallclock.cuh"    // wp_wall_clock_khz (physical ordinal)
+#endif
 
 #if defined(GGML_USE_HIP)
 
@@ -121,22 +124,6 @@ static __global__ void k_wait_ack(ggml_wait_ctrl * ctrl) {
     }
 }
 
-static long long wait_add_ticks_per_ms(int device) {
-    static long long cache[16] = {};
-    if (device >= 0 && device < 16 && cache[device] != 0) {
-        return cache[device];
-    }
-    int khz = 0;
-    if (hipDeviceGetAttribute(&khz, hipDeviceAttributeWallClockRate, device) != hipSuccess || khz <= 0) {
-        (void) hipGetLastError();
-        khz = 100000; // 100 MHz constant wall clock (gfx9/gfx12)
-    }
-    if (device >= 0 && device < 16) {
-        cache[device] = khz;
-    }
-    return khz; // kHz == ticks per millisecond
-}
-
 void ggml_cuda_op_wait_add(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * src0 = dst->src[0];
     GGML_ASSERT(src0->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32);
@@ -156,7 +143,7 @@ void ggml_cuda_op_wait_add(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     // current here (graph compute calls ggml_cuda_set_device(ctx.device) first).
     int phys = 0;
     (void) hipGetDevice(&phys);
-    const long long ticks = wait_add_ticks_per_ms(phys) * (long long) timeout_ms;
+    const long long ticks = wp_wall_clock_khz(phys) * (long long) timeout_ms;
     // wait-add has no cp implementation; cp is treated as sleep. Only spin disables the backoff.
     const bool backoff = ggml_cuda_flag_gate_mode_get() != GGML_CUDA_FLAG_GATE_SPIN;
     wp_wts_state * s_wts = wp_wts();

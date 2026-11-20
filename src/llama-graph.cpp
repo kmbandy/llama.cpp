@@ -191,6 +191,29 @@ void llm_graph_input_embd::set_input(const llama_ubatch * ubatch) {
     }
 }
 
+// Key stride of local_expert_partials: one block per layer for row_group_idx -1 .. k_offset_groups - 1.
+static constexpr int64_t k_local_partial_stride = 8;
+static_assert(k_local_partial_stride > pipe_local_experts::k_offset_groups, "local partial key stride too small");
+
+// Registered shapes of the fused MoE route op (GGML_OP_MOE_ROUTE_POST). The CUDA kernel is specialised to these
+// (MR_E / MR_K in ggml-cuda/moe-route-fused.cu). Any other shape keeps the generic op chain.
+struct moe_route_post_shape {
+    int64_t n_expert;
+    int64_t n_expert_used;
+};
+static constexpr moe_route_post_shape k_moe_route_post_shapes[] = {
+    { 512, 10 },
+};
+
+static bool moe_route_post_shape_registered(int64_t n_expert, int64_t n_expert_used) {
+    for (const moe_route_post_shape & s : k_moe_route_post_shapes) {
+        if (s.n_expert == n_expert && s.n_expert_used == n_expert_used) {
+            return true;
+        }
+    }
+    return false;
+}
+
 // number of token rows of the mixed path, a non-mixed ubatch is sized for the worst case
 static int64_t llm_graph_n_tok_rows(const llama_ubatch & ubatch) {
     if (!ubatch.is_mixed()) {
@@ -2597,7 +2620,7 @@ ggml_tensor * llm_graph_context::build_local_experts_partial(ggml_tensor * x,
         return e != nullptr && e[0] == '1' && e[1] == '\0';
     }();
     const bool defer = fork_defer && pipe_local_experts::phased_knob() && !devtable && moe_dispatch_split_shexp;
-    const int64_t defer_key = (int64_t) il * 8 + (row_group_idx + 1);
+    const int64_t defer_key = (int64_t) il * k_local_partial_stride + (row_group_idx + 1);
     if (defer) {
         ggml_build_forward_expand(gf, fy);
     }
@@ -2634,7 +2657,7 @@ ggml_tensor * llm_graph_context::complete_moe_dispatch(ggml_tensor * moe_or_issu
     if (moe_dispatch_split_shexp && expert_dispatch != nullptr && il >= 0) {
         // WP_LOCAL_EXPERT_OWNER: fold the local partial into the same sum as the remote wait. It is added to the
         // already-gated shared expert, so the shared-expert gate does not scale it.
-        const int64_t local_key = (int64_t) il * 8 + (row_group_idx + 1);
+        const int64_t local_key = (int64_t) il * k_local_partial_stride + (row_group_idx + 1);
         for (auto it = local_expert_partials.begin(); it != local_expert_partials.end(); ++it) {
             if (it->first == local_key) {
                 shexp = ggml_add(ctx0, shexp, it->second);
@@ -3488,7 +3511,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         probs_in == nullptr && gate_inp_b == nullptr && exp_probs_b == nullptr && selected_experts_in == nullptr &&
         post_exp_norm == nullptr && !weight_before_ffn && hparams.n_expert_groups <= 1 &&
         gating_op == LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX && norm_w && (w_scale == 0.0f || w_scale == 1.0f) &&
-        n_expert == 512 && n_expert_used == 10 &&
+        moe_route_post_shape_registered(n_expert, n_expert_used) &&
         logits->type == GGML_TYPE_F32 && logits->ne[0] == n_expert && logits->ne[1] == n_tokens &&
         logits->ne[2] == 1 && logits->ne[3] == 1 &&
         logits->nb[0] == sizeof(float) && logits->nb[1] == n_expert * sizeof(float) &&
@@ -3572,14 +3595,14 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
             throw std::runtime_error("expert dispatch does not support this expert FFN variant");
         }
         // il >= 0 guard mirrors the clamped SwiGLU switch below, which reads
-        // swiglu_clamp_exp only when il >= 0. The worker applies the clamp; this
+        // swiglu_clamp_exp only when il >= 0. The dispatch target (remote worker or local provider) applies the clamp; this
         // path returns before the switch, so passing it on is the ONLY way the
         // limit reaches the expert FFN at all.
         const float dispatch_swiglu_clamp = il >= 0 ? hparams.swiglu_clamp_exp[il] : 0.0f;
         const bool chunked = expert_dispatch->dispatch_chunks() == 2 && n_tokens >= 64;
         const bool split_shexp = moe_dispatch_split_shexp && il >= 0;
         // WP_LOCAL_EXPERT_OWNER: qwen4exp only. With a provider that owns this layer, the local experts run as a
-        // masked ML8 node after the issue (split path only); the remote dispatch keeps the other owners' experts.
+        // masked ML8 node after the issue (split path only); the dispatch keeps the other owners' experts.
         pipe_local_experts::provider * local_prov = arch == LLM_ARCH_QWEN4EXP ? pipe_local_experts::get_provider() : nullptr;
         const bool local_on = local_prov != nullptr && il >= 0 && local_prov->has_layer(il);
         if (local_on && !split_shexp) {
@@ -3626,7 +3649,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
                     // Same group / chunk as the issue_a / issue_b build_issue() calls above (group -1).
                     ggml_tensor * local_a = build_local_experts_partial(cur_a, selected_a, weights_a, il, dispatch_swiglu_clamp, -1, 0, false);
                     ggml_tensor * local_b = build_local_experts_partial(cur_b, selected_b, weights_b, il, dispatch_swiglu_clamp, -1, 1, true);
-                    local_expert_partials.emplace_back((int64_t) il * 8 + (row_group_idx + 1),
+                    local_expert_partials.emplace_back((int64_t) il * k_local_partial_stride + (row_group_idx + 1),
                                                        ggml_concat(ctx0, local_a, local_b, 1));
                 }
             } else {
@@ -3640,7 +3663,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
                                                        dispatch_swiglu_clamp, 0, 1, nullptr, nullptr, nullptr,
                                                        nullptr, 0, row_group_idx);
                 if (local_on) {
-                    local_expert_partials.emplace_back((int64_t) il * 8 + (row_group_idx + 1),
+                    local_expert_partials.emplace_back((int64_t) il * k_local_partial_stride + (row_group_idx + 1),
                         build_local_experts_partial(cur, selected_experts, weights, il, dispatch_swiglu_clamp,
                                                     row_group_idx, 0, true));
                 }
@@ -3662,7 +3685,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
             // the poller); it must run on the spine's GPU backend, never on the CPU backend like the CPU issue op.
             ggml_backend_t gpu_backend = expert_dispatch->local_compute_backend();
             if (gpu_backend == nullptr) {
-                // invariant: a GPU backend, not a fixed index (index 0 is only a last resort)
+                // invariant: a GPU backend, found by device type (no GPU backend means a CPU-only build)
                 for (int i = 0; i < ggml_backend_sched_get_n_backends(sched) && gpu_backend == nullptr; ++i) {
                     ggml_backend_t b = ggml_backend_sched_get_backend(sched, i);
                     if (ggml_backend_dev_type(ggml_backend_get_device(b)) == GGML_BACKEND_DEVICE_TYPE_GPU) {
@@ -3670,7 +3693,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
                     }
                 }
                 if (gpu_backend == nullptr) {
-                    gpu_backend = ggml_backend_sched_get_backend(sched, 0);
+                    gpu_backend = backend_cpu;
                 }
             }
             ggml_backend_sched_set_tensor_backend(sched, moe_out, gpu_backend);
@@ -3994,7 +4017,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn_ml8(
     const bool route_fused = shf != nullptr && shf->shexp != nullptr && shf->shexp_logits != nullptr && arena != nullptr &&
         llm_moe_route_fused_enabled() &&
         gating_op == LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX && norm_w && (w_scale == 0.0f || w_scale == 1.0f) &&
-        n_expert == 512 && n_expert_used == 10 &&
+        moe_route_post_shape_registered(n_expert, n_expert_used) &&
         logits->type == GGML_TYPE_F32 && logits->ne[0] == n_expert && logits->ne[2] == 1 && logits->ne[3] == 1 &&
         logits->nb[0] == sizeof(float) && logits->nb[1] == n_expert * sizeof(float) &&
         shf->shexp_logits->type == GGML_TYPE_F32 && shf->shexp_logits->ne[0] == 1 &&

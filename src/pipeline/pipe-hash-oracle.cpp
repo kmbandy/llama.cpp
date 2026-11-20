@@ -80,7 +80,7 @@ bool hash_oracle::experts_for(int32_t                layer,
     // selections. The output must be ascending for the wire, and sweeping
     // 0..n_expert delivers that for free; it is also cheaper the way this is
     // actually called -- a 2048-token prefill ubatch makes 16384 selections into
-    // an expert space of 256, so the selections vastly outnumber the experts.
+    // an expert space of n_expert, so the selections vastly outnumber the experts.
     std::vector<uint8_t> seen((size_t) t->n_expert, 0);
 
     const size_t stride = (size_t) t->n_expert_used;

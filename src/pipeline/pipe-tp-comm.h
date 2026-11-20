@@ -42,7 +42,7 @@
 // M3 control channel (HELLO / DECODE / CTRL) can share this one connection: a type byte selects
 // the message and a length says how far to skip, so a reader can route frames it does not handle.
 //
-// Both hosts of this rig are little-endian x86-64 and the header is sent as raw bytes; a
+// Both hosts are little-endian x86-64 and the header is sent as raw bytes; a
 // big-endian peer would need byte-swapping that is deliberately not paid for here.
 
 #include <cstddef>
@@ -112,7 +112,7 @@ struct pipe_tp_comm {
     static bool prebind(const std::string & host, int port);
 
     // Cap on establishing the peer connection, in milliseconds. WP_TP_CONNECT_TIMEOUT_MS, default
-    // 30 minutes. It is long ON PURPOSE: the two ranks' model loads differ by minutes on this rig,
+    // 30 minutes. It is long ON PURPOSE: the two ranks' model loads can differ by minutes,
     // and whichever finishes first has nothing useful to do but wait. A cap that expires is a
     // configuration error being reported, not a deadline anybody wants enforced.
     static int default_connect_timeout_ms();

@@ -23,6 +23,7 @@ extern "C++" void *                ggml_cuda_get_wp_compute_stream(int device);
 
 #include <chrono>        // WP_PROFILE_EVAL host-time instrumentation
 #include <ctime>         // clock_gettime(CLOCK_THREAD_CPUTIME_ID) — critical-path profile
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>       // getenv
@@ -137,7 +138,7 @@ struct ProfGuard {
             ++s_prof_calls;
             // MAD-LAB 2026-08-21: periodic in-band dump. The profile used to
             // print only from the pager destructor, but the spine's shutdown
-            // wedges indefinitely on this rig (SIGTERM -> "cleaning up" ->
+            // wedges indefinitely on some hosts (SIGTERM -> "cleaning up" ->
             // hang; two capture attempts lost to SIGKILL), so a live run
             // could never surface the numbers. Profile mode only; costs one
             // clock read per call against a path this flag exists to time.
@@ -158,29 +159,51 @@ struct AsyncTransferEvent {
     int event_handle = -1;
 };
 
+// Physical HIP ordinal (raw hip* calls) of the device a tensor lives on. Resolved
+// by PCI bus id; never parsed out of the device name.
 int hip_device_idx_from_tensor(const ggml_tensor * tensor) {
     if (tensor == nullptr || tensor->buffer == nullptr) {
         return -1;
     }
+    return hip_ordinal_for_buft(ggml_backend_buffer_get_type(tensor->buffer));
+}
 
-    ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(tensor->buffer);
+// ggml device index (the id ggml_cuda_get_wp_compute_stream takes) of the device
+// behind a buffer type: its position in that device's backend registry. Distinct
+// from the physical HIP ordinal whenever ggml splits or reorders devices.
+int ggml_device_idx_from_buft(ggml_backend_buffer_type_t buft) {
+    if (buft == nullptr) {
+        return -1;
+    }
     ggml_backend_dev_t dev = ggml_backend_buft_get_device(buft);
-    const char * dev_name = dev != nullptr ? ggml_backend_dev_name(dev) : nullptr;
-    if (dev_name == nullptr) {
+    if (dev == nullptr) {
         return -1;
     }
-
-    const char * p = dev_name;
-    while (*p != '\0' && (*p < '0' || *p > '9')) {
-        ++p;
-    }
-    if (*p == '\0') {
+    ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
+    if (reg == nullptr) {
         return -1;
     }
+    const size_t n = ggml_backend_reg_dev_count(reg);
+    for (size_t i = 0; i < n; ++i) {
+        if (ggml_backend_reg_dev_get(reg, i) == dev) {
+            return (int) i;
+        }
+    }
+    return -1;
+}
 
-    char * end = nullptr;
-    long v = std::strtol(p, &end, 10);
-    return end != p ? (int) v : -1;
+// ggml device index of a tensor's device (see ggml_device_idx_from_buft).
+int ggml_device_idx_from_tensor(const ggml_tensor * tensor) {
+    if (tensor == nullptr || tensor->buffer == nullptr) {
+        return -1;
+    }
+    return ggml_device_idx_from_buft(ggml_backend_buffer_get_type(tensor->buffer));
+}
+
+// ggml device index of the device a pager allocates its pool on. Keyed by the
+// pager's own device, never by whatever device happens to be current.
+int ggml_device_idx_from_pager(const WeightPager * pager) {
+    return pager != nullptr ? ggml_device_idx_from_buft(pager->device_buft()) : -1;
 }
 
 struct ScopedHipDevice {
@@ -205,12 +228,6 @@ struct ScopedHipDevice {
         }
     }
 };
-
-int current_hip_device() {
-    int device = -1;
-    hipError_t err = hipGetDevice(&device);
-    return err == hipSuccess ? device : -1;
-}
 
 struct PendingAsyncOp {
     WeightPager *     pager = nullptr;
@@ -300,7 +317,9 @@ void weight_pager_eval_cb_reset(WeightPager * pager) {
 
     if (s_prev_op_pager == pager &&
         (!s_pinned_pages_prev_op.empty() || !s_async_events_prev_op.empty())) {
-        hipStream_t wp_stream = (hipStream_t) ggml_cuda_get_wp_compute_stream(current_hip_device());
+        // The previous op's pages live in this pager's pool, so its work was queued
+        // on this pager's device.
+        hipStream_t wp_stream = (hipStream_t) ggml_cuda_get_wp_compute_stream(ggml_device_idx_from_pager(pager));
         if (wp_stream != nullptr) {
             hipError_t st = hipStreamSynchronize(wp_stream);
             if (st != hipSuccess) {
@@ -363,6 +382,53 @@ static const std::vector<int> & wp_graph_pins_for(
     return it == pins.end() ? s_empty : it->second;
 }
 
+// Layer (block) index carried by a GGUF tensor name "blk.<N>.<...>", or -1 when
+// the name is absent or carries no block. The catalog derives the same value
+// (PageMeta::block_idx); this is for the eval callback's per-op name checks.
+static int block_idx_from_tensor_name(const char * name) {
+    static const char prefix[] = "blk.";
+    if (name == nullptr || std::strncmp(name, prefix, sizeof(prefix) - 1) != 0) {
+        return -1;
+    }
+    const char * p = name + sizeof(prefix) - 1;
+    char * end = nullptr;
+    const long v = std::strtol(p, &end, 10);
+    if (end == p || *end != '.' || v < 0 || v > 0x7fff) {
+        return -1;
+    }
+    return (int) v;
+}
+
+// Lowest block index held by any page in the pager set: the first layer of the
+// forward pass. Computed once per pager set (the catalog is fixed after init);
+// -1 when no page carries a block.
+static int first_paged_block(const WeightPagerSet * pagers) {
+    static const WeightPagerSet * s_key   = nullptr;
+    static int                    s_first = -1;
+    if (pagers == nullptr) {
+        return -1;
+    }
+    if (s_key == pagers) {
+        return s_first;
+    }
+    int first = -1;
+    for (const WeightPagerSet::Entry & entry : pagers->entries()) {
+        const WeightPager * wp = entry.pager.get();
+        if (wp == nullptr) {
+            continue;
+        }
+        for (int i = 0; i < wp->n_pages(); ++i) {
+            const int b = wp->page_meta(i).block_idx;
+            if (b >= 0 && (first < 0 || b < first)) {
+                first = b;
+            }
+        }
+    }
+    s_key   = pagers;
+    s_first = first;
+    return first;
+}
+
 bool weight_pager_eval_cb(struct ggml_tensor * t, bool ask, void * user_data) {
     // Only act on the pre-execution call. The post-execution call is
     // informational and would re-trigger the same lookups.
@@ -388,13 +454,13 @@ bool weight_pager_eval_cb(struct ggml_tensor * t, bool ask, void * user_data) {
 
     // --- Cross-layer prefetch (WP_PREFETCH_XLAYER), gated OFF by default -----
     // Guarded to HIP/CUDA because this block reaches for the hip*/cuda* side
-    // channel (current_hip_device / ggml_cuda_get_wp_compute_stream) for an
+    // channel (ggml_cuda_get_wp_compute_stream, keyed by the tensor's device) for an
     // async stream readback. That is an OPTIMISATION, not a requirement: the
     // only backend-specific thing this block needs is a device->host copy of two
     // small tensors, which ggml_backend_tensor_get provides on every backend.
-    // So the block compiles everywhere and Vulkan devices (RX 480) prefetch too.
+    // So the block compiles everywhere and Vulkan devices (a Vulkan device) prefetch too.
     // Previously HIP-gated (2026-07-11, commit 3e02da766) purely because the raw
-    // hip* symbols broke the build-army compile.
+    // hip* symbols broke the multi-backend compile.
     // At the ffn_gate_inp router MUL_MAT (start of each MoE block): src[0] is
     // the router weight (host-copied once per layer), src[1] is the residual
     // `cur` (== the expert input). Predict layers L+1..L+K's experts from `cur`
@@ -411,7 +477,7 @@ bool weight_pager_eval_cb(struct ggml_tensor * t, bool ask, void * user_data) {
         //   wall - cpu  = time BLOCKED or descheduled (hipStreamSynchronize)
         // CLOCK_THREAD_CPUTIME_ID does not advance while blocked in the sync and
         // does not accrue time stolen by other processes, so `cpu` is immune to
-        // the host-load drift that made tok/s unusable on this box (20-23%
+        // the host-load drift that made tok/s unusable on a shared host (20-23%
         // within-arm spread, decision da055d88). Cost is one vdso clock_gettime
         // pair against a block that already does a D2H and ~1.5 MMAC.
         const auto blk_w0 = std::chrono::steady_clock::now();
@@ -434,7 +500,7 @@ bool weight_pager_eval_cb(struct ggml_tensor * t, bool ask, void * user_data) {
         const char * w0 = ggml_get_name(t->src[0]);
         int L = -1;
         if (w0 != nullptr && std::strstr(w0, "ffn_gate_inp") != nullptr) {
-            std::sscanf(w0, "blk.%d.", &L);
+            L = block_idx_from_tensor_name(w0);
         }
         if (L >= 0) {
             auto to_f32 = [](const void * src, ggml_type ty, int64_t n,
@@ -461,9 +527,10 @@ bool weight_pager_eval_cb(struct ggml_tensor * t, bool ask, void * user_data) {
             };
 // Compile-time: the optional fast readback uses a CUDA-family stream API.
 #if defined(GGML_USE_HIP) || defined(GGML_USE_CUDA)
+            // Stream of the device the router op itself runs on (the tensor's own device).
             hipStream_t wp_stream = pager->is_vulkan()
                 ? nullptr
-                : (hipStream_t) ggml_cuda_get_wp_compute_stream(current_hip_device());
+                : (hipStream_t) ggml_cuda_get_wp_compute_stream(ggml_device_idx_from_tensor(t));
 #endif
             // WP_PREFETCH_XLAYER_NOSYNC: skip the per-layer stream sync to isolate
             // its cost. h may be mid-copy => predictions can be stale, but prefetch
@@ -480,7 +547,7 @@ bool weight_pager_eval_cb(struct ggml_tensor * t, bool ask, void * user_data) {
                 if (nb == 0) return false;
                 host.resize(nb);
                 // Prefer the backend's own buffer interface. On a MIXED-BACKEND box
-                // (build-army is CUDA + Vulkan simultaneously) a compile-time branch
+                // (CUDA + Vulkan compiled into one binary) a compile-time branch
                 // is wrong: it would run cudaMemcpy against a Vulkan tensor's data
                 // pointer. The buffer knows which backend owns it; the raw stream
                 // path below is only for tensors with no buffer at all.
@@ -636,7 +703,8 @@ bool weight_pager_eval_cb(struct ggml_tensor * t, bool ask, void * user_data) {
         }
 
         if (!s_pinned_pages_prev_op.empty() || !s_async_events_prev_op.empty()) {
-            hipStream_t wp_stream = (hipStream_t) ggml_cuda_get_wp_compute_stream(current_hip_device());
+            WeightPager * prev_owner = s_prev_op_pager != nullptr ? s_prev_op_pager : pager;
+            hipStream_t wp_stream = (hipStream_t) ggml_cuda_get_wp_compute_stream(ggml_device_idx_from_pager(prev_owner));
             if (wp_stream != nullptr) {
                 PendingAsyncOp op;
                 op.pager = s_prev_op_pager != nullptr ? s_prev_op_pager : pager;
@@ -694,7 +762,7 @@ bool weight_pager_eval_cb(struct ggml_tensor * t, bool ask, void * user_data) {
         const int evt = owner->take_async_transfer_event(page_idx);
         if (evt < 0) return;
 
-        hipStream_t wp_stream = (hipStream_t) ggml_cuda_get_wp_compute_stream(current_hip_device());
+        hipStream_t wp_stream = (hipStream_t) ggml_cuda_get_wp_compute_stream(ggml_device_idx_from_pager(owner));
         if (wp_stream != nullptr && owner->enqueue_async_transfer_wait(evt, wp_stream)) {
             prev_events.push_back(AsyncTransferEvent{page_idx, evt});
             return;
@@ -728,26 +796,26 @@ bool weight_pager_eval_cb(struct ggml_tensor * t, bool ask, void * user_data) {
     };
 
     // Layer-0 FA: (1) flush sample-oracle tid2eid I/O (free slots, then
-    // protected LRU) so hash experts load under eGPU attention;
+    // protected LRU) so hash experts load under the resident device attention;
     // (2) optional sticky hist spec (WP_STICKY_SPEC=1).
     if (t->op == GGML_OP_FLASH_ATTN_EXT) {
+        // "First layer of the pass" is the lowest block the catalog holds, not
+        // a literal block number.
+        const int first_block = first_paged_block(pagers);
         bool layer0_fa = false;
-        for (int si = 0; si < GGML_MAX_SRC; ++si) {
+        for (int si = 0; si < GGML_MAX_SRC && first_block >= 0; ++si) {
             const struct ggml_tensor * s = t->src[si];
             if (s == nullptr) {
                 break;
             }
-            const char * nm = ggml_get_name(s);
-            if (nm != nullptr && std::strncmp(nm, "blk.0.", 6) == 0) {
+            if (block_idx_from_tensor_name(ggml_get_name(s)) == first_block) {
                 layer0_fa = true;
                 break;
             }
-            if (s->view_src != nullptr) {
-                const char * vn = ggml_get_name(s->view_src);
-                if (vn != nullptr && std::strncmp(vn, "blk.0.", 6) == 0) {
-                    layer0_fa = true;
-                    break;
-                }
+            if (s->view_src != nullptr &&
+                block_idx_from_tensor_name(ggml_get_name(s->view_src)) == first_block) {
+                layer0_fa = true;
+                break;
             }
         }
         if (layer0_fa) {
@@ -818,36 +886,49 @@ bool weight_pager_eval_cb(struct ggml_tensor * t, bool ask, void * user_data) {
                     struct ggml_tensor * idx_tensor = t->src[2];
                     if (n_subs > 0 && idx_tensor != nullptr) {
                         const bool runtime_vulkan = weight_pager->is_vulkan();
-                        constexpr int kMaxExperts = 256;
-                        if (n_subs > kMaxExperts) {
-                            LLAMA_LOG_WARN("[wp::eval_cb] consolidated tensor has %d experts > kMaxExperts=%d, skipping routing\n",
-                                           n_subs, kMaxExperts);
-                        } else {
-                            int target_device = runtime_vulkan ? -1 : hip_device_idx_from_tensor(t);
-                            if (!runtime_vulkan && target_device < 0) {
-                                target_device = hip_device_idx_from_tensor(idx_tensor);
+                        {
+                            // Device identity comes from the tensor's own buffer
+                            // (the index tensor is the fallback), never from a name.
+                            const ggml_tensor * dev_src = t;
+                            if (!runtime_vulkan && hip_device_idx_from_tensor(t) < 0) {
+                                dev_src = idx_tensor;
                             }
+                            // target_device: physical HIP ordinal for raw hip* calls.
+                            // target_ggml: ggml device index for the compute-stream accessor.
+                            int target_device = runtime_vulkan ? -1 : hip_device_idx_from_tensor(dev_src);
+                            const int target_ggml = runtime_vulkan ? -1 : ggml_device_idx_from_tensor(dev_src);
                             ScopedHipDevice hip_device(target_device);
                             if (!runtime_vulkan && hip_device.err != hipSuccess) {
                                 LLAMA_LOG_WARN("[wp::eval_cb] hipSetDevice(%d) for expert_ptrs failed: %s\n",
                                                target_device, hipGetErrorString(hip_device.err));
                             }
 
-                            static std::unordered_map<int, const void * *> s_dev_expert_ptrs_by_device;
+                            // Per-device expert-pointer table, sized to the largest expert
+                            // count seen (grown on demand; never a fixed model-shaped cap).
+                            struct DevExpertPtrs { const void * * ptr = nullptr; int cap = 0; };
+                            static std::unordered_map<int, DevExpertPtrs> s_dev_expert_ptrs_by_device;
                             const void * * dev_expert_ptrs = nullptr;
                             if (!runtime_vulkan && hip_device.err == hipSuccess) {
-                                auto it = s_dev_expert_ptrs_by_device.find(target_device);
-                                if (it != s_dev_expert_ptrs_by_device.end()) {
-                                    dev_expert_ptrs = it->second;
+                                DevExpertPtrs & slot = s_dev_expert_ptrs_by_device[target_device];
+                                if (slot.ptr != nullptr && slot.cap >= n_subs) {
+                                    dev_expert_ptrs = slot.ptr;
                                 } else {
-                                    hipError_t alloc_err = hipMalloc(&dev_expert_ptrs,
-                                                                     kMaxExperts * sizeof(const void *));
+                                    const int new_cap = std::max(n_subs, 2 * slot.cap);
+                                    const void * * fresh = nullptr;
+                                    hipError_t alloc_err = hipMalloc((void **) &fresh,
+                                                                     (size_t) new_cap * sizeof(const void *));
                                     if (alloc_err == hipSuccess) {
-                                        s_dev_expert_ptrs_by_device[target_device] = dev_expert_ptrs;
+                                        if (slot.ptr != nullptr) {
+                                            // Old table may still be read by queued kernels.
+                                            (void) hipDeviceSynchronize();
+                                            (void) hipFree((void *) slot.ptr);
+                                        }
+                                        slot.ptr = fresh;
+                                        slot.cap = new_cap;
+                                        dev_expert_ptrs = fresh;
                                     } else {
                                         LLAMA_LOG_WARN("[wp::eval_cb] hipMalloc for expert_ptrs on device %d failed: %s\n",
                                                        target_device, hipGetErrorString(alloc_err));
-                                        dev_expert_ptrs = nullptr;
                                     }
                                 }
                             }
@@ -864,7 +945,7 @@ bool weight_pager_eval_cb(struct ggml_tensor * t, bool ask, void * user_data) {
                                 // back to host-ordered synchronous copies.
                                 hipStream_t wp_stream = runtime_vulkan
                                     ? nullptr
-                                    : (hipStream_t) ggml_cuda_get_wp_compute_stream(target_device);
+                                    : (hipStream_t) ggml_cuda_get_wp_compute_stream(target_ggml);
 // Compile-time: stream-device inspection is unavailable in CUDA 12.0.
 #if defined(GGML_USE_HIP)
                                 if (!runtime_vulkan && wp_stream != nullptr) {
@@ -899,7 +980,7 @@ bool weight_pager_eval_cb(struct ggml_tensor * t, bool ask, void * user_data) {
                                 // drain so the GPU's command processor can
                                 // schedule graphics-ring frames between MoE
                                 // bursts. Without this, decode on a fast MoE
-                                // model (gpt-oss-20b at 70-80 t/s → ~5500 MoE
+                                // model (a high-rate MoE decode issues thousands of MoE
                                 // ops/sec) saturates the compute ring densely
                                 // enough that the graphics ring times out on
                                 // a display-attached GPU (MODE1 reset → system
@@ -985,10 +1066,13 @@ bool weight_pager_eval_cb(struct ggml_tensor * t, bool ask, void * user_data) {
                                             const char* e = std::getenv("WP_CAPTURE_ROUTING");
                                             return (e && e[0]=='1') ? 1 : 0;
                                         }();
-                                        const char* w0 = (t->src[0]!=nullptr) ? ggml_get_name(t->src[0]) : nullptr;
-                                        if (s_cap_routing && t->src[1]!=nullptr && w0!=nullptr && std::strstr(w0,"gate")!=nullptr) {
-                                            static FILE* s_cap_fp = std::fopen(
-                                                "/home/kmbandy/wp_logs/accounting/routing_capture.bin","wb");
+                                        // Gate projection = catalog role of the routed weight.
+                                        if (s_cap_routing && t->src[1]!=nullptr && (meta.expert_role_mask & ROLE_GATE) != 0) {
+                                            // Output file: WP_CAPTURE_ROUTING_PATH, default in the working directory.
+                                            static FILE* s_cap_fp = [](){
+                                                const char* p = std::getenv("WP_CAPTURE_ROUTING_PATH");
+                                                return std::fopen((p && p[0]) ? p : "wp_routing_capture.bin", "wb");
+                                            }();
                                             if (s_cap_fp!=nullptr) {
                                                 ggml_tensor* ri = t->src[1];
                                                 const size_t nb = ggml_nbytes(ri);
@@ -1036,7 +1120,7 @@ bool weight_pager_eval_cb(struct ggml_tensor * t, bool ask, void * user_data) {
                                         (s_ensure_batch_env == 1) || weight_pager->draft_window_active();
                                     if (use_ensure_batch) {
                                         // Concurrent P2P for actives. On decode-sized
-                                        // sets (top-k <= 8) also pull gate/up/down
+                                        // sets (one token's routed set) also pull gate/up/down
                                         // sisters into the same burst (cap 18) so one
                                         // layer pays one multi-QD wait. Measured:
                                         // async-only sisters (wait this weight only)
@@ -1044,54 +1128,35 @@ bool weight_pager_eval_cb(struct ggml_tensor * t, bool ask, void * user_data) {
                                         // avg_n (~3.4) and more ensure_batch calls
                                         // cost more than gate-compute hide of
                                         // sister I/O. Prefill stays actives-only.
-                                        // Sister-batch eligibility. The hardcoded
-                                        // `<= 8` was sized for DS4 (top-6): it admits
-                                        // decode-shaped active sets and keeps prefill
-                                        // (union over the whole batch, often most of
-                                        // the experts) on the actives-only path.
+                                        // Sister-batch eligibility. Decode-shaped active sets
+                                        // (one token: at most n_expert_used experts) get the
+                                        // sister tensors pulled into the same burst; prefill
+                                        // (union over the whole batch, usually most experts)
+                                        // stays on the actives-only path.
                                         //
-                                        // But laguna is top-10, so it fell off this
-                                        // path entirely and every ensure_batch call
-                                        // saw ONE tensor's actives. Measured
-                                        // 2026-07-27 at 9000 slots: avg_n 3.92 against
-                                        // max_n 236, while the batch path itself ran
-                                        // at 2.273 GB/s — i.e. the fast path was
-                                        // starved of work, not slow.
+                                        // The bound is read from the model, not hardcoded:
+                                        // idx_tensor is [n_expert_used, n_tokens, n_seqs], so
+                                        // ne[0] is the model's routed-expert count per token.
+                                        // The threshold is 2 * n_expert_used, which equals the
+                                        // previous fixed default (12) for top-6 routing.
+                                        // WP_ENSURE_BATCH_SISTER_MAXK overrides it (0 disables).
                                         //
-                                        // Both bounds are now env-tunable so the
-                                        // widening is measurable rather than assumed.
-                                        // Defaults reproduce the previous behaviour
-                                        // exactly (8 / 18).
-                                        // MEASURED 2026-07-27 (laguna, 9000 slots,
-                                        // bracketed ctl/test/ctl): widening from
-                                        // 8/18 to cover top-10 gave avg_n
-                                        // 3.86 -> 10.83, ensure_batch_gb_s
-                                        // 2.17 -> 3.21, wait_ms -33%, decode
-                                        // 2.11/2.15 -> 2.67 t/s (+24%, control
-                                        // spread 1.9%) with io_gb_read and
-                                        // page_ins IDENTICAL TO THE DIGIT across
-                                        // all three arms — a pure scheduling
-                                        // change, caching untouched.
-                                        //
-                                        // Cap is now DERIVED, not hardcoded: a
-                                        // layer's three sister tensors for the
-                                        // active experts is exactly 3*|active|.
-                                        // That reproduces the old 18 for DS4
-                                        // (top-6) byte-for-byte and gives laguna
-                                        // (top-10) the 30 it needs. MAXK 12 still
-                                        // keeps PREFILL — whose active set is the
-                                        // union over the batch, typically most of
-                                        // the experts — on the actives-only path.
-                                        static int s_sister_maxk = -1;
-                                        static int s_sister_cap  = -1;  // 0 => derive 3*|active|
-                                        if (s_sister_maxk < 0) {
+                                        // Cap is DERIVED: a layer's three sister tensors for the
+                                        // active experts is exactly 3*|active|. WP_ENSURE_BATCH_CAP
+                                        // overrides it.
+                                        static int s_sister_maxk_env = -1;  // -1 => derive from model
+                                        static int s_sister_cap      = -1;  // 0 => derive 3*|active|
+                                        if (s_sister_maxk_env == -1 && s_sister_cap < 0) {
                                             const char * e = std::getenv("WP_ENSURE_BATCH_SISTER_MAXK");
-                                            s_sister_maxk = (e != nullptr) ? std::max(0, atoi(e)) : 12;
+                                            s_sister_maxk_env = (e != nullptr) ? std::max(0, atoi(e)) : -1;
                                             const char * c = std::getenv("WP_ENSURE_BATCH_CAP");
                                             s_sister_cap  = (c != nullptr) ? std::max(1, atoi(c)) : 0;
                                         }
+                                        const int n_expert_used = (int) std::max<int64_t>(1, idx_tensor->ne[0]);
+                                        const int sister_maxk   = s_sister_maxk_env >= 0
+                                            ? s_sister_maxk_env : 2 * n_expert_used;
                                         std::vector<int> batch_pages = active_pages;
-                                        if ((int) active.size() <= s_sister_maxk) {
+                                        if ((int) active.size() <= sister_maxk) {
                                             static std::unordered_map<
                                                 PagerPageKey, std::vector<int>,
                                                 PagerPageKeyHash> s_sister_cache_eb;
@@ -1269,8 +1334,8 @@ bool weight_pager_eval_cb(struct ggml_tensor * t, bool ask, void * user_data) {
                                     // -- assert rather than trust it, because a
                                     // truncation here is silently wrong weights.
                                     // Runtime gate, not just the compile-time one
-                                    // above: build-army compiles CUDA + Vulkan +
-                                    // RPC together, so GGML_USE_VULKAN is defined
+                                    // above: a multi-backend build (CUDA + Vulkan +
+                                    // RPC) compiles both together, so GGML_USE_VULKAN is defined
                                     // even on a pure CUDA run. Without this the
                                     // block-alignment check below fires against a
                                     // CUDA pool (whose slots have no reason to be
@@ -1420,11 +1485,11 @@ bool weight_pager_eval_cb(struct ggml_tensor * t, bool ask, void * user_data) {
                                     // Project the CURRENT layer's active expert set forward to
                                     // layers [block+1, block+K]. We can't know the true active
                                     // set for future layers (the router decides per layer), but
-                                    // empirical Qwen3-MoE has 40-50% expert reuse across
+                                    // empirical GGUF MoE models show 40-50% expert reuse across
                                     // consecutive tokens — locality enough that prefetching
                                     // the same indices means most ensure()s for the next layer
                                     // are cache hits, and the rest at least overlap NVMe I/O
-                                    // with this layer's compute (5 ms per MoE layer).
+                                    // with this layer's compute.
                                     //
                                     // Safety: MAD-231 slot pinning protects this layer's
                                     // in-flight slots from eviction by the prefetch alloc_slot.
@@ -1529,7 +1594,7 @@ bool weight_pager_eval_cb(struct ggml_tensor * t, bool ask, void * user_data) {
     // name is in the catalog. View tensors fall in the second category;
     // gallocr initialises their data to (char*)1 + view_offs (a sentinel
     // address), so we MUST overwrite their data before the op runs — bug
-    // B-P1 in docs/dev/memory-tier-bug-catalog.md.
+    // (bug B-P1 class: unpatched view sources).
     int  page_indices[GGML_MAX_SRC];
     WeightPager * page_pagers[GGML_MAX_SRC];
     int  n_page_indices = 0;

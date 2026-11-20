@@ -537,7 +537,7 @@ llama_memory_hybrid_idx_context::llama_memory_hybrid_idx_context(llama_memory_st
 // memory context its indexer cache"). Upstream populates ctx_idx here so graph_reserve() builds
 // the SPARSE graph and the compute buffer is reserved at load.
 //
-// MEASURED on this rig (llama-cli load, c=262144, ubatch 512, -ctk/-ctv turbo4):
+// MEASURED (llama-cli load, c=262144, ubatch 512, -ctk/-ctv turbo4):
 //   model 4606.45 | KV 1632.13 | indexer 768.00 | RS 112.57 | compute 1809.11  = 8928.26 MiB
 // and the compute buffer is 1809.50 MiB at c=32768, i.e. it does NOT scale with context -- it is
 // ~777 MiB fixed plus ~2 MiB per ubatch token. Reserving it makes the spine 8928 MiB, which does
@@ -545,7 +545,7 @@ llama_memory_hybrid_idx_context::llama_memory_hybrid_idx_context(llama_memory_st
 //
 // Leaving ctx_idx null reserves the dense graph and lets ggml-alloc grow into whatever a real
 // graph needs. Decode (n_tokens=1) needs a fraction of it: the spine then measures 7744 MiB
-// total, the rig sits at ~15.3 GiB of 16 GiB, and it served at 7.4-8.1 t/s for weeks.
+// total, the host sits at ~15.3 GiB of 16 GiB, and it served at 7.4-8.1 t/s for weeks.
 //
 // This is a deliberate trade: the 1809 MiB reserve is the worst case for a full 512-token prefill
 // ubatch, which this workload does not hit. If one ever does, the growth can fail where the

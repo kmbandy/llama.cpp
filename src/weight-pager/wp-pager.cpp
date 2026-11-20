@@ -831,7 +831,7 @@ void WeightPager::submit_xlayer_prefetch(const float * h, int from_layer) {
         // gate was built and unit-tested on 2026-07-22 but wired only into
         // submit_host_prefetch; this is the same policy applied to the path
         // that actually spends VRAM. Measured cost of not having it (M=2/M=4,
-        // laguna 3400 slots): +12-14% bytes for a 2-3.6% hit rate, and M=4
+        // one large model, 3400 slots): +12-14% bytes for a 2-3.6% hit rate, and M=4
         // scoring WORSE than M=2 because widening M only reaches deeper into
         // low-probability experts.
         const float conf = std::min(
@@ -1041,6 +1041,11 @@ bool WeightPager::init(const Config &             cfg,
     cfg_ = cfg;
     device_buft_ = device_buft;
     device_idx_  = device_idx;
+    // device_idx is the ggml registry index (logging only). Raw HIP calls and
+    // the UMA probe need the HIP runtime ordinal of THIS buffer type's device,
+    // resolved by PCI bus id. -1 on Vulkan or an unresolved device; the HIP
+    // transport init then fails closed instead of driving another GPU.
+    const int hip_ordinal = hip_ordinal_for_buft(device_buft);
     if (cfg_.n_slots <= 0) cfg_.n_slots         = catalog_.size();  // pin everything if user didn't pick
     if (cfg_.prefetch_depth <= 0) cfg_.prefetch_depth = 4;
     if (cfg_.io_uring_depth <= 0) cfg_.io_uring_depth = cfg_.prefetch_depth;
@@ -1072,8 +1077,8 @@ bool WeightPager::init(const Config &             cfg,
         return false;
     }
 
-    // 1. VRAM pool. Pass device_idx so the pool can detect UMA / APU devices
-    //    (Strix Halo etc.) and refuse oversized requests up front rather than
+    // 1. VRAM pool. Pass the HIP ordinal so the pool can detect UMA / APU devices
+    //    (integrated GPUs) and refuse oversized requests up front rather than
     //    silently allocating from system RAM and triggering a swap storm.
     //    MAD-234.
     //    cfg_.block_alignment additionally forces every slot offset to a
@@ -1097,12 +1102,12 @@ bool WeightPager::init(const Config &             cfg,
 
     // Per-block counts drive the per-class PIN FLOOR. Without them the solver
     // sizes classes by demand share alone, which under-provisions any class
-    // concentrated in a few blocks and aborts on a wide batch (GLM-5.2: the
-    // 6.375 MiB class is 1.75% of pages but 256 of them sit in one block).
+    // concentrated in a few blocks and aborts on a wide batch (example: a class
+    // that is a small share of all pages but all of it sits in one block).
     const std::map<size_t, std::map<int, int>> page_size_layers =
         catalog_.page_size_layer_counts();
 
-    if (!pool_.init(device_buft, cfg_.n_slots, slot_size, device_idx,
+    if (!pool_.init(device_buft, cfg_.n_slots, slot_size, hip_ordinal,
                     cfg_.block_alignment, &page_size_hist, &page_size_layers)) {
         LLAMA_LOG_ERROR("wp::WeightPager::init: pool allocation failed\n");
         restore_disable_graphs_env_();
@@ -1199,7 +1204,7 @@ bool WeightPager::init(const Config &             cfg,
     const int n_transport_events = n_batch_events + (async_ensure_enabled_
         ? cfg_.prefetch_depth * 2 + 8
         : cfg_.prefetch_depth + 2);
-    if (!transport_.init(device_idx, n_transport_events, async_ensure_enabled_, pool_.vram_buf())) {
+    if (!transport_.init(hip_ordinal, n_transport_events, async_ensure_enabled_, pool_.vram_buf())) {
         LLAMA_LOG_ERROR("wp::WeightPager::init: gpu transport init failed\n");
         pool_.~PoolAllocator();   // explicit teardown via dtor (RAII'd)
         new (&pool_) PoolAllocator{};
@@ -1263,8 +1268,7 @@ bool WeightPager::init(const Config &             cfg,
 
     // 6. Shared sync staging buffer (max_page_size pinned host). Allocated
     //    ONCE here so page_in_sync_ doesn't pay hipHostMalloc latency per
-    //    call. For a 540 MB token-embed tensor that's ~10+ seconds saved
-    //    per access.
+    //    call. For a multi-hundred-MB tensor this saves seconds per access.
     sync_staging_size_ = slot_size;
     sync_staging_      = nullptr;
     sync_staging_transport_pinned_ = false;
@@ -1310,7 +1314,7 @@ bool WeightPager::init(const Config &             cfg,
             : host_budget_raw;
     if (host_budget > 0) {
         auto host_tier = std::make_unique<HostTier>();
-        if (host_tier->init(host_budget, device_idx, &transport_)) {
+        if (host_tier->init(host_budget, hip_ordinal, &transport_)) {
             // The tier must copy out of the pool through the transport, not via
             // a raw device memcpy: on Vulkan a slot pointer is a sentinel base
             // plus an offset and cannot be dereferenced by hip*/cuda*.
@@ -2490,7 +2494,7 @@ void WeightPager::sticky_l2_refresh_if_due_(const char * reason) {
     if (!sticky_l2_enabled_) {
         return;
     }
-    // ~once per ~2 tokens of MoE layers (n_layer~40) with per-route credits.
+    // ~once per couple of tokens of MoE layers, with per-route credits.
     const int refresh_every = std::max(64, sticky_l2_max_pages_ * 2);
     if (sticky_l2_hits_since_refresh_ >= refresh_every) {
         sticky_l2_refresh_(reason);
@@ -2842,7 +2846,8 @@ void WeightPager::ensure_batch(const std::vector<int> & page_indices,
     if (misses.empty()) return;
 
     // Optional: multi-QD O_DIRECT host bounce → H2D.
-    // WP_ENSURE_BATCH_HOST=1. Cold random buffered ~1.1 GB/s; O_DIRECT ~6.2.
+    // WP_ENSURE_BATCH_HOST=1. Cold random buffered reads are slower than O_DIRECT
+    // multi-QD reads (measured per device; see the ensure_batch stats).
     // GGUF offs are not 512-aligned → align-down bounce then H2D payload slice.
     static const int s_batch_host = []() {
         const char * e = std::getenv("WP_ENSURE_BATCH_HOST");
@@ -2868,7 +2873,7 @@ void WeightPager::ensure_batch(const std::vector<int> & page_indices,
             int      file_idx;
             int      fd;       // O_DIRECT fd
             uint64_t off;      // logical (possibly unaligned) file offset
-            uint64_t base;     // 512-aligned O_DIRECT offset
+            uint64_t base;     // aligned O_DIRECT offset
             size_t   size;     // payload bytes
             void *   dst;      // 4k-aligned host bounce (>= size+1k)
             size_t   buf_cap;
@@ -4351,7 +4356,7 @@ std::vector<AdviseRange> compute_advise_ranges(const PageCatalog & catalog,
     // consolidated size for other consumers (eval-cb lookup), but the disk
     // bytes are already covered by the per-expert sub-pages, so advising
     // them again would double-count the file range.
-    out.reserve((size_t) k * 8);  // ~3 dense / ~16 MoE per block, headroom
+    out.reserve((size_t) k * 8);  // headroom only; the vector grows as needed
     for (int b = block_idx + 1; b <= block_idx + k; ++b) {
         const std::vector<int> pages = catalog.pages_for_block(b);
         for (int page_idx : pages) {
@@ -4818,10 +4823,17 @@ bool WeightPager::draft_oracle_should_run() {
 
     // Hit-based duty: if last window barely used draft pages, draft less often.
     // High hit ratio => always run (oracle is paying off).
+    // Minimum predicted-page count before the hit-ratio duty cycle applies
+    // (tuning, not a model fact). Overridable via WP_DRAFT_DUTY_MIN_PAGES.
+    static int s_duty_min_pages = -1;
+    if (s_duty_min_pages < 0) {
+        const char * v = std::getenv("WP_DRAFT_DUTY_MIN_PAGES");
+        s_duty_min_pages = (v != nullptr && v[0] != '\0') ? std::max(0, std::atoi(v)) : 8;
+    }
     int every = s_every;
-    if (last_tid2eid_n_ >= 8 && last_hit_ratio_ < 0.10f) {
+    if (last_tid2eid_n_ >= s_duty_min_pages && last_hit_ratio_ < 0.10f) {
         every = std::max(every, 2);
-    } else if (last_tid2eid_n_ >= 8 && last_hit_ratio_ > 0.30f) {
+    } else if (last_tid2eid_n_ >= s_duty_min_pages && last_hit_ratio_ > 0.30f) {
         every = 1;
     }
 
@@ -5015,12 +5027,12 @@ int WeightPager::note_sampled_token(int32_t token) {
     // Mark prediction for precision stats immediately (even if I/O deferred).
     std::vector<int> tid_pages;
     tid_pages.reserve(64);
-    collect_tid2eid_pages_(&token, 1, tid_pages, kHotExpertCap);
+    collect_tid2eid_pages_(&token, 1, tid_pages, catalog_.size());
     oracle_begin_prediction_(tid_pages);
     ++stats_.oracle_sample_fires;
 
     // Default: start I/O at sample time (post-forward MoE pins are already
-    // down). FA is too short alone to finish a 16-page wave before hash L0-2;
+    // down). FA is too short alone to finish a full page wave before the hash layers;
     // sampling gives the sample->next-FA gap + FA as lead time.
     // WP_SAMPLE_ORACLE_EAGER=0 defers submit to layer-0 FA only.
     static int s_eager = -1;
@@ -5100,7 +5112,7 @@ int WeightPager::flush_sample_oracle_at_fa() {
 
     std::vector<int> tid_pages;
     tid_pages.reserve(64);
-    collect_tid2eid_pages_(&tok, 1, tid_pages, kHotExpertCap);
+    collect_tid2eid_pages_(&tok, 1, tid_pages, catalog_.size());
     stats_.draft_tid2eid_pages += (uint64_t) tid_pages.size();
     for (int p : tid_pages) {
         if (p >= 0 && p < (int) draft_tid2eid_mark_.size()) {
@@ -5286,7 +5298,7 @@ int WeightPager::prefetch_hot_experts(const int32_t * tokens, int n_tokens, int 
 
     std::vector<int> tid_pages;
     tid_pages.reserve(64);
-    collect_tid2eid_pages_(tokens, n_use, tid_pages, kHotExpertCap);
+    collect_tid2eid_pages_(tokens, n_use, tid_pages, catalog_.size());
     stats_.draft_tid2eid_pages += (uint64_t) tid_pages.size();
     // Sample path already called oracle_begin_prediction_ in note_sampled_token.
     if (source != 0) {

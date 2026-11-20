@@ -157,7 +157,7 @@ struct RingPager::Impl {
         std::vector<Held> held;
     };
 
-    int                                             device = 0;
+    int                                             device = -1;   // HIP ordinal, set by the constructor
     char *                                          arena = nullptr;
     wp_expert_pool::ExpertPool *                    pool = nullptr;
     Plan                                            plan;
@@ -302,6 +302,9 @@ struct RingPager::Impl {
 RingPager::RingPager(int device, char * arena_base, wp_expert_pool::ExpertPool * pool, const Plan & plan,
                      const std::vector<std::vector<OwnedPage>> & pages, uint64_t timeout_ms) : impl_(new Impl()) {
     Impl & m = *impl_;
+    if (device < 0) {
+        throw std::invalid_argument("wp_local_ring: RingPager needs a HIP ordinal");
+    }
     m.device = device;
     m.arena = arena_base;
     m.pool = pool;

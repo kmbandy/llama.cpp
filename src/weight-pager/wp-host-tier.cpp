@@ -30,7 +30,7 @@ HostTier::~HostTier() {
     shutdown();
 }
 
-bool HostTier::init(size_t budget_bytes, int device_idx, GpuTransport * transport) {
+bool HostTier::init(size_t budget_bytes, int hip_ordinal, GpuTransport * transport) {
     std::lock_guard<std::mutex> lock(mu_);
     if (arena_ != nullptr && budget_bytes_ > 0) {
         LLAMA_LOG_WARN("wp::HostTier: init called twice\n");
@@ -66,7 +66,7 @@ bool HostTier::init(size_t budget_bytes, int device_idx, GpuTransport * transpor
             backend_pinned_ = false;
         }
 #else
-        (void) device_idx;
+        (void) hip_ordinal;
         arena_ = (uint8_t *) std::malloc(budget_bytes_);
         backend_pinned_ = false;
 #endif
@@ -79,7 +79,7 @@ bool HostTier::init(size_t budget_bytes, int device_idx, GpuTransport * transpor
     }
 
     if (env_flag_is_one("WP_PIN_HOST")) {
-        if (is_uma_device(device_idx)) {
+        if (is_uma_device(hip_ordinal)) {
             LLAMA_LOG_WARN("wp::HostTier: WP_PIN_HOST=1 ignored on UMA/APU device; host RAM and VRAM share physical memory\n");
         } else {
 #if defined(__linux__)

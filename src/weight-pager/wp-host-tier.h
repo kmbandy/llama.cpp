@@ -27,7 +27,8 @@ public:
     HostTier(const HostTier &)             = delete;
     HostTier & operator=(const HostTier &) = delete;
 
-    bool init(size_t budget_bytes, int device_idx, GpuTransport * transport = nullptr);
+    // hip_ordinal: HIP/CUDA device ordinal (not a ggml backend-device index)
+    bool init(size_t budget_bytes, int hip_ordinal, GpuTransport * transport = nullptr);
     void shutdown();
 
     // Opaque identifier for one specific entry generation. Assigned when the
@@ -103,7 +104,7 @@ public:
     // Vulkan every standalone buffer's base is the SAME sentinel, so
     // src_device collides across slots and pointer-matching D2H's whichever
     // slot happens to match first. That exact bug shipped 604-of-605 wrong
-    // pages per run on the RX 480 (2026-08-06, WP_EXPERT_TIER_VERIFY).
+    // pages per run on a Vulkan device (2026-08-06, WP_EXPERT_TIER_VERIFY).
     // src_device is retained for raw-addressable pools and sanity checks.
     using DeviceReader = std::function<bool(
         void * dst_host, const void * src_device, size_t n, int page_idx)>;

@@ -83,6 +83,9 @@ private:
     std::vector<Entry>                    entries_;
     std::unordered_map<std::string, Route> routes_;
     std::unordered_map<int, WeightPager *> block_owners_;
+    // Fallback pager (primary()): the entry owning the most pages, chosen by
+    // build_routes from page counts, not by registration order.
+    size_t primary_idx_ = 0;
 };
 
 } // namespace wp

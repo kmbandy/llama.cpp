@@ -724,15 +724,15 @@ private:
     uint32_t nextn_stage_pinned_cap = 0;
 
     // Per slot: the pinned host buffer (ggml_backend_buft_alloc_buffer() on
-    // ggml_backend_dev_host_buffer_type(device 0) -- device 0's own host-
+    // ggml_backend_dev_host_buffer_type(nextn device) -- that device's own host-
     // pinned allocator, cudaMallocHost/hipHostMalloc-backed) and a cached
     // float* into it (ggml_backend_buffer_get_base()), F32
     // [n_embd, nextn_stage_pinned_cap].
     ggml_backend_buffer_ptr nextn_stage_pinned_buf[2];
     float *                 nextn_stage_pinned_data[2] = {nullptr, nullptr};
 
-    // Per slot: a CUDA/HIP event (ggml_backend_event_new() on device 0's
-    // OWN device, NOT the meta backend -- ggml-backend-meta.cpp's
+    // Per slot: a CUDA/HIP event (ggml_backend_event_new() on the nextn
+    // device's OWN device, NOT the meta backend -- ggml-backend-meta.cpp's
     // event_new/event_record/event_synchronize are all nullptr, "Not
     // implemented"; the underlying simple CUDA/HIP backend genuinely
     // supports events, which is the whole point of reaching it directly via
@@ -954,7 +954,7 @@ private:
     // A slot holds a graph RESULT (the built topology), keyed by (gtype, n_tokens).
     //
     // EACH SLOT OWNS ITS SCHEDULER. This is not an optimisation, it is the only
-    // sound design, and the first attempt (c7b8001ff) crashed the R9700 with
+    // sound design, and the first attempt (c7b8001ff) crashed the device with
     // HSA_STATUS_ERROR_MEMORY_APERTURE_VIOLATION for want of it.
     //
     // A ggml_backend_sched owns a ggml_gallocr, and BOTH of the guards that decide
@@ -974,7 +974,7 @@ private:
     // graph every tensor "fits", so nothing trips: tensors silently alias, and one
     // whose true extent exceeds the recorded chunk runs off the end of its buffer.
     // With ~96 CPU splits per layer-set, index i can even be CPU in one graph and
-    // ROCm0 in the other, handing a kernel a host pointer.
+    // a GPU buffer in the other, handing a kernel a host pointer.
     //
     // The whole reuse machinery rests on the invariant that ONE sched sees ONE
     // graph topology at a time. Keeping two graph results against one sched breaks

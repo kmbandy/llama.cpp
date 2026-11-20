@@ -2889,6 +2889,8 @@ private:
             load_progress_spec.t_last_load_progress_ms = 0;  // reset so internal cbs aren't delayed
 
             {
+                // target is placed now: pick the default drafter device by free VRAM measured post-load, store it
+                common_resolve_drafter_devices(params_base);
                 common_params params_dft = common_base_params_to_speculative(params_base);
 
                 // progress callback

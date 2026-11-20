@@ -1,4 +1,5 @@
 #include "llama-model-loader.h"
+#include <fcntl.h>
 
 #include "ggml-alloc.h"
 #include "ggml-cpp.h"
@@ -2035,6 +2036,11 @@ void llama_model_loader::init_mappings(bool prefetch, llama_mlocks * mlock_mmaps
             // stay on the CPU get MADV_WILLNEED in load_all_data() instead.
             const bool parallel_read = load_parallel_read_enabled() && !check_tensors && !use_direct_io;
             const size_t prefetch_size = prefetch && use_mmap && !parallel_read ? -1 : 0;
+            if (!parallel_read) {
+                LLAMA_LOG_WARN("%s: LOAD-FASTPATH: parallel read: NOT used for mapping of file %d: %s\n", __func__, (int) idx,
+                        !load_parallel_read_enabled() ? "LLAMA_LOAD_PARALLEL_READ=0 (disabled by env)" :
+                        check_tensors ? "check_tensors is set" : "direct IO load mode");
+            }
 
             std::unique_ptr<llama_mmap> mapping = std::make_unique<llama_mmap>(file.get(), prefetch_size, is_numa,
                     lazy.for_file(idx));
@@ -2284,8 +2290,19 @@ bool llama_model_loader::load_all_data(
         return backend;
     }(__func__);
 
-    const bool use_event_fences = !upload_backend || !is_pipeline_band ||
-        std::strncmp(ggml_backend_buft_name(ggml_backend_buffer_get_type(bufs.at(0))), "ROCm", 4) != 0;
+    // Stream-synchronized staging reuse needs a backend that exports the CUDA/HIP stream capability.
+    const bool stream_sync_capable = [&]() {
+        ggml_backend_dev_t buf_dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(bufs.at(0)));
+        ggml_backend_reg_t buf_reg = buf_dev != nullptr ? ggml_backend_dev_backend_reg(buf_dev) : nullptr;
+        return buf_reg != nullptr &&
+            ggml_backend_reg_get_proc_address(buf_reg, "ggml_backend_cuda_set_input_backend") != nullptr;
+    }();
+    const bool use_event_fences = !upload_backend || !is_pipeline_band || !stream_sync_capable;
+    if (upload_backend && is_pipeline_band && !stream_sync_capable) {
+        LLAMA_LOG_WARN("%s: LOAD-FASTPATH: pipeline-band stream-sync staging reuse NOT used: capability query false "
+                "(buffer type has no device or its backend registry does not export ggml_backend_cuda_set_input_backend); "
+                "using event fences\n", __func__);
+    }
 
     if (upload_backend) {
         LLAMA_LOG_DEBUG("%s: using async uploads for device %s, buffer type %s, backend %s\n", __func__,
@@ -2293,7 +2310,7 @@ bool llama_model_loader::load_all_data(
             ggml_backend_buft_name(ggml_backend_buffer_get_type(bufs[0])),
             ggml_backend_name(upload_backend));
         if (!use_event_fences) {
-            LLAMA_LOG_INFO("%s: using stream synchronization for ROCm pipeline-band staging-buffer reuse\n", __func__);
+            LLAMA_LOG_INFO("%s: using stream synchronization for pipeline-band staging-buffer reuse\n", __func__);
         }
     } else if (sync_load) {
         LLAMA_LOG_INFO("%s: WP_SEGMENT_SYNC_LOAD=1, using synchronous uploads for this partial model\n", __func__);
@@ -2327,7 +2344,18 @@ bool llama_model_loader::load_all_data(
     std::unique_ptr<load_parallel_reader> reader;
     std::unordered_set<const ggml_tensor *> reader_tensors;
     size_t reader_chunk = 0;
-    if (load_parallel_read_enabled() && !check_tensors && !use_direct_io && !files.empty()) {
+    // LOAD-FASTPATH: every way this fast path can be skipped sets a reason that is logged (WARN) below.
+    const char * reader_bypass = nullptr;
+    if (!load_parallel_read_enabled()) {
+        reader_bypass = "LLAMA_LOAD_PARALLEL_READ=0 (disabled by env)";
+    } else if (check_tensors) {
+        reader_bypass = "check_tensors is set (tensor validation reads through the mapping)";
+    } else if (use_direct_io) {
+        reader_bypass = "direct IO load mode";
+    } else if (files.empty()) {
+        reader_bypass = "no model files";
+    }
+    if (reader_bypass == nullptr) {
         const unsigned hw = std::thread::hardware_concurrency();
         const size_t n_threads = load_env_size("LLAMA_LOAD_READ_THREADS",
                 std::min<size_t>(8, std::max<size_t>(2, (hw ? hw : 8) / 2)), 1, 64);
@@ -2354,8 +2382,11 @@ bool llama_model_loader::load_all_data(
             reader_tensors.insert(cur);
         }
 
-        if (!jobs.empty()) {
+        if (jobs.empty()) {
+            reader_bypass = "no tensor bytes need copying (every tensor is aliased into the mapping, paged, lazy or concat)";
+        } else {
             uint8_t * staging = nullptr;
+            bool staging_pinned = false;
             if (any_staged) {
                 // pinned host memory from the first device that offers it, else plain host memory
                 ggml_backend_buffer_type_t host_buft = nullptr;
@@ -2368,10 +2399,13 @@ bool llama_model_loader::load_all_data(
                     ggml_backend_dev_get_props(dev, &props);
                     if (props.caps.host_buffer && ggml_backend_dev_host_buffer_type(dev)) {
                         host_buft = ggml_backend_dev_host_buffer_type(dev);
+                        staging_pinned = true;
                         break;
                     }
                 }
                 if (!host_buft) {
+                    LLAMA_LOG_WARN("%s: LOAD-FASTPATH: parallel read: no pinned staging: no buffer's device offers a host (pinned) buffer type; "
+                            "staging in pageable host memory (uploads will be slower)\n", __func__);
                     host_buft = ggml_backend_cpu_buffer_type();
                 }
                 staging_buf.reset(ggml_backend_buft_alloc_buffer(host_buft, n_slots * reader_chunk));
@@ -2381,19 +2415,66 @@ bool llama_model_loader::load_all_data(
             }
             if (any_staged && !staging) {
                 // could not get staging memory: legacy path for everything
-                LLAMA_LOG_WARN("%s: parallel read disabled, could not allocate %zu MiB of staging memory\n",
+                LLAMA_LOG_WARN("%s: LOAD-FASTPATH: parallel read: NOT used: could not allocate %zu MiB of staging memory\n",
                         __func__, n_slots * reader_chunk / (1024 * 1024));
                 reader_tensors.clear();
+                reader_bypass = nullptr; // already reported above
             } else {
                 size_t n_staged = 0;
                 for (const auto & j : jobs) {
                     n_staged += j.direct ? 0 : 1;
                 }
-                LLAMA_LOG_INFO("%s: parallel read: %zu threads, %zu MiB chunks, %zu chunks (%zu staged)\n",
-                        __func__, n_threads, reader_chunk / (1024 * 1024), jobs.size(), n_staged);
+                LLAMA_LOG_WARN("%s: LOAD-FASTPATH: parallel read: engaged (threads=%zu chunk=%zuMiB chunks=%zu staged=%zu staging=%s)\n",
+                        __func__, n_threads, reader_chunk / (1024 * 1024), jobs.size(), n_staged,
+                        !any_staged ? "none" : staging_pinned ? "pinned" : "pageable");
+                // LOAD-FASTPATH: spine read mode per file + async deep-queue readahead of the ranges
+                // that will be pread(), so a cold page cache is filled at device queue depth instead of
+                // 8 x 8 MiB synchronous reads trickling through direct reclaim. Capped (default 8 GiB)
+                // so a huge GPU model cannot flood memory. LLAMA_LOAD_WILLNEED_MB=0 disables.
+                {
+                    const size_t willneed_cap = load_env_size("LLAMA_LOAD_WILLNEED_MB", 8192, 0, 1u << 20) * 1024 * 1024;
+                    size_t advised = 0;
+                    std::vector<size_t> pread_bytes(files.size(), 0);
+                    if (willneed_cap > 0) {
+                        // jobs are chunked per tensor: coalesce contiguous chunks of one tensor into one advise
+                        for (size_t k = 0; k < jobs.size() && advised < willneed_cap; ) {
+                            size_t e = k + 1;
+                            size_t len = jobs[k].len;
+                            while (e < jobs.size() && jobs[e].fd == jobs[k].fd &&
+                                   jobs[e].file_off == jobs[e - 1].file_off + (off_t) jobs[e - 1].len) {
+                                len += jobs[e].len;
+                                e++;
+                            }
+                            (void) posix_fadvise(jobs[k].fd, jobs[k].file_off, (off_t) len, POSIX_FADV_WILLNEED);
+                            advised += len;
+                            k = e;
+                        }
+                    }
+                    for (const auto & j : jobs) {
+                        for (uint32_t fi = 0; fi < files.size(); fi++) {
+                            if (files[fi]->file_id() == j.fd) {
+                                pread_bytes[fi] += j.len;
+                                break;
+                            }
+                        }
+                    }
+                    for (uint32_t fi = 0; fi < files.size(); fi++) {
+                        LLAMA_LOG_WARN("%s: LOAD-FASTPATH: read mode file %u: %s (pread %.2f GiB via parallel reader; %s)\n",
+                                __func__, fi,
+                                mmap_enabled_for_file(fi) ? "MMAP (CPU-resident/lazy tensors alias the mapping)" : "NO-MMAP",
+                                pread_bytes[fi] / 1073741824.0,
+                                fi >= n_main_files ? "sidecar" : "main/spine");
+                    }
+                    LLAMA_LOG_WARN("%s: LOAD-FASTPATH: readahead WILLNEED issued for %.2f GiB (cap %.2f GiB)\n",
+                            __func__, advised / 1073741824.0, willneed_cap / 1073741824.0);
+                }
                 reader = std::make_unique<load_parallel_reader>(std::move(jobs), staging, reader_chunk, n_slots, n_threads);
             }
         }
+    }
+    if (reader_bypass != nullptr) {
+        LLAMA_LOG_WARN("%s: LOAD-FASTPATH: parallel read: NOT used: %s (serial legacy load; expect a much slower load)\n",
+                __func__, reader_bypass);
     }
     size_t reader_cursor = 0; // next job to consume
 #else

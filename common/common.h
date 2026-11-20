@@ -667,7 +667,7 @@ struct common_params {
     std::string weight_paging_resident_device = "auto"; // dense-resident device name or auto
     std::string weight_paging_ffn_island_device = "off"; // device hosting shared experts and FFN island, or "auto"/"off"
     std::string weight_paging_resident_experts = "off"; // routed-expert blocks resident on the island device: off/auto/SIZE/BLOCKS
-    std::string weight_paging_device_layers; // explicit paged bands: "ROCm0:0-37;ROCm1:38-74"
+    std::string weight_paging_device_layers; // explicit paged bands: "<dev>:0-37;<dev>:38-74" (device names as listed by --list-devices)
     std::string expert_dispatch; // remote MoE workers: "host:port,host:port"
     std::string segment_manifest; // dense pipeline head manifest
     bool        rpc_enabled = false;

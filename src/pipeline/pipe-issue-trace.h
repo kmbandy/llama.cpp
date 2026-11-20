@@ -71,7 +71,9 @@ static const char * const k_phase_names[PH_COUNT] = {
 #undef WP_IT_NAME
 };
 
-constexpr int      MAX_WORKERS  = 16;   // bytes_w0..bytes_w15 columns (unused = 0)
+// Per-worker byte columns in the TSV (bytes_w0..). Diagnostic capacity only: bytes from a worker past it are not
+// recorded. n_workers is still counted for every worker.
+constexpr int      MAX_WORKERS  = 16;
 constexpr size_t   RING_MAX     = 4096;
 
 struct record {

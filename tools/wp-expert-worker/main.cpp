@@ -34,7 +34,7 @@ void print_usage(const char * argv0) {
         << "       and predicted pages (0 = retain nothing); both accept K/M/G suffixes (e.g. 32G)\n"
         << "       WP_EXPERT_RESIDENT_EXPERTS supplies resident block ranges\n"
         << "       WP_EXPERT_RESERVE_BLOCKS and WP_EXPERT_RESERVE_BYTES supply the reserved partition\n"
-        << "       --layer-device 43-45=CPU forces those layers onto a named --device entry\n"
+        << "       --layer-device LO-HI=DEVICE forces those layers onto a named --device entry\n"
         << "       WP_EXPERT_LAYER_DEVICE supplies the same layer/device map\n"
         << "       --placement FILE: lines 'layer expert owner'; this worker serves only pairs\n"
         << "       whose owner is --placement-owner LABEL. --placement-default gives this worker\n"
@@ -120,7 +120,7 @@ std::vector<int> parse_slots(const std::string & text) {
     return result;
 }
 
-// "43-45=CPU" or "0-6,20-22=CPU,0-2=CUDA0". Entries are comma-separated and the
+// "LO-HI=DEVICE" or "A-B=DEV_X,C-D=DEV_Y". Entries are comma-separated and the
 // range half reuses the resident-experts grammar, which is ALSO comma-separated,
 // so a token without '=' is a continuation of the range list for the next entry.
 std::vector<std::pair<std::vector<int>, std::string>> parse_layer_device(
@@ -159,7 +159,7 @@ std::vector<std::pair<std::vector<int>, std::string>> parse_layer_device(
     }
     if (!ranges.empty() || result.empty()) {
         throw std::invalid_argument(
-            std::string(option) + " expects RANGE=DEVICE, for example 43-45=CPU");
+            std::string(option) + " expects RANGE=DEVICE, for example 0-2=DEV_X");
     }
     return result;
 }
@@ -297,7 +297,7 @@ wp_expert_worker::Options parse_cli(int argc, char ** argv) {
         }
     }
     // A device name that is not in --device looks configured and is not, so it
-    // is fatal here rather than a silent fall back to device 0.
+    // is fatal here rather than a silent fall back to the first device.
     for (const auto & entry : options.layer_device) {
         if (std::find(options.devices.begin(), options.devices.end(), entry.second) ==
                 options.devices.end()) {

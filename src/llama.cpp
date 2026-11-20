@@ -55,19 +55,17 @@
 // Weight pager initialization helper
 //
 
-// Parse a HIP/CUDA backend device name like "ROCm0" / "ROCm1" / "CUDA0" /
-// "CUDA1" into the integer device index. Returns -1 if the name doesn't
-// match the expected pattern.
-static int parse_backend_dev_idx(const char * dev_name) {
-    if (dev_name == nullptr) return -1;
-    // Skip any leading non-digit characters.
-    const char * p = dev_name;
-    while (*p != '\0' && (*p < '0' || *p > '9')) ++p;
-    if (*p == '\0') return -1;
-    char * end = nullptr;
-    long v = std::strtol(p, &end, 10);
-    if (end == p) return -1;
-    return (int) v;
+// Registry index of a backend device (the ordinal ggml_backend_dev_get() uses).
+// Matched by device identity, not by parsing the device name.
+static int backend_dev_registry_index(ggml_backend_dev_t dev) {
+    if (dev == nullptr) return -1;
+    const size_t n = ggml_backend_dev_count();
+    for (size_t i = 0; i < n; ++i) {
+        if (ggml_backend_dev_get(i) == dev) {
+            return (int) i;
+        }
+    }
+    return -1;
 }
 
 static int parse_positive_int_env(const char * var, int fallback) {
@@ -187,10 +185,10 @@ static bool init_weight_pager(llama_model & model, llama_model_loader & ml, cons
             throw std::runtime_error(
                 "weight pager: partition buffer type has no device");
         }
-        const int device_idx = parse_backend_dev_idx(ggml_backend_dev_name(dev));
+        const int device_idx = backend_dev_registry_index(dev);
         if (device_idx < 0) {
             throw std::runtime_error(format(
-                "weight pager: could not parse device index from '%s'",
+                "weight pager: device '%s' is not in the backend registry",
                 ggml_backend_dev_name(dev)));
         }
         model.wp_pager->add_pager(
@@ -430,8 +428,12 @@ static bool init_weight_pager(llama_model & model, llama_model_loader & ml, cons
         cfg.prefer_async_io     = params.weight_paging_prefetch;
         cfg.host_budget_divisor = model.wp_pager->size();
 
-        const char * buft_name = ggml_backend_buft_name(entry.buft);
-        if (buft_name != nullptr && std::strstr(buft_name, "Vulkan") != nullptr) {
+        // Vulkan matmuls index weights as quant blocks, so paged slots need block alignment.
+        // Identity check on the backend registry that owns the buffer type.
+        ggml_backend_reg_t vk_reg = ggml_backend_reg_by_name("Vulkan");
+        ggml_backend_dev_t entry_dev = ggml_backend_buft_get_device(entry.buft);
+        if (vk_reg != nullptr && entry_dev != nullptr &&
+            ggml_backend_dev_backend_reg(entry_dev) == vk_reg) {
             size_t alignment = 1;
             for (size_t i = 0; i < model.weight_pager->weight_tensor_ptrs.size(); ++i) {
                 const ggml_tensor * t = model.weight_pager->weight_tensor_ptrs[i];

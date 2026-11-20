@@ -152,9 +152,9 @@ public:
         uint64_t sync_fallbacks                 = 0;
         uint64_t batch_slot_exhaustions         = 0;  // ensure_batch: no slot AND sync fallback failed -> NULL out_ptr
         // page_ins attribution by call site. page_ins is the SUM of these plus
-        // the ensure_batch bursts; measured 2026-07-27 that ~36% of page_ins on
-        // laguna do NOT come from ensure_batch and run at the drive's QD1 rate
-        // (0.64 GB/s vs the batch path's 2.27), consuming ~67% of the I/O time.
+        // the ensure_batch bursts. Measured on a large MoE checkpoint, a large
+        // share of page_ins did NOT come from ensure_batch and ran at QD1 rate
+        // (well below the batch path's throughput), consuming most of the I/O time.
         // These name which serial path is responsible.
         uint64_t page_ins_ensure_async          = 0;  // ensure(): prefetch completion harvested
         uint64_t page_ins_ensure_sync           = 0;  // ensure(): sync fallback after prefetch miss
@@ -211,7 +211,7 @@ public:
         //                       thread would remove.
         // cb_prefetch_wall_ms - cb_prefetch_cpu_ms = blocked/descheduled, i.e.
         //                       hipStreamSynchronize.
-        // Thread CPU time is load-immune; wall clock on this box is not
+        // Thread CPU time is load-immune; wall clock on a shared host is not
         // (20-23% within-arm spread, decision da055d88).
         uint64_t cb_prefetch_calls              = 0;
         double   cb_prefetch_wall_ms            = 0.0;
@@ -393,14 +393,14 @@ public:
 
     // Catalog population. Must be called before init().
     //
-    // n_experts > 1 marks a consolidated MoE expert tensor (Qwen3-MoE
+    // n_experts > 1 marks a consolidated MoE expert tensor (GGUF MoE
     // style: blk.<N>.ffn_<role>_exps.weight packs all experts as a 3D
     // tensor with ne[2] == n_experts). The catalog will register one
     // sub-page per expert with synthetic names of the form
     // "<base_name>#expert.<E>", letting the pager and prefetch scheduler
     // page individual experts rather than the full consolidated tensor.
     // (MAD-88 Phase 2.) Use n_experts = 1 (default) for non-MoE tensors
-    // and Mixtral-style per-expert tensors, which are already separate
+    // and other GGUF per-expert tensors, which are already separate
     // pages by name.
     int add_page(const std::string & name,
                  uint16_t            file_idx,
@@ -419,7 +419,11 @@ public:
     // one complete WeightPager per page_buft partition through WeightPagerSet.
     //
     // `device_buft` is the buffer type for the device the pager will
-    // allocate VRAM on. Should match devices_used.front().
+    // allocate VRAM on. `device_idx` is that device's ggml registry index,
+    // used for identity in logs and for the devices_used consistency check.
+    // It is NOT a HIP ordinal: raw HIP calls (pool, transport, UMA probe, host
+    // tier) take the ordinal resolved from device_buft by PCI bus id
+    // (hip_ordinal_for_buft, wp-pool.h).
     bool init(const Config &             cfg,
               ggml_backend_buffer_type_t device_buft,
               int                        device_idx,
@@ -571,9 +575,8 @@ public:
     //
     // submit_host_prefetch runs RouterPredictor::predict inline in the eval
     // callback: a scalar single-threaded n_expert x n_embd GEMV plus a
-    // double-precision softmax, per layer per token. Measured 2026-07-27 on
-    // laguna: 16,812 ms of eval-thread CPU on a 184,365 ms run = 9.1%, against
-    // a benefit of 1.5% fewer NVMe bytes. Prediction belongs beside the decode
+    // double-precision softmax, per layer per token. Measured on a large MoE
+    // checkpoint: ~9% of eval-thread CPU time, for a benefit of ~1.5% fewer NVMe bytes. Prediction belongs beside the decode
     // loop, not inside it.
     //
     // This copies the residual row and hands it to a worker thread, which does
@@ -605,7 +608,7 @@ public:
     int  spec_reserve() const { return spec_reserve_; }
 
     // --- Draft-as-paging-oracle -------------------------------------------
-    // Hash-layer tid2eid(token) is the hard signal (DS4 layers 0..H). Softmax
+    // Hash-layer tid2eid(token) is the hard signal (the hash layers 0..H). Softmax
     // MMID history is metrics-only (low cross-token locality measured).
     // set_draft_window / prefetch_hot_experts pin tid2eid pages across the
     // draft->target gap. draft_oracle_should_run() gates running the draft
@@ -628,8 +631,8 @@ public:
     // regains full pool capacity (hash pages stay LRU-hot from ensure hits).
     void release_sample_sticky_if_past_hash(int block_idx);
     // Speculative expert page-in for the FA/dense window: top sticky scores +
-    // recent target-routing history. Call from eval_cb on FLASH_ATTN so R9700
-    // NVMe work can run under eGPU attention. Returns cold pages submitted.
+    // recent target-routing history. Call from eval_cb on FLASH_ATTN so the paging device
+    // NVMe work can run under the resident device attention. Returns cold pages submitted.
     int  prefetch_sticky_hot_experts();
     void set_draft_window(int n_draft);
     bool draft_window_active() const { return draft_window_ > 0; }
@@ -663,9 +666,8 @@ public:
     void *                pool_base() const { return pool_.pool_base(); }
     // True only when the pool actually lives in a Vulkan buffer. Callers must
     // gate Vulkan-specific behaviour on THIS, not on #if defined(GGML_USE_VULKAN)
-    // — a build with several backends compiled in (e.g. build-army: CUDA +
-    // Vulkan + RPC) defines the macro on every run regardless of the device
-    // in use.
+    // — a build with several backends compiled in (CUDA + Vulkan + RPC in one
+    // binary) defines the macro on every run regardless of the device in use.
     bool                  is_vulkan() const { return transport_.is_vulkan(); }
     ggml_backend_buffer_t pool_buf(int page_idx) const;
 
@@ -838,7 +840,6 @@ private:
     bool   pipeline_promotions_enabled_ = true;
 
     // MMID active-set history (metrics / optional future priors only).
-    static constexpr int kHotExpertCap  = 768;
     static constexpr int kHotHistoryMax = 256;
     std::vector<std::vector<int>> hot_expert_history_;
     // Pages we pin_page()'d for the open draft window; unpinned on clear.
@@ -944,7 +945,7 @@ private:
     bool   sync_staging_transport_pinned_ = false; // true if allocated by GpuTransport
 
     // Multi-QD host bounce for ensure_batch (WP_ENSURE_BATCH_HOST=1):
-    // Cold random buffered ~1.1 GB/s; O_DIRECT multi-QD ~6.2 GB/s on SN850X.
+    // Cold random buffered reads are far slower than O_DIRECT multi-QD reads on the NVMe.
     // GGUF tensor offs are not filesystem-block-aligned, so each read uses an
     // O_DIRECT bounce (align-down offset, pad size) then H2D of the payload
     // slice. The alignment authority is the FILESYSTEM's block size (e.g.

@@ -6,7 +6,7 @@
 // then resets the accumulators. Counters are atomic because stream B's decode runs on
 // its own thread (see stream_b_thread_ in tools/server/server-context.cpp).
 //
-// Phase map: see /home/kmbandy/scratch/decode/struct/spec_host_notes.txt.
+// Phase map: one timer per phase in common_speculative_impl (see the phase names below).
 
 #pragma once
 

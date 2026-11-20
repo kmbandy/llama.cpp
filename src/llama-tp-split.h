@@ -66,7 +66,7 @@ inline void llama_tp_split_segment(
 }
 
 // Half-open row range [first, last) that world device `jw` owns in a segment laid out by
-// llama_tp_split_segment. Rows are laid out in DEVICE-INDEX order (device 0's rows first), which is
+// llama_tp_split_segment. Rows are laid out in device-index order (lowest world index first), which is
 // how ggml_backend_meta_buffer_set_tensor walks the source buffer.
 inline void llama_tp_split_row_range(
         const int64_t * ne, size_t n_devices, size_t jw, int64_t * first, int64_t * last) {

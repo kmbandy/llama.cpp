@@ -475,14 +475,25 @@ void ggml_cuda_op_topk_moe(ggml_backend_cuda_context &     ctx,
     }
 }
 
+// registered non-power-of-2 expert counts (each has an instantiation in launch_topk_moe_cuda)
+static bool topk_moe_expert_count_registered(int n_expert) {
+    static const int registered[] = { 288, 384, 576 };
+    for (const int n : registered) {
+        if (n_expert == n) {
+            return true;
+        }
+    }
+    return false;
+}
+
 bool ggml_cuda_should_use_topk_moe(const ggml_tensor * gating_op,
                                    const ggml_tensor * weights,
                                    const ggml_tensor * logits,
                                    const ggml_tensor * ids) {
-    // must match an instantiation of launch_topk_moe_cuda: a power of 2 up to 512,
-    // or one of the non-power-of-2 expert counts of supported models
+    // must match an instantiation of launch_topk_moe_cuda: a power of 2 up to 512, or a registered expert count;
+    // anything else takes the stock path
     const int n_expert = ids->nb[1] / ids->nb[0];
-    if (((n_expert & (n_expert - 1)) != 0 || n_expert > 512) && n_expert != 288 && n_expert != 384 && n_expert != 576) {
+    if (((n_expert & (n_expert - 1)) != 0 || n_expert > 512) && !topk_moe_expert_count_registered(n_expert)) {
         return false;
     }
 

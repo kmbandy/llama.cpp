@@ -156,12 +156,12 @@ static constexpr uint32_t PIPE_MAGIC   = 0x4C4C5050u; // "LLPP"
 // WRITE dtype=F16 into a frame it sends -- see pipe_encode_expert_partial()
 // in pipe-protocol.cpp.
 // 13 -> 14 (2026-08-19): WP_DISPATCH_DEDUP_ACTIVATIONS. Measured 2026-08-19 on a
-// 2322-token prefill: s1 and s2 are two SEPARATE worker processes on the SAME
-// remote machine (192.168.1.33), each holding a width slice of every expert, so
+// 2322-token prefill: two worker processes on the SAME
+// remote machine, each holding a width slice of every expert, so
 // WP_DISPATCH_UNION showed tokens_needed==100.0% for both -- the existing
 // spine-side gather (WP_DISPATCH_GATHER) never fires on this layout and each
 // process receives its own full 1633 MB copy of the activation tensor, i.e. the
-// SAME bytes cross the 1 GbE link twice to reach two processes on one host.
+// SAME bytes cross the network link twice to reach two processes on one host.
 //
 // Three new frame types let the spine send those bytes to ONE process on the
 // machine (PIPE_EXPERT_DISPATCH_ACTS_PUBLISH) and hand the other a reference
@@ -508,7 +508,7 @@ struct pipe_expert_dispatch_req {
 
     // WP_WORKER_WIRE_GPU_UNPACK=1 with an ml8_4 wire: the activation's packed wire bytes as received, so the
     // worker can upload those (0.5625 B/value) and dequantize on the device instead of uploading the f32
-    // copy above (4 B/value; 63 MB per 8k-token layer, 23 ms over the 9070 XT's TB3 link). The f32 copy is
+    // copy above (4 B/value; 63 MB per 8k-token layer, 23 ms over a Thunderbolt link). The f32 copy is
     // still decoded for the CPU consumers. View into the shm ring (owned as activations_view is) or a copy.
     const uint8_t *                     activations_ml8_4_view = nullptr;
     std::vector<uint8_t>                activations_ml8_4;

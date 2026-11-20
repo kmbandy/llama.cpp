@@ -2,6 +2,7 @@
 #include "wp-expert-worker.h"
 #include "wp-doorbell-worker.h"
 #include "wp-expert-pool.h"
+#include "wp-peer.h"
 #include "wp-thermal.h"
 
 #include "ggml.h"
@@ -57,6 +58,49 @@ bool ggml_backend_cuda_devplane_copy_async(ggml_backend_t backend, void * dst, c
 bool ggml_backend_cuda_devplane_zero_async(ggml_backend_t backend, void * dst, size_t bytes);
 int  ggml_backend_cuda_devplane_backend_device(ggml_backend_t backend);
 #endif
+// ggml-cuda GUID identity (CUDA and HIP builds alike). Weak: null in Vulkan/CPU-only links.
+bool ggml_backend_is_cuda(ggml_backend_t backend) __attribute__((weak));
+// ggml-vulkan GUID identity. Weak: Vulkan is not linked in HIP-only builds, so this is null there.
+bool ggml_backend_is_vk(ggml_backend_t backend) __attribute__((weak));
+}
+
+// Device-kind helpers. A backend's kind is decided by what the code needs: the registry
+// identity (GUID) for ggml-cuda, the device type for "is a GPU" / "is the CPU", never the
+// display name (the name is a label that depends on the build).
+static bool wp_backend_is_cuda_family(ggml_backend_t backend) {
+    if (backend == nullptr) {
+        return false;
+    }
+    if (ggml_backend_is_cuda != nullptr) {
+        return ggml_backend_is_cuda(backend);
+    }
+    // Symbol not linked (dynamic-backend build): ask the device's registry for a ggml-cuda-only entry point instead of
+    // silently answering "not CUDA".
+    ggml_backend_dev_t dev = ggml_backend_get_device(backend);
+    ggml_backend_reg_t reg = dev != nullptr ? ggml_backend_dev_backend_reg(dev) : nullptr;
+    return reg != nullptr && ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_set_input_backend") != nullptr;
+}
+
+static bool wp_backend_is_vk(ggml_backend_t backend) {
+    return backend != nullptr && ggml_backend_is_vk != nullptr && ggml_backend_is_vk(backend);
+}
+
+static enum ggml_backend_dev_type wp_backend_dev_type(ggml_backend_t backend, bool * has_dev) {
+    ggml_backend_dev_t dev = backend != nullptr ? ggml_backend_get_device(backend) : nullptr;
+    *has_dev = dev != nullptr;
+    return dev != nullptr ? ggml_backend_dev_type(dev) : GGML_BACKEND_DEVICE_TYPE_CPU;
+}
+
+static bool wp_backend_is_gpu(ggml_backend_t backend) {
+    bool has_dev = false;
+    const enum ggml_backend_dev_type t = wp_backend_dev_type(backend, &has_dev);
+    return has_dev && (t == GGML_BACKEND_DEVICE_TYPE_GPU || t == GGML_BACKEND_DEVICE_TYPE_IGPU);
+}
+
+static bool wp_backend_is_cpu(ggml_backend_t backend) {
+    bool has_dev = false;
+    const enum ggml_backend_dev_type t = wp_backend_dev_type(backend, &has_dev);
+    return has_dev && t == GGML_BACKEND_DEVICE_TYPE_CPU;
 }
 
 #include <nlohmann/json.hpp>
@@ -75,6 +119,7 @@ int  ggml_backend_cuda_devplane_backend_device(ggml_backend_t backend);
 #if defined(__linux__)
 #include <sys/syscall.h>
 #include <unistd.h>
+#include <sys/uio.h>
 #endif
 #include <cstdlib>
 #include <ctime>
@@ -727,7 +772,7 @@ bool ggml_backend_cuda_wp_d2h(ggml_backend_t, const ggml_tensor *, void *, size_
 // Reader-thread H2D: reader-thread H2D on a dedicated non-blocking per-device
 // stream (see the long comment on the definition in ggml-cuda.cu for why
 // this exists instead of calling ggml_backend_tensor_set from a reader
-// thread -- the MAD-114/gfx1201 legacy-stream capture hazard). Same
+// thread -- the MAD-114 (RDNA4) devices legacy-stream capture hazard). Same
 // weak-symbol pattern as the three declarations above: null on any build
 // that doesn't link ggml-cuda's wp extensions (e.g. a pure-Vulkan worker),
 // so every call site must check the pointer before calling.
@@ -1004,9 +1049,8 @@ static bool wp_vulkan_fused_expert_selfcheck_enabled() {
 
 static bool wp_worker_cuda_async_hash_trace_enabled(ggml_backend_t backend) {
     const char * submit = std::getenv("WP_SUBMIT_ASYNC");
-    const char * name = backend != nullptr ? ggml_backend_name(backend) : nullptr;
     return wp_worker_hash_trace_enabled() && submit != nullptr && submit[0] == '1' &&
-        name != nullptr && std::strstr(name, "CUDA") != nullptr;
+        wp_backend_is_cuda_family(backend);
 }
 
 static uint64_t wp_worker_hash_fnv1a(const void * data, size_t size) {
@@ -1114,7 +1158,7 @@ mm_pin_mode parse_mm_pin_mode(const char * env, const std::string & device_name)
     if (value == "1") {
         return mm_pin_mode::on;
     }
-    // "decode:ROCm0,CUDA0" / "all:ROCm0" / "1:ROCm0" / "on:!Vulkan0"
+    // "decode:devA,devC" / "all:devA" / "1:devA" / "on:!devV"
     const size_t mode_colon = value.find(':');
     if (mode_colon != std::string::npos &&
             (value.compare(0, 7, "decode:") == 0 ||
@@ -1128,7 +1172,7 @@ mm_pin_mode parse_mm_pin_mode(const char * env, const std::string & device_name)
         return parse_arena_prefill_enabled(list.c_str(), device_name) ?
             mode : mm_pin_mode::off;
     }
-    // "ROCm0:decode,Vulkan0:decode" -- a map only when every item has a colon.
+    // "devA:decode,devV:decode" -- a map only when every item has a colon.
     if (mode_colon != std::string::npos) {
         bool all_mapped = true;
         mm_pin_mode found = mm_pin_mode::off;
@@ -1265,8 +1309,8 @@ bool parse_env_default_off(const char * env) {
 // WP_EXPERT_ARENA_PREFILL policy, per device. Accepts everything the plain
 // on/off switch does ("" / unset = off, "0" = off, "1" = on for every
 // device) plus a device selector: a comma-separated allow-list of exact
-// device names ("ROCm0,ROCm1,CUDA0"), or the same list prefixed with "!" to
-// mean "every device except these" ("!Vulkan0"). Whitespace around the value
+// device names ("devA,devB,devC"), or the same list prefixed with "!" to
+// mean "every device except these" ("!devV"). Whitespace around the value
 // and around each comma-separated name is ignored. Pure function of its
 // inputs so tests can exercise every branch without touching getenv.
 bool parse_arena_prefill_enabled(const char * env, const std::string & device_name) {
@@ -1979,7 +2023,7 @@ ggml_tensor * scatter_add_compact_rows(
     // dest[idx] += compact. get_rows / add / set_rows are all O(n_sel).
     // dest is the io result (already allocated) so gallocr does not grow a
     // second [n_embd, n_tokens] workspace — that 127 MiB cudaMalloc is what
-    // OOM'd the 1070 on a 2048-wide prefill.
+    // OOM'd the Pascal-class device on a 2048-wide prefill.
     ggml_tensor * prev = ggml_get_rows(ctx, dest, idx);
     ggml_tensor * acc  = ggml_add(ctx, prev, compact);
     return ggml_set_rows(ctx, dest, acc, idx);
@@ -2058,8 +2102,7 @@ static bool cpu_direct_pagein_from_env() {
 }
 
 static bool backend_is_cpu(ggml_backend_t backend) {
-    const char * name = backend != nullptr ? ggml_backend_name(backend) : nullptr;
-    return name != nullptr && std::strstr(name, "CPU") != nullptr;
+    return wp_backend_is_cpu(backend);
 }
 
 // Print which OpenMP runtime this binary actually linked and the wait-policy
@@ -2463,14 +2506,14 @@ struct RequestStats {
     uint64_t n_vk_fused_skip_n_selected = 0;       // n_selected == 0, > 4096, or an overflow guard on n_selected/n_tokens tripped
     uint64_t n_vk_fused_skip_dispatch_fail = 0;    // ggml_backend_vk_wp_fused_expert() itself returned false (device/pipeline reasons)
     // *** ACCOUNTING TIMERS ADDED 2026-08-29 (Vulkan decode gap). ***
-    // The 51cae31f9 banner explained only ~64% of the RX 480's ns_compute
+    // The 51cae31f9 banner explained only ~64% of the Polaris-class device's ns_compute
     // (dispatch 839 us; graph_compute 274 + readback 62 + cache_lookup 1 the
     // only named costs). These five close the two holes: the untimed
     // dispatch() prologue between ns_compute's start and the first lap(), and
     // the untimed head/tail of compute_batch's D2 fast path.
     //
     // ns_prologue is recorded on EVERY backend (it is a plain host cost that
-    // the 1070 pays too and the banner never showed); the ns_vk_* ones stay
+    // the Pascal-class device pays too and the banner never showed); the ns_vk_* ones stay
     // Vulkan-gated like their neighbours.
     uint64_t ns_prologue = 0;      // ns_compute start -> the phase-lap origin
     uint64_t ns_arena_probe = 0;   // arena_id_eligible()/grouped_gemv_eligible()
@@ -2728,7 +2771,7 @@ public:
     }
 
     // Without this the multi-device worker emits two IDENTICAL stats lines per
-    // machine (one per DeviceWorker) with nothing to tell ROCm0 from ROCm1 --
+    // machine (one per DeviceWorker) with nothing to tell devA from devB --
     // which makes the per-device balance question unanswerable from the logs.
     void set_device(const std::string & d) { device_ = d; }
 
@@ -2974,7 +3017,7 @@ public:
         // cannot distinguish "every request costs 2.1 ms" from "most cost 0.2 ms
         // and a few cost 50 ms", and those have completely different fixes. An
         // isolated rebuild of this exact graph at this exact shape measures
-        // ~190 us/expert on Vulkan0 and ~150 on CUDA, against ~1510 and ~254
+        // ~190 us/expert on devV and ~150 on CUDA, against ~1510 and ~254
         // in the worker -- so the shape of this histogram is the open question.
         if (request.n_graph_submits > 0) {
             const uint64_t per = request.ns_submit / request.n_graph_submits;
@@ -3068,7 +3111,7 @@ private:
         // default-on WP_DEVICE_PARALLEL path device threads report
         // CONCURRENTLY. On 2026-08-29 two banners interleaved into one torn
         // line:
-        //   device=ROCm0 n_requests=12865 ... device=ROCm1 n_requests=0 ...
+        //   device=devA n_requests=12865 ... device=devB n_requests=0 ...
         // The torn device parsed as n_requests=0, the analysis computed a
         // non-positive delta for it and SILENTLY DROPPED that device, and I
         // then drew conclusions from a two-device view of a three-device
@@ -4168,7 +4211,7 @@ bool mxfp4_radiance_layout_enabled(ggml_backend_t backend, const Catalog & catal
         why = "backend is CPU";
     } else if (ggml_backend_cuda_mxfp4_radiance_available == nullptr ||
                !ggml_backend_cuda_mxfp4_radiance_available(backend)) {
-        why = "device is not gfx1201 or radiance kernels are not built";
+        why = "device does not support the radiance kernels, or they are not built";
     } else {
         for (const auto & layer : catalog.descriptor.layers) {
             for (const auto & role : layer.second) {
@@ -4797,7 +4840,7 @@ void run_self_bench_early(ggml_backend_t backend) {
 // OVERRIDES OMP_NUM_THREADS -- so passing hardware_concurrency() (24 SMT on the
 // 3900X) forced 24 threads no matter the env. Measured 2026-08-05: 24 threads
 // is ~2x SLOWER than 8 on ns_submit (raw matmul), because the 3900X is
-// 12-core/24-thread and also runs the spine + R9700 worker + desktop, so 24
+// 12-core/24-thread and also runs the spine + RDNA4-class device worker + desktop, so 24
 // oversubscribes and every tiny per-request graph pays full OpenMP barrier cost
 // on threads mostly waiting on each other. The DSPARK_OMP=8 fix used to live
 // only in the launch harness (OMP_THREAD_LIMIT), silently lost on any other
@@ -4926,7 +4969,7 @@ bool parse_cpu_list(const char * spec, bool * mask /* GGML_MAX_N_THREADS */) {
 #if defined(__linux__)
 // WP_READER_CPUS=<cpulist>
 //   "6-11,18-23"            -- every reader thread of this pool
-//   "ROCm0:6-11,CPU:18-23"  -- per device; unmatched devices stay unpinned
+//   "devA:6-11,CPU:18-23"  -- per device; unmatched devices stay unpinned
 // A device label is [A-Za-z][A-Za-z0-9]*: so "CPU:18-23" is a label, "6-11"
 // is a raw CPU list. Unset: no affinity, same as today.
 bool parse_reader_cpu_spec(const char * spec, const char * device_name, cpu_set_t * out) {
@@ -5530,7 +5573,7 @@ backend_ptr init_backend(const std::string & device) {
     // in the Worker ctor AFTER both pools exist. The pair bisects the ctor:
     // fast here + slow there => a pool is responsible; slow in both => the
     // backend/process is slow from birth. Standalone reference is ~190 us on
-    // Vulkan0, and the post-pool measurement is 1327 us (2026-08-01).
+    // devV, and the post-pool measurement is 1327 us (2026-08-01).
     {
         const char * mode = std::getenv("WP_SELF_BENCH");
         if (mode != nullptr && mode[0] == '2') {
@@ -5545,7 +5588,7 @@ backend_ptr init_backend(const std::string & device) {
 // on THIS backend instance, before serving any request.
 //
 // WHY THIS EXISTS. A standalone benchmark rebuilding the same graph at the same
-// shape measures ~190 us/compute on the RX 480, but the worker's FASTEST of
+// shape measures ~190 us/compute on the Polaris-class device, but the worker's FASTEST of
 // 1996 live submits is 618 us and its median is ~1800 us (2026-08-01). Twelve
 // reconstructed differences were tested and none reproduced the gap: shader,
 // per-graph overhead, buffer layout, 400 live buffers, graph rotation, gallocr
@@ -5720,7 +5763,7 @@ Catalog & layout_sliced_pages(
         }
     }
     // Slicer packs up, gate, down (role_mask 1,2,4). Fuse wants gate then up.
-    // Per-device: "1" reorders every device; "Vulkan0,CPU" leaves CUDA packed
+    // Per-device: "1" reorders every device; "devV,CPU" leaves CUDA packed
     // as the blob so its H2D stays identity (page_needs_chunked_h2d).
     const bool fuse_layout = parse_arena_prefill_enabled(
         std::getenv("WP_EXPERT_FUSE_GATE_UP_LAYOUT"), device_name);
@@ -5800,7 +5843,7 @@ Catalog & layout_sliced_pages(
             // over-reading kernel walks straight into the NEXT expert packed
             // behind it in the slot, decodes those bytes as f16 block scales,
             // and an exponent-all-ones pattern there is NaN/Inf. That is the
-            // RX 480 (:8804) returning non-finite partials while the same
+            // Polaris-class device returning non-finite partials while the same
             // shard bytes are provably byte-identical to the source GGUF.
             //
             // Reserve the slack ourselves rather than trusting the backend to.
@@ -5949,7 +5992,7 @@ void tensor_get_page(
 // non-blocking-stream weak symbol instead of ggml_backend_tensor_set --
 // see the ggml_backend_cuda_wp_reader_copy declaration and its definition
 // in ggml-cuda.cu for why calling ggml_backend_tensor_set from a reader
-// thread is unsafe (the gfx1201/MAD-114 legacy-stream capture hazard).
+// thread is unsafe (the MAD-114 (RDNA4) devices legacy-stream capture hazard).
 // Throws if the symbol is unresolved (non-CUDA/HIP build -- should never
 // be reached; the reader_h2d_enabled_ gate already checked the backend) or
 // if the copy itself fails, exactly like a read error, so the caller
@@ -5975,7 +6018,7 @@ void tensor_set_page_range_reader(
 // were just uploaded. Uses plain ggml_backend_tensor_get -- NOT a new HIP
 // helper -- because get_tensor's CUDA/HIP implementation
 // (ggml_backend_cuda_buffer_get_tensor) always uses cudaStreamPerThread,
-// never the legacy stream, on every arch including gfx1201: there is no
+// never the legacy stream, on every arch including RDNA4 MAD-114 devices: there is no
 // MAD-114 branch on the get side, so it is already capture-safe to call
 // from a reader thread with no changes. Cheap and approximate by design
 // (a diagnostic, not an exhaustive check): samples only the first and last
@@ -7616,7 +7659,7 @@ public:
 
         void wait_copy_event(ggml_backend_t backend) const {
             // Per-page copy-stream events first (WP_EXPERT_COPY_STREAM_EVENTS).
-            // Host event_synchronize is not enough on gfx1201 (MAD-114):
+            // Host event_synchronize is not enough on MAD-114 (RDNA4) devices:
             // S_compute must wait on E_page before any kernel reads the slot.
             for (ggml_backend_event_t event : copy_wait_events_) {
                 if (event != nullptr) {
@@ -10401,12 +10444,12 @@ private:
         // NON-OWNING. Slots are carved out of a few large ARENA buffers owned by
         // arenas_, not allocated one-per-slot, because one backend allocation per
         // slot walks straight into the allocators' per-allocation limits:
-        //   RX 480 / RADV : maxMemoryAllocationCount is 4096, and ggml's fallback
+        //   Polaris-class device / RADV : maxMemoryAllocationCount is 4096, and ggml's fallback
         //     list ends in HostVisible|HostCoherent, so allocation 4097 SILENTLY
         //     lands in GTT (system RAM) instead of failing. Measured 2026-08-16:
         //     4096 slots -> 6526 MiB in VRAM, 4400 -> 6528 MiB in VRAM plus
         //     574 MiB in GTT. 1.6 GB of an 8 GB card unreachable.
-        //   GTX 1070 / CUDA: rounds every allocation up to a 2 MiB granule, so a
+        //   Pascal-class device / CUDA: rounds every allocation up to a 2 MiB granule, so a
         //     1.594 MiB slice page wastes 25%. 3800 slots consumed 7600 MiB of
         //     VRAM to hold 6057 MiB of experts.
         // Both are consequences of the SLICED page being 1.594 MiB where the old
@@ -11205,7 +11248,7 @@ private:
         }();
         return enabled;
     }
-    // WP_EXPERT_CPU_TIER_DEVICES=ROCm0,ROCm1: restrict the tier to the named
+    // WP_EXPERT_CPU_TIER_DEVICES=devA,devB: restrict the tier to the named
     // devices. Unset/empty = every device (today's behaviour).
     static bool cpu_tier_device_listed(const std::string & name) {
         const char * e = std::getenv("WP_EXPERT_CPU_TIER_DEVICES");
@@ -11563,7 +11606,7 @@ private:
     // WP_HOST_TIER_VICTIM_ASYNC: one demote thread, fed at plan time, so a
     // page-in that reads from NVMe overlaps its victim's D2H with that read
     // instead of paying it serially before the upload (~0.8 ms/page on the
-    // R9700, ~1.8 ms on the 6900XT, measured 2026-09-29). One thread, not the
+    // RDNA4-class device, ~1.8 ms on the RDNA2-class device, measured 2026-09-29). One thread, not the
     // readers: 16 concurrent reader-thread D2Hs measured 9-14 ms each.
     std::shared_ptr<DemoteTicket> submit_demote(const ExpertPage * victim, ggml_tensor * raw) {
         auto ticket = std::make_shared<DemoteTicket>();
@@ -11663,7 +11706,7 @@ private:
           } else {
             // Non-blocking per-thread stream where the backend has one: the
             // per-thread-stream tensor_get fallback measured ~12 ms per 18 MiB
-            // page on gfx1201, queued behind the compute graph. It returns
+            // page on MAD-114 (RDNA4) devices, queued behind the compute graph. It returns
             // false on the first chunk for a non-CUDA/HIP backend.
             bool fast = ggml_backend_cuda_wp_d2h != nullptr;
             bool first = true;
@@ -11934,7 +11977,7 @@ private:
                     : std::chrono::steady_clock::time_point();
         try {
             // NOT tensor_set_page_range / ggml_backend_tensor_set: on
-            // gfx1201 that takes the MAD-114 legacy-stream synchronous
+            // MAD-114 (RDNA4) devices that takes the MAD-114 legacy-stream synchronous
             // hipMemcpy, which is illegal to issue from this reader thread
             // while a connection thread may be mid HIP-graph capture (the
             // 2026-08-25 SIGABRT: "operation would make the legacy stream
@@ -13074,8 +13117,7 @@ private:
     // that must not pass unnoticed.
     void mlock_cpu_arenas() {
 #if defined(__linux__)
-        const char * const backend_name = ggml_backend_name(backend_);
-        if (backend_name == nullptr || std::strstr(backend_name, "CPU") == nullptr) {
+        if (!wp_backend_is_cpu(backend_)) {
             return;   // GPU arena is device memory; mlock does not apply.
         }
         if (const char * e = std::getenv("WP_PIN_CPU_TIER"); e != nullptr && e[0] == '0') {
@@ -13250,11 +13292,8 @@ private:
         if (require_single_arena_) {
             // moe_v1 (GGML_OP_ML8_MOE_FFN) addresses experts as arena + off[e], so the whole pool must
             // be ONE buffer. Forced regardless of WP_EXPERT_ARENA_ID; never falls back to split arenas.
-            const bool gpu_ok = backend_name != nullptr &&
-                (std::strstr(backend_name, "ROCm") != nullptr ||
-                 std::strstr(backend_name, "CUDA") != nullptr);
-            if (!gpu_ok) {
-                throw std::runtime_error(std::string("moe_v1 requires a ROCm or CUDA pool arena (backend \"") +
+            if (!wp_backend_is_cuda_family(backend_)) {
+                throw std::runtime_error(std::string("moe_v1 requires a ggml-cuda (CUDA or HIP) pool arena (backend \"") +
                                          (backend_name ? backend_name : "?") + "\")");
             }
             if (resources_.slot_classes.size() != 1) {
@@ -13264,10 +13303,7 @@ private:
         }
         const bool single_id_arena = require_single_arena_ ||
             (arena_env != nullptr && std::strtol(arena_env, nullptr, 10) == 1 &&
-             backend_name != nullptr &&
-             (std::strstr(backend_name, "ROCm") != nullptr ||
-              std::strstr(backend_name, "CUDA") != nullptr ||
-              std::strstr(backend_name, "Vulkan") != nullptr) &&
+             wp_backend_is_gpu(backend_) &&
              resources_.slot_classes.size() == 1);
         if (single_id_arena && total > (uint64_t) SIZE_MAX) {
             throw std::overflow_error("expert slot arena is too large");
@@ -13708,7 +13744,7 @@ private:
     // WHAT THIS DOES AND DOES NOT FIX. Across pages, read and h2d ALREADY
     // overlap: drain_one_read uploads page N on the dispatch thread while the
     // reader threads pull page N+1. So this only bites when there are too few
-    // pages in flight to overlap each other -- i.e. DECODE, where the RX 480
+    // pages in flight to overlap each other -- i.e. DECODE, where the Polaris-class device
     // averages 0.212 page-ins per request and a lone page really is read-then-
     // upload serial. At prefill it averages 31.4 page-ins per request and is
     // already deeply pipelined, so expect ~nothing there.
@@ -13819,7 +13855,7 @@ private:
     //
     // Gated to CUDA/HIP only. The copy itself does NOT go through
     // ggml_backend_tensor_set / ggml_backend_cuda_buffer_set_tensor -- on
-    // gfx1201 (R9700) that takes the MAD-114 legacy-stream synchronous
+    // MAD-114 (RDNA4) device that takes the MAD-114 legacy-stream synchronous
     // hipMemcpy branch (ggml_cuda_device_needs_mad114_legacy_memcpy,
     // ggml/src/ggml-cuda/ggml-cuda.cu), and the legacy stream implicitly
     // synchronizes with every other blocking stream on the device --
@@ -13835,7 +13871,7 @@ private:
     // with a concurrent capture. See that function's comment for the full
     // ordering argument for why a host-synchronized copy on that stream is
     // still safely visible to any kernel launched afterward (including on
-    // gfx1201).
+    // MAD-114 (RDNA4) devices).
     //
     // NOT enabled for Vulkan: ggml_backend_vk_buffer_set_tensor
     // (ggml-vulkan.cpp) funnels through ggml_vk_buffer_write, which is not
@@ -13857,10 +13893,7 @@ private:
         if (opt == nullptr || opt[0] != '1') {
             return false;
         }
-        const char * const name = ggml_backend_name(backend_);
-        return name != nullptr &&
-               (std::strstr(name, "CUDA") != nullptr ||
-                std::strstr(name, "ROCm") != nullptr);
+        return wp_backend_is_cuda_family(backend_);
     }();
     TestHooks *                test_hooks_ = nullptr;
     // Shared with every other pool/device on this Worker -- one HostArena
@@ -15729,7 +15762,7 @@ public:
     // knows nothing about hparams, so stamp it on the plan on the way past.
     // *** PADS ARE ONLY FREE WHERE GROUPED PREFILL CAN USE THEM. ***
     // MEASURED 2026-09-02 (gates g70 vs g71/g72, arm A, 128-token ubatches):
-    // reserving n_expert_used pads on every arena took 370 of ROCm0+ROCm1+CPU's
+    // reserving n_expert_used pads on every arena took 370 of devA+devB+CPU's
     // 16923 usable slots (2.2%) and cost the DEFAULT gather path 11.5% more
     // page-ins per ubatch (12.24 -> 13.65) for nothing, because grouped prefill
     // is off unless WP_EXPERT_ARENA_PREFILL names the device. So the
@@ -16092,8 +16125,8 @@ public:
         // slot pool is built so the backend is in the same state it will serve
         // requests in.
         // PRE-ALLOCATE THE IO BUFFER AT STARTUP. The first device-buffer
-        // allocation made AFTER the slot pool exists costs 1394 ms on the RX 480
-        // (vs 0.3 ms on the 1070) -- one 1 MiB host-visible allocation behind
+        // allocation made AFTER the slot pool exists costs 1394 ms on the Polaris-class device
+        // (vs 0.3 ms on the Pascal-class device) -- one 1 MiB host-visible allocation behind
         // 5.35 GB of device-local slots. Paid lazily on the first request it
         // amortised to 0.87 ms on EVERY request and was 95% of prepare_io.
         // It is a one-time cost, so pay it here with the rest of startup.
@@ -16106,12 +16139,12 @@ public:
             // ANY real prompt forces the io buffer to grow WHILE SERVING, which is
             // precisely the allocation this pre-allocation exists to avoid.
             //
-            // MEASURED 2026-08-03 on the RX 480, 739-token prompt, n_ubatch=512:
+            // MEASURED 2026-08-03 on the Polaris-class device, 739-token prompt, n_ubatch=512:
             //   wp io-buffer grow #2: 1048576 -> 7307264      (during serving)
             //   wp io-buffer grow #3: 7307264 -> 16777216     (during serving)
             //   submit_us_max 219828 -> 1074753 -> 1290431    <- 1.29 SECOND submits
-            //   submit_hist >=8ms: 62 on the 480 vs 14 on the 1070
-            // The 480 measured 2.35x the 1070's per-request submit during prefill and
+            //   submit_hist >=8ms: 62 on the 480 vs 14 on the Pascal-class device
+            // The 480 measured 2.35x the Pascal-class device's per-request submit during prefill and
             // only 1.26x during decode -- the gap tracks n_tokens because the GROWTHS
             // track n_tokens. The card is not the problem; this floor is.
             // Yesterday's parity result stands: it was taken at a 6-token prompt, where
@@ -16145,8 +16178,7 @@ public:
         // destination, this fixes the source and readback buffers.
         io_src_pinned_enabled_ = parse_env_default_on(std::getenv("WP_IO_SRC_PINNED")) &&
             (is_cuda_backend() || is_vulkan_backend() ||
-             (ggml_backend_name(backend_.get()) != nullptr &&
-              std::strstr(ggml_backend_name(backend_.get()), "ROCm") != nullptr));
+             wp_backend_is_cuda_family(backend_.get()));
         if (io_src_pinned_enabled_) {
             unsigned long tokens = 512;
             if (const char * t = std::getenv("WP_IO_SRC_TOKENS")) {
@@ -16162,9 +16194,7 @@ public:
             const bool want_async = e[0] == '1';
             // Name-gated: only HIP/CUDA implement set_tensor_async. See the
             // block comment in prepare_io for why the fallback is worse.
-            const bool have_async =
-                device_name_.rfind("ROCm", 0) == 0 ||
-                device_name_.rfind("CUDA", 0) == 0;
+            const bool have_async = wp_backend_is_cuda_family(backend_.get());
             io_set_async_ = want_async && have_async && io_src_base_ != nullptr;
             if (want_async) {
                 fprintf(stderr,
@@ -16268,9 +16298,7 @@ public:
                 kenv = std::getenv("WP_EXPERT_MM_PIN_KERNEL");
             }
             mm_pin_kernel_mmvq_ = parse_mul_mat_pin_kernel_mmvq(kenv, device_name_);
-            const bool hip_cuda =
-                device_name_.rfind("ROCm", 0) == 0 ||
-                device_name_.rfind("CUDA", 0) == 0;
+            const bool hip_cuda = wp_backend_is_cuda_family(backend_.get());
             mm_pin_pad_mmvq_ = mm_pin_kernel_mmvq_ && hip_cuda;
             std::fprintf(stderr,
                          "wp expert worker: mm-pin (WP_EXPERT_MM_PIN) device=%s mode=%s "
@@ -16284,11 +16312,10 @@ public:
             const char * be = std::getenv("WP_EXPERT_BATCH_MMID");
             batch_mmid_enabled_ = parse_arena_prefill_enabled(be, device_name_);
             const char * const backend_name = ggml_backend_name(backend_.get());
-            const bool backend_ok = backend_name != nullptr &&
-                (std::strstr(backend_name, "ROCm") != nullptr ||
-                 std::strstr(backend_name, "CUDA") != nullptr ||
-                 std::strstr(backend_name, "Vulkan") != nullptr ||
-                 backend_is_cpu(backend_.get()));
+            // Backends with a batched expert_ptrs arm: ggml-cuda (CUDA/HIP), Vulkan, CPU.
+            const bool backend_ok = wp_backend_is_cuda_family(backend_.get()) ||
+                wp_backend_is_vk(backend_.get()) ||
+                backend_is_cpu(backend_.get());
             if (batch_mmid_enabled_ && !backend_ok) {
                 batch_mmid_enabled_ = false;
             }
@@ -16356,7 +16383,7 @@ public:
     // WP_KEEPALIVE_US=N (0 = off): while waiting for the next request, submit a
     // trivial graph every N microseconds instead of leaving the GPU idle.
     //
-    // WHY. On the RX 480 the cost of a submit depends on how long the GPU idled
+    // WHY. On the Polaris-class device the cost of a submit depends on how long the GPU idled
     // beforehand. Measured 2026-08-02 on this exact expert graph, clocks already
     // pinned to max via power_dpm_force_performance_level=high:
     //     idle gap      200us    1ms     3ms
@@ -16413,7 +16440,7 @@ public:
     // already does it) but NOT for Vulkan (command-pool thread affinity) and
     // meaningless for CPU (the arena is host RAM).
     bool can_park() const {
-        return is_hip_or_cuda_backend() && pool_.arena_bytes_allocated() != 0;
+        return wp_backend_is_cuda_family(backend_.get()) && pool_.arena_bytes_allocated() != 0;
     }
     const std::vector<ParkRow> & park_rows() const { return park_rows_; }
 
@@ -16422,7 +16449,7 @@ public:
             return true;
         }
         if (!can_park()) {
-            why = "backend is not ROCm/CUDA, or it has no slot arenas";
+            why = "backend is not ggml-cuda (CUDA/HIP), or it has no slot arenas";
             return false;
         }
         if (!split_pending_by_conn_.empty()) {
@@ -16828,12 +16855,18 @@ public:
         shield_pages.reserve(hint.expert_ids.size());
         size_t predicted_this_frame = 0;
         // Whole-slice layer-ahead frames are larger than the decode generation
-        // cap (16). Keep them off spec_queue_ (WP_SPEC_QUEUE_MAX=64 would drop
-        // most of a 256-expert layer). The catalog path fetches the slice.
+        // cap (WP_DECODE_GEN_CAP, default 16). Keep them off spec_queue_
+        // (WP_SPEC_QUEUE_MAX=64 would drop most of a wide layer). The catalog
+        // path fetches the slice.
+        static const size_t decode_gen_cap = [] {
+            const char * e = std::getenv("WP_DECODE_GEN_CAP");
+            const long v = (e != nullptr && e[0] != '\0') ? std::strtol(e, nullptr, 10) : 16;
+            return v > 0 ? (size_t) v : (size_t) 16;
+        }();
         const bool whole_slice_ahead =
             prefill_layer_ahead_ &&
             hint.provenance == PIPE_HINT_CERTAIN &&
-            hint.expert_ids.size() > 16;
+            hint.expert_ids.size() > decode_gen_cap;
         for (int32_t expert_id : hint.expert_ids) {
             if (expert_id < catalog_.descriptor.expert_first ||
                 expert_id > catalog_.descriptor.expert_last ||
@@ -17760,15 +17793,13 @@ public:
             const char * e = std::getenv("WP_EXPERT_GROUPED_GEMV");
             return e != nullptr && std::strtol(e, nullptr, 10) == 1;
         }();
-        const char * const backend_name = ggml_backend_name(backend_.get());
-        const bool backend_supported = backend_name != nullptr &&
-            (std::strstr(backend_name, "ROCm") != nullptr ||
-             std::strstr(backend_name, "Vulkan") != nullptr);
-        return enabled && backend_name != nullptr &&
+        const bool backend_supported = wp_backend_is_cuda_family(backend_.get()) ||
+            wp_backend_is_vk(backend_.get());
+        return enabled &&
             backend_supported &&
             request.n_tokens >= 1 && request.n_tokens <= 8 &&
             request.assignments.size() >= 1 &&
-            request.assignments.size() <= (size_t) 16 * request.n_tokens;
+            request.assignments.size() <= (size_t) request.n_tokens * (size_t) catalog_.descriptor.hparams.n_expert_used;
     }
 
     bool batch_mmid_eligible(const pipe_expert_dispatch_req & request) const {
@@ -17803,7 +17834,7 @@ public:
         if (is_vulkan_backend()) {
             return true;
         }
-        return is_hip_or_cuda_backend() &&
+        return wp_backend_is_cuda_family(backend_.get()) &&
             ggml_cuda_queue_routed_expert_ptrs != nullptr &&
             ggml_cuda_discard_routed_expert_ptrs != nullptr;
     }
@@ -17952,23 +17983,19 @@ public:
         }
         if (request.n_tokens < 1 || request.n_tokens > 8 ||
                 request.assignments.empty() ||
-                request.assignments.size() > (size_t) 16 * request.n_tokens) {
+                request.assignments.size() > (size_t) request.n_tokens * (size_t) catalog_.descriptor.hparams.n_expert_used) {
             return false;
         }
         if (layer_is_ml8_special(request.layer)) {
             log_ml8_special_fallback(request.layer, "compute_batch_arena/compute_batch_arena_multi");
             return false;
         }
-        const char * const backend_name = ggml_backend_name(backend_.get());
-        if (wp_persistent_graphs_enabled() && backend_name != nullptr &&
-                std::strstr(backend_name, "Vulkan") != nullptr) {
+        if (wp_persistent_graphs_enabled() && wp_backend_is_vk(backend_.get())) {
             return false;
         }
-        // Vulkan uses its MM mul_mat_id path for the strided arena view.
-        const bool backend_supported = backend_name != nullptr &&
-            (std::strstr(backend_name, "ROCm") != nullptr ||
-             std::strstr(backend_name, "CUDA") != nullptr ||
-             std::strstr(backend_name, "Vulkan") != nullptr);
+        // ggml-cuda (CUDA/HIP) and Vulkan both take the strided arena view; Vulkan uses its MM mul_mat_id path.
+        const bool backend_supported = wp_backend_is_cuda_family(backend_.get()) ||
+            wp_backend_is_vk(backend_.get());
         const std::optional<ExpertSlotPool::ArenaLayout> & layout_opt = pool_.arena_layout();
         if (!backend_supported || !layout_opt.has_value()) {
             return false;
@@ -18618,7 +18645,7 @@ public:
             }
         }
         // PHASE TIMERS. ns_compute is the wall span of this whole section, but
-        // ns_read/h2d/submit/readback only summed to 78% of it on the RX 480
+        // ns_read/h2d/submit/readback only summed to 78% of it on the Polaris-class device
         // (8.95 s of 11.53 s) -- 1.34 ms per request attributed to nothing.
         // These close the accounting: prepare_io (activation upload + io buffer
         // growth), the blocking wait in batch.complete() (thread join + I/O),
@@ -18797,7 +18824,7 @@ public:
         //
         // THE COST THIS ATTACKS. complete() blocks until EVERY expert page has
         // landed and only then runs one compute pass, so read and compute are
-        // strictly serial. Measured 2026-08-05 on the RX 480 at 659-token
+        // strictly serial. Measured 2026-08-05 on the Polaris-class device at 659-token
         // prefill: read 198.3 ms/request against compute 43.8 ms/request. An
         // expert only needs ITS OWN page, so all but the last chunk's compute
         // can hide under the reads still in flight.
@@ -18821,7 +18848,7 @@ public:
             // 2-expert request still split into TWO graph submits. Decode averages
             // ~1.5 experts and verify ~2.0, and at 85% residency those requests
             // usually have NOTHING in flight to overlap -- so the split bought a
-            // second submit (~0.45 ms on the RX 480, plus its idle-recovery gap
+            // second submit (~0.45 ms on the Polaris-class device, plus its idle-recovery gap
             // penalty) for zero benefit, on the decode critical path. verify is
             // 40.8 s of the 74.0 s decode dispatch wait, so this is not a rounding
             // error. n_pagein == 0 means every expert is already resident and the
@@ -18996,8 +19023,9 @@ public:
                 return k != nullptr && k[0] == '1' && w != nullptr &&
                        (std::strcmp(w, "ml8_4") == 0 || std::strcmp(w, "ml8-4") == 0);
             }();
-            if (cpu_pack && !sum.empty() && sum.size() % 32 == 0) {
-                ml8_wire_partial_.resize((sum.size() / 32) * 18);
+            if (cpu_pack && !sum.empty() && sum.size() % ggml_blck_size(GGML_TYPE_ML8_4) == 0) {
+                ml8_wire_partial_.resize((sum.size() / ggml_blck_size(GGML_TYPE_ML8_4)) *
+                                         ggml_type_size(GGML_TYPE_ML8_4));
                 pipe_ml8::pack_ml8_4(ml8_wire_partial_.data(), sum.data(), sum.size());
             }
         }
@@ -19421,8 +19449,11 @@ public:
     }
 
     bool is_vulkan_backend() const {
-        const char * name = ggml_backend_name(backend_.get());
-        return name != nullptr && std::strstr(name, "Vulkan") != nullptr;
+#ifdef GGML_USE_VULKAN
+        return backend_ != nullptr && ggml_backend_is_vk(backend_.get());
+#else
+        return false;
+#endif
     }
 
     // See the comment on ggml_backend_vk_get_mul_mat_vec_max_cols: the device's
@@ -19432,8 +19463,8 @@ public:
     // exceeds this and BOTH sides cross into mul_mm, whose pipeline/split_k
     // is chosen from m; below it, both take the row-independent mat-vec
     // shader regardless of m. NOT cached with a function-local static: this
-    // worker process hosts one instance per device (CUDA0/Vulkan0/CPU can
-    // share a process, see the w8803 topology), so a static would leak the
+    // worker process hosts one instance per device (devices of different
+    // backend kinds can share a process), so a static would leak the
     // first instance's device value onto every other device's queries.
     uint32_t vk_mul_mat_vec_max_cols() const {
 #ifdef GGML_USE_VULKAN
@@ -19445,26 +19476,21 @@ public:
 #endif
     }
 
+    // ggml-cuda family (CUDA build, or HIP build where the same backend is ROCm). Identity by registry GUID, not name.
+    // A HIP-built backend counts as CUDA-family only when WP_HIP_IS_CUDA_BACKEND=1.
     bool is_cuda_backend() const {
-        const char * name = ggml_backend_name(backend_.get());
-        if (name == nullptr) {
+        if (!wp_backend_is_cuda_family(backend_.get())) {
             return false;
         }
-        if (std::strstr(name, "CUDA") != nullptr) {
-            return true;
-        }
-        if (!wp_hip_is_cuda_backend()) {
-            return false;
-        }
-        return std::strstr(name, "ROCm") != nullptr ||
-               std::strstr(name, "HIP") != nullptr;
+#if defined(GGML_USE_HIP)
+        return wp_hip_is_cuda_backend();
+#else
+        return true;
+#endif
     }
 
     bool is_hip_or_cuda_backend() const {
-        const char * name = ggml_backend_name(backend_.get());
-        return name != nullptr &&
-            (std::strstr(name, "CUDA") != nullptr ||
-             std::strstr(name, "ROCm") != nullptr);
+        return wp_backend_is_cuda_family(backend_.get());
     }
 
     bool is_cpu_backend() const {
@@ -20362,9 +20388,9 @@ private:
     // *** WP_IO_SMALL_TOKENS: a small HOST-VISIBLE io buffer for decode. ***
     //
     // ns_prep is ~100% ggml_backend_tensor_set (the activation upload) and it
-    // costs 30.5 us/expert on the 6900XT and 14.2 on the RX 480 during decode,
-    // against 6.7 / 2.0 on the R9700 / 1070. Measured 2026-08-29: raising
-    // GGML_VK_HOST_VISIBLE_VIDMEM_MAX_BYTES to 16 MiB collapsed the RX 480's
+    // costs 30.5 us/expert on the wide-BAR Vulkan card and 14.2 on the slow-link Vulkan card during decode,
+    // against 6.7 / 2.0 on the direct-PCIe card / older CUDA card. Measured 2026-08-29: raising
+    // GGML_VK_HOST_VISIBLE_VIDMEM_MAX_BYTES to 16 MiB collapsed the slow-link Vulkan card's
     // prep to 0.4 us/expert -- the io buffer had simply grown past the 1 MiB
     // threshold and gone device-local, making every upload a real H2D.
     //
@@ -20372,7 +20398,7 @@ private:
     // buffers are 1.2-2.7 MiB, so any cutoff that makes io host-visible also
     // drags staging into GTT -- which cost 37% of decode. And the 512-token
     // prealloc cannot shrink, because in-serving grow_io_buffer() caused
-    // 1.29-SECOND submits on the RX 480 (that is why the prealloc exists).
+    // 1.29-SECOND submits on the slow-link Vulkan card (that is why the prealloc exists).
     //
     // So: keep the big device buffer for prefill and add a 1 MiB host-visible
     // one for decode. n_tokens=1 needs 10,240 bytes of activation, so 1 MiB
@@ -20413,7 +20439,7 @@ private:
         // BAR and takes memcpy writes.
         //
         // SCOPE: this is a VULKAN fix. On HIP/CUDA a small device buffer is
-        // still device memory, so the 6900XT's 30.5 us/expert prep is NOT
+        // still device memory, so the wide-BAR Vulkan card's 30.5 us/expert prep is NOT
         // addressed here and needs a different mechanism.
         const size_t one =
             (size_t) catalog_.descriptor.hparams.n_embd * small_tokens * sizeof(float);
@@ -20438,11 +20464,11 @@ private:
                 "(host-visible on Vulkan under the BAR threshold)\n", want, small_tokens);
         // SEPARATE FLAG, deliberately: the destination fix (io-small, Vulkan
         // BAR) and the source fix (pinned staging) address different things.
-        // The destination fix is REAL and measured -- RX480 prep 14.2 -> 7.0.
+        // The destination fix is REAL and measured -- slow-link Vulkan card prep 14.2 -> 7.0.
         //
         // *** RETRACTION (2026-08-29). *** This comment used to also claim the
-        // pinned-source fix "did NOTHING for the 6900XT (30.5 -> 30.4)" and
-        // "made the GTX 1070 WORSE (2.1 -> 3.8)". BOTH CLAIMS ARE WITHDRAWN.
+        // pinned-source fix "did NOTHING for the wide-BAR Vulkan card (30.5 -> 30.4)" and
+        // "made an older CUDA card WORSE (2.1 -> 3.8)". BOTH CLAIMS ARE WITHDRAWN.
         // alloc_io_src_pinned prints "wp io-src: ..." on every outcome, success
         // or failure, and that string appears in NO log on EITHER machine. The
         // function was never called: it was nested inside alloc_io_small (which
@@ -20467,7 +20493,7 @@ private:
     // pointer, and `activation` is a std::vector -- pageable memory, which makes
     // the driver stage through its own internal bounce buffer on every upload.
     // Copying into a pinned host region first lets the H2D be a direct DMA. The
-    // extra ~10 KB memcpy is ~1 us against a 30.4 us prep on the 6900XT.
+    // extra ~10 KB memcpy is ~1 us against a 30.4 us prep on the wide-BAR Vulkan card.
     //
     // This buffer is NEVER attached to a tensor, so the CPU-buffer graph problem
     // does not arise; it is only ever the `data` argument. Applies to every
@@ -20502,8 +20528,8 @@ private:
     }
 
     // Pinned staging for the moe_v1 routing-params blob. That blob was uploaded from a pageable std::vector,
-    // which on the 9070 XT (TB3, 256 MB BAR) took ~25 ms per prefill request through the runtime's unpinned
-    // path (WP_MOEV1_TIMERS, 2026-11-15) against ~0.4 ms on the R9700. A ring of slots, so an async upload's
+    // which on the Thunderbolt card (256 MB BAR) took ~25 ms per prefill request through the runtime's unpinned
+    // path (WP_MOEV1_TIMERS, 2026-11-15) against ~0.4 ms on the direct-PCIe card. A ring of slots, so an async upload's
     // source is never overwritten in flight: when the ring wraps the backend is synchronized first.
     // Uses the same switch as the activation staging (WP_IO_SRC_PINNED, default on).
     static constexpr size_t kParamsPinnedSlots = 8;
@@ -20559,7 +20585,7 @@ private:
         // Only 5 allocations in a 64-token run -- but on Vulkan each one frees
         // the previous device buffer, and that stalls: measured 1.59 s total,
         // ~318 ms per growth, which amortised to 1.04 ms on EVERY request and
-        // was 95% of prepare_io on the RX 480 (vs 0.001 ms on CUDA, where frees
+        // was 95% of prepare_io on the slow-link Vulkan card (vs 0.001 ms on CUDA, where frees
         // are cheap). Doubling makes growth O(log n) instead of O(distinct
         // sizes), and the floor means the common decode case allocates once.
         static constexpr size_t IO_FLOOR = 1u << 20;   // 1 MiB: ~16 tokens of f32 activations
@@ -20687,8 +20713,8 @@ private:
             parse_env_default_on(std::getenv("WP_PREP_METADATA_CACHE"));
         context_ptr local_ctx;
         ggml_context * ctx = nullptr;
-        // Sub-timers: prepare_io measured 1.53 ms/req on the RX 480 vs 0.07 on
-        // the 1070, and the io buffer is CONFIRMED host-visible (memcpy writes)
+        // Sub-timers: prepare_io measured 1.53 ms/req on the slow-link Vulkan card vs 0.07 on
+        // the older CUDA card, and the io buffer is CONFIRMED host-visible (memcpy writes)
         // under the size-split policy -- so the cost is not the upload. Split
         // the function to find what it actually is.
         auto sub = std::chrono::steady_clock::now();
@@ -20874,11 +20900,11 @@ private:
             sublap(request_stats.ns_prep_set);
             return;
         }
-        // *** WP_IO_SET_ASYNC: the 6900XT's prep is a STALL, not a transfer. ***
+        // *** WP_IO_SET_ASYNC: the wide-BAR Vulkan card's prep is a STALL, not a transfer. ***
         // ggml_backend_cuda_buffer_set_tensor is a SYNCHRONOUS cudaMemcpy (made
         // so deliberately by MAD-114, for cross-stream visibility on HIP), and
         // the sync form blocks on device-wide ordering. Measured 2026-08-29 on
-        // ROCm1: 119.8 us/request with 99.6% of prepare_io inside that one call,
+        // spine device: 119.8 us/request with 99.6% of prepare_io inside that one call,
         // to move 10 KB -- 85 MB/s, three orders of magnitude under PCIe. Pinning
         // the SOURCE was already tried and did nothing (30.5 -> 30.4 us/expert),
         // which is what rules out staging overhead and leaves the host block.
@@ -21329,7 +21355,7 @@ private:
         }
         // Everything from here to the D2 cache lookup was untimed: the
         // selection scan, the arena probe, the buffer-type alignment queries,
-        // grow_params_buffer and the gather-rank pass. On the RX 480 that span
+        // grow_params_buffer and the gather-rank pass. On the slow-link Vulkan card that span
         // is the only remaining unnamed cost inside ns_vk_dispatch_path once
         // graph_compute is subtracted, so name it.
         const std::chrono::steady_clock::time_point vk_setup_started =
@@ -21474,7 +21500,7 @@ private:
             parse_env_default_on(std::getenv("WP_EXPERT_SCATTER_SET_ROWS"));
         // Three-way: off / on (legacy wide-request pin) / "decode" (narrow
         // requests only). Latched per device in the constructor so
-        // WP_EXPERT_MM_PIN=decode:ROCm0,CUDA0 does not leak onto Vulkan0.
+        // WP_EXPERT_MM_PIN=decode:<device list> does not leak onto a Vulkan device.
         // PER-REQUEST, not static: prefill and decode requests interleave in one
         // worker, so this must be decided per request and never cached.
         const bool use_gather = use_expert_gather(
@@ -21510,7 +21536,7 @@ private:
                 request_stats.n_vk_fused_skip_ntokens++;
             }
             // *** ONCE-PER-DISTINCT-SHAPE ROUTING LOG (max 20/process). ***
-            // Proves what shape actually reaches compute_batch on Vulkan0 with
+            // Proves what shape actually reaches compute_batch on a Vulkan device with
             // the flag on, instead of asserting it from throughput deltas.
             static std::mutex s_shape_mu;
             static std::set<std::string> s_seen_shapes;
@@ -21661,7 +21687,7 @@ private:
         // D2 cache lookup (see the member comment). COALESCE required so the
         // hit path can repack routing (+ gather idx) at fixed offsets.
         // Dense (decode n=1) always keys. Gather keys only when every selected
-        // expert has the SAME idx rank — verify n=2-8 is almost always rank 1
+        // expert has the SAME idx rank - verify n=2-8 is almost always rank 1
         // per expert, so those graphs now hit instead of rebuilding. Mixed
         // ranks (rare; one expert got 2 tokens, another 1) skip the cache.
         static const bool s_graph_cache =
@@ -21682,7 +21708,7 @@ private:
         // dispatch with a pipeline barrier between dependent pairs. MEASURED
         // 2026-08-29: the 2026 leg costs ~165-175 us PER EXPERT at n_tokens=4
         // (30 experts, 5.32 ms/request) and ~200 us/expert at n_tokens=1, while
-        // an expert's whole 0.9 MiB weight slice is only ~4 us of RX 480
+        // an expert's whole 0.9 MiB weight slice is only ~4 us of slow-link Vulkan card
         // bandwidth. The per-expert cost is launch and barrier overhead, so the
         // lever is NODES PER EXPERT, and it is linear in expert count -- it
         // bounds both single-stream decode and width scaling.
@@ -21848,7 +21874,7 @@ private:
         // which happens in PREFILL when one expert receives more than
         // mul_mat_vec_max_cols_eff routed tokens out of a chunk -- decode
         // (1-8 tokens/expert) is always within the cap and unaffected.
-        // Measured 2026-09-04 (arm g141, RX480/RADV/GCN, cap=16): fusing
+        // Measured 2026-09-04 (arm g141, a GCN Vulkan card, cap=16): fusing
         // unconditionally changed the model's prose output vs the unfused
         // reference (md5 3149253a vs f53b0214) while leaving prompts whose
         // widest expert stayed <=16 unchanged (code prompt md5 5787b02d
@@ -22408,9 +22434,9 @@ private:
                 // set_rows into a zero dest (linear in n_sel). get_rows_back is
                 // the O(n_tokens * n_sel) dest scan; keep it behind =0.
                 if (s_set_rows) {
-                    // Accumulate into the io result. Do not scale(input,0) —
+                    // Accumulate into the io result. Do not scale(input,0) -
                     // that is a second [n_embd, n_tokens] compute-buffer tensor
-                    // and is what OOM'd the 1070 at ubatch 2048.
+                    // and is what OOM'd the older CUDA card at ubatch 2048.
                     sum = scatter_add_compact_rows(ctx.get(), sum, weighted, idx_t);
                 } else {
                     weighted = ggml_get_rows_back(ctx.get(), weighted, idx_t, input);
@@ -24087,7 +24113,7 @@ private:
         fill_offs("down", down_off);
 
         const uint8_t * params_src = params_host.data();
-        // WP_MOEV1_PARAMS_PINNED=1: stage through the pinned ring. Default off: on the 9070 XT it moved ~25 ms
+        // WP_MOEV1_PARAMS_PINNED=1: stage through the pinned ring. Default off: on the Thunderbolt card it moved ~25 ms
         // from the upload call into the following sync and made the request ~12 ms slower (2026-11-15).
         static const bool s_params_pinned = [] { const char * e = std::getenv("WP_MOEV1_PARAMS_PINNED"); return e != nullptr && e[0] == '1'; }();
         if (uint8_t * pinned = s_params_pinned ? params_pinned_acquire(blob_span) : nullptr) {
@@ -24853,7 +24879,7 @@ private:
         // tensor count is unchanged; the three views need three extra nodes.
         // The typed fallback creates 6n copy tensors (THREE roles x src+dst
         // per expert, not the 2n the old comment claimed), and cgraph's leaf
-        // table is sized by `graph_nodes` too — leaf count ~6n+6 overflowed
+        // table is sized by `graph_nodes` too - leaf count ~6n+6 overflowed
         // the old 5n+27 budget at n>=22 (live crash: n=23, ggml.c:7411).
         const size_t tensor_count = 14 * n + 60;
         const size_t graph_nodes  = 8 * n + 40;
@@ -24889,10 +24915,7 @@ private:
             return type == GGML_TYPE_COUNT ? 0 : role_bytes(spec) / ggml_type_size(type);
         };
 
-        const char * const backend_name = ggml_backend_name(backend_.get());
-        const bool cuda_collapse = collapse_copies && backend_name != nullptr &&
-            (std::strstr(backend_name, "CUDA") != nullptr ||
-             std::strstr(backend_name, "ROCm") != nullptr);
+        const bool cuda_collapse = collapse_copies && wp_backend_is_cuda_family(backend_.get());
         bool use_batched_copies = collapse_copies;
         ggml_backend_buffer_t source_buffer = nullptr;
         void * source_base = nullptr;
@@ -25503,7 +25526,7 @@ private:
         // RADV, up to 256 elsewhere). With ONE group the offsets are 0 and the
         // padded route base, so this never showed on the decode single-arena
         // path or in the toy fixture -- but grouped prefill runs 19 groups on
-        // ROCm0 and 16 on ROCm1, and group g's ids offset is only
+        // the expert device and 16 on the spine device, and group g's ids offset is only
         // n_used*n_tokens*4, e.g. 3*100*4 = 1200, which is not 256-aligned.
         size_t ids_bytes = 0;
         for (size_t g = 0; g < groups.size(); ++g) {
@@ -25523,7 +25546,7 @@ private:
 
         // *** THE KEY MUST NOT NAME **WHICH** ARENAS ARE IN THE REQUEST. ***
         // 2026-09-02: keying on (arena index, n_used) per group rebuilt the
-        // graph on nearly every chunk (986 builds for 1013 hits on ROCm0), each
+        // graph on nearly every chunk (986 builds for 1013 hits on the expert device), each
         // paying a graph build + ggml_gallocr_alloc_graph. Both varied chunk to
         // chunk purely because of paging. What the GRAPH actually depends on is
         // the SHAPES: n_tokens, k_width, the group count, and each group tensor's
@@ -25846,7 +25869,7 @@ private:
         // With WP_EXPERT_COPY_STREAM (default on for CUDA/HIP) page-ins land
         // on a dedicated stream; the compute stream must wait on the batch's
         // copy event or the mul_mat_id reads slots whose bytes are still in
-        // flight. 2026-09-02: the grouped path skipped this and the GTX 1070
+        // flight. 2026-09-02: the grouped path skipped this and an older CUDA card
         // produced a different text md5 on every shot (and NaNs on some).
         batch.wait_copy_event(backend_.get());
         enum ggml_status status = submit_graph(
@@ -26225,7 +26248,7 @@ private:
         // Keep the one-arena graph below unchanged. Multi-arena requests use a
         // separate graph because each mul_mat_id needs a different buffer base.
         // Route by LAYOUT shape, not group count: a single-group request on a
-        // multi-arena layout must still use its group's arena base — the
+        // multi-arena layout must still use its group's arena base - the
         // legacy builder below attaches via layout.buffer/base, which are
         // null when arenas.size() > 1 (live crash: ggml-backend.cpp:123).
         if (layout.arenas.size() > 1) {
@@ -27461,7 +27484,7 @@ private:
     // WP_MOEV1_ONE_SYNC: wait for an in-flight moe_v1 pack (its event), so its host/device scratch can be reused.
     // WP_WORKER_RESULT_ZEROCOPY=1 (default off): the moe_v1 result pack kernel writes the packed blocks straight into
     // pinned host memory and a trailing 1-thread kernel writes a sequence flag there; the host polls the flag. This drops
-    // the device scratch, the SDMA/D2H copy command and the event record + event wait (each a TB3 round trip).
+    // the device scratch, the SDMA/D2H copy command and the event record + event wait (each a Thunderbolt round trip).
     static bool moe_wire_zerocopy_enabled() {
         static const bool v = [] { const char * e = std::getenv("WP_WORKER_RESULT_ZEROCOPY"); return e != nullptr && e[0] == '1'; }();
         return v;
@@ -28006,6 +28029,26 @@ static void accumulate_request_stats(RequestStats & dst, const RequestStats & sr
     dst.d3_counted = dst.d3_counted || src.d3_counted;
 }
 
+// HIP device: the ggml-cuda family in a HIP build (the same backend is ROCm-named there).
+static bool wp_backend_is_hip(ggml_backend_t backend) {
+#if defined(GGML_USE_HIP)
+    return wp_backend_is_cuda_family(backend);
+#else
+    (void) backend;
+    return false;
+#endif
+}
+
+// Vulkan identity by registry GUID (ggml-vulkan builds only).
+static bool wp_backend_is_vulkan(ggml_backend_t backend) {
+#ifdef GGML_USE_VULKAN
+    return backend != nullptr && ggml_backend_is_vk(backend);
+#else
+    (void) backend;
+    return false;
+#endif
+}
+
 class Worker {
 public:
     // In-process pool owner access (wp-expert-pool.h).
@@ -28282,16 +28325,10 @@ public:
             ggml_backend_t     pinned_backend = nullptr;
             ggml_backend_t     vulkan_backend = nullptr;
             for (auto & dw : devices_) {
-                const char * bname = ggml_backend_name(dw->backend());
-                if (bname == nullptr) {
-                    continue;
-                }
-                const bool cuda_family =
-                    std::strstr(bname, "CUDA") != nullptr || std::strstr(bname, "ROCm") != nullptr;
-                if (cuda_family && pinned_backend == nullptr) {
+                if (wp_backend_is_cuda_family(dw->backend()) && pinned_backend == nullptr) {
                     pinned_backend = dw->backend();
                     pinned_dev     = ggml_backend_get_device(pinned_backend);
-                } else if (std::strstr(bname, "Vulkan") != nullptr && vulkan_backend == nullptr) {
+                } else if (wp_backend_is_vulkan(dw->backend()) && vulkan_backend == nullptr) {
                     vulkan_backend = dw->backend();
                 }
             }
@@ -28332,6 +28369,47 @@ public:
             };
             const auto pageable_free = [](void * ptr, size_t) { std::free(ptr); };
             arena_kind_ = kind;
+            // LOAD-FASTPATH: a pinned hipHostMalloc of tens of GiB next to a page cache full of
+            // clean blob pages from an earlier run goes through direct reclaim/compaction (measured
+            // 8m38s vs 5-37s). Shed the (clean, re-readable) expert blob cache BEFORE allocating, so
+            // the arena allocation sees free memory regardless of page-cache state. Opt out:
+            // WP_ARENA_SHED_CACHE=0. Only blob files are touched; mapped/dirty pages are unaffected.
+            const auto arena_t0 = std::chrono::steady_clock::now();
+            {
+                auto mem_free_mib = []() -> long long {
+                    std::ifstream mi("/proc/meminfo");
+                    std::string k; long long v = 0; std::string u;
+                    while (mi >> k >> v >> u) {
+                        if (k == "MemFree:") return v / 1024;
+                    }
+                    return -1;
+                };
+                const char * shed_env = std::getenv("WP_ARENA_SHED_CACHE");
+                const bool shed_on = !(shed_env != nullptr && shed_env[0] == '0');
+                const long long need_mib = (long long) (cfg.budget_bytes >> 20) + 2048;
+                const long long free_before = mem_free_mib();
+                long long shed_files = 0;
+                if (shed_on && free_before >= 0 && free_before < need_mib) {
+                    std::set<std::string> seen;
+                    for (const auto & item : catalog_.pages) {
+                        const std::string path = item.second.blob.string();
+                        if (path.empty() || !seen.insert(path).second) continue;
+                        const int sfd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
+                        if (sfd < 0) continue;
+                        posix_fadvise(sfd, 0, 0, POSIX_FADV_DONTNEED);
+                        close(sfd);
+                        ++shed_files;
+                    }
+                }
+                const double shed_ms = std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - arena_t0).count();
+                std::cerr << "WARN wp expert worker: LOAD-FASTPATH: arena pre-alloc: MemFree="
+                          << free_before << " MiB need~" << need_mib << " MiB shed_blob_cache="
+                          << (shed_on ? (shed_files > 0 ? "yes" : "not needed") : "disabled (WP_ARENA_SHED_CACHE=0)")
+                          << " files=" << shed_files << " MemFree_after=" << mem_free_mib()
+                          << " MiB shed_ms=" << shed_ms << std::endl;
+            }
+            const auto arena_alloc_t0 = std::chrono::steady_clock::now();
             bool ok = arena_.init(cfg,
                 alloc,
                 // host_buft path: host_buffers (captured, RAII buffer_ptr)
@@ -28359,6 +28437,10 @@ public:
             if (!ok) {
                 throw std::runtime_error("failed to initialize shared host arena");
             }
+            std::cerr << "WARN wp expert worker: LOAD-FASTPATH: arena alloc+pin took "
+                      << std::chrono::duration<double>(std::chrono::steady_clock::now() - arena_alloc_t0).count()
+                      << " s kind=" << arena_kind_ << " (allocated early: worker ctor, before model load and pin preload)"
+                      << std::endl;
             std::cerr << "wp::HostArena: requested=" << (cfg.budget_bytes >> 20)
                       << " MiB got=" << ((arena_.entry_count() * arena_.entry_bytes()) >> 20)
                       << " MiB entries=" << arena_.entry_count()
@@ -28488,6 +28570,214 @@ public:
     // holds, and push the coldest ranked pages out of both tiers onto NVMe.
     std::set<std::pair<int, int>> vram_pin_keys_;
 
+    // ---- LOAD-FASTPATH load-all-sequential state ----
+    bool     seq_mode_ = false;
+    size_t   seq_n_vram_ = 0;
+    uint64_t seq_bytes_ = 0;
+    std::chrono::steady_clock::time_point seq_t0_{};
+
+    // Lands `order` (numeric order) in the host arena with large coalesced sequential reads
+    // (preadv over consecutive pages of one blob, O_DIRECT when WP_READ_DIRECT=1 and aligned,
+    // WP_ARENA_READ_THREADS threads), `window` pages at a time. After each window's reads are
+    // finished (arena entries Resident, unpinned) on_window(ok_pages) is called; it returns
+    // false to stop. Returns the number of leading `order` entries that were consumed.
+    size_t seq_land_pages(const std::vector<const ExpertPage *> & order,
+                          const std::function<bool(const std::vector<const ExpertPage *> &)> & on_window) {
+        struct Item { const ExpertPage * page; wp::HostArena::Handle handle; void * data; bool need_read; bool ok; };
+        struct Task { int fd; uint64_t off; size_t total; std::vector<size_t> items; bool direct; bool ok; };
+        const size_t window = (size_t) load_env_ull("WP_SEQ_WINDOW", 256);
+        const size_t chunk  = (size_t) load_env_ull("WP_SEQ_READ_CHUNK_MB", 32) << 20;
+        const unsigned threads = wp::wp_parallel_read_threads();
+        const bool want_direct = read_direct_from_env();
+        struct Fds { int buffered = -1; int direct = -1; };
+        std::map<std::string, Fds> fds;
+        auto fds_for = [&](const std::string & blob) -> Fds & {
+            auto it = fds.find(blob);
+            if (it == fds.end()) {
+                Fds f;
+                f.buffered = ::open(blob.c_str(), O_RDONLY | O_CLOEXEC);
+                if (want_direct) {
+                    f.direct = ::open(blob.c_str(), O_RDONLY | O_DIRECT | O_CLOEXEC);
+                }
+                it = fds.emplace(blob, f).first;
+            }
+            return it->second;
+        };
+        size_t next = 0;
+        while (next < order.size()) {
+            std::vector<Item> items;
+            size_t scanned = next;
+            while (scanned < order.size() && items.size() < window) {
+                const ExpertPage * pg = order[scanned];
+                if (pg->is_resident) { ++scanned; continue; }
+                Item it{ pg, wp::HostArena::kInvalidHandle, nullptr, false, true };
+                if (!arena_.is_resident(pg->cache_id)) {
+                    if (!arena_.begin_read(pg->cache_id, false, &it.data, &it.handle)) {
+                        break;   // nothing evictable: arena full of pins
+                    }
+                    it.need_read = true;
+                    it.ok = false;
+                }
+                items.push_back(it);
+                ++scanned;
+            }
+            if (items.empty()) {
+                break;
+            }
+            // coalesce consecutive pages of one blob into big sequential tasks
+            std::vector<Task> tasks;
+            for (size_t k = 0; k < items.size(); ++k) {
+                Item & it = items[k];
+                if (!it.need_read) { continue; }
+                Fds & f = fds_for(it.page->blob.string());
+                const bool aligned = (it.page->offset % DIRECT_ALIGNMENT == 0) &&
+                                     (it.page->size % DIRECT_ALIGNMENT == 0) &&
+                                     ((uintptr_t) it.data % DIRECT_ALIGNMENT == 0);
+                const bool direct = f.direct >= 0 && aligned;
+                const int fd = direct ? f.direct : f.buffered;
+                if (!tasks.empty() && tasks.back().fd == fd && tasks.back().direct == direct &&
+                        tasks.back().items.size() < 512 &&
+                        tasks.back().off + tasks.back().total == it.page->offset &&
+                        tasks.back().total + it.page->size <= chunk &&
+                        items[tasks.back().items.back()].page->blob == it.page->blob) {
+                    tasks.back().items.push_back(k);
+                    tasks.back().total += it.page->size;
+                } else {
+                    tasks.push_back(Task{ fd, it.page->offset, it.page->size, { k }, direct, false });
+                }
+            }
+            std::atomic<size_t> tnext{0};
+            std::atomic<uint64_t> n_fallback{0};
+            auto run_task = [&](Task & t) {
+                if (t.fd < 0) { t.ok = false; return; }
+                // 1) one vectored sequential read
+                std::vector<struct iovec> iov;
+                iov.reserve(t.items.size());
+                for (size_t k : t.items) {
+                    iov.push_back({ items[k].data, (size_t) items[k].page->size });
+                }
+                size_t got = 0;
+                if (iov.size() <= 1024) {
+                    for (;;) {
+                        const ssize_t n = ::preadv(t.fd, iov.data(), (int) iov.size(), (off_t) (t.off));
+                        if (n < 0 && errno == EINTR) { continue; }
+                        got = n > 0 ? (size_t) n : 0;
+                        break;
+                    }
+                }
+                if (got == t.total) { t.ok = true; return; }
+                // 2) fallback: per-page buffered reads (short read / O_DIRECT refusal)
+                n_fallback.fetch_add(1);
+                t.ok = true;
+                for (size_t k : t.items) {
+                    const int bfd = ::open(items[k].page->blob.c_str(), O_RDONLY | O_CLOEXEC);
+                    const bool r = bfd >= 0 && wp::wp_pread_full(bfd, items[k].data, items[k].page->size, items[k].page->offset);
+                    if (bfd >= 0) { ::close(bfd); }
+                    t.ok = t.ok && r;
+                }
+            };
+            auto drain = [&]() {
+                for (;;) {
+                    const size_t i = tnext.fetch_add(1);
+                    if (i >= tasks.size()) { break; }
+                    run_task(tasks[i]);
+                }
+            };
+            {
+                WpStateScope rd_state(WP_S_READ, -1, 0, 0, items.front().page->layer);
+                std::vector<std::thread> helpers;
+                const size_t nt = std::min<size_t>(threads, tasks.size());
+                for (size_t i = 1; i < nt; ++i) {
+                    try { helpers.emplace_back(drain); } catch (const std::system_error &) { break; }
+                }
+                drain();
+                for (auto & th : helpers) { th.join(); }
+            }
+            for (const Task & t : tasks) {
+                for (size_t k : t.items) { items[k].ok = t.ok; }
+            }
+            std::vector<const ExpertPage *> ok_pages;
+            ok_pages.reserve(items.size());
+            for (Item & it : items) {
+                if (it.need_read) {
+                    arena_.finish_read(it.page->cache_id, it.handle, it.ok);
+                    if (it.ok) { seq_bytes_ += it.page->size; }
+                }
+                if (it.ok) {
+                    ok_pages.push_back(it.page);
+                } else {
+                    std::cerr << "WARN wp expert worker: load-all-sequential read failed for "
+                              << it.page->layer << " " << it.page->expert << std::endl;
+                }
+            }
+            next = scanned;
+            if (!on_window(ok_pages)) {
+                break;
+            }
+        }
+        for (auto & kv : fds) {
+            if (kv.second.buffered >= 0) { ::close(kv.second.buffered); }
+            if (kv.second.direct >= 0) { ::close(kv.second.direct); }
+        }
+        return next;
+    }
+
+    static unsigned long long load_env_ull(const char * name, unsigned long long def) {
+        const char * e = std::getenv(name);
+        if (e == nullptr || e[0] == '\0') { return def; }
+        const unsigned long long v = std::strtoull(e, nullptr, 10);
+        return v > 0 ? v : def;
+    }
+
+    // load-all-sequential: ONE numeric-order pass over every served page. Pages in the pin-file
+    // VRAM selection (`vram_pages`, per device, identical to the old path) are pinned into their
+    // device slot pool from the RAM copy; all others are pinned in the host arena. Returns the
+    // number of VRAM pins.
+    size_t load_all_sequential_pass(const std::vector<std::vector<std::pair<int, int>>> & vram_pages) {
+        (void) vram_pages;
+        std::vector<const ExpertPage *> order;
+        size_t n_total = 0;
+        for (const auto & kv : catalog_.pages) {
+            if (!serves_pair(kv.first.first, kv.first.second)) { continue; }
+            ++n_total;
+            order.push_back(&kv.second);
+        }
+        size_t n_ram = 0, n_vram = 0;
+        bool refused = false;
+        seq_land_pages(order, [&](const std::vector<const ExpertPage *> & win) {
+            std::vector<std::vector<std::pair<int, int>>> keys(devices_.size());
+            for (const ExpertPage * pg : win) {
+                const std::pair<int, int> key{ pg->layer, pg->expert };
+                if (vram_pin_keys_.count(key) != 0) {
+                    keys[owning_device_for_page(pg->layer, pg->expert)].push_back(key);
+                } else if (!refused) {
+                    if (arena_.pin(pg->cache_id)) { ++n_ram; } else { refused = true; }
+                }
+            }
+            for (size_t d = 0; d < keys.size(); ++d) {
+                if (keys[d].empty()) { continue; }
+                auto lock = wp_lock_timed(device_mutexes_[d]);
+                n_vram += devices_[d]->pin_pages(keys[d], keys[d].size());
+            }
+            return true;
+        });
+        seq_n_vram_ = n_vram;
+        const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - seq_t0_).count();
+        const size_t n_disk = n_total > n_vram + n_ram ? n_total - n_vram - n_ram : 0;
+        char buf[512];
+        std::snprintf(buf, sizeof(buf),
+            "WARN wp expert worker: LOAD-FASTPATH: load-all-sequential: %zu experts -> VRAM, %zu -> RAM, %zu left on disk, "
+            "%.1f GB in %.1f s (%.2f GB/s) vram set source=pin-file [read_direct=%d threads=%u window=%llu chunk=%lluMiB]",
+            n_vram, n_ram, n_disk, (double) seq_bytes_ / 1e9, secs,
+            secs > 0.0 ? (double) seq_bytes_ / secs / 1e9 : 0.0, read_direct_from_env() ? 1 : 0,
+            wp::wp_parallel_read_threads(), load_env_ull("WP_SEQ_WINDOW", 256), load_env_ull("WP_SEQ_READ_CHUNK_MB", 32));
+        std::cerr << buf << std::endl;
+        std::cerr << "wp::HostArena: pinned " << n_ram << " pages from load-all-sequential"
+                  << (n_disk != 0 ? " -- " + std::to_string(n_disk) + " pages left on disk" : std::string())
+                  << std::endl;
+        return n_vram;
+    }
+
     // Parallel form of the serial walk in preload_pinned(). Same ranked order and
     // same arena calls per page, but the reads of up to `window` pages run
     // together on several threads (WP_ARENA_READ_THREADS / _WINDOW / _CHUNK_MB).
@@ -28507,11 +28797,19 @@ public:
         const size_t   window  = wp::wp_parallel_read_window();
         const unsigned threads = wp::wp_parallel_read_threads();
         const size_t   chunk   = wp::wp_parallel_read_chunk_bytes();
+        const auto     t_start = std::chrono::steady_clock::now();
+        std::cerr << "WARN wp expert worker: LOAD-FASTPATH: expert pin preload: parallel read: engaged (threads="
+                  << threads << " chunk=" << (chunk >> 20) << "MiB window=" << window
+                  << " ranked_pages=" << ranked.size() << ")" << std::endl;
         std::map<std::string, int> fds;
         auto fd_for = [&fds](const std::string & blob) -> int {
             auto it = fds.find(blob);
             if (it == fds.end()) {
                 it = fds.emplace(blob, ::open(blob.c_str(), O_RDONLY | O_CLOEXEC)).first;
+                if (it->second < 0) {
+                    std::cerr << "WARN wp expert worker: LOAD-FASTPATH: expert pin preload: cannot open blob "
+                              << blob << ": " << std::strerror(errno) << " (its pages are skipped)" << std::endl;
+                }
             }
             return it->second;
         };
@@ -28599,12 +28897,23 @@ public:
                 ::close(kv.second);
             }
         }
+        const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
+        std::cerr << "WARN wp expert worker: LOAD-FASTPATH: expert pin preload: parallel read done: pinned=" << n_pinned
+                  << " pages " << (bytes >> 20) << " MiB in " << secs << " s ("
+                  << (secs > 0.0 ? (double) bytes / secs / 1e9 : 0.0) << " GB/s)" << std::endl;
     }
 
     void preload_pinned(TestHooks * test_hooks) {
+        if (seq_mode_) {
+            return;   // the combined sequential pass already ran inside load_pin_file()
+        }
         const char * const pin_path = std::getenv("WP_EXPERT_PIN_FILE");
         if (pin_path == nullptr || pin_path[0] == '\0' || !arena_.is_initialized() ||
                 arena_.tier_bytes() == 0) {
+            const char * why = (pin_path == nullptr || pin_path[0] == '\0')
+                ? "WP_EXPERT_PIN_FILE unset (no expert pin preload requested)"
+                : !arena_.is_initialized() ? "host arena not initialized" : "host arena tier_bytes == 0";
+            std::cerr << "WARN wp expert worker: LOAD-FASTPATH: expert pin preload: NOT run: " << why << std::endl;
             return;
         }
         std::unordered_map<int, const ExpertPage *> by_cache_id;
@@ -28620,7 +28929,12 @@ public:
         // Parallel walk needs an empty arena; WP_ARENA_PARALLEL_READ=0 keeps the serial walk.
         if (wp::wp_parallel_read_enabled() && arena_.resident_count() == 0) {
             preload_pinned_parallel(ranked, by_cache_id, test_hooks, n_pinned, n_skipped, bytes);
-        } else for (size_t rank = 0; rank < ranked.size(); ++rank) {
+        } else if (std::cerr << "WARN wp expert worker: LOAD-FASTPATH: expert pin preload: parallel read NOT used: "
+                             << (!wp::wp_parallel_read_enabled()
+                                     ? "WP_ARENA_PARALLEL_READ=0 (disabled by env)"
+                                     : "host arena is not empty at preload start (resident_count != 0)")
+                             << " (serial single-thread pread walk; expect a much slower load)" << std::endl;
+                   true) for (size_t rank = 0; rank < ranked.size(); ++rank) {
             const size_t cache_id = ranked[rank];
             const auto it = by_cache_id.find((int) cache_id);
             if (it == by_cache_id.end() || it->second->is_resident ||
@@ -30170,9 +30484,9 @@ public:
             };
             // *** THE CPU EXPERT DEVICE RUNS OUTSIDE THE CONCURRENT WINDOW. ***
             // MEASURED 2026-08-29 on the box with THREE DIFFERENT BACKENDS
-            // (2026: CUDA0 + Vulkan0 + CPU -- no shared runtime lock anywhere),
+            // (2026: one CUDA-family + one Vulkan + CPU -- no shared runtime lock anywhere),
             // running all three concurrently:
-            //     RX480 (Vulkan) ns_submit 261 -> 495 us
+            //     Vulkan ns_submit 261 -> 495 us
             //     CPU            ns_submit 125 -> 362 us   <-- makes NO GPU calls
             // The CPU device's own compute tripling proves the cost is CPU CORE
             // STARVATION, not a GPU-runtime lock: ggml's CPU backend SPIN-WAITS
@@ -30181,9 +30495,9 @@ public:
             // host-side threads. Same cause on main, different leg -- a GPU
             // submit is mostly waiting on the GPU so it absorbs descheduling,
             // and the host-side span (the untimed hole) takes the hit instead
-            // (215 -> 1177 us on the R9700).
+            // (215 -> 1177 us on the direct-PCIe card).
             // This is the same effect already on record here: WP_CPU_THREADS
-            // 8 -> 4 cut CPU expert time 46% AND made the RX 480 19% faster for
+            // 8 -> 4 cut CPU expert time 46% AND made the slow-link Vulkan card 19% faster for
             // free, because the CPU tier was starving the Vulkan driver.
             // So: GPUs overlap each other, and the CPU tier gets the machine to
             // itself. It is the SMALLEST group (231 us vs 833/714), so serialising
@@ -30481,7 +30795,7 @@ public:
     }
 
     // WP_WORKER_TWO_IN_FLIGHT (S6): single device only (the knob requires
-    // !multi_device()); these forward to device 0 under its mutex.
+    // !multi_device()); these forward to the sole device under its mutex.
     void lookahead_install(DeviceWorker::LookaheadPeekFn peek,
                            DeviceWorker::LookaheadScoresFn scores) {
         auto lock = wp_lock_timed(device_mutexes_.front());
@@ -30573,13 +30887,11 @@ private:
 
     bool hip_graph_executor_needed(size_t device) const {
         return device_parallel_ && wp_hip_graphs_enabled() &&
-               device < device_names_.size() &&
-               device_names_[device].rfind("ROCm", 0) == 0;
+               device < devices_.size() && wp_backend_is_hip(devices_[device]->backend());
     }
 
     bool is_cpu_device(size_t device) const {
-        return device < device_names_.size() &&
-               device_names_[device].find("CPU") != std::string::npos;
+        return device < devices_.size() && wp_backend_is_cpu(devices_[device]->backend());
     }
 
     void ensure_device_executor(size_t device) {
@@ -30906,7 +31218,7 @@ private:
     // WP_EXPERT_OWNER_POLICY=hot. Runs ONCE, from the constructor, and then
     // never again: LFU placement is force-disabled under this policy (see
     // placement_enabled_ below), so page_current_owner_ can never change after
-    // startup. That is a hard requirement, not a nicety -- gfx1030 and gfx1201
+    // startup. That is a hard requirement, not a nicety -- the RDNA targets
     // are each self-deterministic but never bit-identical to each other, so a
     // page that migrates between them changes the run's output md5.
     //
@@ -31525,15 +31837,29 @@ private:
             pin_class_pinned[i].assign(resources.slot_classes.size(), 0);
             pin_class_skipped[i].assign(resources.slot_classes.size(), 0);
         }
+        // WP_EXPERT_PIN_MODE=seed: read from any device's ExpertSlotPool -- the
+        // env is read once at process startup and every pool_ agrees, so any
+        // one of them is the canonical answer.
+        const bool seed_mode = std::any_of(devices_.begin(), devices_.end(),
+                                           [](const auto & dw) { return dw->pin_seed_enabled(); });
+        // LOAD-FASTPATH load-all-sequential (default on; WP_LOAD_ALL_SEQUENTIAL=0 restores the
+        // page-by-page load): every served expert is read once in numerical (layer, expert)
+        // order with coalesced direct reads; the DESTINATION is chosen by the pin-file selection
+        // below (same VRAM set as the old path), everything else lands pinned in the host arena.
+        {
+            const char * e = std::getenv("WP_LOAD_ALL_SEQUENTIAL");
+            seq_mode_ = !(e != nullptr && e[0] == '0') && !seed_mode && !static_serve_ &&
+                        arena_.is_initialized() && arena_.tier_bytes() != 0;
+        }
         std::ifstream pin_file(pin_path);
         if (!pin_file) {
             throw std::runtime_error(
                 "failed to open WP_EXPERT_PIN_FILE: " + std::string(pin_path));
         }
-        // WP_EXPERT_PIN_MODE=seed: read from any device's ExpertSlotPool -- the
-        // env is read once at process startup and every pool_ agrees, so any
-        // one of them is the canonical answer.
-        const bool seed_mode = !devices_.empty() && devices_[0]->pin_seed_enabled();
+        if (seq_mode_) {
+            seq_t0_ = std::chrono::steady_clock::now();
+        }
+        std::istream & pin_in = pin_file;
         std::vector<std::vector<std::pair<int, int>>> pages(devices_.size());
         // Parallel to `pages` by device and index; only populated in seed mode.
         std::vector<std::vector<uint64_t>> pages_counts(devices_.size());
@@ -31550,7 +31876,7 @@ private:
         if (lfu_init_owner_ && placement_enabled_) {
             pin_counts.assign(page_static_owners_.size(), 0);
         }
-        while (std::getline(pin_file, line)) {
+        while (std::getline(pin_in, line)) {
             ++line_number;
             if (line.empty() || line[0] == '#') {
                 continue;
@@ -31658,8 +31984,12 @@ private:
                       << " demand_hits=0" << std::endl;
         } else {
             for (size_t i = 0; i < pages.size(); ++i) {
-                auto lock = wp_lock_timed(device_mutexes_[i]);
-                loaded += devices_[i]->pin_pages(pages[i], pages[i].size());
+                if (seq_mode_) {
+                    if (i == 0) { loaded += load_all_sequential_pass(pages); }
+                } else {
+                    auto lock = wp_lock_timed(device_mutexes_[i]);
+                    loaded += devices_[i]->pin_pages(pages[i], pages[i].size());
+                }
             }
             std::cerr << "WARN wp expert worker: pin_file=" << pin_path
                       << " n_pinned=" << loaded
@@ -31856,8 +32186,8 @@ private:
     //   serial:   prefill 24.8/24.9 t/s   decode 3.58/3.57 t/s
     //   parallel: prefill 53.7/55.5 t/s   decode 5.97/6.23 t/s
     // Decode-only per-device dispatch, from deltas between stat banners:
-    //   2026: CUDA0 0.63 ms, Vulkan0 0.97 ms, CPU 0.24 ms
-    //   main:  ROCm0 0.94 ms, ROCm1 0.75 ms, CPU 0.27 ms
+    //   2026: CUDA-family 0.63 ms, Vulkan 0.97 ms, CPU 0.24 ms
+    //   main:  HIP device A 0.94 ms, HIP device B 0.75 ms, CPU 0.27 ms
     // Layer cost = max(GPUs) + CPU tier, as designed.
     // Same-day config win: dispatching to 2026 over its LAN IP instead of
     // Tailscale changed RTT 0.94 -> 0.28 ms.
@@ -33543,7 +33873,7 @@ int serve_connection(pipe_socket_t & socket, Worker & worker, int conn_index = -
     pipe_expert_dispatch_begin split_log_begin;
     RequestStats split_log_stats;
     std::chrono::steady_clock::time_point split_log_started;
-    bool null_split_active = false;   // §8.25 WP_WORKER_NULL split-path flag
+    bool null_split_active = false;   // sec 8.25 WP_WORKER_NULL split-path flag
     struct StreamDispatchState {
         bool     active = false;
         uint64_t seq_id = 0;
@@ -34401,9 +34731,9 @@ int serve_connection(pipe_socket_t & socket, Worker & worker, int conn_index = -
                 split_log_stats = RequestStats{};
                 split_log_started = req_log != nullptr ? std::chrono::steady_clock::now() :
                     std::chrono::steady_clock::time_point{};
-                // WP_WORKER_NULL=1 (TIMING PROBE, §8.25): decode-scale split
-                // dispatches are nulled AT BEGIN — the batch is never prepared,
-                // no slot pinned, no read issued — and ACTS below answers with
+                // WP_WORKER_NULL=1 (TIMING PROBE, sec 8.25): decode-scale split
+                // dispatches are nulled AT BEGIN - the batch is never prepared,
+                // no slot pinned, no read issued - and ACTS below answers with
                 // a zeroed partial. Prefill (n_tokens>8) stays real.
                 static const bool worker_null_split = [] {
                     const char * e = std::getenv("WP_WORKER_NULL");
@@ -34442,7 +34772,7 @@ int serve_connection(pipe_socket_t & socket, Worker & worker, int conn_index = -
         if (type == PIPE_EXPERT_DISPATCH_ACTS) {
             try {
                 if (null_split_active) {
-                    // §8.25 null path: zeroed partial, no batch ever existed.
+                    // sec 8.25 null path: zeroed partial, no batch ever existed.
                     null_split_active = false;
                     pipe_expert_partial znull;
                     znull.layer    = split_log_begin.layer;
@@ -35145,7 +35475,7 @@ int serve_connection(pipe_socket_t & socket, Worker & worker, int conn_index = -
             }
             // WP_REQ_LOG: per-request phase dump. The cumulative WorkerStats
             // totals cannot separate "every request is uniformly slow" from
-            // "most are fast and a few are enormous", and on the RX 480 the
+            // "most are fast and a few are enormous", and on the slow-link Vulkan card the
             // per-token cost distribution is p25 140 / median 170 / max 1653 ms
             // -- so the shape is the whole question. request.layer lets the
             // reader segment this stream into tokens by layer wrap WITHOUT a
@@ -35933,10 +36263,10 @@ int run(const Options & options) {
     //     >=8ms submits: 1    2   10   19   27   35   43   44   44   44   44
     //     device allocs: 1    5    7    8    9   11   11   11   11   11   11
     // ns_submit is 1.833 s at request 140 and 4.677 s at request 5794 -- 39% of all
-    // submit time is spent in 2.4% of the requests. The RX 480's first n_tokens=2
+    // submit time is spent in 2.4% of the requests. The slow-link Vulkan card's first n_tokens=2
     // verify block cost 6044 ms, of which 5975 ms was that one worker.
     // This is NOT a Vulkan pathology: the CUDA worker shows 14 device allocations
-    // and an 83.8 ms worst submit against the RX 480's 11 and 74.7 ms.
+    // and an 83.8 ms worst submit against the slow-link Vulkan card's 11 and 74.7 ms.
     //
     // run_self_bench does NOT cover this: it builds a ONE-EXPERT, ONE-TOKEN graph,
     // so it never touches verify widths, the prefill width, multi-expert graphs,
@@ -36522,7 +36852,7 @@ class InProcessEngine final : public pipe_expert_dispatcher::inproc_backend {
         }
         ticket = enqueue_locked(std::move(request));
         std::call_once(engaged_once_, [] {
-            std::fprintf(stderr, "WARN wp inproc async engine engaged: two lanes, prefill-sized requests\n");
+            std::fprintf(stderr, "WARN wp inproc async engine engaged: %zu lanes, prefill-sized requests\n", k_lanes);
         });
         return true;
     }
@@ -37154,6 +37484,18 @@ OffsetTables ExpertPool::offset_tables(int layer, int slot) const {
     return OffsetTables{ t[0], t[1], t[2] };
 }
 
+// Makes `waiter` wait for the work queued so far on `src`. Host sync when the device refuses an event.
+static void wp_order_after(ggml_backend_t src, ggml_backend_t waiter) {
+    ggml_backend_event_t ev = ggml_backend_event_new(ggml_backend_get_device(src));
+    if (ev == nullptr) {
+        ggml_backend_synchronize(src);
+        return;
+    }
+    ggml_backend_event_record(ev, src);
+    ggml_backend_event_wait(waiter, ev);
+    ggml_backend_event_free(ev);
+}
+
 Token ExpertPool::ensure_resident(int layer, const std::vector<int> & experts,
                                   ggml_backend_t compute, int slot, int n_tokens, bool copy_stream,
                                   std::vector<ggml_backend_event_t> * phase_events,
@@ -37174,6 +37516,16 @@ Token ExpertPool::ensure_resident(int layer, const std::vector<int> & experts,
     // Stream that waits for the page-in copies and receives the table writes. Same stream as the page-ins
     // when copy_stream, so stream order puts the tables after the copies.
     const ggml_backend_t stream = copy_stream ? m.backend : compute;
+    // The offset tables live on the expert device. Writing them on `compute` needs compute's device to reach it
+    // (wp_dev_can_access). When it cannot, the writes go on the pool backend, ordered by events both ways.
+    const bool tables_cross = !copy_stream && compute != nullptr &&
+        !wp_dev_can_access(ggml_backend_get_device(compute), ggml_backend_get_device(m.backend));
+    // tables_cross also holds under async decode when this call is on the compute stream (copy_stream false). Ordering:
+    // the pool backend waits for compute's queued work (previous readers of this slot's tables) via an event recorded
+    // now, writes the tables, then compute waits for the writes. The pool backend's own stream is not the WP copy
+    // stream that releases the gate, so a wait on compute from it cannot block the gate release. Not exercised here
+    // (every compute GPU reaches the expert GPU on this machine).
+    const ggml_backend_t table_stream = tables_cross ? m.backend : stream;
     const bool host_opt = wp_decode_host_opt();
     // WP_DECODE_HOST_OPT: per-thread scratch (ensure_resident is not re-entrant on a thread), no allocation per call.
     thread_local std::vector<int>                  ids_tl;
@@ -37400,6 +37752,9 @@ Token ExpertPool::ensure_resident(int layer, const std::vector<int> & experts,
     if (!skip_table_copy && on_copy && pipe_local_experts::async_decode_active()) {
         stage = m.tstage_acquire(tab.shadow[slot][0].size() * sizeof(int64_t), &stage_group);
     }
+    if (tables_cross && !skip_table_copy) {
+        wp_order_after(compute, m.backend);   // write-after-read: earlier kernels on compute may still read these tables
+    }
     bool staged_copy = false;
     for (int r = 0; r < 3 && !skip_table_copy; ++r) {
         const size_t nb = tab.shadow[slot][r].size() * sizeof(int64_t);
@@ -37419,12 +37774,15 @@ Token ExpertPool::ensure_resident(int layer, const std::vector<int> & experts,
                 // copy on the device's own stream instead; it returns with the bytes in place.
                 ggml_backend_tensor_set(tab.tensor[slot][r], tab.shadow[slot][r].data(), 0, nb);
             } else {
-                ggml_backend_tensor_set_async(stream, tab.tensor[slot][r], tab.shadow[slot][r].data(), 0, nb);
+                ggml_backend_tensor_set_async(table_stream, tab.tensor[slot][r], tab.shadow[slot][r].data(), 0, nb);
             }
         }
     }
     if (staged_copy) {
         m.tstage_commit(stage_group);   // guard event after the group's copies: the group is reusable once it completes
+    }
+    if (tables_cross && !skip_table_copy) {
+        wp_order_after(m.backend, compute);   // compute's kernels read the tables: they wait for the pool writes
     }
     if (host_opt && !skip_table_copy) {
         tab.clean[slot] = 1;   // all three roles were enqueued; any throw above left it 0
@@ -37706,7 +38064,7 @@ std::string prep_timers_summary() {
 }
 
 
-// ── ring pager support (wp-local-ring.cpp): borrow of host-tier pages, owned pages with device layout ──
+// -- ring pager support (wp-local-ring.cpp): borrow of host-tier pages, owned pages with device layout --
 bool ExpertPool::borrow_page(int layer, int expert, const void ** src, uint64_t * handle) {
     Impl & m = *impl_;
     const Catalog & cat = m.worker->expert_catalog();

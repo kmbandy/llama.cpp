@@ -30,10 +30,17 @@ WeightPager & WeightPagerSet::add_pager(
 void WeightPagerSet::build_routes(size_t expected_total_pages) {
     routes_.clear();
     block_owners_.clear();
+    primary_idx_ = 0;
 
     size_t total = 0;
-    for (Entry & entry : entries_) {
+    size_t best_pages = 0;
+    for (size_t ei = 0; ei < entries_.size(); ++ei) {
+        Entry & entry = entries_[ei];
         WeightPager * pager = entry.pager.get();
+        if ((size_t) pager->n_pages() > best_pages) {
+            best_pages  = (size_t) pager->n_pages();
+            primary_idx_ = ei;
+        }
         for (int page_idx = 0; page_idx < pager->n_pages(); ++page_idx) {
             const PageMeta & meta = pager->page_meta(page_idx);
             auto inserted = routes_.emplace(meta.tensor_name, Route{pager, page_idx});
@@ -75,11 +82,11 @@ WeightPagerSet::Route WeightPagerSet::find_page(const std::string & name) const 
 }
 
 WeightPager * WeightPagerSet::primary() {
-    return entries_.empty() ? nullptr : entries_.front().pager.get();
+    return entries_.empty() ? nullptr : entries_[primary_idx_].pager.get();
 }
 
 const WeightPager * WeightPagerSet::primary() const {
-    return entries_.empty() ? nullptr : entries_.front().pager.get();
+    return entries_.empty() ? nullptr : entries_[primary_idx_].pager.get();
 }
 
 WeightPager * WeightPagerSet::pager_for_block(int block_idx) {

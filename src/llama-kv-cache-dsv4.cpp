@@ -589,7 +589,7 @@ static void dsv4_pad_live_plan_to_reserve_rank(
     // the next multiple of N instead of pinning it at kv_size. The lightning
     // indexer and its top-k scan every column of this width: at ctx 524288
     // (131072 CSA/LID slots) against a ~2k-slot 7k prompt, that was ~10 ms per
-    // indexer layer, ~85 ms per DSpark verify step on the 9070XT. A step of a
+    // indexer layer, ~85 ms per DSpark verify step on the slow indexer device. A step of a
     // few thousand slots re-captures graphs once per N*ratio tokens.
     static const uint32_t decode_kv_step = [] {
         const char * e = getenv("WP_DSV4_DECODE_KV_STEP");

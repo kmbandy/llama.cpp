@@ -14,11 +14,11 @@ const char * const ROUTER_SHEXP_PATTERN      = "ffn_(up|gate|down)_shexp\\.";
 // NOTE 2026-07-31: this said ffn_exp_probs_b, which NEVER MATCHED ANY MODEL --
 // llama-arch.cpp:419 names the GGUF tensor "blk.%d.exp_probs_b"; only the C++
 // field (llama-model.h:348) carries the ffn_ prefix. The router bias therefore
-// fell through to the dense catch-all and landed on the RESIDENT card, forcing a
-// TB3 crossing per layer per token -- exactly what this island exists to avoid.
+// fell through to the dense catch-all and landed on the resident device, forcing an
+// inter-device crossing per layer per token -- exactly what this island exists to avoid.
 // Matching the real name also still covers an ffn_-prefixed variant by substring.
-// FFN island on paging GPU: keeps MoE block intra-device (R9700). Residual then
-// only crosses TB3 into/out of the attention island, not per-op mid-FFN.
+// FFN island on the paging device: keeps the MoE block intra-device. Residual then
+// only crosses the link into/out of the attention island, not per-op mid-FFN.
 const char * const ROUTER_FFN_ISLAND_PATTERN =
         "(ffn_norm\\.|ffn_gate_inp\\.|exp_probs_b\\.|ffn_gate_tid2eid\\.|hc_ffn_)";
 const char * const ROUTER_TOKEN_EMBD_PATTERN = "token_embd\\.";
@@ -409,11 +409,11 @@ std::vector<llama_model_tensor_buft_override> build_router_overrides(
     //    or island device when the FFN-island role is configured.
     out.push_back({ ROUTER_SHEXP_PATTERN, shexp_ffn_buft });
 
-    // 4) FFN island dense -> paging (T4: fewer TB3 intermediate activations);
+    // 4) FFN island dense -> paging (fewer inter-device intermediate activations);
     //    or island device when the FFN-island role is configured.
     out.push_back({ ROUTER_FFN_ISLAND_PATTERN, shexp_ffn_buft });
 
-    // 5) token_embd -> CPU when available (row gather; frees eGPU for draft/attn).
+    // 5) token_embd -> CPU when available (row gather; frees the resident device for draft/attn).
     if (cpu_buft != nullptr) {
         out.push_back({ ROUTER_TOKEN_EMBD_PATTERN, cpu_buft });
     }

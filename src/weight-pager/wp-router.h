@@ -13,12 +13,12 @@ namespace wp {
 // identical to the paging catalog / is_paged_weight filter.
 extern const char * const ROUTER_EXPERT_PATTERN;
 
-// Shared expert (shexp) - always-resident on the *paging* GPU so the eGPU
-// resident card is free for attention+draft; not paged (stays in VRAM).
+// Shared expert (shexp) - always-resident on the *paging* device so the
+// resident (attention) device is free for attention+draft; not paged (stays in VRAM).
 extern const char * const ROUTER_SHEXP_PATTERN;
 
 // FFN-side dense that should co-locate with experts on the paging GPU so
-// the residual only crosses TB3 at attention boundaries (T4 fewer crossings).
+// the residual only crosses the inter-device link at attention boundaries (fewer crossings).
 // Covers: ffn_norm, router, exp bias, tid2eid tables, hyper-connection FFN.
 extern const char * const ROUTER_FFN_ISLAND_PATTERN;
 
@@ -126,7 +126,7 @@ struct ResidentExpertRequest {
 ResidentExpertRequest parse_resident_expert_request(const char * value);
 
 // Explicit paged layer bands. Syntax:
-//   "ROCm0:0-37;ROCm1:38-74"
+//   "<device-a>:0-37;<device-b>:38-74"  (device names as ggml reports them)
 // Every group names one backend device and one non-empty block range list.
 // There is deliberately no auto or budget form.
 struct DeviceLayerRequest {
@@ -165,7 +165,7 @@ private:
 //                         superset pattern and would otherwise shadow it.
 //   1. routed experts  -> paging GPU (paged pool)
 //   2. shexp           -> paging GPU (always-resident, not paged), or island GPU
-//   3. FFN island      -> paging GPU (norm/router/hc_ffn; cuts TB3 intermediates),
+//   3. FFN island      -> paging device (norm/router/hc_ffn; cuts link intermediates),
 //                         or island GPU
 //   4. token_embd      -> CPU
 //   5. <user overrides>
@@ -176,7 +176,7 @@ private:
 // emit_dense_catch_all is false when layer-home allocation spans residents.
 // island_buft may be null (default): shexp and FFN island route to paging_buft
 // as before. When non-null, shexp and FFN island route to island_buft instead
-// (FFN-island device role: shared experts + router live on a second GPU).
+// (FFN-island device role: shared experts + router live on a second device).
 std::vector<llama_model_tensor_buft_override> build_router_overrides(
         ggml_backend_buffer_type_t paging_buft,
         ggml_backend_buffer_type_t resident_buft,

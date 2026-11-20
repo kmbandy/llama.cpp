@@ -1,4 +1,7 @@
 #include "wp-flag-gate.cuh"
+#if defined(GGML_USE_HIP)
+#include "wp-wallclock.cuh"
+#endif
 #include "ggml-wp-gate.h"
 
 #include <atomic>
@@ -120,22 +123,6 @@ static __global__ void k_wp_flag_signal(uint64_t * consumed, uint64_t * gen_done
             __hip_atomic_fetch_add(gen_done, (uint64_t) 1, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
         }
     }
-}
-
-static long long wp_flag_gate_ticks_per_ms(int device) {
-    static long long cache[16] = {};
-    if (device >= 0 && device < 16 && cache[device] != 0) {
-        return cache[device];
-    }
-    int khz = 0;
-    if (hipDeviceGetAttribute(&khz, hipDeviceAttributeWallClockRate, device) != hipSuccess || khz <= 0) {
-        (void) hipGetLastError();
-        khz = 100000; // 100 MHz constant wall clock
-    }
-    if (device >= 0 && device < 16) {
-        cache[device] = khz;
-    }
-    return khz;
 }
 
 // Timeout of a device gate: op_params timeout_ms is used as given. Unset (0 or less) takes the default. A flag that is
@@ -358,7 +345,7 @@ void ggml_cuda_op_wp_flag_gate(ggml_backend_cuda_context & ctx, ggml_tensor * ds
     // wall-clock query takes the PHYSICAL ordinal (ctx.device may be a virtual GGML_CUDA_DEVICES id); device is current here
     int phys_dev = 0;
     (void) hipGetDevice(&phys_dev);
-    const long long ticks = wp_flag_gate_ticks_per_ms(phys_dev) *
+    const long long ticks = wp_wall_clock_khz(phys_dev) *
                             (long long) wp_flag_gate_timeout_ms(timeout_ms, spin);
     const int block = 256;
     const int grid  = 1;

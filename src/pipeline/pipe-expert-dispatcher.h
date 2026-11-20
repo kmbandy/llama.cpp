@@ -203,6 +203,10 @@ class inproc_backend {
     virtual bool try_submit(pipe_expert_dispatch_req & request, uint64_t & ticket,
                             const char ** decline_reason) = 0;
     virtual pipe_expert_partial collect(uint64_t ticket) = 0;
+    // Capability: true only when try_submit()/collect() and dispatch() may run
+    // concurrently from two threads on this backend. Default false. Read by
+    // dispatcher::offload_safe().
+    virtual bool thread_safe_submit() const { return false; }
 };
 
 using inproc_backend_factory = std::unique_ptr<inproc_backend> (*)(const endpoint &);
@@ -226,7 +230,7 @@ class dispatcher {
     using dispatch_handle = uint64_t;
 
     // layer_n_expert: per-layer expert count for layers narrower than the
-    // model-wide n_expert (e.g. DeepSeek-V4.1 MTP stages); absent = n_expert.
+    // model-wide n_expert (e.g. MTP/NextN stages); absent = n_expert.
     // last_layer: last main-stack layer (n_layer-1); used only by WP_DISPATCH_ALLOW_LOCAL_ONLY=1, -1 = unknown.
     explicit dispatcher(const std::vector<endpoint> & endpoints,
                         const std::map<int32_t, int32_t> & layer_n_expert = {},
@@ -359,7 +363,8 @@ class dispatcher {
     size_t                 in_flight_requests() const;
     // WP_ISSUE_OFFLOAD: true when begin_dispatch (one thread) may interleave with
     // finish_dispatch (another thread) on this dispatcher. False with deferral
-    // (WP_DEFER_K > 0), dedup activations, or any in-process worker.
+    // (WP_DEFER_K > 0), dedup activations, or an in-process worker whose
+    // inproc_backend::thread_safe_submit() is false.
     bool                   offload_safe() const;
     const dispatch_stats & last_dispatch_stats() const;
     const deferral_stats & get_deferral_stats() const;

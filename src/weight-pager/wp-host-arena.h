@@ -100,7 +100,7 @@ public:
         // comment already applies, just no longer coupled to freq_admission.
         // Motivation: under continuous prefetch (WP_PREFILL_LAYER_AHEAD=1 +
         // WP_EXPERT_SPEC_PAGEIN=1, the live production config -- see
-        // ~/ds4-runs/dsv41/workers-la.sh), spec_lru_ churns constantly and
+        // a local worker-launch script), spec_lru_ churns constantly and
         // routinely empties for a moment; with freq_admission off (its
         // default) that fallback is EvictScope::Any, which evicts from lru_
         // (the DEMAND list) -- an unconfirmed speculative guess evicting a
@@ -132,7 +132,7 @@ public:
         // victim of every eviction, including the ones a DEMAND landing or the
         // tier_bytes trim triggers). Under continuous prefetch with a full arena
         // that makes every landing -- ~60 demand page-ins per decode step on
-        // DS4.1 -- evict the oldest unconfirmed speculative entry, so a
+        // one large model -- evict the oldest unconfirmed speculative entry, so a
         // prefetched page lives only a few landings (measured: 86% of landed
         // prefetches evicted unused). When > 0, a DEMAND-driven eviction (a
         // non-speculative begin_read, or the tier_bytes trim) skips spec_lru_

@@ -3247,7 +3247,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     add_opt(common_arg(
         {"--weight-paging-device-layers"}, "<DEVICE:BLOCKS[;DEVICE:BLOCKS...]>",
         "page explicit routed-expert block ranges on named devices; for example\n"
-        "\"ROCm0:0-37;ROCm1:38-74\" (no automatic or budget mode)",
+        "\"<dev>:0-37;<dev>:38-74\" (no automatic or budget mode)",
         [](common_params & params, const std::string & value) {
             if (value.empty()) {
                 throw std::invalid_argument("invalid value");
@@ -4374,7 +4374,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         {"--gpus"}, "SPEC",
         "for router server, declared GPU slots as name:total_mb:probe[,name:total_mb:probe...]\n"
         "total_mb may be empty or 0 (name::probe) to use the probe's physical total; a positive\n"
-        "value overrides (caps) the total. name may be dev=board (e.g. ROCm0=R9700): the GPU's\n"
+        "value overrides (caps) the total. name may be dev=board (e.g. DEV=BOARD): the GPU's\n"
         "name on the coordination board, claimed as gpu:<board> (default: the device name)",
         [](common_params & params, const std::string & value) {
             params.router_gpus = value;
@@ -4382,7 +4382,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_GPUS"));
     add_opt(common_arg(
         {"--board-url"}, "URL",
-        "for router server, coordination board base URL (e.g. http://host:18800): the router\n"
+        "for router server, coordination board base URL (e.g. http://HOST:PORT): the router\n"
         "claims the GPUs / RAM it loads onto, queues behind other claims and yields idle GPUs to\n"
         "queued sessions (default: none, board features off)",
         [](common_params & params, const std::string & value) {

@@ -348,10 +348,10 @@ bool use_expert_gather(uint32_t n_tokens, bool force_dense, int min_tokens, bool
 //                        wide chunks stay unpinned)
 //   "1"               -> on, the legacy wide-request pin
 // Per-device (same allow-list syntax as parse_arena_prefill_enabled):
-//   "decode:ROCm0,CUDA0"           -> decode on those devices, off elsewhere
-//   "ROCm0:decode,Vulkan0:decode"  -> per-device mode map
-//   "ROCm0,CUDA0"                  -> decode on the listed devices
-//   "!Vulkan0"                     -> decode on every device except those named
+//   "decode:DEV_A,DEV_B"             -> decode on those devices, off elsewhere
+//   "DEV_A:decode,DEV_B:decode"    -> per-device mode map
+//   "DEV_A,DEV_B"                -> decode on the listed devices
+//   "!DEV_B"                       -> decode on every device except those named
 //   anything else                  -> on, the legacy wide-request pin
 // The legacy "on" mode pins only gather-path requests wider than a verify
 // block (n_tokens > 8) and at least WP_EXPERT_MM_PIN_MIN_TOKENS. "decode" must
@@ -374,9 +374,9 @@ bool use_mm_pin(uint32_t n_tokens, bool use_gather, mm_pin_mode mode,
 
 // GGML_MUL_MAT_PIN_KERNEL / WP_EXPERT_MM_PIN_KERNEL. Default is MMQ (false).
 // "mmvq" / "1" is MMVQ for every device. Per-device:
-//   "ROCm0:mmvq,ROCm1:mmvq,CUDA0:mmvq"
-//   "ROCm0,CUDA0"   -> mmvq on the listed devices
-//   "!CPU"          -> mmvq on every device except those named
+//   "DEV_A:mmvq,DEV_B:mmvq,DEV_C:mmvq"
+//   "DEV_A,DEV_B"   -> mmvq on the listed devices
+//   "!DEV_B"        -> mmvq on every device except those named
 //   "mmq" / unset / "0" -> MMQ
 // Must match MMVQ_MAX_BATCH_SIZE in ggml-cuda/mmvq.cuh.
 constexpr int MM_PIN_MMVQ_COLS = 8;
@@ -384,15 +384,15 @@ bool parse_mul_mat_pin_kernel_mmvq(const char * env, const std::string & device_
 uint32_t mm_pin_pad_cols(uint32_t n_tokens);
 
 // WP_EXPERT_ARENA_PREFILL policy, per device: unset/"" and "0" are off, "1"
-// is on for every device, a comma-separated device-name list ("ROCm0,CUDA0")
+// is on for every device, a comma-separated device-name list ("DEV_A,DEV_B")
 // is on only for those devices (exact match), and the same list prefixed
-// with "!" ("!Vulkan0") is on for every device except those named. Whitespace
+// with "!" ("!DEV_B") is on for every device except those named. Whitespace
 // around the whole value and around each comma-separated name is ignored.
 // WP_EXPERT_FOLD_LAST uses the same parser (CUDA "1" kills {MUL,ADD} fusion).
 // WP_EXPERT_BATCH_MMID uses the same parser.
 // WP_EXPERT_FUSE_GATE_UP_LAYOUT uses the same parser: "1" reorders every
-// device's slot to gate then up then the rest; a list (e.g. "Vulkan0,CPU")
-// reorders only those devices so CUDA H2D does not chunk.
+// device's slot to gate then up then the rest; a list (e.g. "DEV_B,DEV_C")
+// reorders only those devices so the H2D copy does not chunk.
 bool parse_arena_prefill_enabled(const char * env, const std::string & device_name);
 
 // ---------------------------------------------------------------------------
@@ -401,16 +401,15 @@ bool parse_arena_prefill_enabled(const char * env, const std::string & device_na
 //
 // Whatever the policy, the map MUST be static for the life of the process and
 // a pure function of (pin file, device list, slot counts). Measured 2026-09-02:
-// gfx1030 and gfx1201 are each self-deterministic but never bit-identical to
+// two GPU architectures are each self-deterministic but never bit-identical to
 // each other, so a page that moves from one to the other between runs changes
 // the output md5. No timing, no hash order, no live counters may reach it.
 enum class owner_policy {
     // Today's behaviour, and the default: the expert-id range is cut into
     // contiguous bands proportional to each device's slot count, in
     // device-list order. Every device then takes the same miss rate per owned
-    // expert -- which is why the slow-link device (ROCm1 behind a 2.78 GB/s
-    // Thunderbolt x4 link, measured 2026-09-02) paged 61.7 GB over one run and
-    // became the rig's straggler.
+    // expert, so a device behind a slow external link (measured 2026-09-02)
+    // paged far more bytes than the others and became the straggler.
     proportional,
     // Hot-set first. Pages are ranked by their WP_EXPERT_PIN_FILE warm-start
     // counts and packed, hottest first, into the highest-priority device up to
@@ -447,16 +446,16 @@ constexpr size_t HOT_OWNER_NO_CLASS = (size_t) -1;
 // WP_EXPERT_OWNER_OVERFLOW -- which devices absorb the pages that do NOT fit
 // anywhere once every device's usable capacity in their size class is gone.
 //
-// Measured 2026-09-02 in production: 24576 pages against ~16600 usable slots,
-// so ~8000 pages MUST overflow. Spreading that overflow proportionally to
-// total capacity handed ROCm1 -- the 2.78 GB/s Thunderbolt device the `hot`
-// policy exists to keep fully resident -- 3197 pages it can never hold, which
-// is the exact page-in traffic the policy was supposed to remove. Dumping all
-// of it on the lowest-priority device instead would bury the 1200-slot CPU
-// tier, so the split is a policy, not a rule of thumb.
+// Measured 2026-09-02 in production: more pages than usable slots, so the
+// overflow is large and MUST be placed somewhere. Spreading that overflow proportionally to
+// total capacity handed the slow-link device (the one the `hot` policy exists
+// to keep fully resident) pages it can never hold, which is the exact page-in
+// traffic the policy was supposed to remove. Dumping all of it on the
+// lowest-priority device instead would bury the host tier, so the split is a
+// policy, not a rule of thumb.
 //
 // Value: comma-separated device names, each with an optional ":<weight>"
-// non-negative integer, e.g. "ROCm0:4,CPU:1". A device with no weight (or a
+// non-negative integer, e.g. "DEV_A:4,DEV_B:1". A device with no weight (or a
 // weight of 0, or an unparseable one) is weighted by its USABLE CAPACITY in
 // the size class being spread. Unknown names warn and are ignored; duplicates
 // keep the first spelling. Whitespace around the value, each name and each
@@ -554,7 +553,7 @@ HotOwnerPlan plan_hot_owner_map(const HotOwnerInput & in);
 
 // Compact a router-weight row to the tokens that actually route here.
 // Empty (all-zero) rows keep a single dummy index 0 / weight 0 so the
-// gather graph still has one row — same contract as compute_batch.
+// gather graph still has one row - same contract as compute_batch.
 struct CompactRouting {
     std::vector<int32_t> idx;
     std::vector<float>   weights;
@@ -660,7 +659,7 @@ size_t batch_mmid_compute_chunks(
 
 // Scatter compacted [n_embd, n_sel] rows onto a zeroed [n_embd, n_tokens]
 // dest. idx is I32 [n_sel] and MUST be unique (ggml_set_rows overwrites;
-// colliding dest rows are undefined). Rows not named in idx stay 0 — the
+// colliding dest rows are undefined). Rows not named in idx stay 0 - the
 // same as ggml_get_rows_back when idx has no repeats, without the
 // O(ncols * n_tokens * n_sel) dest scan.
 ggml_tensor * scatter_compact_rows(

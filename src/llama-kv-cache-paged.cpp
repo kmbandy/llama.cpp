@@ -91,7 +91,7 @@ llama_kv_cache_paged::llama_kv_cache_paged(
         ggml_type                  type_k,
         ggml_type                  type_v)
     : model_(model),
-      buft_(buft),
+      buft_(nullptr),
       n_blocks_total_(n_blocks_total),
       n_warm_blocks_(n_warm_blocks),
       block_size_(block_size),
@@ -106,6 +106,8 @@ llama_kv_cache_paged::llama_kv_cache_paged(
     GGML_ASSERT(n_blocks_total_ > 0);
     GGML_ASSERT(n_seq_max_ > 0);
     GGML_ASSERT(max_blocks_per_seq_ > 0);
+    // Placement is per layer via model.dev_layer(); the buft argument is not used.
+    GGML_UNUSED(buft);
 
     // Pool + table init. CPU pool is the warm tier (MAD-120). 0 means
     // warm-tier disabled (legacy single-pool behavior).
@@ -201,18 +203,10 @@ llama_kv_cache_paged::llama_kv_cache_paged(
     const size_t k_bytes_per_layer = ggml_row_size(type_k_, (int64_t) k_n_elts_per_layer);
     const size_t v_bytes_per_layer = ggml_row_size(type_v_, (int64_t) v_n_elts_per_layer);
 
-    // ggml_context for the layer storage tensors.
-    {
-        ggml_init_params iparams = {
-            /*.mem_size   =*/ ggml_tensor_overhead() * (size_t)(2 * n_layer + 8),
-            /*.mem_buffer =*/ nullptr,
-            /*.no_alloc   =*/ true,
-        };
-        ctx_storage_ = ggml_init(iparams);
-        if (!ctx_storage_) {
-            throw std::runtime_error("llama_kv_cache_paged: failed to allocate ggml_context for layer storage");
-        }
-    }
+    // Layer storage: one ggml context + backend buffer per distinct buffer type.
+    // Each attention layer goes on the device that runs its attention
+    // (model.dev_layer(il)), the same placement rule llama_kv_cache uses.
+    std::map<ggml_backend_buffer_type_t, size_t> group_of;
 
     layers_.resize(n_layer);
     uint32_t n_attn_layers = 0;
@@ -225,8 +219,28 @@ llama_kv_cache_paged::llama_kv_cache_paged(
             layers_[il].v = nullptr;
             continue;
         }
-        ggml_tensor * k = ggml_new_tensor_1d(ctx_storage_, type_k_, (int64_t) k_n_elts_per_layer);
-        ggml_tensor * v = ggml_new_tensor_1d(ctx_storage_, type_v_, (int64_t) v_n_elts_per_layer);
+
+        ggml_backend_buffer_type_t lbuft = ggml_backend_dev_buffer_type(model.dev_layer((int) il));
+        auto git = group_of.find(lbuft);
+        if (git == group_of.end()) {
+            ggml_init_params iparams = {
+                /*.mem_size   =*/ ggml_tensor_overhead() * (size_t)(2 * n_layer + 8),
+                /*.mem_buffer =*/ nullptr,
+                /*.no_alloc   =*/ true,
+            };
+            storage_group g;
+            g.buft = lbuft;
+            g.ctx  = ggml_init(iparams);
+            if (!g.ctx) {
+                throw std::runtime_error("llama_kv_cache_paged: failed to allocate ggml_context for layer storage");
+            }
+            storage_groups_.push_back(g);
+            git = group_of.emplace(lbuft, storage_groups_.size() - 1).first;
+        }
+        ggml_context * ctx_storage = storage_groups_[git->second].ctx;
+
+        ggml_tensor * k = ggml_new_tensor_1d(ctx_storage, type_k_, (int64_t) k_n_elts_per_layer);
+        ggml_tensor * v = ggml_new_tensor_1d(ctx_storage, type_v_, (int64_t) v_n_elts_per_layer);
         ggml_set_name(k, ("paged_k_l" + std::to_string(il)).c_str());
         ggml_set_name(v, ("paged_v_l" + std::to_string(il)).c_str());
 
@@ -237,12 +251,17 @@ llama_kv_cache_paged::llama_kv_cache_paged(
         ++n_attn_layers;
     }
 
-    // Allocate the backend buffer for layer storage.
-    buf_storage_ = ggml_backend_alloc_ctx_tensors_from_buft(ctx_storage_, buft_);
-    if (!buf_storage_) {
-        throw std::runtime_error("llama_kv_cache_paged: failed to allocate backend buffer for layer storage");
+    // Allocate the backend buffer for each group.
+    for (auto & g : storage_groups_) {
+        g.buf = ggml_backend_alloc_ctx_tensors_from_buft(g.ctx, g.buft);
+        if (!g.buf) {
+            throw std::runtime_error("llama_kv_cache_paged: failed to allocate backend buffer for layer storage");
+        }
+        ggml_backend_buffer_clear(g.buf, 0);
     }
-    ggml_backend_buffer_clear(buf_storage_, 0);
+
+    // Graph inputs (block tables) sit with the first attention layer's device.
+    buft_ = storage_groups_.empty() ? nullptr : storage_groups_.front().buft;
 
     const double per_layer_mib = (double)(k_bytes_per_layer + v_bytes_per_layer) / (1024.0 * 1024.0);
     LLAMA_LOG_INFO("llama_kv_cache_paged: allocated %u/%u attn layers × %.1f MiB (K+V) = %.1f MiB total "
@@ -284,7 +303,11 @@ llama_kv_cache_paged::llama_kv_cache_paged(
     // by the FULL logical block, which is exactly what that helper produces, so the
     // split is invisible to them. Gated behind an env kill-switch rather than a
     // hard refusal: set MAD_PAGED_TP_TIERING=0 to fall back to refusing.
-    if (ggml_backend_buft_is_meta(buft_) && (n_warm_blocks_ > 0 || n_cold_blocks_ > 0)) {
+    bool storage_is_meta = false;
+    for (const auto & g : storage_groups_) {
+        storage_is_meta = storage_is_meta || ggml_backend_buft_is_meta(g.buft);
+    }
+    if (storage_is_meta && (n_warm_blocks_ > 0 || n_cold_blocks_ > 0)) {
         const char * e = std::getenv("MAD_PAGED_TP_TIERING");
         if (e != nullptr && e[0] == '0') {
             throw std::runtime_error(
@@ -555,9 +578,11 @@ llama_kv_cache_paged::~llama_kv_cache_paged() {
     if (!cold_pid_path_.empty()) {
         (void) ::unlink(cold_pid_path_.c_str());
     }
-    if (buf_storage_) ggml_backend_buffer_free(buf_storage_);
+    for (auto & g : storage_groups_) {
+        if (g.buf) ggml_backend_buffer_free(g.buf);
+        if (g.ctx) ggml_free(g.ctx);
+    }
     if (buf_inputs_)  ggml_backend_buffer_free(buf_inputs_);
-    if (ctx_storage_) ggml_free(ctx_storage_);
     if (ctx_inputs_)  ggml_free(ctx_inputs_);
 }
 
@@ -2135,7 +2160,9 @@ llama_pos llama_kv_cache_paged::seq_pos_max(llama_seq_id seq_id) const {
 
 std::map<ggml_backend_buffer_type_t, size_t> llama_kv_cache_paged::memory_breakdown() const {
     std::map<ggml_backend_buffer_type_t, size_t> out;
-    if (buf_storage_) out[buft_] += ggml_backend_buffer_get_size(buf_storage_);
+    for (const auto & g : storage_groups_) {
+        if (g.buf) out[g.buft] += ggml_backend_buffer_get_size(g.buf);
+    }
     if (buf_inputs_)  out[buft_] += ggml_backend_buffer_get_size(buf_inputs_);
     return out;
 }

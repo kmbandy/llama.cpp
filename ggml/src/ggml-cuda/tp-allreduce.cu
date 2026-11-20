@@ -36,6 +36,8 @@
 
 #if defined(GGML_USE_HIP)
 
+#include "wp-wallclock.cuh"
+
 // No FMA contraction in this file: a fused q*s + t would round differently on the two ranks
 // (the fused operand depends on the order each rank sums in), and the ranks must be bit-identical.
 #pragma clang fp contract(off)
@@ -232,13 +234,9 @@ long long tp_ar_env_ll(const char * name, long long def) {
     GGML_ABORT("TP_ALLREDUCE: %s failed for '%s': %s", what, name, std::strerror(errno));
 }
 
+// device: ggml device id (ctx.device). The wall-clock query takes the physical HIP ordinal.
 long long tp_ar_khz(int device) {
-    int khz = 0;
-    if (hipDeviceGetAttribute(&khz, hipDeviceAttributeWallClockRate, device) != hipSuccess || khz <= 0) {
-        (void) hipGetLastError();
-        khz = 100000; // 100 MHz constant wall clock
-    }
-    return khz; // ticks per millisecond
+    return wp_wall_clock_khz(ggml_cuda_info().devices[device].physical_device); // ticks per millisecond
 }
 
 // One-time setup. Must run eagerly (not while a stream is capturing).
@@ -253,7 +251,7 @@ __global__ void tp_ar_ts_probe_kernel() { g_tp_ar_probe = wall_clock64(); }
 // ---- GGML_TP_AR_TSTAMP=1 (default off): spin-path timestamps for the arrival/exchange analysis ----
 // Setup (once per rank, after the exchange exists): turn on the device records and calibrate this rank's
 // wall clock against the host CLOCK_MONOTONIC (best of 5 probe kernels). Every 1024 spin launches the whole
-// ring is dumped to GGML_TP_AR_TSTAMP_FILE (default ~/ds4-runs/tpnew/ar-ts-r<rank>.bin). Each dump is a
+// ring is dumped to GGML_TP_AR_TSTAMP_FILE (default ~/.ggml-tp-ar/ar-ts-r<rank>.bin). Each dump is a
 // header of 8 u64 {magic, rank, ticks_per_ms, host_ns_ref, wall_ref, n_launches, 0, 0} followed by
 // TP_AR_TS_N x 8 u64 records (see g_tp_ar_ts). A record is final once its exit field is nonzero;
 // later dumps repeat earlier records, so readers take the last complete copy of each seq.
@@ -297,7 +295,7 @@ static void tp_ar_ts_setup(ggml_backend_cuda_context & ctx) {
     }
     const char * path = std::getenv("GGML_TP_AR_TSTAMP_FILE");
     std::string file = path ? path : std::string(std::getenv("HOME") ? std::getenv("HOME") : ".")
-                              + "/ds4-runs/tpnew/ar-ts-r" + std::to_string(g_tp_ar.rank) + ".bin";
+                              + "/.ggml-tp-ar/ar-ts-r" + std::to_string(g_tp_ar.rank) + ".bin";
     g_tp_ar_ts_fp = std::fopen(file.c_str(), "wb");
     g_tp_ar_ts_host_on = g_tp_ar_ts_fp != nullptr;
     GGML_LOG_WARN("TP_ALLREDUCE rank %d: GGML_TP_AR_TSTAMP on: calibration window %llu ns, ticks/ms %llu, dump %s\n",
@@ -491,7 +489,7 @@ void tp_ar_init(ggml_backend_cuda_context & ctx) {
     }
 
     // Register the mapping with this process's GPU and get the device view.
-    CUDA_CHECK(cudaSetDevice(ctx.device));
+    ggml_cuda_set_device(ctx.device);
     CUDA_CHECK(hipHostRegister(base, total, hipHostRegisterMapped | hipHostRegisterPortable));
     unsigned char * xchg = nullptr;
     CUDA_CHECK(cudaHostGetDevicePointer(reinterpret_cast<void **>(&xchg), base, 0));
@@ -733,7 +731,7 @@ tp_ar_kernel(const T * __restrict__ x, T * __restrict__ out, unsigned char * xch
 // words plus one fp32 scale (amax/127) as a 9th word. Group g of rank r lives at
 // u32 index g*9 of that rank's slot. Both ranks dequantize BOTH partials (own
 // included) with the same arithmetic in rank order, so results are bit-identical.
-// Port of tp_ar2_q8_kernel<false> from ~/ds4-runs/tpnew/arbench2/arbench2.hip.
+// Port of the out-of-tree tp_ar2_q8_kernel<false> benchmark kernel.
 // ---------------------------------------------------------------------------
 __device__ __forceinline__ void tp_q8_quant_group(const float * v, uint32_t * w) {
     float amax = 0.f;

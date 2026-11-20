@@ -61,6 +61,21 @@ static __global__ void gated_linear_attn_f32(const int B, const int T, const int
     }
 }
 
+// the kernel is instantiated for head sizes 64 and 128 (C = H * head_size); other shapes take the stock op
+bool ggml_cuda_gla_supported(const ggml_tensor * dst) {
+    const ggml_tensor * k = dst->src[0];
+    const ggml_tensor * s = dst->src[4];
+    if (s->type != GGML_TYPE_F32) {
+        return false;
+    }
+    const int64_t C = dst->ne[0];
+    const int64_t H = k->ne[1];
+    if (H <= 0 || C % H != 0) {
+        return false;
+    }
+    return C / H == 64 || C / H == 128;
+}
+
 void ggml_cuda_op_gated_linear_attn(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const float * k_d  = (const float *)dst->src[0]->data;
     const float * v_d  = (const float *)dst->src[1]->data;

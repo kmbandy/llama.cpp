@@ -538,8 +538,8 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
             layer.ffn_gate_inp  = create_tensor(tn(LLM_TENSOR_FFN_GATE_INP,  "weight", il), { n_embd, n_expert }, flags);
         }
 
-        // expert_flags is OURS: with cross-machine dispatch the routed experts live
-        // on the workers, so the spine must not load them. The router (ffn_gate_inp)
+        // expert_flags is OURS: with expert dispatch the routed experts live
+        // with the dispatch target (remote workers or the in-process provider), so the spine must not load them. The router (ffn_gate_inp)
         // and the shared expert stay resident -- only the ROUTED experts are external.
         const int expert_flags = flags | (routed_experts_external ? TENSOR_SKIP | TENSOR_NOT_REQUIRED : 0);
         layer.ffn_down_exps = create_tensor(tn(LLM_TENSOR_FFN_DOWN_EXPS, "weight", il), { n_ff_exp, n_embd, n_expert }, expert_flags);
@@ -820,7 +820,7 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
 
     // Rows are trimmed after the trunk instead of at the last layer when either:
     //   - the MTP head is reading the residual streams by raw token position, or
-    //   - MAD-LAB: routed experts are dispatched to workers. build_issue/build_wait size their
+    //   - routed experts are dispatched (remote workers or the in-process provider). build_issue/build_wait size their
     //     payloads from n_tokens, so a last-layer FFN running on n_outputs rows sends a view
     //     past the end of the issue buffer and trips ggml.c:1933 on the first decode.
     const bool keep_all_rows =
@@ -3468,11 +3468,8 @@ public:
 };
 
 // the G-lane emission order: PRE(g,0) for every lane, then per layer POST(g,l) and PRE(g,l+1) for g = 0..G-1 in turn.
-// For G = 2 this is dsv41_row_group_schedule, so the two-lane graph is unchanged.
+// For G = 2 this is the same order as dsv41_row_group_schedule.
 static std::vector<dsv41_rg_step> qwen4exp_row_group_schedule(int G, int n_layer) {
-    if (G == 2) {
-        return dsv41_row_group_schedule(n_layer);
-    }
     std::vector<dsv41_rg_step> s;
     if (n_layer <= 0) {
         return s;
@@ -3551,7 +3548,7 @@ bool llama_model_qwen4exp::graph::build_trunk_row_groups(
     } else if (R < min_rows || k == 0 || k >= R) {
         why = "rows-out-of-range";
     } else if (narrow_lane >= 0) {
-        why = (G == 2 && narrow_lane == 1) ? "lane-b-narrow" : "lane-narrow";
+        why = narrow_lane == 1 ? "lane-b-narrow" : "lane-narrow";
     } else if (expert_dispatch == nullptr || !moe_dispatch_split_shexp) {
         why = "no-split-dispatch";
     } else if (expert_dispatch->dispatch_chunks() != 1) {

@@ -6,12 +6,14 @@
 // Ordering (no host sync on the compute stream):
 //  - prepare(): ExpertPool::ensure_resident() makes the page-in copy events a GPU-side wait of
 //    compute_backend (ggml_backend_event_wait), then enqueues the three offset-table writes on
-//    compute_backend (ggml_backend_tensor_set_async). The masked node is enqueued after prepare().
+//    compute_backend (ggml_backend_tensor_set_async). When compute_backend cannot reach the expert GPU
+//    (table_writer), those writes go on the expert device's backend and compute_backend waits on an event.
+//    The masked node is enqueued after prepare().
 //  - Offset tables: k_offset_slots sets per layer, one per issue slot (row group * 2 + chunk). Each node
 //    reads the set of its own slot, so a later prepare on another slot never overwrites it. A write is
 //    enqueued on the compute stream, so it runs after every node enqueued before it. That is safe only if
 //    prepare(il, slot, k+1) is not called before node(il, slot, k) is enqueued. outstanding_slot_overlap
-//    counts the violations; see the report.
+//    counts the violations.
 //  - Host shadow for the tables is overwritten by the next prepare; the async H2D from pageable
 //    memory has already consumed it when the call returns.
 //  - release(): ExpertPool records one last-use event on compute_backend after the consumer and fences
@@ -21,6 +23,7 @@
 // the gate flag on the pool backend's copy stream instead of compute, because the gate spins on compute.
 
 #include "wp-expert-pool.h"
+#include "wp-peer.h"
 #include "wp-local-ring.h"
 
 #include "pipe-local-experts.h"
@@ -1371,25 +1374,26 @@ public:
                 mv_stage_ev_[si] = copy_event_acquire();
             }
             int64_t * st = mv_stage_[si];
+            ggml_backend_t wr = table_writer(compute);   // expert-device writes: compute, or the expert device's backend
             if (lo < hi) {
                 const size_t off   = lo * 3 * ne;
                 const size_t count = (hi - lo) * 3 * ne;
                 std::memcpy(st + off, dt_shadow_.data() + off, count * sizeof(int64_t));
-                ggml_backend_tensor_set_async(compute, dt_all_, st + off, off * sizeof(int64_t), count * sizeof(int64_t));
+                ggml_backend_tensor_set_async(wr, dt_all_, st + off, off * sizeof(int64_t), count * sizeof(int64_t));
             }
             if (wt) {
                 int64_t * f = st + dt_shadow_.size();
                 std::memcpy(f, wt_fill_h_.data(), wt_fill_h_.size() * sizeof(int64_t));
-                ggml_backend_tensor_set_async(compute, wt_fill_, f, 0, wt_fill_h_.size() * sizeof(int64_t));
+                ggml_backend_tensor_set_async(wr, wt_fill_, f, 0, wt_fill_h_.size() * sizeof(int64_t));
                 int64_t * pool = f + wt_fill_h_.size();
                 std::memcpy(pool, wt_pool_h_.data(), wt_pool_h_.size() * sizeof(int64_t));
-                ggml_backend_tensor_set_async(compute, wt_pool_, pool, 0, wt_pool_h_.size() * sizeof(int64_t));
+                ggml_backend_tensor_set_async(wr, wt_pool_, pool, 0, wt_pool_h_.size() * sizeof(int64_t));
                 int32_t * vict = (int32_t *) (pool + wt_pool_h_.size());
                 std::memcpy(vict, wt_vict_h_.data(), wt_vict_h_.size() * sizeof(int32_t));
-                ggml_backend_tensor_set_async(compute, wt_vict_, vict, 0, wt_vict_h_.size() * sizeof(int32_t));
+                ggml_backend_tensor_set_async(wr, wt_vict_, vict, 0, wt_vict_h_.size() * sizeof(int32_t));
                 int32_t * ctl = vict + wt_vict_h_.size() + 2;
                 std::memcpy(ctl, wt_ctl_h_.data(), wt_ctl_h_.size() * sizeof(int32_t));
-                ggml_backend_tensor_set_async(compute, wt_ctl_, ctl, 0, wt_ctl_h_.size() * sizeof(int32_t));
+                ggml_backend_tensor_set_async(wr, wt_ctl_, ctl, 0, wt_ctl_h_.size() * sizeof(int32_t));
                 // WP_LOCAL_DEVTABLE_WT_PINNED: home entries of backfilled pinned-origin experts (before any claim reads them).
                 size_t hlo = L, hhi = 0;
                 for (size_t li = 0; li < wt_home_dirty_.size(); ++li) {
@@ -1403,9 +1407,10 @@ public:
                     int64_t * hm = (int64_t *) (ctl + wt_ctl_h_.size() + 2);
                     const size_t off = hlo * 3 * ne, cnt = (hhi - hlo) * 3 * ne;
                     std::memcpy(hm + off, dt_home_.data() + off, cnt * sizeof(int64_t));
-                    ggml_backend_tensor_set_async(compute, wt_home_, hm + off, off * sizeof(int64_t), cnt * sizeof(int64_t));
+                    ggml_backend_tensor_set_async(wr, wt_home_, hm + off, off * sizeof(int64_t), cnt * sizeof(int64_t));
                 }
             }
+            order_compute_after(wr, compute);
             ggml_backend_event_record(mv_stage_ev_[si], compute);
             ++mvs_.uploads;
         }
@@ -1728,11 +1733,6 @@ public:
         if (!mv_on_.load(std::memory_order_acquire) || compute == nullptr) {
             return;
         }
-        if (!compute_reaches_expert(compute)) {   // mover writes expert-device tables on compute
-            std::fprintf(stderr, "wp_local_provider: compute GPU cannot reach expert GPU (P2P); mover OFF\n");
-            mv_on_.store(false, std::memory_order_release);
-            return;
-        }
         if (pipe_local_experts::multi_context_seen()) {
             // Several contexts read the same tables from their own streams: one compute-stream fence cannot cover them.
             if (!mv_multi_logged_) {
@@ -1861,7 +1861,7 @@ public:
             }
             mv_copies_.push_back(std::move(copies));
         }
-        // 5. Publish: one stream-ordered table write on the compute stream (dirty layer range), then the quarantine fence.
+        // 5. Publish: one stream-ordered table write (dirty layer range), then the quarantine fence.
         upload_step(compute, fence, false);
     }
 
@@ -2167,12 +2167,6 @@ public:
             n_dt_skipped_.fetch_add(1, std::memory_order_relaxed);
             return;
         }
-        // Table writes and waits below go on compute_backend and touch expert-device memory (invariant: P2P from the
-        // compute GPU to the expert GPU, probed at construction). Fail loudly rather than issue an invalid write.
-        if (!compute_reaches_expert(compute_backend)) {
-            throw std::runtime_error("wp_local_provider: compute GPU cannot reach expert GPU " + device_name_ +
-                                     " over P2P; set WP_LOCAL_EXPERT_DEVICE to a GPU the compute GPU can access");
-        }
         const bool stamping = stamps_file() != nullptr;
         PrepStamp stamp{ il, slot, -3, stamping ? clk_ns(CLOCK_BOOTTIME) : 0, 0, 0,
                          stamping ? clk_ns(CLOCK_MONOTONIC) : 0 };
@@ -2209,7 +2203,12 @@ public:
             if (dyn_step_ >= dyn_next_pass_ && pending_.empty() && ring_idle() &&
                 !pipe_local_experts::multi_context_seen()) {   // a re-pin swaps pages another context's decode may read
                 dyn_next_pass_ = dyn_step_ + dyn_every_;
-                dyn_repin_pass(pipe_local_experts::tl_async_decode_prepare ? pool_->backend() : compute_backend);
+                const bool tl_async = pipe_local_experts::tl_async_decode_prepare;
+                ggml_backend_t dyn_be = tl_async ? pool_->backend() : table_writer(compute_backend);
+                dyn_repin_pass(dyn_be);
+                if (!tl_async) {
+                    order_compute_after(dyn_be, compute_backend);
+                }
             }
         }
         if (lending_ && pipe_local_experts::multi_context_seen()) {
@@ -2284,8 +2283,10 @@ public:
         std::vector<int>                  phase_late;
         std::vector<uint64_t>             phase_late_seq;   // WP_LOCAL_PHASED_STAGES (parallel to phase_late)
         StageBlk * const sbk = stage_blk(il, slot);
+        // Expert-device writes of this prepare (offset tables, page-in waits): compute when it reaches the expert GPU.
+        ggml_backend_t const wb = table_writer(compute_backend);
         try {
-            token = pool_->ensure_resident(il, experts, compute_backend, slot, (int) n_tokens, async,
+            token = pool_->ensure_resident(il, experts, async ? compute_backend : wb, slot, (int) n_tokens, async,
                                            phased ? &phase_events : nullptr,
                                            (phased || phased_async) ? &phase_late : nullptr,
                                            phased_async ? htab : nullptr,
@@ -2337,11 +2338,14 @@ public:
                 pred_cover_hit_ += predicted[(size_t) e];
             }
             for (const PredPin & p : pp->second) {
-                pool_->wait_token_copies(p.t, async ? pool_->backend() : compute_backend);
+                pool_->wait_token_copies(p.t, async ? pool_->backend() : wb);
                 pool_->release(p.t, async ? nullptr : compute_backend);
                 ++pred_pin_consumed_;
             }
             pred_pins_.erase(pp);
+        }
+        if (!async && !phased) {
+            order_compute_after(wb, compute_backend);   // the node reads the tables and pages written on wb
         }
         if (phased || phased_async) {
             // The late pass of the node spins until have >= want. `have` is written by the pool's copy stream after
@@ -2986,7 +2990,7 @@ private:
                                              tabs[(size_t) il * 3 + 2] };
         }
 
-        const int dev_index = hip_ordinal_of(ggml_backend_get_device(pool_->backend()));
+        const int dev_index = wp_hip_ordinal_of(ggml_backend_get_device(pool_->backend()));
         if (dev_index < 0) {
             throw std::runtime_error("wp_local_provider: ring: no HIP ordinal for expert device " + device_name_ +
                                      " (no PCI bus id match)");
@@ -3234,47 +3238,6 @@ private:
         write_res_mask(il);   // WP_LOCAL_PHASED_RESIDENT (no-op when off)
     }
 
-    // HIP ordinal of a ggml GPU device, matched by PCI bus id (ggml-cuda props.device_id). -1 = unknown.
-    // The name is not used: its digits are the ggml index, which differs from the HIP ordinal when devices are remapped.
-    static int hip_ordinal_of(ggml_backend_dev_t dev) {
-#if defined(GGML_USE_HIP)
-        ggml_backend_dev_props props = {};
-        ggml_backend_dev_get_props(dev, &props);
-        if (props.device_id == nullptr) {
-            return -1;
-        }
-        std::string want = props.device_id;
-        const size_t dash = want.find('-');   // ggml-cuda appends "-v<i>" to the bus id of a virtual device
-        if (dash != std::string::npos) {
-            want.resize(dash);
-        }
-        for (char & c : want) {
-            c = (char) std::tolower((unsigned char) c);
-        }
-        int n = 0;
-        if (hipGetDeviceCount(&n) != hipSuccess) {
-            return -1;
-        }
-        for (int i = 0; i < n; ++i) {
-            char bus[32] = {};
-            if (hipDeviceGetPCIBusId(bus, sizeof(bus), i) != hipSuccess) {
-                continue;
-            }
-            std::string have = bus;
-            for (char & c : have) {
-                c = (char) std::tolower((unsigned char) c);
-            }
-            if (have == want) {
-                return i;
-            }
-        }
-        return -1;
-#else
-        (void) dev;
-        return -1;
-#endif
-    }
-
     // Peer matrix over the GPU devices ggml enumerates (probed once, at construction). peer_ok_[i][j]: device i can
     // access device j over P2P (hipDeviceCanAccessPeer). A failed query counts as no access.
     void probe_peers() {
@@ -3282,17 +3245,18 @@ private:
             ggml_backend_dev_t d = ggml_backend_dev_get(i);
             if (ggml_backend_dev_type(d) == GGML_BACKEND_DEVICE_TYPE_GPU) {
                 peer_dev_.push_back(d);
-                peer_ord_.push_back(hip_ordinal_of(d));
+                peer_ord_.push_back(wp_hip_ordinal_of(d));
             }
         }
         const size_t n = peer_dev_.size();
         peer_ok_.assign(n, std::vector<bool>(n, false));
+        peer_enabled_.assign(n, std::vector<int8_t>(n, 0));
         for (size_t i = 0; i < n; ++i) {
             for (size_t j = 0; j < n; ++j) {
                 if (i == j) {
                     peer_ok_[i][j] = true;
-                } else if (peer_ord_[i] >= 0 && peer_ord_[j] >= 0) {
-                    peer_ok_[i][j] = peer_ord_[i] == peer_ord_[j] || peer_access(peer_ord_[i], peer_ord_[j]);
+                } else {
+                    peer_ok_[i][j] = wp_dev_can_access(peer_dev_[i], peer_dev_[j]);
                 }
             }
         }
@@ -3304,17 +3268,6 @@ private:
             }
             std::fprintf(stderr, "\n");
         }
-    }
-
-    static bool peer_access(int from, int to) {
-#if defined(GGML_USE_HIP)
-        int ok = 0;
-        return hipDeviceCanAccessPeer(&ok, from, to) == hipSuccess && ok != 0;
-#else
-        (void) from;
-        (void) to;
-        return false;
-#endif
     }
 
     // True when writes into the expert device's memory may be issued on `compute`: no compute backend, a host-side
@@ -3334,6 +3287,81 @@ private:
             j = peer_dev_[k] == dp ? (int) k : j;
         }
         return i >= 0 && j >= 0 && peer_ok_[(size_t) i][(size_t) j];
+    }
+
+    int peer_index(ggml_backend_dev_t d) const {
+        for (size_t k = 0; k < peer_dev_.size(); ++k) {
+            if (peer_dev_[k] == d) {
+                return (int) k;
+            }
+        }
+        return -1;
+    }
+
+    // Writes from compute into expert memory need P2P compute -> expert. Enables it once per pair (hipDeviceEnablePeerAccess
+    // on the compute ordinal; already-enabled counts as success). false = not available; peer_enabled_ caches the result.
+    bool ensure_peer_enabled(ggml_backend_dev_t dc, ggml_backend_dev_t dp) {
+        const int i = peer_index(dc), j = peer_index(dp);
+        if (i < 0 || j < 0 || peer_ord_[(size_t) i] < 0 || peer_ord_[(size_t) j] < 0) {
+            return false;
+        }
+        if (peer_ord_[(size_t) i] == peer_ord_[(size_t) j]) {
+            return true;   // same physical GPU: no P2P needed
+        }
+        std::lock_guard<std::mutex> lk(peer_mu_);
+        int8_t & st = peer_enabled_[(size_t) i][(size_t) j];
+        if (st != 0) {
+            return st > 0;
+        }
+        st = -1;
+#if defined(GGML_USE_HIP)
+        int prev = 0;
+        if (hipGetDevice(&prev) != hipSuccess || hipSetDevice(peer_ord_[(size_t) i]) != hipSuccess) {
+            (void) hipGetLastError();
+            return false;
+        }
+        const hipError_t e = hipDeviceEnablePeerAccess(peer_ord_[(size_t) j], 0);
+        st = (e == hipSuccess || e == hipErrorPeerAccessAlreadyEnabled) ? 1 : -1;
+        (void) hipGetLastError();   // clears the sticky error (already enabled is success)
+        (void) hipSetDevice(prev);
+#endif
+        if (st < 0) {
+            std::fprintf(stderr, "wp_local_provider: cannot enable peer access %s -> %s; expert writes go on the expert device\n",
+                         ggml_backend_dev_name(dc), ggml_backend_dev_name(dp));
+        }
+        return st > 0;
+    }
+
+    // Backend that issues writes into the expert device's memory: compute when it reaches the expert GPU (peer access
+    // ensured), otherwise the expert device's own backend. The caller orders compute after those writes (order_compute_after).
+    ggml_backend_t table_writer(ggml_backend_t compute) {
+        if (!compute_reaches_expert(compute)) {
+            return pool_->backend();
+        }
+        if (compute == nullptr) {
+            return nullptr;
+        }
+        ggml_backend_dev_t dc = ggml_backend_get_device(compute);
+        ggml_backend_dev_t dp = ggml_backend_get_device(pool_->backend());
+        if (dc == dp || ggml_backend_dev_type(dc) != GGML_BACKEND_DEVICE_TYPE_GPU) {
+            return compute;
+        }
+        return ensure_peer_enabled(dc, dp) ? compute : pool_->backend();
+    }
+
+    // Makes `compute` wait for the work queued so far on `writer` (no-op when both are the same backend).
+    void order_compute_after(ggml_backend_t writer, ggml_backend_t compute) {
+        if (writer == nullptr || compute == nullptr || writer == compute) {
+            return;
+        }
+        ggml_backend_event_t ev = copy_event_acquire();
+        if (ev == nullptr) {
+            ggml_backend_synchronize(writer);   // no event: host waits, so compute cannot read early
+            return;
+        }
+        ggml_backend_event_record(ev, writer);
+        ggml_backend_event_wait(compute, ev);
+        copy_event_release(ev);
     }
 
     // Prefill only (n_tokens >= WP_LOCAL_PREFETCH_MIN_TOKENS): page in the next local layer's owned experts
@@ -3506,6 +3534,8 @@ private:
     std::vector<ggml_backend_dev_t> peer_dev_;             // GPU devices (probe_peers)
     std::vector<int>             peer_ord_;                // their HIP ordinals, -1 = unknown
     std::vector<std::vector<bool>> peer_ok_;               // peer_ok_[i][j]: device i reaches device j
+    std::vector<std::vector<int8_t>> peer_enabled_;        // ensure_peer_enabled: 0 unknown, 1 enabled, -1 failed
+    std::mutex                   peer_mu_;
     int                          slots_ = 0;
     ggml_context *               ctx_ = nullptr;
     ggml_backend_buffer_t        mask_buf_ = nullptr;

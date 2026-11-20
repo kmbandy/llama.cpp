@@ -37,6 +37,9 @@ std::vector<double> common_speculative_synth_rates_resolve(const common_params_s
 // return the conditional synthetic acceptance probabilities
 const std::vector<double> & common_speculative_get_synth_probs(const common_speculative * spec);
 
+// resolve the default drafter device (no -devd, no --device) AFTER the target is loaded and store it in
+// params.speculative.draft.devices; before that, common_base_params_to_speculative() uses a non-stored estimate
+void common_resolve_drafter_devices(common_params & params);
 common_params common_base_params_to_speculative(const common_params & params);
 
 struct common_speculative_output_limits {

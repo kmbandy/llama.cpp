@@ -3534,9 +3534,9 @@ llama_kv_cache_context::llama_kv_cache_context(
     // F16 under flash-attn, the QSA cell/bias inputs) is sized off it: at
     // n_ubatch=2048 and a 262144-cell cache the mask alone is 1 GiB of VRAM
     // plus its pinned host mirror, parked for the process lifetime for a
-    // context depth prefill never reaches on this rig (2026-09-01: that 1 GiB
-    // is exactly the 429 -> 1442 MiB ROCm0 compute-buffer growth that spilled
-    // the R9700 into GTT). Live graphs size n_kv from the real slot info; if
+    // context depth prefill never reaches on this host (2026-09-01: that 1 GiB
+    // is exactly the 429 -> 1442 MiB compute-buffer growth on one device that spilled
+    // into GTT). Live graphs size n_kv from the real slot info; if
     // one ever exceeds the cap, ggml_backend_sched_alloc_splits re-reserves
     // and grows the buffers once (see the "failed to allocate graph,
     // reserving" path), so this trades a lifetime allocation for a one-time

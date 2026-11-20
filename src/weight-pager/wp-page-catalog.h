@@ -161,8 +161,8 @@ public:
     // not evict a pinned slot, so a class must have at least as many slots as
     // the largest number of its pages any single block owns -- otherwise a
     // wide batch over that block exhausts the class and the allocator aborts.
-    // Demand share alone cannot see this: on GLM-5.2 the largest class is
-    // 1.75% of all pages but 256 of them live in one block.
+    // Demand share alone cannot see this: the largest class can be a small
+    // share of all pages yet all of it live in one block.
     std::map<size_t, std::map<int, int>> page_size_layer_counts() const;
 
     // True if any page is an MoE expert tensor — i.e. the model is sparse

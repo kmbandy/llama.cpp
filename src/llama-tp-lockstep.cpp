@@ -7,7 +7,7 @@
 //
 // This file is the leader/follower contract that closes it:
 //
-//   LEADER (rank 0, the process that owns world device 0) is an ordinary llama-server or
+//   LEADER (rank 0, the process that owns the lead world rank) is an ordinary llama-server or
 //   llama-cli. Every llama_decode()/llama_encode() it performs, and every llama_memory_* mutation
 //   it makes, is mirrored to the follower first.
 //

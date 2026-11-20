@@ -9,6 +9,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <mutex>
+#include <unordered_map>
 #include <numeric>   // std::gcd
 #include <string>
 
@@ -42,56 +44,67 @@ size_t align_up(size_t n, size_t align) {
 // MAD-234 — UMA / APU safety helpers
 // ---------------------------------------------------------------------------
 
-bool is_uma_archname(const char * arch_name) {
-    if (arch_name == nullptr) return false;
-    // Known UMA / APU prefixes. Match by prefix because HIP appends
-    // sub-version suffixes (gfx1151:sramecc+:xnack-, gfx1103:..., etc.).
-    static const char * const kUmaPrefixes[] = {
-        "gfx115",   // Strix Halo / Strix Point family (gfx1150, gfx1151, ...)
-        "gfx1103",  // Phoenix / Hawk Point
-        "gfx1102",  // Phoenix variant
-        "gfx1100",  // Some integrated RDNA3 SKUs report this — conservative include
-        "gfx90c",   // Renoir / Cezanne (Vega-based APU)
-        "gfx940",   // MI300A (server APU; UMA in unified-mem mode)
-    };
-    for (const char * pfx : kUmaPrefixes) {
-        const size_t plen = std::strlen(pfx);
-        if (std::strncmp(arch_name, pfx, plen) == 0) {
-            return true;
-        }
-    }
-    return false;
-}
-
-bool is_uma_device(int device_idx) {
-// Compile-time: this probe uses HIP-only device properties and architecture names.
+bool is_uma_device(int hip_ordinal) {
+// Compile-time: this probe uses HIP-only device queries.
 #if defined(GGML_USE_HIP)
-    if (device_idx < 0) return false;
+    // hip_ordinal is the HIP runtime ordinal (see hip_ordinal_for_device), not the
+    // ggml registry index. Negative means "no HIP device resolved": never UMA.
+    if (hip_ordinal < 0) return false;
 
-    // Primary signal: hipDeviceGetAttribute(hipDeviceAttributeIntegrated).
-    // Returns 1 for integrated (UMA) devices, 0 for discrete. This is the
-    // canonical HIP API and should be honoured first.
+    // Primary signal: hipDeviceAttributeIntegrated. A successful query is
+    // authoritative, both for UMA (1) and discrete (0) devices.
     int integrated = 0;
     hipError_t err = hipDeviceGetAttribute(&integrated,
                                            hipDeviceAttributeIntegrated,
-                                           device_idx);
-    if (err == hipSuccess && integrated != 0) {
-        return true;
+                                           hip_ordinal);
+    if (err == hipSuccess) {
+        return integrated != 0;
     }
+    (void) hipGetLastError();
 
-    // Fallback: parse hipDeviceProp_t::gcnArchName for known UMA prefixes.
-    // Older HIP runtimes can report Integrated=0 on real APUs; the gfx-string
-    // is authoritative. Costs one hipGetDeviceProperties call (cheap).
+    // Fallback only when the attribute query fails: the runtime's own
+    // device-properties record carries the same integrated flag.
     hipDeviceProp_t prop{};
-    err = hipGetDeviceProperties(&prop, device_idx);
+    err = hipGetDeviceProperties(&prop, hip_ordinal);
     if (err != hipSuccess) {
+        (void) hipGetLastError();
         return false;
     }
-    return is_uma_archname(prop.gcnArchName);
+    return prop.integrated != 0;
 #else
-    (void) device_idx;
+    (void) hip_ordinal;
     return false;
 #endif
+}
+
+int hip_ordinal_for_device(ggml_backend_dev_t dev) {
+#if defined(GGML_USE_HIP)
+    if (dev == nullptr) return -1;
+    // Resolved once per device: the eval callback calls this on hot paths.
+    static std::mutex mu;
+    static std::unordered_map<ggml_backend_dev_t, int> cache;
+    std::lock_guard<std::mutex> lock(mu);
+    auto it = cache.find(dev);
+    if (it != cache.end()) return it->second;
+    ggml_backend_dev_props props {};
+    ggml_backend_dev_get_props(dev, &props);
+    int ordinal = -1;
+    if (props.device_id != nullptr && props.device_id[0] != '\0' &&
+        hipDeviceGetByPCIBusId(&ordinal, props.device_id) != hipSuccess) {
+        (void) hipGetLastError();
+        ordinal = -1;
+    }
+    cache.emplace(dev, ordinal);
+    return ordinal;
+#else
+    (void) dev;
+    return -1;
+#endif
+}
+
+int hip_ordinal_for_buft(ggml_backend_buffer_type_t buft) {
+    if (buft == nullptr) return -1;
+    return hip_ordinal_for_device(ggml_backend_buft_get_device(buft));
 }
 
 size_t read_mem_available_bytes() {
@@ -136,7 +149,7 @@ PoolAllocator::~PoolAllocator() {
 bool PoolAllocator::init(ggml_backend_buffer_type_t buft,
                          int                        n_slots,
                          size_t                     slot_size,
-                         int                        device_idx,
+                         int                        hip_ordinal,
                          size_t                     extra_alignment,
                          const std::map<size_t, int> * page_size_hist,
                          const std::map<size_t, std::map<int, int>> * page_size_layer_counts) {
@@ -181,18 +194,18 @@ bool PoolAllocator::init(ggml_backend_buffer_type_t buft,
     // with multi-second per-step stalls. Refuse here with an actionable
     // error instead of letting the allocator take the system down.
     //
-    // Discrete GPUs (device_idx < 0 sentinel OR is_uma_device returns
+    // Discrete GPUs (hip_ordinal < 0 sentinel OR is_uma_device returns
     // false) skip this check entirely — there the kernel has its own
     // VRAM budget and an oversized request just fails at hipMalloc, which
     // we report cleanly below.
-    if (device_idx >= 0 && is_uma_device(device_idx)) {
+    if (hip_ordinal >= 0 && is_uma_device(hip_ordinal)) {
         const size_t avail   = read_mem_available_bytes();
         const size_t safety  = (size_t) 2 * 1024 * 1024 * 1024;  // 2 GiB margin
         LLAMA_LOG_WARN(
-            "wp::PoolAllocator: UMA / APU device detected (device_idx=%d) — "
+            "wp::PoolAllocator: UMA / APU device detected (hip_ordinal=%d) — "
             "VRAM and host RAM share physical memory; this pool's %.2f GiB "
             "(%d slots x %zu B) reduces system RAM headroom 1:1.\n",
-            device_idx, (double) total / (1024.0 * 1024.0 * 1024.0),
+            hip_ordinal, (double) total / (1024.0 * 1024.0 * 1024.0),
             n_slots, slot_size);
         if (avail > 0 && total + safety > avail) {
             LLAMA_LOG_ERROR(
@@ -710,7 +723,7 @@ void PoolAllocator::decay_after_eviction_() {
 }
 
 // MAD-420 — pre-carve the arena into per-class slots from the catalog
-// histogram. See docs/superpowers/specs/2026-07-28-size-class-slots.md.
+// histogram (design spec tracked in mneme, not in the repo).
 //
 // Solver (spec section 2):
 //   f_c      = n_c / total_pages           (class c demand fraction)
@@ -785,9 +798,10 @@ bool PoolAllocator::carve_size_classes_(const std::map<size_t, int> & hist,
     //    batch) the union is every expert in the block. So the floor for a
     //    class is the largest number of its pages that any single block owns.
     //
-    //    Measured on GLM-5.2: the 6.375 MiB class is 1.75% of all pages
-    //    (-> ~72 slots by demand share) but lives in exactly 4 blocks at 256
-    //    pages each. Every run aborted the moment a wide batch reached block 8.
+    //    Measured on a skewed class mix: a class holding ~1.75% of all pages
+    //    (-> ~72 slots by demand share) can live in only a few blocks at 256
+    //    pages each. Demand-share sizing aborted the moment a wide batch hit
+    //    such a block.
     //
     //    layer_counts == nullptr (unit tests, callers that only have a plain
     //    histogram) leaves every floor at 0, reproducing the previous purely

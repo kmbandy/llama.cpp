@@ -43,6 +43,7 @@
 #include "ggml-cuda/ml8_3.cuh"
 #if defined(GGML_USE_HIP) && defined(GGML_HIP_ML8_MOE)
 #include "ggml-cuda/ml8-moe/ml8-moe-op.cuh"  // GGML_OP_ML8_MOE_FFN (HIP, gfx12 builds only)
+#include "ggml-cuda/wp-wallclock.cuh"        // wp_wall_clock_khz (physical ordinal)
 #include "ggml-cuda/wp-ml8-phased.cuh"     // WP_LOCAL_PHASED (definitions; included only here)
 #endif
 #include "ggml-ml8.h"  // FP8_B128 phase 2: GGML_FP8_QUANT_ROT_KIND_* constants
@@ -337,6 +338,28 @@ void ggml_cuda_set_device(int device) {
     const int physical_device = ggml_cuda_get_physical_device(device);
     CUDA_CHECK(cudaSetDevice(physical_device));
 }
+
+// Makes `device` (a ggml id, mapped to its physical ordinal) the current device for the lifetime of the scope and
+// restores the previous one. Copies issued on a stream/per-thread default stream run on the CURRENT device, so every
+// copy that has an initiator (the source device of a peer copy) takes its scope here instead of relying on the caller.
+struct ggml_cuda_device_scope {
+    int prev   = -1;
+    int target = -1;
+    explicit ggml_cuda_device_scope(int device) {
+        CUDA_CHECK(cudaGetDevice(&prev));
+        target = ggml_cuda_get_physical_device(device);
+        // always select (see ggml_cuda_set_device: skipping when it already matches is unsafe on ROCm multi-GPU
+        // with uninitialized thread contexts)
+        CUDA_CHECK(cudaSetDevice(target));
+    }
+    ~ggml_cuda_device_scope() {
+        if (prev >= 0 && prev != target) {
+            (void) cudaSetDevice(prev);
+        }
+    }
+    ggml_cuda_device_scope(const ggml_cuda_device_scope &) = delete;
+    ggml_cuda_device_scope & operator=(const ggml_cuda_device_scope &) = delete;
+};
 
 int ggml_cuda_get_device() {
     int id;
@@ -794,15 +817,15 @@ static ggml_cuda_device_info ggml_cuda_init() {
                       __func__, g_ggml_hip_kfd_cp_queues);
     }
     if (info.device_count > 1) {
-        bool has_rdna2 = false;
-        for (int id = 0; id < info.device_count; ++id) {
-            has_rdna2 = has_rdna2 || GGML_CUDA_CC_IS_RDNA2(info.devices[id].cc);
-        }
+        // key on the observed hardware-queue pool: the explicit GPU_MAX_HW_QUEUES if set, else the
+        // KFD num_cp_queues the runtime will default to (-1 = unknown, nothing observed, no warning)
         const char * hwq = getenv("GPU_MAX_HW_QUEUES");
-        if (has_rdna2 && (hwq == nullptr || atoi(hwq) > 2)) {
-            GGML_LOG_WARN("%s: RDNA2 device in a %d-GPU process without GPU_MAX_HW_QUEUES<=2 -- "
-                          "tensor-parallel AllReduce can wedge the RDNA2 card (set GPU_MAX_HW_QUEUES=2 "
-                          "in the process environment)\n", __func__, info.device_count);
+        const int hw_queue_pool = hwq != nullptr ? atoi(hwq) : g_ggml_hip_kfd_cp_queues;
+        if (hw_queue_pool > 2) {
+            GGML_LOG_WARN("%s: %d-GPU process with a hardware-queue pool of %d (GPU_MAX_HW_QUEUES>2 or "
+                          "KFD num_cp_queues=%d) -- tensor-parallel AllReduce can wedge an RDNA2 card with "
+                          "more than 2 queues (set GPU_MAX_HW_QUEUES=2 in the process environment)\n",
+                          __func__, info.device_count, hw_queue_pool, g_ggml_hip_kfd_cp_queues);
         }
     }
 #endif
@@ -1508,7 +1531,7 @@ bool ggml_backend_cuda_capture_open(void) {
 // total. The 2026-09-14 budget fix evicted only the instantiating context's
 // own LRU entries; verified working that day because only one context lived
 // on a device then. With tensor-parallel + GGML_META_OVERLAP_SPLIT=2 +
-// DFlash now putting several contexts on device 0, a context whose own map
+// DFlash now putting several contexts on one device, a context whose own map
 // is small (or already down to its one just-captured entry) simply runs out
 // of things to evict -- ggml_cuda_graph_enforce_vram_budget's old
 // `cuda_ctx->cuda_graphs.size() > 1` guard goes false -- while the device
@@ -2889,6 +2912,8 @@ static bool ggml_backend_cuda_buffer_cpy_tensor(ggml_backend_buffer_t buffer, co
     if (ggml_backend_buffer_is_cuda(src->buffer)) {
         ggml_backend_cuda_buffer_context * src_ctx = (ggml_backend_cuda_buffer_context *)src->buffer->context;
         ggml_backend_cuda_buffer_context * dst_ctx = (ggml_backend_cuda_buffer_context *)dst->buffer->context;
+        // initiator = source device: the copies below are issued on cudaStreamPerThread of the CURRENT device
+        ggml_cuda_device_scope initiator_scope(src_ctx->device);
         // compare the backing physical devices: distinct virtual devices may share one physical GPU,
         // in which case a same-device copy (not a peer copy) is required
         const int src_physical = ggml_cuda_get_physical_device(src_ctx->device);
@@ -2945,8 +2970,9 @@ static bool ggml_backend_cuda_buffer_cpy_tensor_n(ggml_backend_buffer_t buffer, 
     }
 #endif
 
-    ggml_cuda_set_device(dst_ctx->device);
-
+    // each copy is initiated by its source device (the current device while it is issued); the per-thread stream
+    // of a device is synchronized on that device once the run of copies it initiated is done
+    int sync_dev = -1;
     for (size_t i = 0; i < n_tensors; i++) {
         ggml_backend_buffer_t src_buf = srcs[i]->view_src ? srcs[i]->view_src->buffer : srcs[i]->buffer;
         ggml_backend_buffer_t dst_buf = dsts[i]->view_src ? dsts[i]->view_src->buffer : dsts[i]->buffer;
@@ -2954,6 +2980,12 @@ static bool ggml_backend_cuda_buffer_cpy_tensor_n(ggml_backend_buffer_t buffer, 
         ggml_backend_cuda_buffer_context * dst_ctx_i = (ggml_backend_cuda_buffer_context *)dst_buf->context;
         const int src_physical = ggml_cuda_get_physical_device(src_ctx->device);
         const int dst_physical = ggml_cuda_get_physical_device(dst_ctx_i->device);
+        if (sync_dev >= 0 && sync_dev != src_ctx->device) {
+            ggml_cuda_device_scope s(sync_dev);
+            CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
+        }
+        sync_dev = src_ctx->device;
+        ggml_cuda_device_scope initiator_scope(src_ctx->device);
         if (src_physical == dst_physical) {
             CUDA_CHECK(cudaMemcpyAsync(dsts[i]->data, srcs[i]->data, ggml_nbytes(srcs[i]), cudaMemcpyDeviceToDevice, cudaStreamPerThread));
         } else {
@@ -2965,7 +2997,10 @@ static bool ggml_backend_cuda_buffer_cpy_tensor_n(ggml_backend_buffer_t buffer, 
         }
     }
 
-    CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
+    if (sync_dev >= 0) {
+        ggml_cuda_device_scope s(sync_dev);
+        CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
+    }
     return true;
 }
 
@@ -3259,7 +3294,7 @@ static bool ggml_backend_cuda_comm_allreduce_internal_check(
     GGML_ASSERT(comm_ctx->ar_pipeline != nullptr);
 
     const size_t n_backends = comm_ctx->backends.size();
-    GGML_ASSERT(n_backends == 2);
+    GGML_ASSERT(n_backends >= 2);   // the pipeline routes n > 2 to its n-party path
     GGML_ASSERT(tensors[0] != nullptr);
 
     const int64_t   ne   = ggml_nelements(tensors[0]);
@@ -3359,10 +3394,10 @@ static void ggml_backend_cuda_comm_init_internal(ggml_backend_cuda_comm_context 
 
     // Clear sticky CUDA error from the failed init.
     (void) cudaGetLastError();
-    // The internal pipeline is a 2-party protocol (allreduce.cu: peer = 1 - i); it refuses any other device count,
-    // and also fails on capability/alloc errors, so the message names both causes.
-    GGML_LOG_WARN("internal AllReduce init failed (pipeline is 2-device only: n_devices != 2, or a peer/alloc failure); "
-                  "falling back to meta-backend butterfly\n");
+    // The pipeline needs at least two devices (n == 2 uses the duplex protocols, n > 2 the synchronous n-party
+    // path); it also fails on host-mapping, peer or allocation errors, so the message names those causes.
+    GGML_LOG_WARN("internal AllReduce init failed (pipeline needs 2 or more devices, host-mapped memory, and "
+                  "successful peer/alloc setup); falling back to meta-backend butterfly\n");
     ggml_backend_cuda_comm_init_none(ret);
 }
 
@@ -3725,13 +3760,25 @@ bool ggml_backend_cuda_devplane_ipc_get_handle(void * ptr, void * handle64) {
 #endif
 }
 
+int ggml_backend_cuda_get_physical_device(int device) {
+    if (device < 0 || device >= ggml_cuda_info().device_count) {
+        return -1;
+    }
+    return ggml_cuda_get_physical_device(device);
+}
+
 bool ggml_backend_cuda_devplane_ipc_open(const void * handle64, int device, void ** ptr_out) {
 #if defined(GGML_USE_HIP)
     if (handle64 == nullptr || ptr_out == nullptr) {
         return false;
     }
     *ptr_out = nullptr;
-    if (hipSetDevice(device) != hipSuccess) {
+    // device is a ggml id (ggml_backend_cuda_devplane_backend_device); hipSetDevice takes the physical ordinal
+    const int physical_device = ggml_backend_cuda_get_physical_device(device);
+    if (physical_device < 0) {
+        return false;
+    }
+    if (hipSetDevice(physical_device) != hipSuccess) {
         (void) hipGetLastError();
         return false;
     }
@@ -3774,7 +3821,12 @@ bool ggml_backend_cuda_devplane_pci_bus_id(int device, char * out, size_t out_si
         return false;
     }
     out[0] = '\0';
-    if (hipDeviceGetPCIBusId(out, (int) out_size, device) != hipSuccess) {
+    // device is a ggml id; hipDeviceGetPCIBusId takes the physical ordinal
+    const int physical_device = ggml_backend_cuda_get_physical_device(device);
+    if (physical_device < 0) {
+        return false;
+    }
+    if (hipDeviceGetPCIBusId(out, (int) out_size, physical_device) != hipSuccess) {
         (void) hipGetLastError();
         return false;
     }
@@ -4487,6 +4539,9 @@ static bool hip_xdev_batch_queue(
 
 static cudaError_t ggml_cuda_Memcpy2DPeerAsync(
     void * dst, int dstDevice, size_t dpitch, void * src, int srcDevice, size_t spitch, size_t width, size_t height, cudaStream_t stream) {
+    // the copy is issued on the current device, which is the initiator: the source device (see the P2P cache below),
+    // regardless of what the caller has current
+    ggml_cuda_device_scope initiator_scope(srcDevice);
 
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
     // cudaMemcpy2DAsync may fail with copies between vmm pools of different devices
@@ -6550,7 +6605,9 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
             ggml_cuda_op_fill(ctx, dst);
             break;
         case GGML_OP_LIGHTNING_INDEXER:
-            ggml_cuda_lightning_indexer(ctx, dst);
+            if (!ggml_cuda_lightning_indexer(ctx, dst)) {
+                return false;
+            }
             break;
         case GGML_OP_TOP_K_MASK:
             ggml_cuda_op_top_k_mask(ctx, dst);
@@ -6691,7 +6748,8 @@ static bool ggml_backend_cuda_cpy_tensor_async(ggml_backend_t backend_src, ggml_
     }
 
     if (backend_src != backend_dst) {
-        // copy on src stream
+        // copy on src stream: the source device is the initiator for the copies below
+        ggml_cuda_device_scope initiator_scope(cuda_ctx_src->device);
         // compare the backing physical devices: distinct virtual devices may share one physical GPU,
         // in which case a same-device copy (not a peer copy) is required
         const int src_physical = ggml_cuda_get_physical_device(cuda_ctx_src->device);
@@ -7042,7 +7100,7 @@ static void ggml_cuda_wp_graph_print_counts() {
     uint64_t eager_first = 0;
     size_t   exec_bytes_live_total = 0;
     // vram-budget: per-device exec_mb, appended to the line below so a
-    // per-device VRAM skew (e.g. two contexts sharing device 0) is visible
+    // per-device VRAM skew (e.g. two contexts sharing one device) is visible
     // without cross-referencing the "wp vram:" line.
     char exec_mb_per_dev[256];
     size_t exec_mb_per_dev_len = 0;
@@ -15628,7 +15686,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                         c.cap_newkey.fetch_add(1, std::memory_order_relaxed); break;
                 }
                 // vram-budget: live_graphs is no longer set here. Two contexts
-                // (e.g. main model + DFlash draft) can share device 0, and this
+                // (e.g. main model + DFlash draft) can share one device, and this
                 // per-context cuda_graph_count() used to clobber whatever the
                 // other context's capture had just stored. It is now true
                 // per-device accounting: fetch_add on cache insert
@@ -15704,10 +15762,10 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     }
                     wp_charge = 0;
                 } else if (wp_charge == 0) {
-                    // vram-budget: on some devices (observed: gfx1201 9070 XT,
-                    // "device 1" here) cudaMemGetInfo's free-memory delta around
+                    // vram-budget: on some devices (observed: a gfx1201 part)
+                    // cudaMemGetInfo's free-memory delta around
                     // cudaGraphInstantiate reads exactly 0 for every exec, even
-                    // though the identical architecture on device 0 shows a
+                    // though the identical architecture on another device shows a
                     // consistent ~2 MiB/exec. Charging 0 there makes
                     // exec_bytes_live -- and therefore the whole budget -- blind
                     // on that device: graphs pile up with nothing ever crossing
@@ -16012,7 +16070,7 @@ struct wp_gpu_time_state {
 };
 static void wp_gpu_time_call(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, bool begin) {
     // One state per device: events are device-bound, and under --split-mode tensor every device's
-    // context runs through here. A single shared pool recorded a device-0 event on device 1's stream
+    // context runs through here. A single shared pool recorded an event of one device on another device's stream
     // (hipErrorInvalidResourceHandle, sticky -- the next kernel launch's error check aborted).
     static wp_gpu_time_state states[GGML_CUDA_MAX_DEVICES];
     wp_gpu_time_state & S = states[cuda_ctx->device];
@@ -18043,9 +18101,10 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
         case GGML_OP_TIMESTEP_EMBEDDING:
         case GGML_OP_LEAKY_RELU:
         case GGML_OP_RWKV_WKV6:
-        case GGML_OP_GATED_LINEAR_ATTN:
         case GGML_OP_RWKV_WKV7:
             return true;
+        case GGML_OP_GATED_LINEAR_ATTN:
+            return ggml_cuda_gla_supported(op);
         case GGML_OP_GATED_DELTA_NET:
             return true;
         case GGML_OP_GDN_MIX:

@@ -19,8 +19,8 @@
 
 namespace {
 
-constexpr int N_EMBD = 2560;
-constexpr int N_FF = 192;
+int N_EMBD = 0;   // set from --n-embd / --n-ff (multiple of 256)
+int N_FF   = 0;
 constexpr int N_WEIGHT_COPIES = 128;
 
 struct BenchType {
@@ -372,7 +372,23 @@ double run_case(ggml_backend_t backend, const BenchType & type, int n_tokens,
 
 } // namespace
 
-int main() {
+int main(int argc, char ** argv) {
+    for (int i = 1; i + 1 < argc; i += 2) {
+        const std::string arg = argv[i];
+        if (arg == "--n-embd") {
+            N_EMBD = std::atoi(argv[i + 1]);
+        } else if (arg == "--n-ff") {
+            N_FF = std::atoi(argv[i + 1]);
+        } else {
+            std::cerr << "usage: " << argv[0] << " --n-embd N --n-ff N (both multiples of 256)\n";
+            return 2;
+        }
+    }
+    if (N_EMBD <= 0 || N_FF <= 0 || N_EMBD % 256 != 0 || N_FF % 256 != 0) {
+        std::cerr << "--n-embd and --n-ff are required and must be positive multiples of 256\n";
+        return 2;
+    }
+
     if (!ggml_cpu_has_avx2() || !ggml_cpu_has_fma()) {
         std::cerr << "bench requires AVX2 and FMA\n";
         return 2;

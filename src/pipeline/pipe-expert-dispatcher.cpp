@@ -20,6 +20,17 @@ bool ggml_backend_cuda_devplane_pci_bus_id(int device, char * out, size_t out_si
 bool ggml_backend_cuda_devplane_unified_memory(void) __attribute__((weak));
 int  ggml_backend_cuda_get_device_count(void) __attribute__((weak));
 ggml_backend_buffer_type_t ggml_backend_cuda_buffer_type(int device) __attribute__((weak));
+int  ggml_backend_cuda_get_physical_device(int device) __attribute__((weak));
+}
+
+// Device ids: ggml_backend_cuda_* take a ggml device id (what devplane_pci_bus_id and buffer_type take), while the raw
+// HIP calls behind pipe-doorbell's register_device() and the ml8_4 dequant entry point take the PHYSICAL ordinal.
+// Every value crossing into those raw calls goes through this. -1 = unknown (no GPU build, or a bad id).
+static int hip_physical_ordinal(int ggml_device) {
+    if (ggml_backend_cuda_get_physical_device == nullptr || ggml_device < 0) {
+        return -1;
+    }
+    return ggml_backend_cuda_get_physical_device(ggml_device);
 }
 
 #include <algorithm>
@@ -35,6 +46,7 @@ ggml_backend_buffer_type_t ggml_backend_cuda_buffer_type(int device) __attribute
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <filesystem>
 #include <fstream>
 #include <iterator>
 #include <list>
@@ -135,8 +147,8 @@ bool hint_inflight_enabled() {
 thread_local int hint_inflight_scope_depth = 0;
 
 // Decode/verify (n_tokens <= max) prefer this worker port among candidates.
-// DEFAULT OFF. Opt in with WP_DISPATCH_DECODE_PORT=8803 (GTX 1070). This
-// shifts 0-84 decode off the RX 480; it does not make either card faster.
+// DEFAULT OFF. Opt in with WP_DISPATCH_DECODE_PORT=<worker port>. This shifts
+// decode onto that worker; it does not make any worker faster.
 int decode_prefer_port_enabled() {
     const char * value = std::getenv("WP_DISPATCH_DECODE_PORT");
     if (value == nullptr || value[0] == '\0') {
@@ -252,9 +264,9 @@ bool concurrent_issue_enabled() {
 // that is NOT await ordering and this did not recover it. Keep the code (it
 // is the instrument that measured wire latency directly: with harvest on,
 // before_await minus worker service gives ~0.57-0.65 ms/request on the
-// remote link and ~20 us on the R9700 loopback) but do not pay its
+// remote link and ~20 us on a same-host loopback worker) but do not pay its
 // complexity by default until a re-measurement under the current dense-spine
-// / Tailscale-hop topology (a different regime than the 2026-08-02 test)
+// / remote-link topology (a different regime than the 2026-08-02 test)
 // justifies flipping it.
 bool harvest_enabled() {
     const char * value = std::getenv("WP_DISPATCH_HARVEST");
@@ -525,37 +537,49 @@ size_t gpu_unpack_min_tokens() {
 }
 
 extern "C" {
-__attribute__((weak)) bool ggml_cuda_expert_wire_unpack_ml8_4_fold(
-    const uint8_t * packed, int64_t ne, bool accumulate);
 __attribute__((weak)) bool ggml_cuda_expert_wire_unpack_ml8_4_fold_on(
     int device, const uint8_t * packed, int64_t ne, bool accumulate);
 __attribute__((weak)) bool ggml_cuda_expert_wire_unpack_ml8_4_download(float * dst, int64_t ne);
 }
 
-// WP_EXPERT_WIRE_GPU_UNPACK_DEVICE: HIP ordinal of the spine GPU that runs the
-// dequant (physical ordinal, as hipSetDevice sees it). Unset = the calling
-// thread's current device (the old behaviour). Set it explicitly on multi-GPU
-// hosts: a fresh dispatcher thread's current device is whatever HIP defaults
-// to, which says nothing about where the spine lives.
+// WP_EXPERT_WIRE_GPU_UNPACK_DEVICE: explicit PHYSICAL HIP ordinal of the GPU that runs the dequant. Unset = the spine
+// GPU the device plane matched by PCI bus id (g_spine_device, a ggml id, converted to physical here). The dequant
+// never runs on the calling thread's current device: that says nothing about where the spine lives. No spine GPU
+// known (device plane off, no explicit ordinal) = the device path is not used and the CPU dequant gives the same
+// values.
+std::atomic<int> g_spine_device{ -1 };   // ggml device id of the spine GPU, set by devplane_alloc_slots(), -1 = none
+
 int gpu_unpack_device() {
-    static const int d = [] {
+    static const int env_device = [] {
         const char * value = std::getenv("WP_EXPERT_WIRE_GPU_UNPACK_DEVICE");
         if (value == nullptr || value[0] == '\0') {
             return -1;
         }
         return std::atoi(value);
     }();
-    return d;
+    if (env_device >= 0) {
+        return env_device;
+    }
+    return hip_physical_ordinal(g_spine_device.load());
 }
 
-// Dequant on the configured device when the build has the _on entry point;
-// otherwise the legacy current-device entry point.
+// Dequant on the spine GPU via the device entry point. False = the caller takes the CPU dequant (same packed bytes,
+// same arithmetic), which is also what happens when the build has no device entry point.
 bool gpu_unpack_fold(const uint8_t * packed, int64_t ne, bool accumulate) {
-    if (ggml_cuda_expert_wire_unpack_ml8_4_fold_on != nullptr) {
-        return ggml_cuda_expert_wire_unpack_ml8_4_fold_on(gpu_unpack_device(), packed, ne, accumulate);
+    if (ggml_cuda_expert_wire_unpack_ml8_4_fold_on == nullptr) {
+        return false;
     }
-    return ggml_cuda_expert_wire_unpack_ml8_4_fold != nullptr &&
-           ggml_cuda_expert_wire_unpack_ml8_4_fold(packed, ne, accumulate);
+    const int device = gpu_unpack_device();
+    if (device < 0) {
+        static std::atomic<bool> warned{false};
+        if (!warned.exchange(true)) {
+            std::fprintf(stderr,
+                         "WARN expert dispatch: WP_EXPERT_WIRE_GPU_UNPACK=1 has no spine GPU to run on (device plane "
+                         "off and WP_EXPERT_WIRE_GPU_UNPACK_DEVICE unset); using the CPU dequant\n");
+        }
+        return false;
+    }
+    return ggml_cuda_expert_wire_unpack_ml8_4_fold_on(device, packed, ne, accumulate);
 }
 
 // WP_DISPATCH_UNION=1 -- measurement only, no behaviour change. Logs how many
@@ -589,9 +613,9 @@ const char * s_routing_dump_path = [] {
 // for putting ~5e-4 relative error at the expert->worker partition boundary.
 //
 // Sized by WP_DISPATCH_UNION on 2026-08-05, config of record, 659-token prefill:
-// the two workers behind the 1 GbE need 68.0% / 67.9% of the rows they are sent,
-// so 263 MB of the 820.6 MB crossing the wire per prefill is removable. The
-// loopback worker needs 99.8% and is left on the identity path, which is the
+// the remote workers measured here need about 68% of the rows they are sent,
+// so 263 MB of the 820.6 MB crossing the wire per prefill is removable. A
+// same-host worker needs about 99.8% and is left on the identity path, which is the
 // right outcome -- bytes are cheap there and the gather would be pure overhead.
 //
 // Read once at startup; a per-request getenv on the dispatch path would itself
@@ -604,7 +628,7 @@ const bool s_gather = [] {
 // WP_DISPATCH_GATHER_MAX_FRAC: gather only when a worker needs at most this
 // fraction of the rows. Default 0.90 -- see the note at the use site for why a
 // bare "needs fewer than all" test is not enough (it fires at 658 of 659 rows
-// for the R9700 and costs more than it saves). 1.0 restores the old behaviour.
+// for a same-host worker and costs more than it saves). 1.0 restores the old behaviour.
 const double s_gather_max_frac = [] {
     const char * value = std::getenv("WP_DISPATCH_GATHER_MAX_FRAC");
     if (value == nullptr || value[0] == '\0') {
@@ -643,9 +667,9 @@ const bool s_slice_encode_once = [] {
 // block in pipe-protocol.h and dedup_publish_and_ref() below for the full
 // design. One-line version: on a SLICED layer wide enough to matter, two or
 // more workers on the SAME machine (worker_info::machine) need the identical
-// full activation tensor -- measured 2026-08-19, s1+s2 on 192.168.1.33 each
-// pulled their own 1633 MB copy of one 2322-token prefill's activations over
-// the SAME 1 GbE link, 3266 MB for bytes that only needed to cross the wire
+// full activation tensor -- measured 2026-08-19, several workers on one remote
+// machine each pulled their own 1633 MB copy of one 2322-token prefill's
+// activations over the SAME link, 3266 MB for bytes that only needed to cross the wire
 // once. This sends the tensor to ONE worker on the machine and has it publish
 // to a local POSIX shm segment the rest read directly, instead of paying the
 // wire cost twice.
@@ -787,7 +811,7 @@ uint32_t dispatch_stream_min_tokens() {
 // assignment's full n_tokens-length weight vector -- up to ~n_expert
 // assignments of n_tokens floats each, real bytes moved, not a cheap loop).
 // Only takes effect when WP_DISPATCH_STATIC_ASSIGN is on (the 2026-08-04
-// default and the DS4.1 config of record): choose_worker() is then a PURE
+// default and the production config of record): choose_worker() is then a PURE
 // function of (layer, expert) and does not read assigned_counts, so which
 // thread classifies which assignment cannot change the result -- see
 // choose_worker's own comment. Off (or forced off with WP_DISPATCH_STATIC_ASSIGN=0)
@@ -869,10 +893,17 @@ std::string assignment_experts(const std::vector<pipe_expert_assignment> & assig
     return stream.str();
 }
 
-// Sum of io_ticks (ms) over all whole-disk nvme devices (not partitions).
-// Field layout matches /tmp/qd_sample.py and the kernel docs:
+// Sum of io_ticks (ms) over all whole hardware disks (not partitions). A whole disk has
+// /sys/block/<name> and a backing /sys/block/<name>/device; a partition has no /sys/block entry.
+// Field layout matches the kernel docs:
 //   0-based tokens: [0]=major [1]=minor [2]=name ... [12]=io_ticks [13]=weighted_ms
 // Returns false if none found or /proc/diskstats unreadable.
+bool is_whole_hardware_disk(const std::string & name) {
+    std::error_code ec;
+    return std::filesystem::exists("/sys/block/" + name, ec) &&
+           std::filesystem::exists("/sys/block/" + name + "/device", ec);
+}
+
 bool sample_nvme_io_ticks(uint64_t & io_ticks_ms_sum) {
     std::ifstream in("/proc/diskstats");
     if (!in) {
@@ -892,20 +923,12 @@ bool sample_nvme_io_ticks(uint64_t & io_ticks_ms_sum) {
             continue;
         }
         const std::string & name = tok[2];
-        if (name.rfind("nvme", 0) != 0) {
+        if (!is_whole_hardware_disk(name)) {
             continue;
         }
-        // Whole devices: nvme0n1. Partitions: nvme0n1p1 / nvme0n1p2 — skip.
-        // Match "p" only after the namespace digit so we do not reject nvme0n1.
-        {
-            const size_t npos = name.find('n');
-            if (npos != std::string::npos && name.find('p', npos) != std::string::npos) {
-                continue;
-            }
-        }
         // io_ticks is token[12] (1-based field 13). Do NOT read 11 values after
-        // name and then one more — that lands on token[14], which is nearly
-        // static under pure-read loads and yields util% ≈ 0.0.
+        // name and then one more -- that lands on token[14], which is nearly
+        // static under pure-read loads and yields util% ~ 0.0.
         char * end = nullptr;
         const unsigned long long io_ticks = std::strtoull(tok[12].c_str(), &end, 10);
         if (end == tok[12].c_str() || *end != '\0') {
@@ -996,7 +1019,7 @@ void split_immediate_deferred(const std::vector<pipe_expert_assignment> & assign
     }
 
     // Safety: never leave a token with zero immediate experts when K >= 1.
-    // (Can happen if K is set but a token selected fewer than K — already handled
+    // (Can happen if K is set but a token selected fewer than K -- already handled
     // by keep = min(K, size). If all went deferred somehow, fall back.)
     if (immediate.empty() && !assignments.empty()) {
         immediate = assignments;
@@ -1195,7 +1218,8 @@ struct dispatcher::impl {
         ggml_tensor *           tensor = nullptr;
         std::array<uint8_t, 64> handle{};
     };
-    std::array<devplane_slot_state, 2> devplane_slots_{};
+    static constexpr size_t k_devplane_slots = 2;   // one per K=2 dispatch chunk (WP_DISPATCH_CHUNKS max)
+    std::array<devplane_slot_state, k_devplane_slots> devplane_slots_{};
     bool     devplane_slots_ready_ = false;   // slots allocated and exported
     bool     devplane_engaged_     = false;   // at least one worker accepted the attach
     int      devplane_device_      = -1;      // spine device index the slots live on
@@ -1323,7 +1347,7 @@ struct dispatcher::impl {
         std::vector<uint8_t>                dedup_fallback_acts_payload;
 
         // In-process trunk workers: skip encode/TCP. Dispatch runs in
-        // await/finish, not issue — HIP graph capture is still open then.
+        // await/finish, not issue -- HIP graph capture is still open then.
         pipe_expert_dispatch_req            inproc_wire;
         // WP_TRUNK_INPROC_ASYNC_MIN_TOKENS: nonzero when issue submitted inproc_wire to the
         // engine (moved out of inproc_wire); await_response collects it. 0 = dispatch at wait.
@@ -1402,7 +1426,7 @@ struct dispatcher::impl {
         uint64_t                     seq_id   = 0;
         uint32_t                     n_tokens = 0;
         std::vector<planned_request> requests;
-        // Set when the successor layer begins collecting — anything still
+        // Set when the successor layer begins collecting -- anything still
         // outstanding after the successor has already returned is late.
         bool                         fold_opened = false;
         bool                         fold_closed = false;
@@ -1436,8 +1460,8 @@ struct dispatcher::impl {
     int32_t                                             n_embd        = 0;
     int32_t                                             n_ff_exp      = 0;
     int32_t                                             n_expert      = 0;
-    // Layers whose router is narrower than n_expert (DeepSeek-V4.1's MTP
-    // stages route over 128 of the main stack's 384). Coverage and assignment
+    // Layers whose router is narrower than n_expert (MTP/NextN
+    // stages route over fewer experts than the main stack). Coverage and assignment
     // checks for such a layer stop at its own count.
     std::map<int32_t, int32_t>                          layer_n_expert_;
     int32_t layer_expert_count(int32_t layer) const {
@@ -1448,16 +1472,15 @@ struct dispatcher::impl {
     int32_t                                             last_routed_layer = -1;
     // Host-provided last main-graph MoE layer that must not defer (no successor).
     // -1 => fall back to last_routed_layer from worker HELLO. Must be set to
-    // hparams.n_layer()-1 so NextN/MTP layers (e.g. blk.78) advertised by
+    // hparams.n_layer()-1 so NextN/MTP layers advertised by
     // workers are not mistaken for the fold successor of the main stack.
     int32_t                                             last_no_defer_layer = -1;
     // Slice workers each retain every expert. Their per-expert partials are
     // linearly summed by the existing dispatcher accumulator.
     //
-    // PER LAYER, not global. A mixed fleet (e.g. DSpark layers 43..45
-    // withdrawn from the four GPU slice workers and served instead by two
-    // full-width classic CPU workers, while layers 0..42 stay sliced across
-    // the GPU fleet) means the mode is a property of the LAYER's own
+    // PER LAYER, not global. A mixed fleet (some layer bands served by slice
+    // workers, other bands by full-width classic workers) means the mode is a
+    // property of the LAYER's own
     // covering-worker set, not of the dispatcher's worker list as a whole.
     // Populated by build_routes() alongside `routes`, so a layer present in
     // one map is present in the other; consumers look it up with .at(layer)
@@ -1594,8 +1617,8 @@ struct dispatcher::impl {
     // those workers are actually covering the layer being dispatched.
     std::map<std::string, std::vector<size_t>>          machine_workers_;
     // Per-worker static-assign weight (D6.3), default 1 = current behaviour.
-    // WP_DISPATCH_WEIGHTS="port=w[,port=w...]" and the sugar
-    // WP_DISPATCH_BIAS_1070=N (port 8803). Indexed by workers[] index.
+    // WP_DISPATCH_WEIGHTS="port=w[,port=w...]", WP_DISPATCH_BIAS_PORT=port:w
+    // and the deprecated alias WP_DISPATCH_BIAS_1070=N (see parse_worker_weights). Indexed by workers[] index.
     std::vector<int>                                    worker_weights_;
     // Off unless WP_DISPATCH_DECODE_PORT is set: the ctor always assigns this from the env, so no machine's port is a default.
     int                                                 decode_prefer_port_ = 0;
@@ -1976,8 +1999,9 @@ struct dispatcher::impl {
         std::fprintf(stderr, "WARN expert dispatch: WP_DOORBELL refused: %s; using the socket path\n", why.c_str());
     }
 
-    // Runs once, after every worker connected. Engages only for exactly one worker socket: with one static worker every
-    // expert has at most one candidate, so the worker can rebuild the routing from the ring. Any failure leaves the
+    // Runs once, after every worker connected. The ring protocol carries one routing table to one worker socket, so it
+    // engages only when the layout has exactly one worker socket (a protocol requirement, refused explicitly otherwise).
+    // Any failure leaves the
     // connection on the socket path (doorbell_engaged stays false). Ring blocks are allocated here, for every ring entry,
     // so the table is complete at ATTACH.
     void doorbell_setup() {
@@ -2019,16 +2043,17 @@ struct dispatcher::impl {
             doorbell_refuse("shm create failed: " + err);
             return;
         }
-        // Unset WP_DOORBELL_DEVICE: the spine GPU whose PCI bus id is the worker's (the device its ops run on), not ordinal 0.
-        // Same bus-id match as devplane_try_attach(). An explicit WP_DOORBELL_DEVICE always wins.
+        // Unset WP_DOORBELL_DEVICE: the spine GPU whose PCI bus id is the worker's (the device its ops run on). Same
+        // bus-id match as devplane_try_attach(). An explicit WP_DOORBELL_DEVICE (a physical HIP ordinal, as
+        // register_device() takes it) always wins. No default ordinal: with no match there is no device to register.
         const char * dev_env = std::getenv("WP_DOORBELL_DEVICE");
-        int          device  = 0;
+        int          device  = -1;   // physical HIP ordinal
         if (dev_env != nullptr && dev_env[0] != '\0') {
             device = std::atoi(dev_env);
         } else {
             const std::string & bus = workers[0].hello.pci_bus_id;
             const int n_devices = ggml_backend_cuda_get_device_count != nullptr ? ggml_backend_cuda_get_device_count() : 0;
-            int found = -1;
+            int found = -1;   // ggml device id of the matched GPU
             std::string available;
             for (int d = 0; d < n_devices; ++d) {
                 char dbus[32] = {};
@@ -2045,9 +2070,13 @@ struct dispatcher::impl {
                                          "' (available: " + (available.empty() ? std::string("none") : available) +
                                          "); set WP_DOORBELL_DEVICE explicitly");
             }
-            device = found;
+            device = hip_physical_ordinal(found);
+            if (device < 0) {
+                throw std::runtime_error("WP_DOORBELL: GPU " + std::to_string(found) + " (pci bus id '" + bus +
+                                         "') has no physical HIP ordinal; set WP_DOORBELL_DEVICE explicitly");
+            }
         }
-        if (!seg->register_device(device, &err)) {
+        if (device < 0 || !seg->register_device(device, &err)) {
             doorbell_refuse("register on device " + std::to_string(device) + " failed: " + err);
             return;
         }
@@ -2146,6 +2175,7 @@ struct dispatcher::impl {
     }
 
     void devplane_free_slots() {
+        g_spine_device.store(-1);
         for (devplane_slot_state & s : devplane_slots_) {
             if (s.buf != nullptr) {
                 ggml_backend_buffer_free(s.buf);
@@ -2194,6 +2224,7 @@ struct dispatcher::impl {
             }
         }
         devplane_device_     = device;
+        g_spine_device.store(device);
         devplane_max_tokens_ = max_tokens;
         devplane_slots_ready_ = true;
         return true;
@@ -2325,7 +2356,7 @@ struct dispatcher::impl {
         return ((uint64_t) (uint32_t) layer << 32) | (uint32_t) expert;
     }
 
-    // Parse WP_DISPATCH_WEIGHTS and WP_DISPATCH_BIAS_1070 into per-worker
+    // Parse WP_DISPATCH_WEIGHTS, WP_DISPATCH_BIAS_PORT and WP_DISPATCH_BIAS_1070 into per-worker
     // static-assign weights (D6.3). Keyed by the port of each worker's endpoint
     // (host:port); default weight 1 = current uniform behaviour. A weight is
     // clamped to >= 1. Never throws: a malformed knob degrades to the default.
@@ -2367,10 +2398,24 @@ struct dispatcher::impl {
                 apply_by_port(std::atoi(spec.substr(0, colon).c_str()), std::atoi(spec.substr(colon + 1).c_str()));
             }
         }
-        // Alias kept for existing configs: WP_DISPATCH_BIAS_1070=N == WP_DISPATCH_BIAS_PORT=8803:N.
-        // Fleet convention: the GTX 1070 listens on 8803. Pure function of (layer, expert) still -- see choose_worker.
+        // DEPRECATED alias: WP_DISPATCH_BIAS_1070=N == WP_DISPATCH_BIAS_PORT=<port>:N. Use WP_DISPATCH_BIAS_PORT.
+        // The port comes from WP_DISPATCH_BIAS_1070_PORT when set. Unset, it is the legacy value 8803 -- kept only so
+        // existing configs keep their meaning, and it is the one and only place that port literal appears.
         if (const char * b = std::getenv("WP_DISPATCH_BIAS_1070"); b != nullptr && b[0] != '\0') {
-            apply_by_port(8803, std::atoi(b));
+            static constexpr int k_legacy_bias_1070_port = 8803;
+            const char * lp = std::getenv("WP_DISPATCH_BIAS_1070_PORT");
+            const bool have_port = lp != nullptr && lp[0] != '\0';
+            const int legacy_port = have_port ? std::atoi(lp) : k_legacy_bias_1070_port;
+            static std::atomic<bool> warned{false};
+            if (!warned.exchange(true)) {
+                std::fprintf(stderr,
+                             "WARN expert dispatch: WP_DISPATCH_BIAS_1070 is DEPRECATED; use WP_DISPATCH_BIAS_PORT=<port>:<weight>"
+                             " instead. Applying weight %s to port %d (%s).\n",
+                             b, legacy_port,
+                             have_port ? "from WP_DISPATCH_BIAS_1070_PORT"
+                                       : "legacy default, set WP_DISPATCH_BIAS_1070_PORT to override");
+            }
+            apply_by_port(legacy_port, std::atoi(b));
         }
     }
 
@@ -3370,9 +3415,9 @@ struct dispatcher::impl {
         // *** STATIC ASSIGNMENT (default ON, 2026-08-04). REPRODUCIBILITY FIX. ***
         // The balancing path below chooses from residency, in-request assigned_counts,
         // and a rotating machine_cursor -- all of which move with batch width and
-        // request history. On this fleet THREE workers on THREE DIFFERENT BACKENDS
-        // (CUDA 1070, Vulkan RX480, CPU) all advertise experts 0..84, so the same
-        // expert could execute on a different backend from one run to the next. The
+        // request history. When several workers on different backends advertise the
+        // same expert range, the same expert could execute on a different backend
+        // from one run to the next. The
         // comment on harvest_partials already recorded the consequence: "Worker
         // ASSIGNMENT is already timing-dependent -- ~35% of requests differ between
         // identical runs". Combined with the f16 subtotals (now fixed) that silently
@@ -3419,7 +3464,7 @@ struct dispatcher::impl {
             h ^=  h >> 31;
             // D6.3 weighted static assign. With default weights (all 1) this is
             // bit-for-bit the old `h % candidates.size()` pick. With a weight > 1
-            // for one worker (e.g. bias the GTX 1070 over the RX 480), that
+            // for one worker (e.g. bias a faster worker over a slower one), that
             // worker occupies that many slots in the pick table -- still a PURE
             // function of (layer, expert), so reproducibility is preserved, and
             // send_prefetch_hints calls the SAME choose_worker, so hints can
@@ -4111,22 +4156,22 @@ struct dispatcher::impl {
             std::vector<uint8_t> gathered_packed; // only used by the gather branch below
 
             // *** SPINE-SIDE GATHER: send only the rows this worker needs. ***
-            // Skipped when it needs every row, so the loopback worker (99.8%) and
+            // Skipped when it needs every row, so a worker that needs nearly every row and
             // every decode step take the identity path and stay bit-identical.
             // request.assignments keeps the FULL weights on purpose -- it is what
             // the error messages and per-request logs read expert ids from; only
             // the WIRE copy is compacted.
             // *** REQUIRE A MEANINGFUL SAVING, NOT MERELY A NONZERO ONE. ***
             // "needed < n_tokens" alone fires for a worker that needs 658 of 659
-            // rows, which is exactly the R9700: it holds 130 of 256 experts, so
-            // measured union is 99.8%. It would gather to drop ONE row -- and the
+            // rows, which is the same-host case: it holds about half of n_expert, so
+            // measured union is about 99.8%. It would gather to drop ONE row -- and the
             // non-gather path copies the full activation anyway, so nothing is
-            // saved on the copy. What it costs is real: compacting 130 assignment
+            // saved on the copy. What it costs is real: compacting the assignment
             // weight vectors, building a 658-entry index, and taking scatter_add's
             // row-by-row accumulate instead of the flat elementwise add over 658
-            // of 659 rows. All to avoid 16 KB on LOOPBACK, where bytes are free.
-            // The two workers this is for sit at 68.0% / 67.9%, far inside the
-            // threshold; the fraction is structural, 1-(1-E/256)^8, so a worker
+            // of 659 rows. All to avoid 16 KB on a same-host link, where bytes are free.
+            // The remote workers this is for sit at about 68%, far inside the
+            // threshold; the fraction is structural, 1-(1-E/n_expert)^n_expert_used, so a worker
             // only clears it below roughly E=110 experts.
             const size_t gather_max_rows =
                 (size_t) ((double) n_tokens * s_gather_max_frac);
@@ -4294,8 +4339,8 @@ struct dispatcher::impl {
                         // No per-chunk copy of f32 activations: slice the
                         // ALREADY-PACKED bytes for this worker (whole-layer or
                         // gathered, from above) by row range and write the
-                        // chunk directly -- this is the 2 workers x 4 chunks
-                        // redundant re-pack this change targets.
+                        // chunk directly -- this is the per-worker, per-chunk
+                        // re-pack this change targets.
                         pipe_encode_expert_dispatch_chunk_prepacked(
                             chunk_payload, chunk_index, chunk_count, total_tokens,
                             token_start, token_end, wire_request.layer, n_embd,
@@ -4448,9 +4493,9 @@ struct dispatcher::impl {
         // name the exact worker the dispatch will use. Pass the SAME n_tokens
         // the request will use; n_tokens=0 skips the prefer filter. With it off, the choice moves with residency,
         // in-request counts and a rotating machine cursor, none of which exist
-        // yet at hint time. A wrong guess is not neutral: on this fleet the
-        // 1070, the RX 480 and the CPU worker all advertise experts 0..84 and
-        // the first two READ THE SAME SHARD OFF THE SAME DRIVE, so hinting the
+        // yet at hint time. A wrong guess is not neutral: when workers advertise
+        // the same experts and two of them READ THE SAME SHARD OFF THE SAME DRIVE,
+        // so hinting the
         // wrong one buys a wasted read AND leaves the real one cold. That is
         // precisely the wasted read that killed the 2026-07 attempt.
         if (!static_assign) {
@@ -4647,7 +4692,7 @@ struct dispatcher::impl {
     // COST OF THIS ORDERING: the primary's publish-ack round trip is
     // synchronous on the dispatch thread, so secondaries in a dedup group are
     // issued strictly after the primary's ack, not concurrently with it. That
-    // ack is small (2 bytes of payload) and local-ish (one 1 GbE round trip to
+    // ack is small (2 bytes of payload) and local-ish (one remote round trip to
     // the SAME machine the bytes were already being sent to), which is why
     // this is gated to n_tokens > WP_DISPATCH_DEDUP_MIN_TOKENS -- at that
     // width the ack's cost is noise next to the multi-hundred-KB-to-multi-MB
@@ -5198,9 +5243,7 @@ struct dispatcher::impl {
                 const size_t chunk_values = (size_t) (want_end - want_start) * (size_t) n_embd;
                 // Same WP_EXPERT_WIRE_GPU_UNPACK gate as receive_partial()'s
                 // plain-partial branch, sized to THIS CHUNK's rows (a stream
-                // chunk is n_tokens/chunk_count rows, still comfortably over
-                // the threshold at the 8k-token/4-chunk config this was
-                // measured on -- 2048 rows here vs. the default 64-row floor).
+                // chunk is n_tokens/chunk_count rows; the default floor is 64 rows).
                 const bool want_gpu_unpack =
                     gpu_unpack_enabled() && chunk_values >= gpu_unpack_min_tokens() * (size_t) n_embd;
                 pipe_expert_partial_chunk response;
@@ -5463,7 +5506,7 @@ struct dispatcher::impl {
         }
         // Partial carries (layer, n_tokens); token identity is the layout of
         // partial[token * n_embd + dim]. Do not rely on arrival ordering across
-        // workers — each partial is a full [n_tokens * n_embd] block.
+        // workers -- each partial is a full [n_tokens * n_embd] block.
         //
         // Under the spine-side gather this request may have carried only a subset
         // of rows, so the shape we expect back is THIS REQUEST'S row count, not
@@ -5926,14 +5969,18 @@ struct dispatcher::impl {
 
     // WP_ISSUE_OFFLOAD gate (see graph_dispatcher). True when begin_dispatch and
     // finish_dispatch may interleave on two threads: no deferral (pending_def
-    // stays empty), no dedup (the only finish-side socket write), no in-process
-    // worker (its submit/wait are not audited for cross-thread use).
+    // stays empty), no dedup (the only finish-side socket write), and every
+    // in-process worker reports thread_safe_submit(). The shipped InProcessEngine
+    // (tools/wp-expert-worker/wp-expert-worker.cpp, class InProcessEngine) keeps
+    // the default false: its dispatch() runs worker_->dispatch() inline when
+    // lanes_in_use_ == 0, after dropping mutex_, so a try_submit() from the other
+    // thread can start an engine job on the same worker.
     bool offload_safe() const {
         if (dedup_activations || defer_k_value > 0) {
             return false;
         }
         for (const worker & w : workers) {
-            if (w.inproc != nullptr) {
+            if (w.inproc != nullptr && !w.inproc->thread_safe_submit()) {
                 return false;
             }
         }
@@ -6192,10 +6239,10 @@ struct dispatcher::impl {
             state.req_dispatch_start_ = req_log_ != nullptr ? dispatch_clock::now()
                                                              : dispatch_clock::time_point{};
             // Decide whether this layer may leave experts deferred.
-            // The last main-graph MoE layer has no successor to fold into — do
+            // The last main-graph MoE layer has no successor to fold into -- do
             // not defer it. Prefer the host-provided last_no_defer_layer
             // (hparams.n_layer()-1) over the worker HELLO max: workers also
-            // advertise NextN/MTP layers (e.g. 78) that the main graph never
+            // advertise auxiliary stages (e.g. an MTP layer) that the main graph never
             // dispatches, which previously left every token's last main MoE
             // layer deferred and drained as n_deferred_late at end_decode.
             const int32_t no_defer_layer =
@@ -6211,7 +6258,7 @@ struct dispatcher::impl {
             // prompt, and this conflation has now been found three times in
             // this codebase. Prefill shrinks the last layer via
             // get_rows(out_ids) so a deferred partial from layer L with the
-            // full prefill width cannot fold into layer L+1's MoE output —
+            // full prefill width cannot fold into layer L+1's MoE output --
             // that was a silent drop + n_deferred_late path. Spec allows
             // disabling prefill rather than half-working it; the width gate
             // is what keeps prefill (2048 tokens) out of deferral, same as
@@ -6286,7 +6333,7 @@ struct dispatcher::impl {
             // Per-worker send order within a layer: all immediate requests, then
             // all deferred. Both batches share this layer's seq_id; TCP FIFO per
             // socket plus await_response's seq_id check disambiguate. Do not
-            // invent a separate seq_id band — a mismatch throws loudly.
+            // invent a separate seq_id band -- a mismatch throws loudly.
             // WP_DISPATCH_DEDUP_ACTIVATIONS: only the immediate set. Deferred
             // requests (WP_DEFER_K > 0) are a decode/spec-verify mechanism
             // (width-gated to n_tokens <= WP_DEFER_MAX_WIDTH, default 32) and
@@ -6327,7 +6374,7 @@ struct dispatcher::impl {
             // flight. Safe with existing wire format: on any worker socket that
             // carries both, N-1 deferred frames were SENT before N's frames, so
             // they ARRIVE first (TCP FIFO). await_response validates seq_id and
-            // throws on mismatch — do not weaken that check.
+            // throws on mismatch -- do not weaken that check.
             const uint64_t it_cd = wp_issue_trace::mark();
             std::vector<float> folded_prev = collect_pending_deferred(/*mark_fold_open=*/true, state);
             wp_issue_trace::add(wp_issue_trace::PH_BD_COLLECT_DEFER, it_cd);
@@ -6460,11 +6507,11 @@ struct dispatcher::impl {
             update_speed_estimates(imm_requests);
             log_speed_state(assigned_counts);
 
-            // Stash deferred requests — do NOT wait. They stay in flight until
+            // Stash deferred requests -- do NOT wait. They stay in flight until
             // the next layer issues and then collects them (fetch-against-fetch).
             if (!def_requests.empty()) {
                 // After the collect above, pending must be empty. Anything still
-                // here is a bug — force-collect and mark late before overwriting.
+                // here is a bug -- force-collect and mark late before overwriting.
                 if (!pending_def.requests.empty()) {
                     pending_def.fold_closed = true;
                     (void) collect_pending_deferred(/*mark_fold_open=*/false, slot);

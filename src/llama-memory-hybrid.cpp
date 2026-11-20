@@ -8,15 +8,6 @@
 // llama_memory_hybrid
 //
 
-// Helper: pick the right attn buffer type for the paged path. The paged
-// cache currently allocates on the model's first device (matches Phase 3.4a
-// non-hybrid sizing). For hybrid models we mirror this — the recurrent
-// memory continues to use the regular per-layer placement.
-static ggml_backend_buffer_type_t paged_attn_buft(const llama_model & model) {
-    GGML_ASSERT(!model.devices.empty() && "paged attn: model has no devices");
-    return ggml_backend_dev_buffer_type(model.devices[0].dev);
-}
-
 llama_memory_hybrid::llama_memory_hybrid(
         const llama_model & model,
                      bool   no_alloc,
@@ -72,7 +63,7 @@ llama_memory_hybrid::llama_memory_hybrid(
     )),
     mem_attn_paged(paged_n_blocks > 0 ? new llama_kv_cache_paged(
         model,
-        paged_attn_buft(model),
+        nullptr,  // paged K/V is placed per layer via model.dev_layer(il)
         paged_n_blocks,
         paged_block_size,
         n_seq_max,

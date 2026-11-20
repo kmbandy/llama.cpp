@@ -184,6 +184,8 @@ GGML_BACKEND_API bool ggml_backend_cuda_devplane_copy_async(ggml_backend_t backe
 GGML_BACKEND_API bool ggml_backend_cuda_devplane_zero_async(ggml_backend_t backend, void * dst, size_t bytes);
 
 GGML_BACKEND_API int  ggml_backend_cuda_get_device_count(void);
+// ggml (possibly virtual, GGML_CUDA_DEVICES) device id -> physical HIP/CUDA ordinal, for raw runtime calls; -1 if out of range
+GGML_BACKEND_API int  ggml_backend_cuda_get_physical_device(int device);
 GGML_BACKEND_API void ggml_backend_cuda_get_device_description(int device, char * description, size_t description_size);
 GGML_BACKEND_API void ggml_backend_cuda_get_device_memory(int device, size_t * free, size_t * total);
 

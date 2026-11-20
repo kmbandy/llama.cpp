@@ -33,6 +33,15 @@ static bool is_vulkan_buffer(ggml_backend_buffer_t buffer) {
 
 // --- HIP implementation ----------------------------------------------------
 
+// Restore a device saved by hipGetDevice. A failed hipGetDevice leaves
+// prev_device at -1; restoring then must be a no-op rather than selecting an
+// assumed device (the old code silently defaulted to ordinal 0).
+static void restore_device(int prev_device) {
+    if (prev_device >= 0) {
+        (void) hipSetDevice(prev_device);
+    }
+}
+
 GpuTransport::~GpuTransport() {
     shutdown();
 }
@@ -65,7 +74,7 @@ bool GpuTransport::init(int device_idx, int n_events, bool async_transfer_stream
     }
 #endif
 
-    int prev_device = 0;
+    int prev_device = -1;
     hipGetDevice(&prev_device);
     hipError_t err = hipSetDevice(device_idx);
     if (err != hipSuccess) {
@@ -81,7 +90,7 @@ bool GpuTransport::init(int device_idx, int n_events, bool async_transfer_stream
         if (err != hipSuccess) {
             LLAMA_LOG_WARN("wp::GpuTransport::init: hipStreamCreateWithFlags failed: %s\n",
                            hipGetErrorString(err));
-            hipSetDevice(prev_device);
+            restore_device(prev_device);
             return false;
         }
         owns_stream = true;
@@ -113,7 +122,7 @@ bool GpuTransport::init(int device_idx, int n_events, bool async_transfer_stream
             if (owns_stream) {
                 hipStreamDestroy(s);
             }
-            hipSetDevice(prev_device);
+            restore_device(prev_device);
             return false;
         }
         events_.push_back((void *) ev);
@@ -125,7 +134,7 @@ bool GpuTransport::init(int device_idx, int n_events, bool async_transfer_stream
     initialized_ = true;
     owns_stream_ = owns_stream;
 
-    hipSetDevice(prev_device);
+    restore_device(prev_device);
     LLAMA_LOG_INFO("wp::GpuTransport: device %d, %s stream + %d events ready\n",
                    device_idx, owns_stream_ ? "dedicated" : "per-thread", n_events);
     return true;
@@ -150,7 +159,7 @@ void GpuTransport::shutdown() {
     }
 #endif
 
-    int prev_device = 0;
+    int prev_device = -1;
     hipGetDevice(&prev_device);
     hipSetDevice(device_idx_);
 
@@ -170,7 +179,7 @@ void GpuTransport::shutdown() {
     device_idx_  = -1;
     owns_stream_ = false;
 
-    hipSetDevice(prev_device);
+    restore_device(prev_device);
 }
 
 int GpuTransport::stage_in(void * dst, const void * src_pinned,
@@ -185,7 +194,7 @@ int GpuTransport::stage_in(void * dst, const void * src_pinned,
     }
 #endif
 
-    int prev_device = 0;
+    int prev_device = -1;
     hipError_t device_err = hipGetDevice(&prev_device);
     if (device_err != hipSuccess) {
         LLAMA_LOG_ERROR("[WP_HIP_DIAG] stage_in hipGetDevice failed: %s\n",
@@ -204,7 +213,7 @@ int GpuTransport::stage_in(void * dst, const void * src_pinned,
     if (err != hipSuccess) {
         LLAMA_LOG_ERROR("[WP_HIP_DIAG] stage_in hipStreamSynchronize failed: stream=%p dst=%p src=%p bytes=%zu err=%s\n",
                         (void *) s, dst, src_pinned, payload_size, hipGetErrorString(err));
-        hipSetDevice(prev_device);
+        restore_device(prev_device);
         return -1;
     }
 
@@ -276,7 +285,7 @@ int GpuTransport::stage_in_async(void * dst, const void * src_pinned,
     }
 #endif
 
-    int prev_device = 0;
+    int prev_device = -1;
     hipError_t device_err = hipGetDevice(&prev_device);
     if (device_err != hipSuccess) {
         LLAMA_LOG_ERROR("[WP_HIP_DIAG] stage_in_async hipGetDevice failed: %s\n",
@@ -308,7 +317,7 @@ int GpuTransport::stage_in_async(void * dst, const void * src_pinned,
     if (err != hipSuccess) {
         LLAMA_LOG_ERROR("[WP_HIP_DIAG] stage_in_async hipMemcpyAsync failed: dst=%p src=%p bytes=%zu stream=%p err=%s\n",
                         dst, src_pinned, payload_size, (void *) s, hipGetErrorString(err));
-        hipSetDevice(prev_device);
+        restore_device(prev_device);
         return -1;
     }
 
@@ -339,11 +348,11 @@ int GpuTransport::stage_in_async(void * dst, const void * src_pinned,
         LLAMA_LOG_ERROR("[WP_HIP_DIAG] stage_in_async hipEventRecord failed: event=%d stream=%p dst=%p src=%p bytes=%zu err=%s\n",
                         evt_idx, (void *) s, dst, src_pinned, payload_size, hipGetErrorString(err));
         release_event(evt_idx);
-        hipSetDevice(prev_device);
+        restore_device(prev_device);
         return -1;
     }
 
-    hipSetDevice(prev_device);
+    restore_device(prev_device);
     return evt_idx;
 }
 
@@ -428,13 +437,13 @@ bool GpuTransport::wait_event_on_stream(int event_handle, void * stream) {
     hipEvent_t ev = (hipEvent_t) events_[event_handle];
     if (ev == nullptr) return false;
 
-    int prev_device = 0;
+    int prev_device = -1;
     hipGetDevice(&prev_device);
     hipSetDevice(device_idx_);
 
     hipError_t err = hipStreamWaitEvent((hipStream_t) stream, ev, 0);
 
-    hipSetDevice(prev_device);
+    restore_device(prev_device);
     if (err != hipSuccess) {
         LLAMA_LOG_WARN("wp::GpuTransport::wait_event_on_stream: hipStreamWaitEvent failed: %s\n",
                        hipGetErrorString(err));
@@ -476,13 +485,13 @@ bool GpuTransport::synchronize(int event_handle) {
     hipEvent_t ev = (hipEvent_t) events_[event_handle];
     if (ev == nullptr) return false;
 
-    int prev_device = 0;
+    int prev_device = -1;
     hipGetDevice(&prev_device);
     hipSetDevice(device_idx_);
 
     hipError_t err = hipEventSynchronize(ev);
 
-    hipSetDevice(prev_device);
+    restore_device(prev_device);
     return err == hipSuccess;
 }
 

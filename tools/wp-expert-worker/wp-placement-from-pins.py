@@ -11,7 +11,7 @@ rest are left unassigned, which is the job of the worker started with
 
 Usage:
   wp-placement-from-pins.py --pins PINS --out PLACEMENT (--top-n N | --budget-bytes B)
-      [--page-bytes 2768896] [--owner-a A] [--owner-b B]
+      --page-bytes N [--owner-a A] [--owner-b B]
 
 --budget-bytes B selects N = floor(B / page-bytes). The worker's STATIC fit check
 is the authority on whether the pages fit (per size class, after slot pads);
@@ -21,7 +21,6 @@ this script only sizes N from the single page size it is given.
 import argparse
 import sys
 
-DEFAULT_PAGE_BYTES = 2768896  # bytes per expert page (one (layer, expert) shard group)
 
 
 def read_pins(path):
@@ -59,7 +58,7 @@ def main():
     group = parser.add_mutually_exclusive_group(required=True)
     group.add_argument("--top-n", type=int, help="number of hottest pairs for owner A")
     group.add_argument("--budget-bytes", type=int, help="VRAM byte budget for owner A")
-    parser.add_argument("--page-bytes", type=int, default=DEFAULT_PAGE_BYTES)
+    parser.add_argument("--page-bytes", type=int, required=True, help="bytes per expert page (one (layer, expert) shard group), from the model")
     parser.add_argument("--owner-a", default="A", help="label for the hot set (default A)")
     parser.add_argument("--owner-b", default="B", help="label of the default owner (default B)")
     args = parser.parse_args()

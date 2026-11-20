@@ -75,7 +75,7 @@ pipe_tp_comm::pipe_tp_comm(std::shared_ptr<pipe_socket_t> sock, size_t max_value
     // A peer that has DIED is detected by the socket (POLLHUP / recv 0) and needs no timeout. A
     // peer that is merely STUCK - a follower wedged in a graph, a rank waiting for a frame the
     // other never sends because the graphs diverged - would otherwise hang this rank forever
-    // inside poll(-1). Default 120 s: far longer than any single ubatch on this rig, short enough
+    // inside poll(-1). Default 120 s: far longer than any single ubatch, short enough
     // that a wedged run fails a request instead of a shift.
     const char * env_to = getenv("WP_TP_TIMEOUT_MS");
     timeout_ms_ = env_to != nullptr ? atoi(env_to) : 120000;
@@ -94,10 +94,9 @@ pipe_tp_comm::~pipe_tp_comm() {
 // establishing the connection
 //
 // THE ORDERING BUG THIS SOLVES. The peer socket used to be created inside llama_context, i.e.
-// AFTER the model load. The two ranks' loads are not the same length - on this rig the leader
-// reads BF16 weights off a spinning disk for ~7 minutes while the follower comes up in ~43
-// seconds - so the follower's connect window opened and closed long before the leader had bound
-// the port at all, and the follower died with "failed to establish the peer connection".
+// AFTER the model load. The two ranks' loads are not the same length - the leader can read weights
+// off a slow disk for minutes while the follower comes up in seconds - so the follower's connect window
+// opened and closed long before the leader had bound the port at all, and the follower died with "failed to establish the peer connection".
 //
 // Binding EARLY fixes it from both directions at once. Once listen() has been called the kernel
 // completes the TCP handshake from the backlog on its own, so the follower's connect() succeeds
@@ -492,7 +491,7 @@ bool pipe_tp_comm::exchange_add(float * local, size_t n_values, bool local_is_ra
         }
     }
 #else
-    // Windows has no sendmsg; correctness only, this rig is Linux.
+    // Windows has no sendmsg; correctness only, the tested platform is Linux.
     (void) local_is_rank0;
     return false;
 #endif

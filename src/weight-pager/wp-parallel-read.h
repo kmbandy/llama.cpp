@@ -10,8 +10,8 @@
 // device sees many chunks in flight. Bytes land at the same destinations and
 // offsets as the serial read, so the resulting arena contents are identical.
 //
-// Everything is header-only and dependency-free so that the worker and the
-// standalone benchmark (scratch test) exercise the same code.
+// Everything is header-only and dependency-free so that the worker and any
+// standalone benchmark exercise the same code.
 //
 // Env knobs (all optional; defaults are computed from the host):
 //   WP_ARENA_PARALLEL_READ=0   disable, fall back to the serial per-page pread

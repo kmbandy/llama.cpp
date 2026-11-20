@@ -104,7 +104,7 @@ public:
 
     llama_kv_cache_paged(
             const llama_model & model,
-            ggml_backend_buffer_type_t buft,
+            ggml_backend_buffer_type_t buft,     // unused: K/V placement is per layer (model.dev_layer)
             uint32_t                   n_blocks_total,   // total physical blocks (GPU pool size)
             uint32_t                   block_size,       // tokens per block
             uint32_t                   n_seq_max,
@@ -599,9 +599,16 @@ private:
     std::vector<uint32_t>     cold_pool_free_;       // free cold_idx stack
     std::vector<std::vector<uint32_t>> cold_slot_for_;  // [seq_id][lblock] -> cold_idx
 
-    // Backing ggml context + buffer for layer storage.
-    ggml_context *      ctx_storage_   = nullptr;
-    ggml_backend_buffer_t buf_storage_ = nullptr;
+    // Backing ggml contexts + buffers for layer storage. Placement is per layer:
+    // each attention layer's K/V lives on the buffer type of the device that runs
+    // that layer's attention (model.dev_layer(il)), the same rule llama_kv_cache
+    // uses. Layers that resolve to the same buffer type share one group.
+    struct storage_group {
+        ggml_backend_buffer_type_t buft = nullptr;
+        ggml_context *             ctx  = nullptr;
+        ggml_backend_buffer_t      buf  = nullptr;
+    };
+    std::vector<storage_group> storage_groups_;
 
     // Block-table machinery (independent from mt::, since this owns the
     // cache outright). Single-pool: GPU only for v1.

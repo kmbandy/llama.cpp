@@ -2121,16 +2121,6 @@ static int wp_find_device_index_by_name(const std::vector<llama_device> & device
     return -1;
 }
 
-static int wp_select_paging_device_index(const llama_model_params & params, const std::vector<llama_device> & devices) {
-    if (devices.empty()) {
-        return -1;
-    }
-    if (params.main_gpu >= 0 && params.main_gpu < (int) devices.size()) {
-        return params.main_gpu;
-    }
-    return 0;
-}
-
 // Index of the device with the most free VRAM, skipping `exclude` (-1 = none). Ties keep list order.
 // Returns `exclude` when no other device exists.
 static int wp_most_free_device(const std::vector<llama_device> & devices, int exclude) {
@@ -2149,6 +2139,17 @@ static int wp_most_free_device(const std::vector<llama_device> & devices, int ex
         }
     }
     return best;
+}
+
+// Paging device: main_gpu when it names a device, else the device with the most free VRAM.
+static int wp_select_paging_device_index(const llama_model_params & params, const std::vector<llama_device> & devices) {
+    if (devices.empty()) {
+        return -1;
+    }
+    if (params.main_gpu >= 0 && params.main_gpu < (int) devices.size()) {
+        return params.main_gpu;
+    }
+    return wp_most_free_device(devices, -1);
 }
 
 static std::vector<int> wp_select_resident_device_indices(const llama_model_params & params,
@@ -2545,7 +2546,7 @@ static void llama_model_build_ssm_a_log_sidecars(llama_model & model) {
 
 // GDN beta/alpha projections: each is a tiny [n_embd, n_v_heads] Q8_0 matmul, and run separately
 // they cost two quantize_mmq_q8_1 passes over the full activation plus two N=48 mul_mat_q launches
-// per layer (~116 ms per 16k prefill on the R9700, Qwen3.8-27B; radiance merges them into its
+// per layer (~116 ms per 16k prefill on one 32 GB GPU, Qwen3.8-27B; radiance merges them into its
 // in-proj GEMM). Dequantize both once at load into ONE F16 [n_embd, 2*n_v_heads] tensor (beta rows,
 // then alpha rows; f16 rounding of the int8*scale products is ~5e-4 relative, far under Q8_0's own
 // step) so the graph runs a single matrix-core GEMM with no Q8 quantize pass (an F32 weight took
@@ -3012,7 +3013,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
             ml.tensor_buft_overrides = wp_tensor_buft_overrides.data();
             // Without this, llama_context enables pipeline parallelism on
             // multi-device (has_tensor_overrides() was still false) and
-            // graph_reserve tries a ~90+ GiB ROCm0 compute buffer.
+            // graph_reserve tries a ~90+ GiB compute buffer on one device.
             pimpl->has_tensor_overrides = true;
             wp_device_router_enabled = true;
             std::string resident_names;
@@ -3061,7 +3062,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     // Cross-host tensor parallelism: token_embd.weight must not live on the GPUs.
     //
     // The split policy MIRRORS it (get_rows needs a MIRRORED or AXIS_0 table), so every device in
-    // the world holds a full copy - 2.37 GiB per card for Qwen3.8-27B, 9.5 GiB across a four-card
+    // the world holds a full copy - 2.37 GiB per GPU for Qwen3.8-27B, 9.5 GiB across a four-GPU
     // world - to serve exactly one get_rows of n_embd values per token. Forcing it to the CPU
     // buffer trades that for a host-side gather and is the difference between the model fitting in
     // VRAM and not.
@@ -3562,7 +3563,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
                 // Doing alloc-the-whole-ctx-then-orphan would waste VRAM
                 // proportional to the full paged-weight size — fine for small
                 // models, fatal at 35B+ (22+GB orphaned, doesn't fit alongside
-                // the pager pool on a 32GB card).
+                // the pager pool on a 32 GB GPU).
                 const size_t alignment = ggml_backend_buft_get_alignment(buft);
                 auto align_up = [&](size_t s) { return (s + alignment - 1) & ~(alignment - 1); };
                 size_t total = 0;
@@ -3684,8 +3685,8 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
                     const char * n = ggml_get_name(t);
                     // Routed experts MUST land on their selected paging device.
                     // Non-expert (dense) tensors may be resident on EITHER GPU - the .* override
-                    // defaults them to the resident card, but large non-attention tensors
-                    // (token_embd/output) are intentionally placed on the paging card to free
+                    // defaults them to the resident device, but large non-attention tensors
+                    // (token_embd/output) are intentionally placed on the paging device to free
                     // resident VRAM. Only fail loudly if an expert escaped the paging device.
                     const ggml_backend_buffer_type_t expected_paging_buft =
                         wp_device_layers.buft_for_tensor(n, wp_paging_buft);
@@ -5492,20 +5493,12 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                             // unified. The original (pre-revision) version of this
                             // code always multiplied by n_seq_max AND added 1.5x
                             // headroom regardless of kv_unified, which measured out
-                            // to several GB of unintended VRAM growth per card
+                            // to several GB of unintended VRAM growth per device
                             // (16.4/32 GB peak vs. the plain f16 draft's much
                             // smaller footprint) — see
                             // draft-kv-paged-0912.txt "MEASURED + REVISION".
                             const uint32_t n_stream_draft = cparams.kv_unified ? 1u : cparams.n_seq_max;
                             const uint32_t n_blocks_total = (mtp_draft_kv_size * n_stream_draft + bsize - 1) / bsize;
-
-                            ggml_backend_buffer_type_t buft = nullptr;
-                            if (!devices.empty()) {
-                                buft = ggml_backend_dev_buffer_type(devices.front().dev);
-                            }
-                            if (!buft) {
-                                throw std::runtime_error("llama_kv_cache_paged (draft-mtp): no GPU buffer type available");
-                            }
 
                             LLAMA_LOG_INFO("create_memory: draft-mtp attn routed to llama_kv_cache_paged "
                                            "(n_blocks=%u, block_size=%u, ctx=%u, n_seq_max=%u, n_stream=%u, "
@@ -5515,7 +5508,7 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                                            ggml_type_name(params.type_k), ggml_type_name(params.type_v));
 
                             res = new llama_kv_cache_paged(
-                                    *this, buft,
+                                    *this, /*buft (unused, placed per layer) =*/ nullptr,
                                     /*n_blocks_total     =*/ n_blocks_total,
                                     /*block_size         =*/ bsize,
                                     /*n_seq_max          =*/ cparams.n_seq_max,
@@ -5617,17 +5610,8 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
         const uint32_t n_warm_blocks  = (warm_tokens + bsize - 1) / bsize;
         const uint32_t n_cold_blocks  = (cold_tokens + bsize - 1) / bsize;
 
-        // Pick the GPU buffer type from device 0 (where the model lives).
-        ggml_backend_buffer_type_t buft = nullptr;
-        if (!devices.empty()) {
-            buft = ggml_backend_dev_buffer_type(devices.front().dev);
-        }
-        if (!buft) {
-            throw std::runtime_error("llama_kv_cache_paged: no GPU buffer type available");
-        }
-
         res = new llama_kv_cache_paged(
-                *this, buft,
+                *this, /*buft (unused, placed per layer) =*/ nullptr,
                 /*n_blocks_total     =*/ n_blocks_total,
                 /*block_size         =*/ bsize,
                 /*n_seq_max          =*/ cparams.n_seq_max,

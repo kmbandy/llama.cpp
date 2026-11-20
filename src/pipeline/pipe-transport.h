@@ -54,7 +54,7 @@ struct pipe_socket_t {
     //
     // CAVEAT for callers: this is a literal 127.0.0.0/8 test, not a
     // "does this traverse a NIC?" test. A connection to this host's OWN LAN
-    // address (e.g. 192.168.1.33 talking to 192.168.1.33) is delivered
+    // address (a host talking to its own LAN address) is delivered
     // locally by the kernel but reports false here. Listening on a server
     // socket that never had a peer also reports false.
     bool peer_is_loopback() const;
@@ -65,7 +65,7 @@ struct pipe_socket_t {
     // Underlying descriptor, for callers that want to poll()/select() before
     // committing to a blocking recv_data. Returns -1 if unavailable. Added so
     // the expert worker can do useful work while waiting for the next request
-    // instead of leaving its GPU idle -- on some cards (RX 480 / Polaris) the
+    // instead of leaving its GPU idle -- on some GPU generations the
     // cost of a submit depends on how long the GPU idled beforehand.
     // Do NOT read or write the socket through this; use send_data/recv_data.
     int poll_fd() const;

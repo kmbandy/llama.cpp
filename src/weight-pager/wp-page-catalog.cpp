@@ -39,7 +39,7 @@ bool parse_block_prefix(const std::string & name, int16_t & block_idx, std::stri
 // Detect MoE expert tensors. Recognizes:
 //   "ffn_<role>_exps.weight"    -> consolidated (expert_idx stays -1)
 //   "ffn_<role>.<E>.weight"     -> per-expert
-// Both Qwen3-MoE and Mixtral-style naming are covered. Any other shape
+// Both common GGUF MoE naming styles are covered. Any other shape
 // (including the common per-block dense ffn weights like
 // "ffn_up.weight") is treated as non-expert.
 void classify_expert(const std::string & rest, PageMeta & m) {

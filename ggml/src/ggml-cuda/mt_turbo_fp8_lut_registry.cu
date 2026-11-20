@@ -5,6 +5,7 @@
 // Until then, missing LUTs fall back to the embedded qwen3.5-4B header.
 
 #include "mt_turbo_fp8_lut_registry.h"
+#include "ggml-cuda.h"
 #include "aiter-integration/turbo_fp8_data/qwen35_4b_bs256_centroids.h"
 
 #include <hip/hip_runtime.h>
@@ -288,16 +289,22 @@ const uint8_t * get_lut_device_ptr_on(int layer, kv_dir dir, int device) {
     if (device < 0) {
         return get_lut_device_ptr(layer, dir);
     }
+    // device is a ggml id (possibly virtual); the per-device LUT table and hipSetDevice use the physical ordinal
+    const int phys = ggml_backend_cuda_get_physical_device(device);
+    if (phys < 0) {
+        std::fprintf(stderr, "mt_turbo_fp8: no CUDA device for ggml device %d\n", device);
+        return nullptr;
+    }
     int prev = -1;
     if (hipGetDevice(&prev) != hipSuccess) {
         prev = -1;
     }
-    if (prev != device && hipSetDevice(device) != hipSuccess) {
-        std::fprintf(stderr, "mt_turbo_fp8: hipSetDevice(%d) failed\n", device);
+    if (prev != phys && hipSetDevice(phys) != hipSuccess) {
+        std::fprintf(stderr, "mt_turbo_fp8: hipSetDevice(%d) failed\n", phys);
         return nullptr;
     }
     const uint8_t * p = get_lut_device_ptr(layer, dir);
-    if (prev >= 0 && prev != device) {
+    if (prev >= 0 && prev != phys) {
         (void) hipSetDevice(prev);
     }
     return p;

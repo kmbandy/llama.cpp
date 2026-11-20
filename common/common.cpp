@@ -1317,6 +1317,7 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
         COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK) != params.speculative.types.end();
     const bool spec_dspark_self = spec_dspark && !has_draft;
 
+    // pre-load: the drafter device here is an estimate (not stored); the server resolves the real one after the target loads
     common_params params_dft = common_base_params_to_speculative(params);
     // MAD-LAB: the draft must not inherit the target's resident-expert placement --
     // it would run its own island fill against whatever VRAM the target left behind.

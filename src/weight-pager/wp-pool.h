@@ -8,9 +8,8 @@
 //
 // Allocation strategy:
 //   - All n_slots slots are co-allocated in a single ggml_backend_buffer
-//     (fixes B-P4 in docs/dev/memory-tier-bug-catalog.md: tensors paged in
-//     must have a valid `tensor->buffer` matching the device's buffer-type
-//     so ggml_cuda_mul_mat's assertion passes).
+//     (tensors paged in must have a valid `tensor->buffer` matching the
+//     device's buffer-type so ggml_cuda_mul_mat's assertion passes).
 //   - When alloc_slot() is called and all slots are in use, the LRU slot
 //     is evicted: the pool invokes the caller-supplied eviction callback
 //     (so the caller can clear the page metadata that owned the slot)
@@ -27,6 +26,7 @@
 
 struct ggml_backend_buffer;
 typedef struct ggml_backend_buffer * ggml_backend_buffer_t;
+typedef struct ggml_backend_device * ggml_backend_dev_t;
 
 struct ggml_backend_buffer_type;
 typedef struct ggml_backend_buffer_type * ggml_backend_buffer_type_t;
@@ -53,14 +53,15 @@ public:
     // After success: vram_buf() and slot_ptr(i) for 0 <= i < n_slots() are
     // valid. The buffer is freed when the PoolAllocator is destroyed.
     //
-    // device_idx (optional, default -1) enables the MAD-234 UMA safety check:
-    // on integrated GPUs (APUs like Strix Halo gfx1151, Phoenix gfx1103,
-    // Renoir/Cezanne gfx90c) the buffer-type allocator pulls from system RAM
-    // — an oversized pool there silently swaps out the rest of the system,
-    // grinding the box to a halt with no clean error. With device_idx >= 0
-    // we look up the device, detect UMA, and refuse early with an actionable
-    // error if total > MemAvailable - 2 GiB. Pass -1 to skip the check (tests,
-    // discrete-only setups).
+    // hip_ordinal (optional, default -1) is the HIP runtime ordinal of the
+    // device behind `buft` (hip_ordinal_for_buft), NOT the ggml registry index.
+    // It enables the MAD-234 UMA safety check: on integrated GPUs the
+    // buffer-type allocator pulls from system RAM — an oversized pool there
+    // silently swaps out the rest of the system, grinding the host to a halt
+    // with no clean error. With hip_ordinal >= 0 we detect UMA via the runtime
+    // (hipDeviceAttributeIntegrated) and refuse early with an actionable error
+    // if total > MemAvailable - 2 GiB. Pass -1 to skip the check (tests,
+    // non-HIP builds, or devices with no resolved HIP ordinal).
     // `extra_alignment` forces every slot offset to be a multiple of it, on top
     // of the buffer type's own alignment. Vulkan needs this: its quantized
     // matmul indexes the weight buffer as an array of quant blocks, so an
@@ -74,14 +75,14 @@ public:
     // slots UP FRONT from the histogram (see carve_size_classes_). The on-
     // demand high_water_ carve path is disabled in that mode, so the class
     // mix is fixed by the model metadata rather than by first-come demand
-    // (which wedged on GLM: the arena filled with small slots and a later
+    // (which wedged on a model with a skewed class mix: the arena filled with small slots and a later
     // large page had no adequate class to take or evict). When the env is
     // set but no histogram is supplied, the legacy on-demand carve path is
     // retained (used by unit tests that exercise dynamic carving).
     bool init(ggml_backend_buffer_type_t buft,
               int                        n_slots,
               size_t                     slot_size,
-              int                        device_idx      = -1,
+              int                        hip_ordinal     = -1,
               size_t                     extra_alignment = 1,
               const std::map<size_t, int> * page_size_hist = nullptr,
               const std::map<size_t, std::map<int, int>> * page_size_layer_counts = nullptr);
@@ -289,8 +290,8 @@ private:
 // ---------------------------------------------------------------------------
 // MAD-234 — UMA / APU safety helpers
 //
-// Integrated GPUs (Strix Halo gfx1151, Phoenix gfx1103, Renoir/Cezanne
-// gfx90c, etc.) share physical memory between VRAM and host RAM. The HIP
+// Integrated GPUs (APUs, identified at runtime) share physical memory between
+// VRAM and host RAM. The HIP
 // allocator silently succeeds for IOMMU-mapped buffers that exceed actual
 // MemAvailable, then page-faults each touched page through swap — which on
 // a 16 GiB UMA box produces multi-second per-step stalls and ultimately a
@@ -298,17 +299,22 @@ private:
 // with an actionable error instead of taking the box down silently.
 // ---------------------------------------------------------------------------
 
-// True if `device_idx` is an integrated / UMA GPU. Uses
-// hipDeviceGetAttribute(hipDeviceAttributeIntegrated) as the primary signal,
-// AND a fallback gfx-string prefix match (gfx115x / gfx1103 / gfx90c) for
-// older HIP runtimes that don't report Integrated reliably. Returns false on
-// non-HIP builds and for any error path.
-bool is_uma_device(int device_idx);
+// True if `hip_ordinal` (a HIP runtime ordinal, see hip_ordinal_for_device) is an
+// integrated / UMA GPU. Uses hipDeviceGetAttribute(hipDeviceAttributeIntegrated)
+// as the primary signal, and the runtime's hipDeviceProp_t::integrated flag when
+// that attribute query fails. Returns false on non-HIP builds, for a negative
+// ordinal, and for any error path.
+bool is_uma_device(int hip_ordinal);
 
-// Lower-level helper: returns true iff `arch_name` starts with one of the
-// known UMA gfx-string prefixes. Exposed at namespace scope so unit tests
-// can validate the prefix table without a real HIP device.
-bool is_uma_archname(const char * arch_name);
+// HIP runtime ordinal (the index raw hip* calls take) of the device that owns
+// `buft`, resolved by PCI bus id: ggml reports each HIP device's bus id as
+// ggml_backend_dev_props::device_id and hipDeviceGetByPCIBusId maps it back.
+// This is NOT the ggml registry index (which counts every backend device and
+// is not a HIP ordinal). Returns -1 when the device has no PCI id, the id does
+// not resolve, or the build has no HIP runtime. Callers must treat -1 as a
+// hard failure, never as device 0.
+int hip_ordinal_for_buft(ggml_backend_buffer_type_t buft);
+int hip_ordinal_for_device(ggml_backend_dev_t dev);
 
 // Read MemAvailable from /proc/meminfo (Linux only), in bytes. Returns 0
 // on non-Linux or any parse failure. MemAvailable is the kernel's estimate

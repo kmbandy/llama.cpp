@@ -1,7 +1,9 @@
 // harness.cpp - load a HIP code object (.hsaco) via the module API, launch the
 // dvgpr_probe kernel as a single wave, read back STATUS[30] (DYN_VGPR_EN).
 //
-//   harness <path-to.hsaco>
+//   harness <path-to.hsaco> <device>
+//   device: HIP ordinal (0..count-1), or set HIP_DEVICE=<ordinal> and omit the arg.
+//   No default device: a missing or out-of-range device is an error.
 //
 // SAFE for the UNPATCHED probe.hsaco (control). For the patched binary the
 // CONTROLLER runs this deliberately; this program does not distinguish - it just
@@ -30,10 +32,22 @@ int main(int argc, char** argv) {
   int devCount = 0;
   HIP_CHECK(hipGetDeviceCount(&devCount));
   if (devCount == 0) { fprintf(stderr, "no HIP devices\n"); return 2; }
-  HIP_CHECK(hipSetDevice(0));
+  const char* dev_arg = argc >= 3 ? argv[2] : std::getenv("HIP_DEVICE");
+  if (dev_arg == nullptr || dev_arg[0] == '\0') {
+    fprintf(stderr, "no device: pass <device> or set HIP_DEVICE (0..%d)\n", devCount - 1);
+    return 1;
+  }
+  char* dev_end = nullptr;
+  const long dev_parsed = std::strtol(dev_arg, &dev_end, 10);
+  if (dev_end == dev_arg || *dev_end != '\0' || dev_parsed < 0 || dev_parsed >= devCount) {
+    fprintf(stderr, "bad device '%s' (visible: 0..%d)\n", dev_arg, devCount - 1);
+    return 1;
+  }
+  const int dev = (int) dev_parsed;
+  HIP_CHECK(hipSetDevice(dev));
   hipDeviceProp_t prop{};
-  HIP_CHECK(hipGetDeviceProperties(&prop, 0));
-  printf("device 0: %s (gcnArch %s)\n", prop.name, prop.gcnArchName);
+  HIP_CHECK(hipGetDeviceProperties(&prop, dev));
+  printf("device %d: %s (gcnArch %s)\n", dev, prop.name, prop.gcnArchName);
   printf("loading module: %s\n", path);
 
   hipModule_t mod;

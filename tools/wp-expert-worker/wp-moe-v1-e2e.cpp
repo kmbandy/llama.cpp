@@ -8,13 +8,13 @@
 // worker's compute_batch_moe_v1 arm (tools/wp-expert-worker/wp-expert-worker.cpp).
 //
 // Usage:
-//   llama-wp-moe-v1-e2e --worker HOST:PORT --layer L [--model GGUF]
+//   llama-wp-moe-v1-e2e --worker HOST:PORT --layer L --model GGUF
 //       [--cases default|T1,T2,...] [--seed N] [--pool N]
-//   llama-wp-moe-v1-e2e --worker HOST:PORT --layer L [--model GGUF] --pages-check
+//   llama-wp-moe-v1-e2e --worker HOST:PORT --layer L --model GGUF --pages-check
 //       [--pages-tokens N] [--park-pid PID] [--park-wait-ms MS]
 //
 //   --worker   the worker's --listen address (the worker speaks first with HELLO)
-//   --model    original ML8 GGUF (default /mnt/hdd/models/Qwen3.8-Flash-Next-ml8.gguf)
+//   --model    original ML8 GGUF (required). top_k is read from its expert_used_count key.
 //   --layer    layer L; must be served by the worker (checked against the HELLO coverage)
 //   --cases    "default" = T in {1,4,24,64,512}, or a comma list of token counts
 //   --seed     RNG seed for activations, routing, weights, and the expert pool (default 20260714)
@@ -88,14 +88,13 @@
 
 namespace {
 
-constexpr int64_t kTopK = 10;
-const char * kDefaultModel = "/mnt/hdd/models/Qwen3.8-Flash-Next-ml8.gguf";
+int64_t kTopK = 0;   // experts per token, read from the GGUF (set in main before any request)
 const std::vector<int64_t> kDefaultCases = { 1, 4, 24, 64, 512 };
 
 struct Args {
     std::string host;
     int         port = 0;
-    std::string model = kDefaultModel;
+    std::string model;
     int32_t     layer = -1;
     std::vector<int64_t> cases;
     uint64_t    seed = 20260714ull;
@@ -243,6 +242,20 @@ bool load_role_meta(GgufFile & G, int L, const char * role, RoleMeta & R, std::s
         return false;
     }
     return true;
+}
+
+// top_k = <arch>.expert_used_count (uint32), the router's experts per token.
+int64_t read_top_k(const gguf_context * g) {
+    const int64_t ai = gguf_find_key(g, "general.architecture");
+    if (ai < 0 || gguf_get_kv_type(g, ai) != GGUF_TYPE_STRING) {
+        throw std::runtime_error("GGUF has no general.architecture");
+    }
+    const std::string key = std::string(gguf_get_val_str(g, ai)) + ".expert_used_count";
+    const int64_t ki = gguf_find_key(g, key.c_str());
+    if (ki < 0 || gguf_get_kv_type(g, ki) != GGUF_TYPE_UINT32) {
+        throw std::runtime_error("GGUF has no uint32 " + key);
+    }
+    return (int64_t) gguf_get_val_u32(g, ki);
 }
 
 float read_clamp(const gguf_context * g, int L, std::string & src) {
@@ -837,8 +850,8 @@ bool parse_args(int argc, char ** argv, Args & a) {
     if (!have_worker) throw std::invalid_argument("--worker HOST:PORT is required");
     if (a.port <= 0) throw std::invalid_argument("--worker port must be positive");
     if (a.layer < 0) throw std::invalid_argument("--layer L is required");
+    if (a.model.empty()) throw std::invalid_argument("--model GGUF is required");
     if (a.cases.empty()) a.cases = kDefaultCases;
-    if (a.pool < kTopK) throw std::invalid_argument("--pool must be >= top_k (10)");
     if (a.pages_tokens <= 0) throw std::invalid_argument("--pages-tokens must be positive");
     return true;
 }
@@ -854,6 +867,8 @@ int run(const Args & a) {
 
     GgufFile G;
     if (!open_gguf(a.model, G)) throw std::runtime_error("cannot open GGUF " + a.model);
+    kTopK = read_top_k(G.g);
+    if (a.pool < kTopK) throw std::invalid_argument("--pool must be >= top_k (" + std::to_string(kTopK) + ")");
     LayerInfo M;
     load_layer(G, a.layer, M);
     std::printf("# layer %d: n_embd=%lld n_ff=%lld gate_kind=%d clamp=%.3f (%s)\n", a.layer,
@@ -867,7 +882,7 @@ int run(const Args & a) {
     const std::vector<int32_t> owned = owned_experts(s.hello, a.layer);
     if ((int64_t) owned.size() < kTopK) {
         throw std::runtime_error("worker serves " + std::to_string(owned.size()) + " experts of layer " +
-                                 std::to_string(a.layer) + "; need >= top_k (10)");
+                                 std::to_string(a.layer) + "; need >= top_k (" + std::to_string(kTopK) + ")");
     }
 
     // Request pool: a seeded sample of the owned experts, ascending.

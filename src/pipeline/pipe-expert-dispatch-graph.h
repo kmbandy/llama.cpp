@@ -194,8 +194,8 @@ class graph_dispatcher {
     static float predicted_conf_min();
 
     // Cap on PREDICTED experts per layer frame, highest confidence first
-    // (WP_PREFETCH_TOPM, default 6 = n_expert_used). 0 = uncapped.
-    static size_t predicted_top_m();
+    // (WP_PREFETCH_TOPM; unset = the model's n_expert_used). 0 = uncapped. Read in the constructor.
+    size_t predicted_top_m() const { return predicted_top_m_; }
 
     // Append the raw token batch to the WP_PREDICT_CAPTURE stream.
     void note_batch_tokens(const int32_t * tokens, size_t n_tokens) noexcept;
@@ -264,7 +264,8 @@ class graph_dispatcher {
     // L+2 target this path used to have). Depth d gets a HALVED top-M and a
     // RAISED floor, because prediction quality decays with distance and the
     // whole-expert measurements showed the tail is where the wasted bytes are.
-    static int   router2_lookahead();
+    // Clamped to [1, pscore_layer_cap_] (the dispatcher's MoE layer count).
+    int          router2_lookahead() const;
     // First target distance scored (WP_HINT_ROUTER2_DMIN, default 2, clamp >= 1):
     // targets are L+DMIN .. L+DMIN+K-1. Default 2 skips d=1 because the scorer's
     // result ships at the NEXT layer's entry (see compute()), so a d=1 hint reaches
@@ -448,6 +449,8 @@ class graph_dispatcher {
     // Ring depth for this dispatcher: WP_WAIT_RING_SLOTS for the first dispatcher built in the process, and
     // WP_WAIT_RING_SLOTS_SECONDARY for every later one (0 = per-key path). Set in the constructor.
     int64_t                           wait_ring_depth_ = 0;
+    // PREDICTED-hint cap per layer frame (WP_PREFETCH_TOPM, default n_expert_used). Set in the constructor.
+    size_t                            predicted_top_m_ = 0;
     // WP_SPINE_ROW_GROUPS hint bookkeeping: lanes 0..last-1 stash their routing for `layer` (lane 0 starts it),
     // the last lane's issue emits the hints over the union (see compute_issue_impl). layer -1 = empty.
     struct rg_hint_stash {
@@ -473,11 +476,13 @@ class graph_dispatcher {
     // weights are copied into the op's job and the job is posted. The wait op joins
     // its own job first. Posting order == graph execution order == the serial wire
     // order (seq_id is taken on the issue thread, in job order). Sync path: default.
-    // Only prefill issue ops (ne[1] > 16) on a decode scope whose dispatcher passes
-    // remote.offload_safe(); anything else runs synchronously after issue_drain().
+    // Only prefill issue ops (ne[1] > k_issue_sync_max_tokens) on a decode scope whose dispatcher passes
+    // remote_offload_ok(); anything else runs synchronously after issue_drain().
     static bool issue_offload_enabled();
     bool        issue_offload_ok(const op_context * context, const ggml_tensor * activations,
                                  const ggml_tensor * score_probs) const;
+    // remote.offload_safe() for the remote workers; true with no worker (see the definition).
+    bool        remote_offload_ok() const;
     void        issue_post(op_context * context, ggml_tensor * dst, const ggml_tensor * activations,
                            const ggml_tensor * selected_experts, const ggml_tensor * weights);
     void        issue_enqueue(op_context * context);

@@ -8,8 +8,15 @@
 
 namespace pipe_expert_dispatcher {
 
+// Default ceiling on the experts one hint frame carries. Policy, not a model shape: the effective cap is
+// hint_expert_cap(n_expert), which reads WP_HINT_MAX_EXPERTS (default this value) and never exceeds the model's
+// routed-expert count.
 static constexpr int32_t PREFETCH_HINT_MAX_EXPERTS = 16;
 static constexpr size_t  PREFETCH_HINT_MAX_TOKENS  = 16;
+
+// Effective hint expert cap for a model with n_expert routed experts: min(WP_HINT_MAX_EXPERTS or the default,
+// n_expert), never below 0. Every hint/score buffer is sized from n_expert, so the cap only limits the union kept.
+int32_t hint_expert_cap(int32_t n_expert);
 
 // Score a target layer's experts by applying ITS router to the activations of
 // an earlier layer and return the union of each token's top-M, ASCENDING
@@ -23,10 +30,10 @@ static constexpr size_t  PREFETCH_HINT_MAX_TOKENS  = 16;
 // min_conf is ALL-OR-NOTHING on the layer: softmax mass of the BEST expert
 // (max over tokens, over RAW logits). If that clears the floor, emit the
 // full per-token union (a layer that needs 6 and ships 2 still demand-pages).
-// If not, emit nothing. 0 = no gate. Ranking still uses DS4's selection
+// If not, emit nothing. 0 = no gate. Ranking still uses the router's selection
 // score sqrt(softplus(logit))+bias; the gate uses raw logits because the
 // selection transform compresses the mass so no expert can reach 0.10
-// across 256 (measured 2026-08-19).
+// across a large expert pool (measured 2026-08-19).
 std::vector<int32_t> router2_top_experts(const float * weights,
                                          const float * bias,
                                          const float * activations,

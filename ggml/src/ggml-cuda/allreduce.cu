@@ -2,6 +2,9 @@
 #include "wp-op-profile.cuh"
 #include "wp-node-trace.cuh"
 #include "wp-tp-trace.cuh"
+#if defined(GGML_USE_HIP)
+#include "wp-wallclock.cuh"
+#endif
 
 #include <vector>
 
@@ -1378,9 +1381,9 @@ static __global__ void ggml_cuda_ar_codec_pack_q8_0_kernel(
 // block's amax via a width-32 shuffle reduction): consecutive lanes touch
 // consecutive floats, so the 20 MB read-modify-write is coalesced. The
 // previous thread-per-block mapping strided each lane 128 B apart; measured
-// 2026-09-17 on qwen38-27b-q8-tp it took 0.23 ms per reduce on the R9700 and
-// 1.6 ms on the TB3-attached 9070 XT, and was the critical path of the
-// R9700's 0.84 ms wait at every AllReduce boundary.
+// 2026-09-17 on qwen38-27b-q8-tp it took 0.23 ms per reduce on the other device and
+// 1.6 ms on the peer-attached device, and was the critical path of the
+// other device's 0.84 ms wait at every AllReduce boundary.
 template <typename T_dst>
 static __global__ void ggml_cuda_ar_codec_unpack_q8_0_kernel(
         T_dst * dst, const block_q8_0 * src, int n_blocks) {
@@ -1411,7 +1414,7 @@ static int ggml_cuda_ar_codec_grid(int64_t n) {
 // blocks per CTA; CTAs loop). The pack runs on the AR out-stream concurrently
 // with the compute stream, so a grid that floods the CUs starves whatever
 // compute kernel is running (measured 2026-09-17: an uncapped 20k-CTA pack
-// made the 9070 XT's paged attention 1.9 -> 7.2 ms/call). GGML_CUDA_AR_CODEC_GRID
+// made the peer-attached device's paged attention 1.9 -> 7.2 ms/call). GGML_CUDA_AR_CODEC_GRID
 // overrides.
 static int ggml_cuda_ar_codec_lane_grid(int64_t ne, bool unpack = false) {
     static const int pack_cap = [] {
@@ -1420,8 +1423,8 @@ static int ggml_cuda_ar_codec_lane_grid(int64_t ne, bool unpack = false) {
     }();
     // Unpack runs on the compute stream AFTER recvd, so it does not starve
     // overlapping GEMM the way pack does (pack cap 512: 2026-09-17, 20k CTAs
-    // made 9070 paged-attn 1.9 -> 7.2 ms). 9070 quiet-link floor is ~80 us at
-    // 256-1024 blocks; 4096 blocks reaches R9700 parity (quiet_link.hip).
+    // made the peer-attached device's paged-attn 1.9 -> 7.2 ms). peer-attached quiet-link floor is ~80 us at
+    // 256-1024 blocks; 4096 blocks reaches the other device's parity (quiet_link.hip).
     // GGML_CUDA_AR_UNPACK_GRID overrides; 0 = same as pack.
     static const int unpack_cap = [] {
         const char * e = std::getenv("GGML_CUDA_AR_UNPACK_GRID");
@@ -1675,7 +1678,7 @@ GGML_BACKEND_API bool ggml_cuda_expert_wire_pack_ml8_4_timed(
         if (s.d_src != nullptr) { cudaFree(s.d_src); s.d_src = nullptr; }
         if (s.d_dst != nullptr) { cudaFree(s.d_dst); s.d_dst = nullptr; }
         if (s.stream != nullptr) { cudaStreamDestroy(s.stream); s.stream = nullptr; }
-        ggml_cuda_set_device(dev);
+        CUDA_CHECK(cudaSetDevice(dev));
         if (cudaStreamCreateWithFlags(&s.stream, cudaStreamNonBlocking) != cudaSuccess) {
             return false;
         }
@@ -1801,7 +1804,7 @@ extern "C" GGML_BACKEND_API bool ggml_cuda_expert_wire_pack_ml8_4_device(const f
     if (s.stream == nullptr || s.dev != dev) {
         if (s.d_dst != nullptr) { cudaFree(s.d_dst); s.d_dst = nullptr; }
         if (s.stream != nullptr) { cudaStreamDestroy(s.stream); s.stream = nullptr; }
-        ggml_cuda_set_device(dev);
+        CUDA_CHECK(cudaSetDevice(dev));
         if (cudaStreamCreateWithFlags(&s.stream, cudaStreamNonBlocking) != cudaSuccess) {
             return false;
         }
@@ -1882,7 +1885,7 @@ extern "C" GGML_BACKEND_API bool ggml_cuda_expert_result_bf16_device(const float
     if (s.stream == nullptr || s.dev != dev) {
         if (s.d_dst != nullptr) { cudaFree(s.d_dst); s.d_dst = nullptr; }
         if (s.stream != nullptr) { cudaStreamDestroy(s.stream); s.stream = nullptr; }
-        ggml_cuda_set_device(dev);
+        CUDA_CHECK(cudaSetDevice(dev));
         if (cudaStreamCreateWithFlags(&s.stream, cudaStreamNonBlocking) != cudaSuccess) {
             return false;
         }
@@ -1992,7 +1995,7 @@ struct expert_unpack_device_guard {
 };
 } // namespace
 
-// device: physical HIP ordinal the dequant runs on (the expert card). -1 = the calling thread's current device.
+// device: physical HIP ordinal the dequant runs on (the expert-dequant device). -1 = the calling thread's current device.
 extern "C" GGML_BACKEND_API bool ggml_cuda_expert_wire_unpack_ml8_4_fold_on(
         int device, const uint8_t * packed, int64_t ne, bool accumulate) {
     if (packed == nullptr || ne <= 0 || (ne % QK_ML8_WIRE) != 0) {
@@ -2010,7 +2013,7 @@ extern "C" GGML_BACKEND_API bool ggml_cuda_expert_wire_unpack_ml8_4_fold_on(
         if (s.d_acc != nullptr) { cudaFree(s.d_acc); s.d_acc = nullptr; }
         if (s.stream != nullptr) { cudaStreamDestroy(s.stream); s.stream = nullptr; }
         s.cap = 0;
-        ggml_cuda_set_device(dev);
+        CUDA_CHECK(cudaSetDevice(dev));
         if (cudaStreamCreateWithFlags(&s.stream, cudaStreamNonBlocking) != cudaSuccess) {
             return false;
         }
@@ -2457,7 +2460,8 @@ struct ggml_cuda_ar_host_mapping {
 // ---------------------------------------------------------------------------
 // Duplex ("dx") transport -- asynchronous, event-driven, no host syncs.
 //
-// Ranks r0 = devices[0], r1 = devices[1].  Per reduce, each rank produces its
+// Roles: r1 = tx, r0 = rx (struct fields p2p_tx / p2p_rx). By default r1 = devices[1] and
+// r0 = devices[0]; the peer-access query at init decides the actual direction.  Per reduce, each rank produces its
 // wire-typed partial in a device-resident send buffer on its compute stream,
 // then:
 //
@@ -2466,7 +2470,7 @@ struct ggml_cuda_ar_host_mapping {
 //         reverse direction is not required and is not attempted; a plain
 //         cudaMemcpyPeerAsync with the DESTINATION on r1 has been measured
 //         to segfault on this link, so the push must stay this direction).
-//         dev0 -> dev1 leg, selected by GGML_CUDA_AR_P2P_PULL:
+//         rx -> tx leg, selected by GGML_CUDA_AR_P2P_PULL:
 //           =1: r0 does nothing in begin() -- Phase C launches a
 //               dedicated coalesced copy kernel on r1's IN-STREAM that reads
 //               send0 directly through the peer mapping into r1's receive
@@ -2474,7 +2478,7 @@ struct ggml_cuda_ar_host_mapping {
 //               event, dx_recv[1] fence) -- so this stays off r1's compute
 //               stream and keeps the rolling 2-slot overlap with end().
 //               Measured on the rig: this regresses 8k prefill from ~1024 to
-//               ~852 t/s (the pull kernel occupies the critical card's CUs
+//               ~852 t/s (the pull kernel occupies the latency-critical device's CUs
 //               on a latency-bound peer read where the host-staging path
 //               below uses idle DMA engines instead) -- kept for A/B, not
 //               the default.
@@ -2515,7 +2519,7 @@ enum ggml_cuda_ar_transport {
     GGML_CUDA_AR_TRANSPORT_HOST, // duplex: both directions via host staging
 };
 
-// dev0 -> dev1 leg strategy, p2p transport only.  GGML_CUDA_AR_P2P_PULL env,
+// rx -> tx leg strategy, p2p transport only.  GGML_CUDA_AR_P2P_PULL env,
 // default 0.  See the transport comment above for the tradeoffs.
 enum ggml_cuda_ar_p2p_pull_mode {
     GGML_CUDA_AR_P2P_PULL_HOST          = 0, // host-staged D2H + H2D bounce (no peer reads at all) (default)
@@ -2575,6 +2579,21 @@ struct ggml_cuda_ar_pipeline {
     cudaEvent_t              dev_tmp_kernel_done[GGML_CUDA_MAX_DEVICES];
     bool                     dev_tmp_kernel_done_valid;
 
+    // Raw CUDA/HIP runtime calls take the PHYSICAL ordinal; devices[] holds ggml device ids.
+    int                      physical_devices[GGML_CUDA_MAX_DEVICES] = {};
+
+    // Duplex roles of the 2-party protocol (see the transport comment above). tx is the rank whose
+    // device maps rx's memory and pushes into / pulls from it. Chosen by the runtime peer-access query.
+    int                      p2p_tx = 1;
+    int                      p2p_rx = 0;
+
+    // N-party path (ggml_cuda_ar_allreduce_nway, n_devices > 2). Indexed by the RECORDER device.
+    cudaEvent_t              nway_app[GGML_CUDA_MAX_DEVICES]       = {}; // compute stream: reduce input ready
+    cudaEvent_t              nway_d2h[GGML_CUDA_MAX_DEVICES]       = {}; // AR stream: host_large[i] holds this chunk
+    cudaEvent_t              nway_read_done[GGML_CUDA_MAX_DEVICES] = {}; // AR stream: peers finished reading host_large[i]
+    cudaEvent_t              nway_done[GGML_CUDA_MAX_DEVICES]      = {}; // AR stream: tensor holds the reduced chunk
+    bool                     nway_read_valid = false;
+
     // Arrival ring: ARRIVAL_STRIDE bytes between adjacent ints.  Mapped pinned
     // memory; CPU never reads/writes -- only the kernel and cudaMemset.
     // Use ggml_cuda_ar_arrival_ptr() to index.
@@ -2598,7 +2617,7 @@ struct ggml_cuda_ar_pipeline {
 
     // Duplex transport state (unused when transport == COPY).
     ggml_cuda_ar_transport    transport;
-    // dev0->dev1 leg strategy (see ggml_cuda_ar_p2p_pull_mode above); forced
+    // rx->tx leg strategy (see ggml_cuda_ar_p2p_pull_mode above); forced
     // HOST for any transport other than P2P.
     ggml_cuda_ar_p2p_pull_mode p2p_pull_mode;
     size_t                    dx_bytes;      // bytes per slot
@@ -3345,9 +3364,9 @@ static cudaError_t ggml_cuda_ar_stream_create(cudaStream_t * stream) {
 
 ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(const int * devices, size_t n_devices) {
 
-    if (n_devices != 2) {
-        GGML_LOG_DEBUG("%s: internal AllReduce only supports n_devices=2 (got %zu); "
-                       "falling back\n", __func__, n_devices);
+    if (n_devices < 2 || n_devices > GGML_CUDA_MAX_DEVICES) {
+        GGML_LOG_DEBUG("%s: internal AllReduce needs 2..%d devices (got %zu); "
+                       "falling back\n", __func__, GGML_CUDA_MAX_DEVICES, n_devices);
         return nullptr;
     }
 
@@ -3356,11 +3375,12 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(const int * devices, size_t n
     // s_sleep and system-scope load/store atomics exist on every supported
     // gfx target, and the wire path only ever *converts* through bf16 (via
     // ggml_cuda_cast), never does bf16 arithmetic, so bf16-arithmetic-less
-    // parts like gfx1030 (RDNA2) are fine.  What we do need is host-memory
+    // bf16-arithmetic-less parts are fine.  What we do need is host-memory
     // mapping, so query it directly and fall back if it is unavailable.
     for (size_t i = 0; i < n_devices; ++i) {
         int can_map = 0;
-        const cudaError_t rc = cudaDeviceGetAttribute(&can_map, cudaDevAttrCanMapHostMemory, devices[i]);
+        const cudaError_t rc = cudaDeviceGetAttribute(&can_map, cudaDevAttrCanMapHostMemory,
+                                                      ggml_cuda_info().devices[devices[i]].physical_device);
         if (rc != cudaSuccess || !can_map) {
             GGML_LOG_DEBUG("%s: internal AllReduce requires host-memory mapping "
                            "(device %d: rc=%d can_map=%d); falling back\n",
@@ -3423,6 +3443,10 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(const int * devices, size_t n
             GGML_LOG_WARN("%s: GGML_CUDA_AR_REPLAY_SAFE=1 ignored: GGML_META_OVERLAP=1 (legacy chunked path)\n", __func__);
             p->replay_safe = false;
         }
+        if (p->replay_safe && n_devices > 2) {
+            GGML_LOG_WARN("%s: GGML_CUDA_AR_REPLAY_SAFE=1 ignored: the n-party path is synchronous\n", __func__);
+            p->replay_safe = false;
+        }
         GGML_LOG_INFO("%s: chunked AR path: %s\n", __func__, p->replay_safe ?
                       "replay-safe (device seq/ack, compute stream, no host acquire)" :
                       "legacy (host acquire_slot)");
@@ -3445,6 +3469,7 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(const int * devices, size_t n
     }
     for (size_t i = 0; i < n_devices; ++i) {
         p->devices[i] = devices[i];
+        p->physical_devices[i] = ggml_cuda_info().devices[devices[i]].physical_device;
     }
 
     // Per-device streams and event pools.
@@ -3485,6 +3510,14 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(const int * devices, size_t n
         if (cudaEventCreateWithFlags(&p->dev_tmp_kernel_done[i], cudaEventDisableTiming) != cudaSuccess) {
             GGML_LOG_ERROR("%s: cudaEventCreate for dev_tmp_kernel_done failed for device %d\n",
                            __func__, p->devices[i]);
+            ggml_cuda_ar_pipeline_free(p);
+            return nullptr;
+        }
+        if (cudaEventCreateWithFlags(&p->nway_app[i], cudaEventDisableTiming) != cudaSuccess ||
+            cudaEventCreateWithFlags(&p->nway_d2h[i], cudaEventDisableTiming) != cudaSuccess ||
+            cudaEventCreateWithFlags(&p->nway_read_done[i], cudaEventDisableTiming) != cudaSuccess ||
+            cudaEventCreateWithFlags(&p->nway_done[i], cudaEventDisableTiming) != cudaSuccess) {
+            GGML_LOG_ERROR("%s: cudaEventCreate (n-party) failed for device %d\n", __func__, p->devices[i]);
             ggml_cuda_ar_pipeline_free(p);
             return nullptr;
         }
@@ -3598,7 +3631,10 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(const int * devices, size_t n
     // cross-device use would silently read the wrong memory, so bail out to the
     // generic AllReduce instead.
     {
-        const ggml_cuda_ar_host_mapping * shared[] = { &p->arrival, &p->ctl, &p->host_buf[0], &p->host_buf[1] };
+        std::vector<const ggml_cuda_ar_host_mapping *> shared = { &p->arrival, &p->ctl };
+        for (size_t i = 0; i < n_devices; ++i) {
+            shared.push_back(&p->host_buf[i]);
+        }
         for (const ggml_cuda_ar_host_mapping * m : shared) {
             if (m->dev != m->host) {
                 GGML_LOG_WARN("%s: mapped host pointer is not device-uniform (host=%p dev=%p); "
@@ -3611,23 +3647,39 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(const int * devices, size_t n
     }
 
     // Duplex transport selection.  GGML_CUDA_AR_TRANSPORT = p2p | host | copy.
-    // Default: p2p when device 1 can enable peer access to device 0's memory,
-    // else host.  "copy" is the legacy synchronous copy-engine path, kept
-    // selectable so a baseline can be re-run.
+    // Duplex roles come from a runtime peer-access query per ordered pair (2-party only):
+    // tx (the rank whose device maps the other rank's memory and pushes into / pulls from it)
+    // is devices[1] when it can reach devices[0] -- tried first, so a layout where both
+    // directions work is unchanged -- else devices[0] when it can reach devices[1].
+    // Default: p2p when some direction is accessible, else host.  "copy" is the legacy
+    // synchronous copy-engine path, kept selectable so a baseline can be re-run.
     {
         bool peer_ok = false;
-        {
-            int can = 0;
-            ggml_cuda_set_device(p->devices[1]);
-            if (cudaDeviceCanAccessPeer(&can, p->devices[1], p->devices[0]) == cudaSuccess && can) {
-                cudaError_t rc = cudaDeviceEnablePeerAccess(p->devices[0], 0);
+        if (n_devices == 2) {
+            auto can_access = [p](int from, int to) -> bool {
+                int can = 0;
+                ggml_cuda_set_device(p->devices[from]);
+                const bool ok = cudaDeviceCanAccessPeer(&can, p->physical_devices[from], p->physical_devices[to]) == cudaSuccess && can;
+                (void) cudaGetLastError();
+                return ok;
+            };
+            int tx = -1;
+            if (can_access(1, 0)) {
+                tx = 1;
+            } else if (can_access(0, 1)) {
+                tx = 0;
+            }
+            if (tx >= 0) {
+                const int rx = 1 - tx;
+                p->p2p_tx = tx;
+                p->p2p_rx = rx;
+                ggml_cuda_set_device(p->devices[tx]);
+                cudaError_t rc = cudaDeviceEnablePeerAccess(p->physical_devices[rx], 0);
                 if (rc == cudaErrorPeerAccessAlreadyEnabled) {
                     rc = cudaSuccess;
                 }
                 (void) cudaGetLastError();
                 peer_ok = rc == cudaSuccess;
-            } else {
-                (void) cudaGetLastError();
             }
         }
 
@@ -3639,8 +3691,8 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(const int * devices, size_t n
             p->transport = GGML_CUDA_AR_TRANSPORT_HOST;
         } else if (env_str == "p2p") {
             if (!peer_ok) {
-                GGML_LOG_WARN("%s: GGML_CUDA_AR_TRANSPORT=p2p but device %d cannot access device %d memory; using host\n",
-                              __func__, p->devices[1], p->devices[0]);
+                GGML_LOG_WARN("%s: GGML_CUDA_AR_TRANSPORT=p2p but no duplex peer-access direction is available "
+                              "(n_devices=%d); using host\n", __func__, (int) n_devices);
             }
             p->transport = peer_ok ? GGML_CUDA_AR_TRANSPORT_P2P : GGML_CUDA_AR_TRANSPORT_HOST;
         } else {
@@ -3650,13 +3702,21 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(const int * devices, size_t n
             p->transport = peer_ok ? GGML_CUDA_AR_TRANSPORT_P2P : GGML_CUDA_AR_TRANSPORT_HOST;
         }
 
-        // dev0 -> dev1 leg strategy.  GGML_CUDA_AR_P2P_PULL: 0 (default) =
+        if (n_devices > 2 && p->transport == GGML_CUDA_AR_TRANSPORT_COPY) {
+            // The n-party path (ggml_cuda_ar_allreduce_nway) runs every op; the duplex buffers are
+            // allocated for any non-copy transport, so use host rather than leave them unallocated.
+            GGML_LOG_WARN("%s: GGML_CUDA_AR_TRANSPORT=copy is 2-party only for n_devices=%d; using host\n",
+                          __func__, (int) n_devices);
+            p->transport = GGML_CUDA_AR_TRANSPORT_HOST;
+        }
+
+        // rx -> tx leg strategy.  GGML_CUDA_AR_P2P_PULL: 0 (default) =
         // host-staged bounce (the previously shipped behaviour), 1 =
         // dedicated pull-copy kernel on r1's in-stream (measured to regress
         // 8k prefill from ~1024 to ~852 t/s on the rig -- the pull kernel
-        // occupies the critical card's CUs on a latency-bound peer read
+        // occupies the latency-critical device's CUs on a latency-bound peer read
         // where host staging uses idle DMA engines -- kept for A/B, not the
-        // default), 2 = r1's unpack kernel reads r0's send buffer directly
+        // default), 2 = r1's unpack kernel reads rx's send buffer directly
         // in end(). Only meaningful when p2p was actually selected above
         // (peer_ok); an A/B without a rebuild.
         {
@@ -3681,8 +3741,8 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(const int * devices, size_t n
         // This was previously forced to 0 here, routing every size class
         // through the async path, on the theory that the duplex transports
         // made the chunked kernel redundant.  Measured on 2026-09-08
-        // (mad-lab-main, R9700 + RX 6900 XT over TB3, Qwen3.8-27B Q8,
-        // -sm tensor -ts 68/32), that cost decode and bought nothing:
+        // (two-GPU rig, peer link over an external bus, 27B-class Q8, tensor split 68/32),
+        // that cost decode and bought nothing:
         //
         //   arm                      pp512 t/s   tg128 t/s
         //   copy (threshold 1 MiB)      612        20.66
@@ -3711,7 +3771,7 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(const int * devices, size_t n
         // GPU_MAX_HW_QUEUES=2 a third stream lands on the compute queue by round-robin and
         // its cross-device waits ("in<-sent_peer") become barrier packets in front of the
         // other slot's compute. Measured on qwen38-27b-ml84-tp 8k: every extra stream on
-        // the TB3 card costs (expander side stream -160 pp; priority AR streams -50%).
+        // the peer-attached device costs (expander side stream -160 pp; priority AR streams -50%).
         // =0 restores the separate in-stream.
         static const bool single_stream = [] {
             const char * e = std::getenv("GGML_CUDA_AR_SINGLE_STREAM");
@@ -3757,11 +3817,11 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(const int * devices, size_t n
         }
     }
 
-    const char * transport_name =
+    const char * transport_name = n_devices > 2 ? "n-party staged via pinned host (synchronous)" :
         p->transport == GGML_CUDA_AR_TRANSPORT_P2P  ?
-            (p->p2p_pull_mode == GGML_CUDA_AR_P2P_PULL_COPY_KERNEL   ? "p2p (r1 pushes into r0, r1 in-stream pull-copy kernel reads r0's send buffer)" :
-             p->p2p_pull_mode == GGML_CUDA_AR_P2P_PULL_DIRECT_UNPACK ? "p2p (r1 pushes into r0, r1 unpack-kernel reads r0's send buffer directly in end())" :
-                                                                       "p2p (r1 pushes into r0, r1 pulls via host staging)") :
+            (p->p2p_pull_mode == GGML_CUDA_AR_P2P_PULL_COPY_KERNEL   ? "p2p (tx pushes into rx, tx in-stream pull-copy kernel reads rx's send buffer)" :
+             p->p2p_pull_mode == GGML_CUDA_AR_P2P_PULL_DIRECT_UNPACK ? "p2p (tx pushes into rx, tx unpack-kernel reads rx's send buffer directly in end())" :
+                                                                       "p2p (tx pushes into rx, tx pulls via host staging)") :
         p->transport == GGML_CUDA_AR_TRANSPORT_HOST ? "host (duplex via host staging)" :
                                                       "copy (legacy copy-engine bounce)";
     GGML_LOG_INFO("%s: initialized AllReduce pipeline: %zu GPUs, "
@@ -3772,20 +3832,23 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(const int * devices, size_t n
                   8.0 * p->wire_codec->bytes_per_block / p->wire_codec->elements_per_block,
                   ggml_type_name(p->chunk_wire));
 
+    if (p->transport == GGML_CUDA_AR_TRANSPORT_P2P) {
+        GGML_LOG_INFO("%s: duplex roles: tx=rank %d (device %d) pushes into rx=rank %d (device %d)\n",
+                      __func__, p->p2p_tx, p->devices[p->p2p_tx], p->p2p_rx, p->devices[p->p2p_rx]);
+    }
+
     // Chunked-kernel spin budget: GGML_CUDA_AR_SPIN_BUDGET_S, seconds as a
     // double; 0 disables (spin unbounded, the original behaviour). Converted
     // per device to wall_clock64() ticks (hipDeviceAttributeWallClockRate is
-    // in kHz and differs between gfx1030 and gfx1201) so the kernel launch
+    // in kHz and differs between GPU generations) so the kernel launch
     // just passes a plain uint64_t.
     {
         const double spin_budget_s = ggml_cuda_ar_env_f64("GGML_CUDA_AR_SPIN_BUDGET_S", 10.0);
         for (int i = 0; i < p->n_devices; ++i) {
             int khz = 0;
 #if defined(GGML_USE_HIP)
-            if (hipDeviceGetAttribute(&khz, hipDeviceAttributeWallClockRate, p->devices[i]) != hipSuccess || khz <= 0) {
-                khz = 100000; // 100 MHz, the GCN/RDNA2 s_memrealtime rate
-                (void) hipGetLastError();
-            }
+            // Raw query on the physical ordinal; wp_wall_clock_khz holds the documented 100 MHz fallback.
+            khz = (int) wp_wall_clock_khz(p->physical_devices[i]);
 #else
             // No wall_clock64() outside HIP: the kernel uses a flat iteration
             // cap and this rate only scales the debug-dump elapsed_ms.
@@ -3911,6 +3974,12 @@ void ggml_cuda_ar_pipeline_free(ggml_cuda_ar_pipeline * p) {
         if (p->dev_tmp_kernel_done[i]) {
             ggml_cuda_set_device(p->devices[i]);
             CUDA_CHECK(cudaEventDestroy(p->dev_tmp_kernel_done[i]));
+        }
+        if (p->nway_app[i] || p->nway_d2h[i] || p->nway_read_done[i] || p->nway_done[i]) {
+            ggml_cuda_set_device(p->devices[i]);
+            for (cudaEvent_t ev : { p->nway_app[i], p->nway_d2h[i], p->nway_read_done[i], p->nway_done[i] }) {
+                if (ev) { CUDA_CHECK(cudaEventDestroy(ev)); }
+            }
         }
         if (p->streams[i]) {
             ggml_cuda_set_device(p->devices[i]);
@@ -4298,7 +4367,7 @@ static bool ggml_cuda_ar_allreduce_sync(
         // the duplex path's cross-device cudaStreamWaitEvent()s (dx end()),
         // so with a dx op in flight (GGML_META_OVERLAP rolling) one rank's
         // spinner can queue behind a wait that transitively depends on the
-        // other rank draining past ITS spinner -- both cards busy, neither
+        // other rank draining past ITS spinner -- both devices busy, neither
         // arrival ring advancing, the 09-13/09-15/09-16 freezes. Running it
         // on the pipeline's own non-blocking AR stream (the copy-engine path's
         // existing handshake: ev.app compute->AR, ev.ker AR->compute) keeps
@@ -4453,7 +4522,7 @@ static void ggml_cuda_ar_dx_add(T_dst * dst, const T_src * src, int64_t ne, cuda
 //
 // Purpose: measure the throughput ceiling of ANY wire-compression scheme
 // before writing an encoder.  Encode+decode cost would land on the
-// TB3-attached 6900XT, which is already the contended card, so "fewer bytes
+// peer-attached device, which is already the contended one, so "fewer bytes
 // is faster" is a hypothesis, not a given.  If a 4x byte cut does not buy
 // meaningful throughput here, no encoder is worth writing.
 //
@@ -4546,11 +4615,11 @@ static void ggml_cuda_ar_dump_partials(
 // GGML_CUDA_AR_P2P_PULL=1 (not the default -- see the transport comment above
 // for the measured regression that kept it opt-in): coalesced peer-read copy
 // for the
-// dev0 -> dev1 leg.  Launched on r1's in-stream; reads r0's send buffer
-// directly through the peer mapping (dev1->dev0 peer access) and writes it
+// rx -> tx leg.  Launched on r1's in-stream; reads rx's send buffer
+// directly through the peer mapping (tx->rx peer access) and writes it
 // into r1's local receive buffer -- the plain cudaMemcpyPeerAsync this
-// replaces segfaults with the destination on r1 on this link (Thunderbolt-
-// attached, small BAR), so the transfer engine can't be used for this
+// replaces segfaults with the destination on r1 on this link (external link,
+// small BAR), so the transfer engine can't be used for this
 // direction; a kernel-side peer read does work, measured ~2.4-2.5 GB/s.
 //
 // 128-bit (uint4) loads/stores, one lane per 16B chunk.  dx_send/dx_recv
@@ -4596,8 +4665,8 @@ static void ggml_cuda_ar_pull_copy(void * dst, const void * src, size_t nbytes, 
     CUDA_CHECK(cudaGetLastError());
 }
 
-// Phase C H2D into r1: one cudaMemcpyAsync of the whole payload stalls 9070
-// kernels 5.5x (h2d_size.hip, 2026-09-18). Same 100% link duty cycle at 64 KiB
+// Phase C H2D into r1: one cudaMemcpyAsync of the whole payload stalls the peer-attached
+// device's kernels 5.5x (h2d_size.hip, 2026-09-18). Same 100% link duty cycle at 64 KiB
 // transactions is only 1.55x. GGML_CUDA_AR_H2D_CHUNK_KB=0 (default) keeps the
 // single copy; set 64 to issue back-to-back 64 KiB H2Ds on the in-stream.
 static size_t ggml_cuda_ar_h2d_chunk_bytes() {
@@ -4636,6 +4705,126 @@ static void ggml_cuda_ar_h2d(void * dst, const void * src, size_t nbytes, cudaSt
     }
 }
 
+// ---------------------------------------------------------------------------
+// N-party path (n_devices > 2): synchronous, staged through pinned host memory.
+//
+// The duplex, chunked and copy-engine paths are 2-party protocols (peer = 1 - i, the tx/rx
+// pair, two-slot fences), so begin() routes every n > 2 call here before reaching them.
+// Per chunk of at most copy_bytes:
+//   stage 1 (every device, on its AR stream): wait for the other devices' reads of its staging
+//           buffer from the previous chunk/op, zero the chunk if the shard is inactive, D2H the
+//           chunk into host_large[i], record nway_d2h[i].
+//   stage 3 (every device, on its AR stream): for j = 0..n-1 in rank order: wait for nway_d2h[j]
+//           (j != i); j == 0 H2Ds straight into the tensor, j > 0 H2Ds into dev_tmp and adds it.
+//           Record nway_read_done[i] (this device is done reading the peers' staging buffers).
+// Each compute stream waits for its nway_done[i] at the end. Nothing blocks the host.
+//
+// Every device evaluates the same expression c_0 + c_1 + ... + c_{n-1}, in the same order, on the
+// same staged bytes, so the result is bit-identical on all devices and from run to run. The sum is
+// done in the tensor's own type (no BF16 wire round-trip). Correctness first; untested on hardware
+// with more than two GPUs (the development machine has two).
+// ---------------------------------------------------------------------------
+static bool ggml_cuda_ar_allreduce_nway(
+        ggml_cuda_ar_pipeline * p,
+        ggml_backend_t        * backends,
+        ggml_tensor           ** tensors) {
+    const int n = p->n_devices;
+    GGML_ASSERT(n > 2 && n <= GGML_CUDA_MAX_DEVICES);
+
+    const ggml_type type = tensors[0]->type;
+    GGML_ASSERT(type == GGML_TYPE_F32 || type == GGML_TYPE_F16 || type == GGML_TYPE_BF16);
+    const int64_t ne = ggml_nelements(tensors[0]);
+    GGML_ASSERT(ne > 0);
+    const size_t type_size = ggml_type_size(type);
+
+    ggml_backend_cuda_context * cuda_ctx[GGML_CUDA_MAX_DEVICES] = {};
+    bool compute_flag[GGML_CUDA_MAX_DEVICES] = {};
+    for (int i = 0; i < n; ++i) {
+        cuda_ctx[i] = static_cast<ggml_backend_cuda_context *>(backends[i]->context);
+        GGML_ASSERT(cuda_ctx[i]->device == p->devices[i]);
+        GGML_ASSERT(tensors[i]->type == type && ggml_nelements(tensors[i]) == ne);
+        compute_flag[i] = (tensors[i]->flags & GGML_TENSOR_FLAG_COMPUTE) != 0;
+    }
+    ggml_cuda_ar_watchdog_touch(p);
+
+    // Each AR stream starts after its compute stream has produced the reduce input.
+    for (int i = 0; i < n; ++i) {
+        ggml_cuda_set_device(p->devices[i]);
+        CUDA_CHECK(cudaEventRecord(p->nway_app[i], cuda_ctx[i]->stream()));
+        CUDA_CHECK(cudaStreamWaitEvent(p->streams[i], p->nway_app[i]));
+    }
+
+    const int64_t chunk_max = (int64_t) (p->copy_bytes / type_size);
+    GGML_ASSERT(chunk_max > 0);
+    for (int64_t start = 0; start < ne; start += chunk_max) {
+        const int64_t this_ne    = std::min(chunk_max, ne - start);
+        const size_t  this_bytes = (size_t) this_ne * type_size;
+        const size_t  off        = (size_t) start * type_size;
+
+        // Stage 1: D2H this device's chunk into its own staging buffer.
+        for (int i = 0; i < n; ++i) {
+            ggml_cuda_set_device(p->devices[i]);
+            cudaStream_t s = p->streams[i];
+            if (p->nway_read_valid) {
+                for (int j = 0; j < n; ++j) {
+                    if (j != i) {
+                        CUDA_CHECK(cudaStreamWaitEvent(s, p->nway_read_done[j]));
+                    }
+                }
+            }
+            char * data = static_cast<char *>(tensors[i]->data) + off;
+            if (!compute_flag[i]) {
+                CUDA_CHECK(cudaMemsetAsync(data, 0, this_bytes, s));
+            }
+            CUDA_CHECK(cudaMemcpyAsync(p->host_large[i].host, data, this_bytes, cudaMemcpyDeviceToHost, s));
+            CUDA_CHECK(cudaEventRecord(p->nway_d2h[i], s));
+        }
+
+        // Stage 3: reduce the n staged chunks in rank order, identically on every device.
+        for (int i = 0; i < n; ++i) {
+            ggml_cuda_set_device(p->devices[i]);
+            cudaStream_t s = p->streams[i];
+            char * data = static_cast<char *>(tensors[i]->data) + off;
+            for (int j = 0; j < n; ++j) {
+                if (j != i) {
+                    CUDA_CHECK(cudaStreamWaitEvent(s, p->nway_d2h[j]));
+                }
+                if (j == 0) {
+                    CUDA_CHECK(cudaMemcpyAsync(data, p->host_large[0].host, this_bytes, cudaMemcpyHostToDevice, s));
+                    continue;
+                }
+                CUDA_CHECK(cudaMemcpyAsync(p->dev_tmp[i], p->host_large[j].host, this_bytes, cudaMemcpyHostToDevice, s));
+                switch (type) {
+                    case GGML_TYPE_F32:
+                        ggml_cuda_ar_dx_add<float, float>(reinterpret_cast<float *>(data),
+                            reinterpret_cast<const float *>(p->dev_tmp[i]), this_ne, s);
+                        break;
+                    case GGML_TYPE_F16:
+                        ggml_cuda_ar_dx_add<half, half>(reinterpret_cast<half *>(data),
+                            reinterpret_cast<const half *>(p->dev_tmp[i]), this_ne, s);
+                        break;
+                    case GGML_TYPE_BF16:
+                        ggml_cuda_ar_dx_add<nv_bfloat16, nv_bfloat16>(reinterpret_cast<nv_bfloat16 *>(data),
+                            reinterpret_cast<const nv_bfloat16 *>(p->dev_tmp[i]), this_ne, s);
+                        break;
+                    default:
+                        GGML_ABORT("%s: unsupported type %s", __func__, ggml_type_name(type));
+                }
+            }
+            CUDA_CHECK(cudaEventRecord(p->nway_read_done[i], s));
+        }
+        p->nway_read_valid = true;
+    }
+
+    // The compute streams resume only after the reduced tensors are written.
+    for (int i = 0; i < n; ++i) {
+        ggml_cuda_set_device(p->devices[i]);
+        CUDA_CHECK(cudaEventRecord(p->nway_done[i], p->streams[i]));
+        CUDA_CHECK(cudaStreamWaitEvent(cuda_ctx[i]->stream(), p->nway_done[i]));
+    }
+    return true;
+}
+
 bool ggml_cuda_ar_allreduce_begin(
         ggml_cuda_ar_pipeline * p,
         ggml_backend_t        * backends,
@@ -4655,6 +4844,10 @@ bool ggml_cuda_ar_allreduce_begin(
     const long long wp_trace_subgraph = wp_tracing ? wp_tp_trace_current_subgraph(wp_trace_slot) : -1;
 
     const int n = p->n_devices;
+    if (n > 2) {
+        // N-party: synchronous staged path (op stays not pending). The protocols below are 2-party.
+        return ggml_cuda_ar_allreduce_nway(p, backends, tensors);
+    }
     GGML_ASSERT(n == 2);
 
     const ggml_type input_type = tensors[0]->type;
@@ -4743,6 +4936,8 @@ bool ggml_cuda_ar_allreduce_begin(
 
     const size_t slot_off = (size_t) slot * p->dx_bytes;
     const bool   p2p      = p->transport == GGML_CUDA_AR_TRANSPORT_P2P;
+    const int    tx       = p->p2p_tx;   // duplex roles (2-party): peer-memory mapper / receiver
+    const int    rx       = p->p2p_rx;
 
     ggml_backend_cuda_context * cuda_ctx[2] = {};
     bool compute_flag[2] = {};
@@ -4763,14 +4958,14 @@ bool ggml_cuda_ar_allreduce_begin(
         // its compute stream. No-op unless MAD_META_GPUTIME=1.
         const uint64_t mgt_pack_row = mad_meta_gputime::mark_begin(
             backends[i], mad_meta_gputime::KIND_AR_PACK, op->trace_slot, -1, (long long) op_id);
-        if (p2p && p->p2p_pull_mode != GGML_CUDA_AR_P2P_PULL_HOST && i == 0 && hp_ok) {
+        if (p2p && p->p2p_pull_mode != GGML_CUDA_AR_P2P_PULL_HOST && i == rx && hp_ok) {
             // Pull modes (1, 2): r0 never stages this slot's send buffer out
             // in Phase B/C below, so there is no same-device "out-stream
             // drained" event to ride on -- the wait has to be explicit and
             // cross-device, on whatever r1 op last consumed this slot
             // (op-2) directly: the pull-copy kernel's completion (mode 1)
             // or the unpack kernel's completion (mode 2).
-            const ggml_cuda_ar_dx_slot & prev = p->dx_ev[1][hp];
+            const ggml_cuda_ar_dx_slot & prev = p->dx_ev[tx][hp];
             if (p->p2p_pull_mode == GGML_CUDA_AR_P2P_PULL_COPY_KERNEL) {
                 if (prev.recvd_valid) {
                     ggml_cuda_ar_wait_logged(cs, prev.recvd, "cs0<-recvd1(pull-copy,op-2)", op_id, p->devices[i]);
@@ -4810,7 +5005,7 @@ bool ggml_cuda_ar_allreduce_begin(
         ggml_cuda_ar_dx_slot & ev  = p->dx_ev[i][h];
         const char *          send = p->dx_send[i] + slot_off;
 
-        if (p2p && p->p2p_pull_mode != GGML_CUDA_AR_P2P_PULL_HOST && i == 0) {
+        if (p2p && p->p2p_pull_mode != GGML_CUDA_AR_P2P_PULL_HOST && i == rx) {
             // Nothing to enqueue: r1 pulls this slot itself, either via a
             // pull-copy kernel in Phase C (mode 1) or directly inside its
             // unpack kernel in end() (mode 2) -- r0 never stages it out.
@@ -4825,14 +5020,14 @@ bool ggml_cuda_ar_allreduce_begin(
         const uint64_t mgt_xfer_out_row = mad_meta_gputime::mark_begin(
             backends[i], mad_meta_gputime::KIND_AR_XFER, op->trace_slot, -1, (long long) op_id);
         ggml_cuda_ar_wait_logged(out, ev.app, "out<-app(own,this op)", op_id, p->devices[i]);
-        if (p2p && i == 1) {
+        if (p2p && i == tx) {
             // Push straight into r0's receive slot.  r0's add kernel from the
             // op that last used this slot must be done reading it.
-            if (hp_ok && p->dx_ev[0][hp].freed_valid) {
-                ggml_cuda_ar_wait_logged(out, p->dx_ev[0][hp].freed, "out1<-freed0(op-2)", op_id, p->devices[i]);
+            if (hp_ok && p->dx_ev[rx][hp].freed_valid) {
+                ggml_cuda_ar_wait_logged(out, p->dx_ev[rx][hp].freed, "out1<-freed0(op-2)", op_id, p->devices[i]);
             }
             CUDA_CHECK(cudaMemcpyPeerAsync(
-                p->dx_recv[0] + slot_off, p->devices[0], send, p->devices[1], xfer_nbytes, out));
+                p->dx_recv[rx] + slot_off, p->physical_devices[rx], send, p->physical_devices[tx], xfer_nbytes, out));
         } else {
             // D2H into our staging slot.  The peer's in-stream must be done
             // pulling the previous contents of this staging slot.
@@ -4859,12 +5054,12 @@ bool ggml_cuda_ar_allreduce_begin(
     // p2p+pull mode 1 or host transport; r1 on p2p+pull mode 2 does neither
     // -- handled entirely in end()).
     for (int i = 0; i < n; ++i) {
-        if (p2p && i == 0) {
+        if (p2p && i == rx) {
             continue;
         }
-        const bool pull_copy_kernel = p2p && p->p2p_pull_mode == GGML_CUDA_AR_P2P_PULL_COPY_KERNEL && i == 1;
-        if (p2p && p->p2p_pull_mode == GGML_CUDA_AR_P2P_PULL_DIRECT_UNPACK && i == 1) {
-            // r1's unpack_accumulate kernel in end() reads dx_send[0]
+        const bool pull_copy_kernel = p2p && p->p2p_pull_mode == GGML_CUDA_AR_P2P_PULL_COPY_KERNEL && i == tx;
+        if (p2p && p->p2p_pull_mode == GGML_CUDA_AR_P2P_PULL_DIRECT_UNPACK && i == tx) {
+            // r1's unpack_accumulate kernel in end() reads dx_send[rx]
             // directly (peer-mapped) instead of pulling into dx_recv[1] via
             // any copy here.
             continue;
@@ -4881,8 +5076,8 @@ bool ggml_cuda_ar_allreduce_begin(
         if (pull_copy_kernel) {
             // r0 recorded no "sent" event this op (Phase B skipped its D2H
             // entirely) -- wait for r0's pack kernel to have finished
-            // writing dx_send[0] instead, cross-device.
-            ggml_cuda_ar_wait_logged(in, p->dx_ev[0][h].app, "in1<-app0(pull-copy,this op)", op_id, p->devices[i]);
+            // writing dx_send[rx] instead, cross-device.
+            ggml_cuda_ar_wait_logged(in, p->dx_ev[rx][h].app, "in1<-app0(pull-copy,this op)", op_id, p->devices[i]);
         } else {
             ggml_cuda_ar_wait_logged(in, p->dx_ev[peer][h].sent, "in<-sent_peer(this op)", op_id, p->devices[i]);
         }
@@ -4890,10 +5085,10 @@ bool ggml_cuda_ar_allreduce_begin(
             ggml_cuda_ar_wait_logged(in, p->dx_ev[i][hp].freed, "in<-freed_own(op-2)", op_id, p->devices[i]);
         }
         if (pull_copy_kernel) {
-            // Coalesced peer-read copy: reads dx_send[0] (r0, peer-mapped)
+            // Coalesced peer-read copy: reads dx_send[rx] (r0, peer-mapped)
             // directly instead of an H2D from host staging -- see the
             // kernel comment above ggml_cuda_ar_pull_copy_kernel.
-            ggml_cuda_ar_pull_copy(p->dx_recv[i] + slot_off, p->dx_send[0] + slot_off, xfer_nbytes, in);
+            ggml_cuda_ar_pull_copy(p->dx_recv[i] + slot_off, p->dx_send[rx] + slot_off, xfer_nbytes, in);
         } else {
             ggml_cuda_ar_h2d(p->dx_recv[i] + slot_off, p->dx_staging[peer].host + slot_off, xfer_nbytes, in);
         }
@@ -4944,6 +5139,8 @@ bool ggml_cuda_ar_allreduce_end(
     const int    slot     = op->slot;
     const size_t slot_off = (size_t) slot * p->dx_bytes;
     const bool   p2p      = p->transport == GGML_CUDA_AR_TRANSPORT_P2P;
+    const int    tx       = p->p2p_tx;   // duplex roles (2-party): peer-memory mapper / receiver
+    const int    rx       = p->p2p_rx;
 
     for (int i = 0; i < n; ++i) {
         const int peer = 1 - i;
@@ -4954,19 +5151,19 @@ bool ggml_cuda_ar_allreduce_end(
         ggml_cuda_ar_dx_slot & ev = p->dx_ev[i][op->hist];
 
         // Mode 2 (GGML_CUDA_AR_P2P_PULL_DIRECT_UNPACK) only: r1's unpack
-        // kernel below reads dx_send[0] directly instead of a local
+        // kernel below reads dx_send[rx] directly instead of a local
         // dx_recv[1] that Phase C would otherwise have filled. Mode 1 (the
         // pull-copy kernel) already filled dx_recv[1] in Phase C on
         // r1's in-stream and recorded ev.recvd there exactly like the
         // host-staging path does, so it needs none of this special-casing --
         // end() cannot tell modes 0 and 1 apart, by design (keeps the
         // transfer off r1's compute stream either way).
-        const bool direct_unpack = p2p && p->p2p_pull_mode == GGML_CUDA_AR_P2P_PULL_DIRECT_UNPACK && i == 1;
+        const bool direct_unpack = p2p && p->p2p_pull_mode == GGML_CUDA_AR_P2P_PULL_DIRECT_UNPACK && i == tx;
 
         // Own outbound done (send slot reusable, and for r0/p2p its staging
         // read is what the peer's pull ordered on) + peer data landed.
         wp_op_profile_span_begin(p->devices[i], cs);
-        if (p2p && p->p2p_pull_mode != GGML_CUDA_AR_P2P_PULL_HOST && i == 0) {
+        if (p2p && p->p2p_pull_mode != GGML_CUDA_AR_P2P_PULL_HOST && i == rx) {
             // r0 recorded no outbound event this op (Phase B skipped the D2H
             // entirely) -- send-buffer reuse is fenced instead by r1's
             // consumption of it: the pull-copy kernel's completion (mode 1,
@@ -4977,19 +5174,19 @@ bool ggml_cuda_ar_allreduce_end(
         } else {
             ggml_cuda_ar_wait_logged(cs, ev.sent, "cs<-sent_own(end)", op->op_id, p->devices[i]);
         }
-        if (p2p && i == 0) {
+        if (p2p && i == rx) {
             ggml_cuda_ar_wait_logged(cs, p->dx_ev[peer][op->hist].sent, "cs0<-sent1(end,r1 push)", op->op_id, p->devices[i]);
         } else if (direct_unpack) {
-            // Peer data landed = r0's pack kernel finished writing dx_send[0];
+            // Peer data landed = r0's pack kernel finished writing dx_send[rx];
             // the unpack kernel below reads it directly (peer-mapped), so
             // there is no local recv-buffer fill to wait on.
-            ggml_cuda_ar_wait_logged(cs, p->dx_ev[0][op->hist].app, "cs1<-app0(end,pull read)", op->op_id, p->devices[i]);
+            ggml_cuda_ar_wait_logged(cs, p->dx_ev[rx][op->hist].app, "cs1<-app0(end,pull read)", op->op_id, p->devices[i]);
         } else {
             ggml_cuda_ar_wait_logged(cs, ev.recvd, "cs<-recvd_own(end)", op->op_id, p->devices[i]);
         }
         wp_op_profile_span_end(p->devices[i], cs, "AR_END_WAIT");
 
-        const char * recv = direct_unpack ? (p->dx_send[0] + slot_off) : (p->dx_recv[i] + slot_off);
+        const char * recv = direct_unpack ? (p->dx_send[rx] + slot_off) : (p->dx_recv[i] + slot_off);
         const ggml_cuda_ar_codec * codec = ggml_cuda_ar_codec_from_type(op->wire_type);
         if (codec == nullptr) {
             GGML_ABORT("%s: no codec registered for wire type %d", __func__, (int) op->wire_type);

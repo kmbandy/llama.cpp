@@ -129,14 +129,14 @@ std::string pipe_tp_hello_mismatch(const pipe_tp_hello & mine, const pipe_tp_hel
     // half of the check that must NOT be an equality - it is the one thing the ranks are allowed,
     // and required, to disagree about.
     if (mine.rank_first == theirs.rank_first) {
-        snprintf(buf, sizeof(buf), "both ranks claim world device %u as their first device",
+        snprintf(buf, sizeof(buf), "both ranks claim world index %u as their first device",
                  mine.rank_first);
         return buf;
     }
     const pipe_tp_hello & lo = mine.rank_first < theirs.rank_first ? mine   : theirs;
     const pipe_tp_hello & hi = mine.rank_first < theirs.rank_first ? theirs : mine;
     if (lo.rank_first != 0) {
-        snprintf(buf, sizeof(buf), "no rank owns world device 0 (lowest rank_first is %u)", lo.rank_first);
+        snprintf(buf, sizeof(buf), "no rank starts the world at index 0 (lowest rank_first is %u)", lo.rank_first);
         return buf;
     }
     if (lo.rank_first + lo.n_local != hi.rank_first) {

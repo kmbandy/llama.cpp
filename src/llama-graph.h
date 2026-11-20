@@ -1579,7 +1579,7 @@ struct llm_graph_context {
                                               int32_t       chunk_index,
                                               bool          last_chunk) const;
 
-    // key = il * 8 + (row_group_idx + 1), i.e. one 8-key block per layer for row_group_idx -1..3; mutable because build_moe_ffn is const.
+    // key = il * k_local_partial_stride + (row_group_idx + 1) (llama-graph.cpp), one block per layer for row_group_idx -1..3; mutable because build_moe_ffn is const.
     mutable std::vector<std::pair<int64_t, ggml_tensor *>> local_expert_partials;
     // WP_LOCAL_PHASED_FORK: dead-end SIGNAL nodes of the local node, expanded where its partial is consumed (POST)
     mutable std::vector<std::pair<int64_t, ggml_tensor *>> local_expert_deferred;
