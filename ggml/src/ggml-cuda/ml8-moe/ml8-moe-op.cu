@@ -217,6 +217,27 @@ void wt_arm(ml8_moe::gemm_args & a, const void * off_gate_key, hipStream_t strea
     a.fill_off1  = b.role_off[1];
 }
 
+// WP_WAIT_TS_FILE: end-of-node stamp, launched after the node's last expert kernel (and its combine tail) on the same
+// stream. Fixed pointer args, no allocation (HIP-graph-capture safe). wp_wts_rec has no layer field, so the record
+// carries only dev | kind << 8; t_enter = t_ok = this device's wall clock.
+static __global__ void wt_expert_done_kernel(wp_wts_rec * wts_ring, uint32_t * wts_ctr, uint32_t wts_dev) {
+    if (threadIdx.x != 0 || blockIdx.x != 0) {
+        return;
+    }
+    const uint64_t t = wall_clock64();
+    wp_wts_stamp(wts_ring, wts_ctr, wts_dev | (WP_WTS_EXPERT_DONE << 8), t, t);
+}
+
+// Null ring (WP_WAIT_TS_FILE unset) -> no launch at all.
+static void wt_expert_done(hipStream_t stream) {
+    int wdev = 0; (void) hipGetDevice(&wdev);
+    wp_wts_rec * wring = nullptr; uint32_t * wctr = nullptr; wp_wts_dev(wdev, &wring, &wctr);
+    if (wring == nullptr) {
+        return;
+    }
+    wt_expert_done_kernel<<<1, 1, 0, stream>>>(wring, wctr, (uint32_t) wdev);
+}
+
 // ML8_MOE_HOST_STREAM=1 (default off, read once): MT=1 GEMM blocks of host-resident experts (offset outside the
 // arena) load their LUT into LDS once, and the route's tile list is stably reordered host experts first, so their PCIe
 // streaming starts with the launch and overlaps the resident tiles. Only block order and load source change.
@@ -629,10 +650,12 @@ void ggml_cuda_ml8_moe_ffn(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
         ML8_MOE_CHECK(ml8_moe::ml8_moe_combine_pack(y.get(), inv.get(), (const float *) rw->data, sink.result_f32,
                                                     sink.packed_out, sink.flag, sink.counter, sink.seq, T, top_k,
                                                     kNEmbd, stream));
+        wt_expert_done(stream);   // WP_WAIT_TS_FILE: end of this node's expert work (fused decode tail)
         return;
     }
     ML8_MOE_CHECK(ml8_moe::ml8_moe_combine(y.get(), inv.get(), (const float *) rw->data, nullptr,
                                            (uint16_t *) dst->data, T, top_k, kNEmbd, stream));
+    wt_expert_done(stream);   // WP_WAIT_TS_FILE: end of this node's expert work (standard tail)
 }
 
 #undef ML8_MOE_CHECK

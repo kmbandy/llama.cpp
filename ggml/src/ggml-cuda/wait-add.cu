@@ -43,8 +43,9 @@ static wp_wts_state * wp_wts() {
                     for (;;) {
                         wp_wts_rec * r = &s->ring[(size_t) d * k_wp_wts_cap + (cur[d] % k_wp_wts_cap)];
                         if (__atomic_load_n(&r->valid, __ATOMIC_ACQUIRE) != (uint32_t) (cur[d] + 1)) break;
-                        if (out) fprintf(out, "WTS %d %llu %llu %llu\n", d, (unsigned long long) cur[d],
-                                         (unsigned long long) r->t_enter, (unsigned long long) r->t_ok);
+                        if (out) fprintf(out, "WTS %d %llu %llu %llu %u\n", d, (unsigned long long) cur[d],
+                                         (unsigned long long) r->t_enter, (unsigned long long) r->t_ok,
+                                         (unsigned) (r->dev >> 8));   // last field: record kind (WP_WTS_*)
                         ++cur[d];
                     }
                 }

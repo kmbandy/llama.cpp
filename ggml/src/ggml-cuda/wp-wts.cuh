@@ -7,7 +7,7 @@
 struct wp_wts_rec { uint32_t valid, dev; uint64_t t_enter, t_ok; };
 static constexpr uint32_t k_wp_wts_cap  = 1u << 20;
 static constexpr int      k_wp_wts_ndev = GGML_CUDA_MAX_DEVICES;  // was 4: silently dropped devices >= 4 (debug ring only)
-enum { WP_WTS_WAIT = 0, WP_WTS_PUBLISH = 1, WP_WTS_ASSIGN = 2 };
+enum { WP_WTS_WAIT = 0, WP_WTS_PUBLISH = 1, WP_WTS_ASSIGN = 2, WP_WTS_EXPERT_DONE = 3 };
 // host: ring + counter for this device (nullptr when disabled)
 void wp_wts_dev(int dev, wp_wts_rec ** ring, uint32_t ** ctr);
 #if defined(__HIPCC__) || defined(__CUDACC__)
