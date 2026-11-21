@@ -91,8 +91,10 @@ template <bool SINV> struct xgate_scope_t {
 };
 #define XGATE_SCOPE() xgate_scope_t<true> _xgate_scope_guard   // = the build measured in swLB2 (39.3)
 #define XGATE_SCOPE_SINV() xgate_scope_t<true> _xgate_scope_guard
+#define XGATE_SCOPE_NOINV() xgate_scope_t<false> _xgate_scope_guard   // no scalar-cache invalidate: only for per-lane vector loads
 
 #else
 #define XGATE_SCOPE() do {} while (0)
 #define XGATE_SCOPE_SINV() do {} while (0)
+#define XGATE_SCOPE_NOINV() do {} while (0)
 #endif

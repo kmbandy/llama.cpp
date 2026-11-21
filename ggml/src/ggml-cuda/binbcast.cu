@@ -56,7 +56,7 @@ static __global__ void k_bin_bcast(const src0_t *         src0,
                                    const uint32_t         s11,
                                    const uint32_t         s12,
                                    const uint32_t         s13,
-                                   src1_ptrs... src1s) { XGATE_SCOPE();  // GGML_HIP_XGATE
+                                   src1_ptrs... src1s) { XGATE_SCOPE_NOINV();  // GGML_HIP_XGATE
     ggml_cuda_pdl_lc();
     const uint32_t i0s = blockDim.x * blockIdx.x + threadIdx.x;
     const uint32_t i1  = (blockDim.y * blockIdx.y + threadIdx.y);
@@ -424,7 +424,7 @@ static void repeat_back_cuda(
 // else unchanged.
 template <typename T>
 static __global__ void k_add_flat_vec16(const T * __restrict__ a, const T * __restrict__ b,
-                                        T * __restrict__ dst, int64_t ne) { XGATE_SCOPE();  // GGML_HIP_XGATE
+                                        T * __restrict__ dst, int64_t ne) { XGATE_SCOPE_NOINV();  // GGML_HIP_XGATE
     constexpr int VEC = 16 / (int) sizeof(T);
     const int64_t ne_vec = ne / VEC;
     const int64_t stride = (int64_t) gridDim.x * blockDim.x;
@@ -743,7 +743,7 @@ static __global__ void k_bcast_mul_add(const float *      a,
                                        const uint3        ne0,
                                        const uint3        prod_01,
                                        const uint3        prod_012,
-                                       const uint32_t     ne_total) { XGATE_SCOPE();  // GGML_HIP_XGATE
+                                       const uint32_t     ne_total) { XGATE_SCOPE_NOINV();  // GGML_HIP_XGATE
     ggml_cuda_pdl_lc();
 
     const uint32_t stride = blockDim.x * gridDim.x;

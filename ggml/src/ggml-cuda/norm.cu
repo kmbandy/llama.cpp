@@ -135,7 +135,7 @@ static __global__ void rms_norm_f32(const T *     x,
                                     const uint3   add_nrows_packed     = make_uint3(0, 0, 0),
                                     const uint3   add_nchannels_packed = make_uint3(0, 0, 0),
                                     const uint3   add_nsamples_packed  = make_uint3(0, 0, 0),
-                                    const float   scale_out            = 1.0f) { XGATE_SCOPE();  // GGML_HIP_XGATE
+                                    const float   scale_out            = 1.0f) { XGATE_SCOPE_NOINV();  // GGML_HIP_XGATE
     ggml_cuda_pdl_lc();
     const int nrows = gridDim.x;
     const int row   = blockIdx.x;
@@ -933,7 +933,7 @@ template <int NCOLS, bool HAS_W>
 static __global__ void rms_norm_rows_f32(
         const float * __restrict__ x, float * __restrict__ dst, const float * __restrict__ w,
         const int64_t ne01, const int64_t ne02, const int64_t s01, const int64_t s02, const int64_t s03,
-        const int64_t nrows_total, const float eps, const float post_scale) { XGATE_SCOPE();  // GGML_HIP_XGATE
+        const int64_t nrows_total, const float eps, const float post_scale) { XGATE_SCOPE_NOINV();  // GGML_HIP_XGATE
     constexpr int PER = NCOLS / WARP_SIZE;   // floats per lane
     static_assert(PER % 4 == 0, "NCOLS must be a multiple of 4*WARP_SIZE");
     const int     lane = threadIdx.x;

@@ -5668,7 +5668,7 @@ fp8_quant_pack32_kernel(
     const float * __restrict__ x,   // [n_rows, K] row-major, post-rotation
     int8_t      * __restrict__ y,   // [n_rows, K + 4*n_groups]
     int K, int n_groups,
-    uint8_t * __restrict__ rq, float * __restrict__ rs, int Kp) { XGATE_SCOPE();  // GGML_HIP_XGATE
+    uint8_t * __restrict__ rq, float * __restrict__ rs, int Kp) { XGATE_SCOPE_NOINV();  // GGML_HIP_XGATE
 
     const int row     = blockIdx.x;
     const int warp    = threadIdx.x >> 5;

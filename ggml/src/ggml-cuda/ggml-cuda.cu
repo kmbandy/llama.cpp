@@ -17305,13 +17305,40 @@ static void ggml_backend_cuda_device_get_memory(ggml_backend_dev_t dev, size_t *
     *total /= share_count;
 }
 
+// prop.integrated for a PHYSICAL device, cached per ordinal. ggml_backend_dev_type() is called from
+// the scheduler's per-split/per-node loops (ggml-backend.cpp), so an uncached cudaGetDeviceProperties
+// here was issued once per node per graph. GGML_CUDA_NO_PROP_CACHE=1 restores the uncached query.
+// Cache states: 0 = unknown, 1 = not integrated, 2 = integrated (racing first callers store the same value).
+static bool ggml_cuda_physical_device_integrated(int physical_id) {
+    static const bool no_cache = [] {
+        const char * v = getenv("GGML_CUDA_NO_PROP_CACHE");
+        return v != nullptr && v[0] != '\0' && strcmp(v, "0") != 0;
+    }();
+
+    auto query = [physical_id]() {
+        cudaDeviceProp prop;
+        CUDA_CHECK(cudaGetDeviceProperties(&prop, physical_id));
+        return prop.integrated != 0;
+    };
+
+    if (no_cache || physical_id < 0 || physical_id >= GGML_CUDA_MAX_DEVICES) {
+        return query();
+    }
+
+    static std::atomic<int> cache[GGML_CUDA_MAX_DEVICES];
+    const int state = cache[physical_id].load(std::memory_order_acquire);
+    if (state != 0) {
+        return state == 2;
+    }
+    const bool integrated = query();
+    cache[physical_id].store(integrated ? 2 : 1, std::memory_order_release);
+    return integrated;
+}
+
 static enum ggml_backend_dev_type ggml_backend_cuda_device_get_type(ggml_backend_dev_t dev) {
     ggml_backend_cuda_device_context * ctx = (ggml_backend_cuda_device_context *) dev->context;
 
-    cudaDeviceProp prop;
-    CUDA_CHECK(cudaGetDeviceProperties(&prop, ggml_cuda_get_physical_device(ctx->device)));
-
-    return prop.integrated
+    return ggml_cuda_physical_device_integrated(ggml_cuda_get_physical_device(ctx->device))
         ? GGML_BACKEND_DEVICE_TYPE_IGPU
         : GGML_BACKEND_DEVICE_TYPE_GPU;
 }

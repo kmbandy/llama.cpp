@@ -43,7 +43,7 @@ static __global__ void scale_f32(const T * x, T * dst, const float scale, const 
 // src/dst (the strided kernel above handles views).
 template <typename T>
 static __global__ void scale_f32_vec16(const T * __restrict__ x, T * __restrict__ dst,
-                                       const float scale, const float bias, const int64_t nelements) { XGATE_SCOPE();  // GGML_HIP_XGATE
+                                       const float scale, const float bias, const int64_t nelements) { XGATE_SCOPE_NOINV();  // GGML_HIP_XGATE
     constexpr int VEC = 16 / (int) sizeof(T);
     const int64_t ne_vec = nelements / VEC;
     const int64_t stride = (int64_t) gridDim.x * blockDim.x;
