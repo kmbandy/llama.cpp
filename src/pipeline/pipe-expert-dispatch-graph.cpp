@@ -342,6 +342,8 @@ struct graph_dispatcher::issue_job {
     // WP_ASYNC_ISSUE_DECODE: async_consume ran the decode prepare (+ prepare_signal) for this consume. compute_issue_impl
     // then takes no second local prepare, on either branch. Set only on success; reset when the consume returns.
     bool                 decode_prepared = false;
+    // WP_LOCAL_SKIP_WAIT_ADD async: set by async_consume from decode_post_snap.skip_wait (the poller never reads live fields).
+    bool                 skip_wait = false;
     // WP_ASYNC_ISSUE_GPU: the response slot this epoch was published on, resolved by the poller. The body uses it
     // directly instead of re-deriving it through wait_mode(): the graph thread may already be building the next
     // ubatch graph (no CPU split syncs the publish path), which rewrites the per-context build state wait_mode reads.
@@ -434,6 +436,9 @@ struct decode_post_snap {
     int32_t                        slot  = 0;
     uint64_t                       seq   = 0;
     pipe_local_experts::provider * local = nullptr;
+    // WP_LOCAL_SKIP_WAIT_ADD async: the local-only publish of this build skips the zero fill and the wait (see
+    // note_skip_wait_built). Reset by every build (build_issue rebuilds the whole snapshot).
+    bool                           skip_wait = false;
 };
 static std::atomic<uint64_t> g_decode_build_seq{ 0 };
 
@@ -477,6 +482,10 @@ struct graph_dispatcher::op_context {
     bool               async_decode_built = false;
     uint64_t           async_decode_epoch = 0;   // epoch whose gate signal the poller already enqueued (no double)
     decode_post_snap   decode_snap;              // WP_ASYNC_DECODE_GATE_FIX: copied by the poller under decode_mu_
+    // Graph thread only: the local node's decode_gated bit of this build (note_local_gated). Reset by build_issue.
+    bool               local_gated_built = false;
+    // Graph thread only: the local node reads the static device tables with no decode prepare work (note_local_devtable).
+    bool               local_devtable_built = false;
     // Ring publish tag (1-based index into async_publish_tags_); 0 = not a ring publisher.
     uint64_t           async_tag = 0;
     ggml_tensor *      full_activations = nullptr;
@@ -629,6 +638,20 @@ int graph_dispatcher::local_offset_slot(int32_t group, int32_t chunk_index) {
     return base * pipe_local_experts::k_offset_slots + pipe_local_experts::offset_slot(group, chunk_index);
 }
 
+// WP_LOCAL_SKIP_JOIN_MS (default 2000): bound of the quiescence join in end_decode after a step that built a skipped wait.
+static int64_t local_skip_join_ms() {
+    static const int64_t v = [] {
+        const char * e = std::getenv("WP_LOCAL_SKIP_JOIN_MS");
+        const long long n = (e != nullptr && e[0] != '\0') ? std::atoll(e) : 2000;
+        return (int64_t) (n > 0 ? n : 2000);
+    }();
+    return v;
+}
+// Join counters: joins run, joins that timed out (poller parked), largest ready - consumed lag seen at a join.
+static std::atomic<uint64_t> g_skip_join_count{ 0 };
+static std::atomic<uint64_t> g_skip_join_timeouts{ 0 };
+static std::atomic<uint64_t> g_skip_join_max_lag{ 0 };
+
 graph_dispatcher::~graph_dispatcher() {
     if (pipe_local_experts::provider * lp = pipe_local_experts::get_provider()) {
         lp->ring_release(this);   // a destroyed context must not keep the process-wide ring token
@@ -646,6 +669,9 @@ graph_dispatcher::~graph_dispatcher() {
     }
     if (async_issue_gpu_enabled()) {
         async_stats_line("shutdown", async_poller_.jobs(), async_poller_.wait_ns(), async_poller_.handler_ns());
+        std::fprintf(stderr, "wp: local-only skip joins=%llu timeouts=%llu max_lag=%llu\n",
+                     (unsigned long long) g_skip_join_count.load(), (unsigned long long) g_skip_join_timeouts.load(),
+                     (unsigned long long) g_skip_join_max_lag.load());
     }
     // WP_ISSUE_OFFLOAD: posted issue jobs run to completion, then the thread is joined (before the remote goes).
     issue_stop_thread();
@@ -1867,6 +1893,7 @@ void graph_dispatcher::async_consume(size_t lane_index, uint64_t epoch) {
         std::lock_guard<std::mutex> lock(decode_mu_);
         snap = context->decode_snap;
     }
+    job.skip_wait = snap.skip_wait;
     const bool decode_built = gate_fix_on() ? snap.built : context->async_decode_built;
     if (decode_built) {
         // WP_ASYNC_ISSUE_DECODE: the local prepare of this decode publish runs here, on the published ids, before the
@@ -2209,8 +2236,14 @@ ggml_tensor * graph_dispatcher::build_issue(ggml_context * ctx,
     context->async_publish_built = false;
     context->async_decode_built  = false;
     decode_gate_built_[{ layer, gate_slot }] = false;
+    context->local_gated_built = false;   // set again by note_local_gated if the local node of this build is gated
+    context->local_devtable_built = false;   // set again by note_local_devtable (static device tables, no prepare work)
     {   // WP_ASYNC_DECODE_GATE_FIX: the poller reads this snapshot, not the live fields (written under decode_mu_).
+        // The rebuilt snapshot has skip_wait = false (default member initializer): a rebuild never inherits a true bit.
         std::lock_guard<std::mutex> lock(decode_mu_);
+        if (context->decode_snap.skip_wait) {
+            skip_ctx_count_.fetch_sub(1, std::memory_order_relaxed);   // true -> false: this context no longer skips
+        }
         context->decode_snap = decode_post_snap{ false, layer, gate_slot,
                                                  g_decode_build_seq.fetch_add(1, std::memory_order_relaxed) + 1, nullptr };
     }
@@ -2558,7 +2591,8 @@ int graph_dispatcher::wait_mode(int32_t layer, int64_t n_tokens, int chunk_count
     // Body wrapped in a lambda so the returned mode can be logged on every path (WP_ASYNC_DECODE_LOG).
     const int mode_out = [&]() -> int {
     int mode = wait_knob_mode();
-    if (mode == 0 || chunk_count != 1 || remote.dispatch_chunks() == 2 || n_tokens <= 0) {
+    if (mode == 0 || chunk_count != 1 || remote.dispatch_chunks() == 2 || n_tokens <= 0 ||
+        local_skip_wait_active()) {
         return 0;
     }
     // Prefill-sized waits resolve to a ring slot (wait_slot_for, same test), which has its own token capacity.
@@ -2606,8 +2640,81 @@ int graph_dispatcher::wait_mode(int32_t layer, int64_t n_tokens, int chunk_count
     return mode_out;
 }
 
+bool graph_dispatcher::local_skip_wait_active() const {
+    return remote.local_skip_wait_add() && !issue_offload_enabled() && !async_issue_decode_on();
+}
+
+bool graph_dispatcher::local_async_skip_ok(int32_t layer, int32_t group) {
+    if (!remote.local_skip_wait_add() || issue_offload_enabled() || !async_issue_decode_on()) {
+        return false;
+    }
+    // Decode publish of this (layer, group) built by this graph (decode_published), with its device gate built.
+    if (!decode_published(layer, group) || !decode_gate_active(layer, local_offset_slot(group, 0))) {
+        return false;
+    }
+    const auto it = op_contexts.find(op_context_key(layer, group, 0));
+    if (it == op_contexts.end() || it->second == nullptr) {
+        return false;
+    }
+    const op_context * context = it->second.get();
+    // Single chunk only; the local node was built gated (not devtable, not ring); the publish slot is not a doorbell
+    // (the doorbell consume returns before compute_issue_impl, so its zero is owned by the worker).
+    return context->chunk_count == 1 && (context->local_gated_built || context->local_devtable_built) &&
+           context->async_slot != nullptr && !context->async_slot->doorbell;
+}
+
+void graph_dispatcher::note_local_devtable(int32_t layer, int32_t group, bool devtable_noop) {
+    const auto it = op_contexts.find(op_context_key(layer, group, 0));
+    if (it != op_contexts.end() && it->second != nullptr) {
+        it->second->local_devtable_built = devtable_noop;
+    }
+}
+
+void graph_dispatcher::note_local_gated(int32_t layer, int32_t group, bool gated) {
+    const auto it = op_contexts.find(op_context_key(layer, group, 0));
+    if (it != op_contexts.end() && it->second != nullptr) {
+        it->second->local_gated_built = gated;
+    }
+}
+
+void graph_dispatcher::note_skip_wait_built(int32_t layer, int32_t group) {
+    const auto it = op_contexts.find(op_context_key(layer, group, 0));
+    if (it == op_contexts.end() || it->second == nullptr) {
+        return;
+    }
+    {
+        std::lock_guard<std::mutex> lock(decode_mu_);
+        if (!it->second->decode_snap.skip_wait) {
+            it->second->decode_snap.skip_wait = true;
+            skip_ctx_count_.fetch_add(1, std::memory_order_relaxed);   // false -> true
+        }
+    }
+    static std::atomic<bool> engaged_logged{ false };
+    if (!engaged_logged.exchange(true)) {
+        std::fprintf(stderr, "wp: async local-only wait-add skip engaged (layer %d)\n", layer);
+    }
+}
+
+void graph_dispatcher::local_async_skip_diag(int32_t layer, int32_t group, char * buf, size_t n) {
+    const auto it = op_contexts.find(op_context_key(layer, group, 0));
+    const op_context * context = it != op_contexts.end() ? it->second.get() : nullptr;
+    const bool slot_present = context != nullptr && context->async_slot != nullptr;
+    std::snprintf(buf, n,
+                  "skip_add=%d offload=%d async_decode=%d published=%d gate_active=%d ctx=%d chunks=%d "
+                  "gated_built=%d devtable_built=%d slot=%d doorbell=%d skip_ctx=%d",
+                  (int) remote.local_skip_wait_add(), (int) issue_offload_enabled(), (int) async_issue_decode_on(),
+                  (int) decode_published(layer, group), (int) decode_gate_active(layer, local_offset_slot(group, 0)),
+                  (int) (context != nullptr),
+                  context != nullptr ? (int) context->chunk_count : -1,
+                  context != nullptr ? (int) context->local_gated_built : -1,
+                  context != nullptr ? (int) context->local_devtable_built : -1,
+                  (int) slot_present,
+                  slot_present ? (int) context->async_slot->doorbell : -1,
+                  (int) skip_ctx_count_.load(std::memory_order_relaxed));
+}
+
 int graph_dispatcher::wait_add_mode(const ggml_tensor * shexp, int32_t layer, int32_t group) {
-    if (wait_knob_mode() == 0 || shexp == nullptr) {
+    if (wait_knob_mode() == 0 || shexp == nullptr || local_skip_wait_active()) {
         return 0;
     }
     const auto it = op_contexts.find(op_context_key(layer, group, 0));
@@ -4613,6 +4720,27 @@ void graph_dispatcher::end_decode() noexcept {
     // Finish the step's GPU work here; the poller never takes io_mutex_, so this cannot deadlock on it.
     if (async_issue_decode_on() && local_compute_backend_ != nullptr) {
         ggml_backend_synchronize(local_compute_backend_);
+        if (skip_ctx_count_.load(std::memory_order_relaxed) > 0) {
+            // WP_LOCAL_SKIP_WAIT_ADD async: some decode publish of this graph (built now or in a reused graph) has no wait
+            // node, so nothing held the poller to this step's end. Join on every step while such contexts exist. The join
+            // only observes; a timeout latches the failure (no park, no zero-publish).
+            uint64_t lag = 0;
+            const bool caught = async_poller_.wait_caught_up((int) local_skip_join_ms(), &lag);
+            g_skip_join_count.fetch_add(1, std::memory_order_relaxed);
+            if (lag > g_skip_join_max_lag.load(std::memory_order_relaxed)) {
+                g_skip_join_max_lag.store(lag, std::memory_order_relaxed);
+            }
+            if (!caught) {
+                const uint64_t n = g_skip_join_timeouts.fetch_add(1, std::memory_order_relaxed) + 1;
+                char msg[192];
+                std::snprintf(msg, sizeof(msg), "local-only skip join timed out after %lld ms, lag %llu (output is invalid)",
+                              (long long) local_skip_join_ms(), (unsigned long long) lag);
+                if (n == 1) {
+                    std::fprintf(stderr, "wp: %s\n", msg);
+                }
+                latch_failure(msg);
+            }
+        }
     }
     issue_drain();   // WP_ISSUE_OFFLOAD: every posted issue job runs before the decode scope (io_mutex_) ends
     decode_scope_open_ = false;
@@ -5593,13 +5721,22 @@ void graph_dispatcher::decode_early_wait(pipe_local_experts::provider * local) n
 void graph_dispatcher::local_prepare_issue(op_context * context, const ggml_tensor * selected_experts, bool decode,
                                            uint64_t decode_gen, std::function<void()> * defer) {
     require_host_tensors("expert dispatch local prepare", { selected_experts });
-    // WP_LOCAL_DEFER_RELEASE: this issue runs after the graph synced the GPU work that produced this layer's inputs,
-    // which depends on every lower layer's local node. Those nodes are complete, so their pins can be fenced and
-    // dropped now instead of by a CPU wait node. Decode publishes run on the poller: no walk over op_contexts there.
-    if (!decode && local_defer_release_on()) {
+    // WP_LOCAL_DEFER_RELEASE / WP_LOCAL_SKIP_WAIT_ADD (local-only): this issue runs after every lower layer's local node
+    // was enqueued. Its inputs come from the residual stream, which carries each lower layer's local partial (the
+    // shexp + partial sum), so the scheduler runs those local nodes first. release() then records its last-use fence on
+    // the compute stream AFTER those nodes, and the pool holds the slots until that fence passes. Pins are dropped here
+    // instead of by a CPU wait node. Decode publishes run on the poller: no walk over op_contexts there.
+    const bool skip_wait = local_skip_wait_active();
+    if (!decode && (local_defer_release_on() || skip_wait)) {
         for (auto & kv : op_contexts) {
             op_context * other = kv.second.get();
             if (other == nullptr || other == context || !other->local_prepared || other->layer >= context->layer) {
+                continue;
+            }
+            // Skip mode: only the same (row group, chunk) stream. Its issue reads that stream's residual rows, which carry
+            // this layer's local node. Another group's or chunk's node may not be enqueued yet, so its pins stay until a
+            // later issue of their own stream, or the end_decode backstop.
+            if (skip_wait && (other->group != context->group || other->chunk_index != context->chunk_index)) {
                 continue;
             }
             local_release_wait(other);
@@ -5893,7 +6030,8 @@ void graph_dispatcher::local_release_leaked() noexcept {
             continue;
         }
         const uint64_t n = ++local_leaked_releases_;
-        if (n <= 16) {
+        // Local-only skip mode: the last layer of every forward is released here by design (no wait exists), not a leak.
+        if (n <= 16 && !local_skip_wait_active()) {
             std::fprintf(stderr, "WP_LOCAL_EXPERT_OWNER: end_decode backstop released a prepare with no wait: "
                          "layer=%d group=%d chunk=%d count=%llu\n", context->layer, (int) context->group,
                          (int) context->chunk_index, (unsigned long long) n);
@@ -6652,6 +6790,18 @@ void graph_dispatcher::compute_issue_impl(ggml_tensor *       dst,
                 post_send_hints();
             }
             run_local_prep();
+            if (async_job && job->skip_wait && gf_slot != nullptr) {
+                // WP_LOCAL_SKIP_WAIT_ADD async: this epoch's wait was not built (skip_wait), so nothing reads the zero fill.
+                // Disarm the guard (no 123 KB memset) and publish the two words it would have published, in wait_publish order.
+                gf_guard.armed = false;
+                std::atomic_thread_fence(std::memory_order_release);
+                __atomic_store_n(&gf_slot->ctrl->flag, gf_guard.epoch, __ATOMIC_RELEASE);
+                // Ring slots only. The ring-ack spin of the sync path (gf_mode==2, gf_slot->ring) waits for pad[2] to reach the
+                // previous epoch of the entry; a skipped epoch has no device ack, so the host acks it here. Others never read it.
+                if (gf_slot->ring) {
+                    __atomic_store_n(&gf_slot->ctrl->pad[2], gf_guard.epoch, __ATOMIC_RELEASE);
+                }
+            }
             return;
         }
         const uint64_t seq_id = owner->next_seq_id.fetch_add(1, std::memory_order_relaxed);

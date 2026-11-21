@@ -195,6 +195,18 @@ void llm_graph_input_embd::set_input(const llama_ubatch * ubatch) {
 static constexpr int64_t k_local_partial_stride = 8;
 static_assert(k_local_partial_stride > pipe_local_experts::k_offset_groups, "local partial key stride too small");
 
+// WP_LOCAL_SKIP_DIAG=1 (default off, read once): stderr diagnostics for the first 200 local-node builds and the first 200
+// complete_moe_dispatch skip evaluations.
+static bool local_skip_diag_on() {
+    static const bool on = [] {
+        const char * e = std::getenv("WP_LOCAL_SKIP_DIAG");
+        return e != nullptr && e[0] == '1' && e[1] == '\0';
+    }();
+    return on;
+}
+static std::atomic<int> g_local_skip_diag_build{ 0 };
+static std::atomic<int> g_local_skip_diag_eval{ 0 };
+
 // Registered shapes of the fused MoE route op (GGML_OP_MOE_ROUTE_POST). The CUDA kernel is specialised to these
 // (MR_E / MR_K in ggml-cuda/moe-route-fused.cu). Any other shape keeps the generic op chain.
 struct moe_route_post_shape {
@@ -2555,12 +2567,29 @@ ggml_tensor * llm_graph_context::build_local_experts_partial(ggml_tensor * x,
     // device gate that prepare_signal() writes on the compute stream; the SIGNAL after the node advances gen_done. The
     // pool arena and the slot's offset tables are used, as without the gate.
     pipe_local_experts::decode_gate dgate{};
-    const bool decode_gated = !devtable && ring.flag == nullptr && expert_dispatch->decode_gate_active(il, slot) &&
-                              local->decode_gate_bind(il, slot, dgate);
+    // Same condition as before, with the terms named. decode_gate_active is a const lookup, so evaluating it first is safe.
+    const bool gate_active  = expert_dispatch->decode_gate_active(il, slot);
+    const bool gate_pre     = !devtable && ring.flag == nullptr && gate_active;
+    // decode_gate_bind runs only when gate_pre holds (diagnostic prints gate_bind=0 when it did not run).
+    const bool gate_bind    = gate_pre && local->decode_gate_bind(il, slot, dgate);
+    const bool decode_gated = gate_bind;
+    // WP_LOCAL_SKIP_WAIT_ADD async: the device-table path has no decode gate; its prepare is a no-op for a decode publish
+    // (provider devtable_prepare_noop mirrors prepare()'s early return). complete_moe_dispatch accepts this bit too.
+    const bool devtable_noop = devtable && ring.flag == nullptr && !gate_bind &&
+                               local->devtable_prepare_noop(il, n_tok, gate_active);
+    if (local_skip_diag_on() && g_local_skip_diag_build.fetch_add(1) < 200) {
+        std::fprintf(stderr, "WP_LOCAL_SKIP_DIAG build il=%d group=%d devtable=%d ring=%d gate_active=%d gate_pre=%d "
+                     "gate_bind=%d decode_gated=%d devtable_noop=%d\n", il, group, (int) devtable,
+                     (int) (ring.flag != nullptr), (int) gate_active, (int) gate_pre, (int) gate_bind,
+                     (int) decode_gated, (int) devtable_noop);
+    }
     if (decode_gated && !dgate.internal_gate) {
         ids_in = ggml_wp_flag_gate(ctx0, ids_in, dgate.flag, dgate.gen_done, dgate.timeout_ms, dgate.fail);
         ggml_backend_sched_set_tensor_backend(sched, ids_in, local_backend);
     }
+    // WP_LOCAL_SKIP_WAIT_ADD async: complete_moe_dispatch skips the wait only for a gated local node (dispatcher side).
+    expert_dispatch->note_local_gated(il, group, decode_gated);
+    expert_dispatch->note_local_devtable(il, group, devtable_noop);
 
     ggml_tensor * h_a_gu = local->h_a_gu(il);
     ggml_tensor * h_a_dn = local->h_a_dn(il);
@@ -2658,11 +2687,13 @@ ggml_tensor * llm_graph_context::complete_moe_dispatch(ggml_tensor * moe_or_issu
         // WP_LOCAL_EXPERT_OWNER: fold the local partial into the same sum as the remote wait. It is added to the
         // already-gated shared expert, so the shared-expert gate does not scale it.
         const int64_t local_key = (int64_t) il * k_local_partial_stride + (row_group_idx + 1);
+        bool local_added = false;
         for (auto it = local_expert_partials.begin(); it != local_expert_partials.end(); ++it) {
             if (it->first == local_key) {
                 shexp = ggml_add(ctx0, shexp, it->second);
                 cb(shexp, "ffn_shexp_local", il);
                 local_expert_partials.erase(it);
+                local_added = true;
                 break;
             }
         }
@@ -2678,10 +2709,33 @@ ggml_tensor * llm_graph_context::complete_moe_dispatch(ggml_tensor * moe_or_issu
                 }
             }
         }
+        // WP_LOCAL_SKIP_WAIT_ADD (local-only, see local_skip_wait_active): there is no remote partial, so the sum is the
+        // shexp with the local partial already added above. No wait node, no wait-add, no zero add. Only when the local
+        // partial was found; otherwise the legacy path below runs.
+        if (local_added && expert_dispatch->local_skip_wait_active()) {
+            expert_dispatch->note_wait_expanded(ctx0, il, row_group_idx);
+            return shexp;
+        }
         // WP_WAIT_ZEROCOPY / WP_WAIT_GPU_FLAG (default off -> mode 0 -> unchanged
         // path below). GGML_OP_WAIT_ADD computes shexp + partial in ONE fp32 add,
         // the same arithmetic and operand order as the ggml_add(shexp, wait) below.
+        // Called first on every path (creates the wait slot), also when the async skip below is taken.
         const int wait_mode = expert_dispatch->wait_add_mode(shexp, il, row_group_idx);
+        // WP_LOCAL_SKIP_WAIT_ADD async (mode 2 = device-gated publish): no wait node, no wait-add, no zero add. The
+        // poller publishes this epoch without the zero fill (skip_wait). Only for a gated local partial that was added;
+        // prefill, ring-gated and chunked nodes keep the wait.
+        const bool async_skip = local_added && wait_mode == 2 && expert_dispatch->local_async_skip_ok(il, row_group_idx);
+        if (local_skip_diag_on() && g_local_skip_diag_eval.fetch_add(1) < 200) {
+            char terms[256];
+            expert_dispatch->local_async_skip_diag(il, row_group_idx, terms, sizeof(terms));
+            std::fprintf(stderr, "WP_LOCAL_SKIP_DIAG eval il=%d group=%d local_added=%d wait_mode=%d async_skip=%d %s\n",
+                         il, row_group_idx, (int) local_added, wait_mode, (int) async_skip, terms);
+        }
+        if (async_skip) {
+            expert_dispatch->note_skip_wait_built(il, row_group_idx);
+            expert_dispatch->note_wait_expanded(ctx0, il, row_group_idx);
+            return shexp;
+        }
         if (wait_mode != 0) {
             ggml_tensor * wait = nullptr;
             if (wait_mode == 1) {

@@ -140,6 +140,23 @@ class graph_dispatcher {
     // 0 = not eligible (use build_wait + ggml_add), 1 = zerocopy, 2 = gpu flag.
     // group >= 0 (row groups) resolves the per-(layer, group) slot, see wait_slot_key().
     int           wait_add_mode(const ggml_tensor * shexp, int32_t layer, int32_t group = -1);
+    // WP_LOCAL_SKIP_WAIT_ADD in local-only mode (no remote endpoint, see dispatcher::local_skip_wait_add): no wait node,
+    // no wait slot, no zero publish. The local release is driven by the next layer's issue (local_prepare_issue) and by
+    // the end_decode backstop. Also requires WP_ISSUE_OFFLOAD and WP_ASYNC_ISSUE_DECODE off (their joins and gates
+    // live in the wait).
+    bool          local_skip_wait_active() const;
+    // WP_LOCAL_SKIP_WAIT_ADD under WP_ASYNC_ISSUE_DECODE (local-only): true when (layer, group) is a single-chunk decode
+    // publish whose local node was built gated (note_local_gated), with a non-doorbell publish slot. Pure predicate.
+    bool          local_async_skip_ok(int32_t layer, int32_t group);
+    // Records the local node's decode_gated bit for (layer, group). Called by build_local_experts_partial on every build.
+    void          note_local_gated(int32_t layer, int32_t group, bool gated);
+    // Records whether the local node of (layer, group) reads the static device tables with no decode prepare work
+    // (provider devtable_prepare_noop). Same use as note_local_gated: the async skip accepts either bit.
+    void          note_local_devtable(int32_t layer, int32_t group, bool devtable_noop);
+    // Sets decode_post_snap.skip_wait for (layer, group) under decode_mu_: the only writer that sets it to true.
+    void          note_skip_wait_built(int32_t layer, int32_t group);
+    // WP_LOCAL_SKIP_DIAG: formats every term of local_async_skip_ok (and the inputs of its checks) into buf.
+    void          local_async_skip_diag(int32_t layer, int32_t group, char * buf, size_t n);
     // `wait` is the CPU wait node (mode 1) or nullptr (mode 2).
     ggml_tensor * build_wait_add(ggml_context * ctx, ggml_tensor * shexp, ggml_tensor * wait, int32_t layer,
                                  int32_t group = -1);
@@ -1032,6 +1049,10 @@ class graph_dispatcher {
     std::vector<worker_dispatch_stats>             decode_workers_;
     // WP_ASYNC_ISSUE_GPU: declared last so it is destroyed first (its thread calls back into this object).
     pipe_async_issue::poller                       async_poller_;
+    // WP_LOCAL_SKIP_WAIT_ADD async: number of op_contexts whose decode_snap.skip_wait is true. Incremented by
+    // note_skip_wait_built (false -> true), decremented by build_issue (true -> false). Persistent across reused graphs;
+    // end_decode joins the poller on every decode step while it is > 0.
+    std::atomic<int32_t>                           skip_ctx_count_{ 0 };
     std::map<size_t, wait_slot *>                  async_ring_lane_slot_;   // ring poller lane -> its ring wait slot (set at lane registration)
 };
 

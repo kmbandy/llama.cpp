@@ -15,6 +15,8 @@
 //
 // abort_outstanding() parks the poller and zero-publishes every epoch in (consumed, ready]. Callers invoke it only
 // after the previous graph's device work has synchronized, so no new epoch can appear while parked.
+//
+// wait_caught_up() is the non-parking join: it only observes (ready, consumed mirror, inside flag) and never zeroes.
 
 #include <atomic>
 #include <condition_variable>
@@ -50,6 +52,10 @@ public:
     void stop() noexcept;
     // Parks the poller, zero-publishes (consumed, ready] for every lane, then resumes it.
     void abort_outstanding() noexcept;
+    // Quiescence join (graph thread, only after the device work of the step synchronized, so ready is final). Returns true
+    // when every lane has consumed == ready and no consume/zero handler is running. Waits at most timeout_ms. Never parks,
+    // never zero-publishes. max_lag receives the largest ready - consumed seen while waiting (0 = caught up at once).
+    bool wait_caught_up(int timeout_ms, uint64_t * max_lag) noexcept;
     bool running() const noexcept { return thread_.joinable(); }
     // Diagnostics (relaxed): jobs consumed, ns idle waiting for a ready word, ns inside the consume handler.
     uint64_t jobs() const noexcept { return jobs_.load(std::memory_order_relaxed); }
@@ -106,6 +112,11 @@ private:
     std::atomic<uint64_t> jobs_{0};
     std::atomic<uint64_t> wait_ns_{0};
     std::atomic<uint64_t> handler_ns_{0};
+    // wait_caught_up state. inside_: a consume or zero handler is running (or about to, for the lane being scanned).
+    // consumed_pub_: atomic mirror of lane::consumed (one per lane, allocated in start()); the poller stores it after
+    // every change, so the graph thread never reads the poller-owned plain field.
+    std::atomic<bool>        inside_{ false };
+    std::atomic<uint64_t> * consumed_pub_ = nullptr;
 };
 
 }  // namespace pipe_async_issue

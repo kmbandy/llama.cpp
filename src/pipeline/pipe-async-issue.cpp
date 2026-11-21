@@ -1,5 +1,6 @@
 #include "pipe-async-issue.h"
 
+#include <algorithm>
 #include <chrono>
 #include <exception>
 #include <mutex>
@@ -8,6 +9,7 @@ namespace pipe_async_issue {
 
 poller::~poller() {
     stop();
+    delete[] consumed_pub_;
 }
 
 size_t poller::add_lane(const lane & l) {
@@ -23,6 +25,12 @@ void poller::start(lane_handler consume, lane_handler zero, fail_handler fail, i
     zero_    = std::move(zero);
     fail_    = std::move(fail);
     poll_us_ = poll_us > 0 ? poll_us : 50;
+    // consumed_pub_ mirrors lane::consumed for wait_caught_up. Sized to the lanes (added only before start()).
+    delete[] consumed_pub_;
+    consumed_pub_ = new std::atomic<uint64_t>[lanes_.size()];
+    for (size_t i = 0; i < lanes_.size(); ++i) {
+        consumed_pub_[i].store(lanes_[i].consumed, std::memory_order_release);
+    }
     {
         std::lock_guard<std::mutex> lock(mu_);
         stop_   = false;
@@ -136,10 +144,14 @@ void poller::run() {
                 continue;
             }
             any = true;
+            // wait_caught_up: set before any handler call of this lane (including the zero loop), cleared after the last.
+            inside_.store(true, std::memory_order_seq_cst);
             if (ready < L.consumed) {
                 // The device counter went backwards: a reset we did not order. Latch and resynchronize.
                 fail_("async issue: ready epoch moved backwards");
                 L.consumed = ready;
+                consumed_pub_[i].store(L.consumed, std::memory_order_release);
+                inside_.store(false, std::memory_order_seq_cst);
                 continue;
             }
             if (ready != L.consumed + 1) {
@@ -155,6 +167,7 @@ void poller::run() {
             // Mark the epoch taken before the consume: once consume returns, its fold owns the publish. An abort
             // cannot run in between (it parks this thread first), so it never zero-publishes a taken epoch.
             L.consumed = ready;
+            consumed_pub_[i].store(L.consumed, std::memory_order_release);
             diag_set_state(1, i, ready);
             const uint64_t diag_t0 = diag_ ? diag_now_ns() : 0;
             const auto t0 = std::chrono::steady_clock::now();
@@ -172,6 +185,7 @@ void poller::run() {
             jobs_.fetch_add(1, std::memory_order_relaxed);
             diag_push(i, ready, diag_t0, 1);
             diag_set_state(0, 0, 0);
+            inside_.store(false, std::memory_order_seq_cst);
         }
         if (!any) {
             const auto t0 = std::chrono::steady_clock::now();
@@ -202,6 +216,9 @@ void poller::abort_outstanding() noexcept {
         if (ready > L.consumed) {
             L.consumed = ready;
         }
+        if (consumed_pub_ != nullptr) {
+            consumed_pub_[i].store(L.consumed, std::memory_order_release);
+        }
     }
     if (threaded) {
         {
@@ -209,6 +226,40 @@ void poller::abort_outstanding() noexcept {
             paused_ = false;
         }
         cv_.notify_all();
+    }
+}
+
+bool poller::wait_caught_up(int timeout_ms, uint64_t * max_lag) noexcept {
+    if (max_lag != nullptr) {
+        *max_lag = 0;
+    }
+    // Without a running poller no lane can progress: the plain consumed fields are then final, and any lag is real.
+    const bool running = consumed_pub_ != nullptr && thread_.joinable();
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms > 0 ? timeout_ms : 0);
+    for (;;) {
+        // Order: all mirrors first (acquire), inside_ last (seq_cst). The poller sets inside_ = true before it stores a lane's
+        // mirror, so a reader that sees the mirror at ready also sees inside_ true until that handler ends (or a later false).
+        uint64_t lag = 0;
+        bool lanes_caught = true;
+        for (size_t i = 0; i < lanes_.size(); ++i) {
+            const uint64_t ready = __atomic_load_n(lanes_[i].ready, __ATOMIC_ACQUIRE);
+            const uint64_t seen  = running ? consumed_pub_[i].load(std::memory_order_acquire) : lanes_[i].consumed;
+            if (ready > seen) {
+                lanes_caught = false;
+                lag = std::max(lag, ready - seen);
+            }
+        }
+        const bool handling = running && inside_.load(std::memory_order_seq_cst);
+        if (max_lag != nullptr && lag > *max_lag) {
+            *max_lag = lag;
+        }
+        if (lanes_caught && !handling) {
+            return true;
+        }
+        if (!running || std::chrono::steady_clock::now() >= deadline) {
+            return false;
+        }
+        std::this_thread::sleep_for(std::chrono::microseconds(50));
     }
 }
 

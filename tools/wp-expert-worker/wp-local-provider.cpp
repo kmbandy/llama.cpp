@@ -2106,6 +2106,11 @@ public:
         *down = it->second[2];
         return true;
     }
+    // Same rule as prepare()'s devtable early return (~2165): tables active for il and (decode publish or size rule).
+    bool devtable_prepare_noop(int il, int64_t n_tokens, bool decode_publish) const override {
+        return dt_on_ && dt_.find(il) != dt_.end() &&
+               (decode_publish || n_tokens <= pipe_local_experts::devtable_max_tokens());
+    }
 
     pipe_local_experts::layer_consts consts(int il) const override {
         const LayerRotation & r = layer_const(il).rot;

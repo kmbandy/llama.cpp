@@ -359,6 +359,9 @@ class dispatcher {
     // reference stays valid for the dispatcher's lifetime; it is built once in build_routes().
     bool                             local_experts_enabled() const;
     const std::vector<uint8_t> &     local_expert_mask(int32_t layer) const;
+    // WP_LOCAL_SKIP_WAIT_ADD (default on, =0 opts out): true when the connect was skipped (WP_DISPATCH_ALLOW_LOCAL_ONLY,
+    // no remote endpoint). The remote partial is then always zero, so the per-MoE-layer wait machinery is not built.
+    bool                             local_skip_wait_add() const;
 
     size_t                 in_flight_requests() const;
     // WP_ISSUE_OFFLOAD: true when begin_dispatch (one thread) may interleave with

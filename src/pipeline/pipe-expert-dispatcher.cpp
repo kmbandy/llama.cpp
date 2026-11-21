@@ -1491,6 +1491,8 @@ struct dispatcher::impl {
     std::map<int32_t, std::vector<uint8_t>>             local_expert_masks;
     // WP_DISPATCH_ALLOW_LOCAL_ONLY: last main-stack layer (n_layer-1), -1 = unknown.
     int32_t                                             local_universe_last_layer_ = -1;
+    // Set by connect() when the worker connect is skipped (no remote endpoint at all).
+    bool                                                no_remote_endpoints = false;
     // WP_DISPATCH_ALLOW_LOCAL_ONLY=1 with WP_LOCAL_EXPERT_OWNER: layers 0..local_universe_last_layer_ are
     // routed on top of the worker-claimed set. A layer no worker claims is legal only when the local owner holds
     // every one of its experts (build_routes then gives it an empty route table; begin_dispatch never sees it).
@@ -1778,6 +1780,8 @@ struct dispatcher::impl {
                              (int) local_universe_last_layer_);
             }
         }
+
+        no_remote_endpoints = skip_connect;
 
         std::set<std::string> seen_endpoints;
         for (endpoint target : (skip_connect ? std::vector<endpoint>{} : endpoints)) {
@@ -6735,6 +6739,15 @@ const std::vector<uint8_t> & dispatcher::local_expert_mask(int32_t layer) const 
     static const std::vector<uint8_t> none;
     const std::vector<uint8_t> * mask = pimpl->local_mask_of(layer);
     return mask != nullptr ? *mask : none;
+}
+
+bool dispatcher::local_skip_wait_add() const {
+    // WP_LOCAL_SKIP_WAIT_ADD: default on; only "0" opts out. Read once.
+    static const bool enabled = [] {
+        const char * e = std::getenv("WP_LOCAL_SKIP_WAIT_ADD");
+        return !(e != nullptr && e[0] == '0' && e[1] == '\0');
+    }();
+    return enabled && pimpl->no_remote_endpoints;
 }
 
 int32_t dispatcher::n_expert_used() const {

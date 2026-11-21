@@ -247,6 +247,13 @@ class provider {
         (void) il; (void) gate; (void) up; (void) down;
         return false;
     }
+    // WP_LOCAL_SKIP_WAIT_ADD (async): true when prepare() of a node for (il, n_tokens) is a no-op because the node reads the
+    // static device tables. Mirrors prepare()'s early return: devtable tables active for il, and decode_publish or
+    // n_tokens <= devtable_max_tokens(). decode_publish = the node is a decode publish (its prepare runs on the poller).
+    virtual bool devtable_prepare_noop(int il, int64_t n_tokens, bool decode_publish) const {
+        (void) il; (void) n_tokens; (void) decode_publish;
+        return false;
+    }
     // WP_LOCAL_DEVTABLE_CACHE: routing histogram feed and step boundary of the device-table mover.
     // wants_routing(): the dispatcher passes every issue's host ids of a local layer to note_routing() (any thread; the
     //   provider only counts them). ids: n values, row-major [n_tokens][k]; out-of-range / non-owned ids are ignored.
