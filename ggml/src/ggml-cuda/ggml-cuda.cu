@@ -2581,6 +2581,12 @@ struct ggml_backend_cuda_buffer_context {
     int device;
     void * dev_ptr = nullptr;
     std::string name;
+#if defined(GGML_USE_HIP)
+    // Chunked VMM backing (ggml_backend_cuda_alloc_chunked_buffer): one reserved VA range
+    // mapped onto several physical allocations. vmm_total == 0 means a plain cudaMalloc.
+    size_t vmm_total = 0;
+    std::vector<hipMemGenericAllocationHandle_t> vmm_handles;
+#endif
 
     ggml_backend_cuda_buffer_context(int device, void * dev_ptr) :
         device(device), dev_ptr(dev_ptr),
@@ -2588,6 +2594,19 @@ struct ggml_backend_cuda_buffer_context {
     }
 
     ~ggml_backend_cuda_buffer_context() {
+#if defined(GGML_USE_HIP)
+        if (vmm_total != 0) {
+            // hipMemUnmap does not wait for in-flight work the way cudaFree does.
+            ggml_cuda_set_device(device);
+            CUDA_CHECK(hipDeviceSynchronize());
+            CUDA_CHECK(hipMemUnmap(dev_ptr, vmm_total));
+            for (auto & h : vmm_handles) {
+                CUDA_CHECK(hipMemRelease(h));
+            }
+            CUDA_CHECK(hipMemAddressFree(dev_ptr, vmm_total));
+            return;
+        }
+#endif
         CUDA_CHECK(cudaFree(dev_ptr));
     }
 };
@@ -3066,6 +3085,114 @@ static ggml_backend_buffer_t ggml_backend_cuda_buffer_type_alloc_buffer(ggml_bac
 #endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 
     return ggml_backend_buffer_init(buft, ggml_backend_cuda_buffer_interface, ctx, size);
+}
+
+// A device buffer of `size` bytes whose single contiguous VA range is backed by separate physical
+// allocations of `chunk` bytes (the last one smaller). TTM can then evict one chunk at a time instead
+// of the whole buffer: a 30 GB single cudaMalloc gets moved to system RAM wholesale when VRAM runs
+// short (2026-11-21 OOMs). Every device that can access the owner as a peer is granted access, which
+// is what hipDeviceEnablePeerAccess does for ordinary allocations. Returns nullptr on any failure
+// (caller falls back to a plain allocation) and on non-HIP builds.
+// NOTE: ROCm's hipMemcpyPeer / cross-context hipMemcpy on VMM ranges segfault (tested on ROCm 10,
+// gfx1201); kernel access from peers, H2D/D2H and same-device D2D all work.
+ggml_backend_buffer_t ggml_backend_cuda_alloc_chunked_buffer(ggml_backend_buffer_type_t buft, size_t size, size_t chunk) {
+#if defined(GGML_USE_HIP)
+    if (buft == nullptr || size == 0 || chunk == 0) {
+        return nullptr;
+    }
+    ggml_backend_cuda_buffer_type_context * buft_ctx = (ggml_backend_cuda_buffer_type_context *) buft->context;
+    const int device = buft_ctx->device;
+    ggml_cuda_set_device(device);
+
+    hipMemAllocationProp prop = {};
+    prop.type          = hipMemAllocationTypePinned;
+    prop.location.type = hipMemLocationTypeDevice;
+    prop.location.id   = device;
+    size_t gran = 0;
+    if (hipMemGetAllocationGranularity(&gran, &prop, hipMemAllocationGranularityMinimum) != hipSuccess || gran == 0) {
+        (void) hipGetLastError();
+        return nullptr;
+    }
+    auto round_up = [gran](size_t x) { return (x + gran - 1) / gran * gran; };
+    chunk = round_up(chunk);
+    std::vector<size_t> sizes;
+    for (size_t left = size; left > 0; ) {
+        const size_t s = std::min(chunk, left);
+        sizes.push_back(round_up(s));
+        left -= s;
+    }
+    size_t total = 0;
+    for (size_t s : sizes) {
+        total += s;
+    }
+
+    void * base = nullptr;
+    if (hipMemAddressReserve(&base, total, 0, nullptr, 0) != hipSuccess) {
+        (void) hipGetLastError();
+        GGML_LOG_WARN("%s: hipMemAddressReserve(%.2f MiB) failed on device %d\n", __func__, total / 1048576.0, device);
+        return nullptr;
+    }
+    std::vector<hipMemGenericAllocationHandle_t> handles;
+    size_t mapped = 0;
+    auto fail = [&](const char * what) -> ggml_backend_buffer_t {
+        (void) hipGetLastError();
+        GGML_LOG_WARN("%s: %s failed at chunk %zu of %zu on device %d\n", __func__, what, handles.size(), sizes.size(), device);
+        if (mapped != 0) {
+            (void) hipMemUnmap(base, mapped);
+        }
+        for (auto & h : handles) {
+            (void) hipMemRelease(h);
+        }
+        (void) hipMemAddressFree(base, total);
+        (void) hipGetLastError();
+        return nullptr;
+    };
+    for (size_t s : sizes) {
+        hipMemGenericAllocationHandle_t h;
+        if (hipMemCreate(&h, s, &prop, 0) != hipSuccess) {
+            return fail("hipMemCreate");
+        }
+        if (hipMemMap((char *) base + mapped, s, 0, h, 0) != hipSuccess) {
+            (void) hipMemRelease(h);
+            return fail("hipMemMap");
+        }
+        handles.push_back(h);
+        mapped += s;
+    }
+
+    std::vector<hipMemAccessDesc> access;
+    int n_dev = 0;
+    (void) hipGetDeviceCount(&n_dev);
+    for (int d = 0; d < n_dev; ++d) {
+        int can = d == device ? 1 : 0;
+        if (d != device && hipDeviceCanAccessPeer(&can, d, device) != hipSuccess) {
+            (void) hipGetLastError();
+            can = 0;
+        }
+        if (can) {
+            hipMemAccessDesc a = {};
+            a.location.type = hipMemLocationTypeDevice;
+            a.location.id   = d;
+            a.flags         = hipMemAccessFlagsProtReadWrite;
+            access.push_back(a);
+        }
+    }
+    if (hipMemSetAccess(base, total, access.data(), access.size()) != hipSuccess) {
+        return fail("hipMemSetAccess");
+    }
+
+    ggml_backend_cuda_buffer_context * ctx = new ggml_backend_cuda_buffer_context(device, base);
+    ctx->vmm_total   = total;
+    ctx->vmm_handles = std::move(handles);
+    GGML_LOG_INFO("%s: device %d: %.2f MiB as %zu chunks of <= %.0f MiB (one VA range, %zu devices granted access)\n",
+                  __func__, device, size / 1048576.0, sizes.size(), chunk / 1048576.0, access.size());
+    return ggml_backend_buffer_init(buft, ggml_backend_cuda_buffer_interface, ctx, size);
+#else
+    GGML_UNUSED(buft);
+    GGML_UNUSED(size);
+    GGML_UNUSED(chunk);
+    return nullptr;
+#endif
 }
 
 static size_t ggml_backend_cuda_buffer_type_get_alignment(ggml_backend_buffer_type_t buft) {

@@ -60,6 +60,9 @@ int  ggml_backend_cuda_devplane_backend_device(ggml_backend_t backend);
 #endif
 // ggml-cuda GUID identity (CUDA and HIP builds alike). Weak: null in Vulkan/CPU-only links.
 bool ggml_backend_is_cuda(ggml_backend_t backend) __attribute__((weak));
+// Chunked VMM device buffer (ggml-cuda.h; HIP only, nullptr otherwise). Weak: null in non-CUDA links.
+ggml_backend_buffer_t ggml_backend_cuda_alloc_chunked_buffer(ggml_backend_buffer_type_t buft, size_t size,
+                                                             size_t chunk) __attribute__((weak));
 // ggml-vulkan GUID identity. Weak: Vulkan is not linked in HIP-only builds, so this is null there.
 bool ggml_backend_is_vk(ggml_backend_t backend) __attribute__((weak));
 }
@@ -13249,6 +13252,23 @@ private:
 
     buffer_ptr alloc_arena_buffer(ggml_backend_buffer_type_t buft, size_t bytes) {
         if (!cpu_direct_pagein_ || bytes == 0) {
+            // A single huge VRAM buffer (moe_v1 forces one arena: ~30 GB for qwen38-next) is evicted to
+            // system RAM WHOLESALE by TTM when anything else on the card (the desktop) needs VRAM -> host
+            // OOM (2026-11-21). Back big GPU arenas with 1 GiB physical chunks under one VA range so an
+            // eviction costs one chunk, like the split arenas non-moe_v1 pools already use.
+            // WP_EXPERT_ARENA_CHUNK_MB: chunk size (default 1024; 0 = off, plain single allocation).
+            static const size_t chunk = [] {
+                const char * e = std::getenv("WP_EXPERT_ARENA_CHUNK_MB");
+                return (size_t) (e != nullptr ? std::strtoull(e, nullptr, 10) : 1024) << 20;
+            }();
+            if (chunk != 0 && bytes > chunk && ggml_backend_cuda_alloc_chunked_buffer != nullptr &&
+                    wp_backend_is_cuda_family(backend_)) {
+                if (ggml_backend_buffer_t b = ggml_backend_cuda_alloc_chunked_buffer(buft, bytes, chunk)) {
+                    return buffer_ptr(b);
+                }
+                std::fprintf(stderr, "WARN wp expert worker: chunked arena allocation of %zu bytes failed; "
+                             "falling back to ONE allocation (evictable wholesale)\n", bytes);
+            }
             return buffer_ptr(ggml_backend_buft_alloc_buffer(buft, bytes));
         }
 #if defined(__linux__)
