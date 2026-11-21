@@ -3,6 +3,8 @@
 #include "llama-impl.h"
 #include "llama-memory-recurrent.h"
 
+#include <cstdlib>
+
 llm_build_delta_net_base::llm_build_delta_net_base(const llm_graph_params & params) : llm_graph_context(params) {}
 
 std::pair<ggml_tensor *, ggml_tensor *> llm_build_delta_net_base::build_delta_net(
@@ -299,17 +301,33 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn_replay(
     // log the last L tokens' k (first H_k heads; a repeated k tiles them), v, g, beta: row (cell, j)
     const size_t f   = sizeof(float);
     const size_t off = (size_t) kv_head * K_log * log_nb;
-    auto log_put = [&](ggml_tensor * src, int64_t ne0, int64_t ne1, size_t col_off) {
-        ggml_tensor * sv = ggml_view_4d(ctx0, src, ne0, ne1, L, n_seqs, src->nb[1], src->nb[2], src->nb[3],
-                                        (size_t) t0 * src->nb[2]);
-        ggml_tensor * dv = ggml_view_4d(ctx0, log_all, ne0, ne1, L, n_seqs, ne0 * f, log_nb, K_log * log_nb,
-                                        off + col_off * f);
-        ggml_build_forward_expand(gf, ggml_cpy(ctx0, sv, dv));
+    // WP_GDN_LOG_CPY_GROUP (default 1; 0 = legacy interleaved expand): expand all four log sources
+    // before the four copies so the CPY nodes are consecutive for the CUDA copy-grouping fusion.
+    static const bool log_cpy_group = [] {
+        const char * e = std::getenv("WP_GDN_LOG_CPY_GROUP");
+        return e == nullptr || std::atoi(e) != 0;
+    }();
+    auto log_views = [&](ggml_tensor * src, int64_t ne0, int64_t ne1, size_t col_off,
+                         ggml_tensor *& sv, ggml_tensor *& dv) {
+        sv = ggml_view_4d(ctx0, src, ne0, ne1, L, n_seqs, src->nb[1], src->nb[2], src->nb[3],
+                          (size_t) t0 * src->nb[2]);
+        dv = ggml_view_4d(ctx0, log_all, ne0, ne1, L, n_seqs, ne0 * f, log_nb, K_log * log_nb,
+                          off + col_off * f);
     };
-    log_put(k, S_k, H_k, 0);
-    log_put(v, S_v, H_v, S_k * H_k);
-    log_put(g, 1, H_v, S_k * H_k + S_v * H_v);
-    log_put(b, 1, H_v, S_k * H_k + S_v * H_v + H_v);
+    ggml_tensor * sv[4] = {};
+    ggml_tensor * dv[4] = {};
+    log_views(k, S_k, H_k, 0,                                   sv[0], dv[0]);
+    log_views(v, S_v, H_v, S_k * H_k,                           sv[1], dv[1]);
+    log_views(g, 1,   H_v, S_k * H_k + S_v * H_v,               sv[2], dv[2]);
+    log_views(b, 1,   H_v, S_k * H_k + S_v * H_v + H_v,         sv[3], dv[3]);
+    if (log_cpy_group) {
+        for (int i = 0; i < 4; ++i) {
+            ggml_build_forward_expand(gf, sv[i]);
+        }
+    }
+    for (int i = 0; i < 4; ++i) {
+        ggml_build_forward_expand(gf, ggml_cpy(ctx0, sv[i], dv[i]));
+    }
 
     flush_pending_conv_state_writes();
     return output;

@@ -24,8 +24,10 @@ struct ggml_cuda_gdn_glue_cpy_group {
     int64_t total;
 };
 
-// Matches GGML_OP_CPY nodes cgraph->nodes[i..] that are F32 -> F32 copies of equal element layout whose byte extents
-// are pairwise disjoint (no copy reads or writes what another copy of the group writes). Returns the number of nodes
+// Matches GGML_OP_CPY nodes cgraph->nodes[i..] that are F32 -> F32 copies of equal element layout whose destinations
+// are pairwise disjoint (no copy writes what another copy of the group reads or writes). Destinations that are views of
+// one buffer are proven disjoint element-exactly (gdn_glue_dst_disjoint); otherwise their byte extents must not overlap.
+// Sources are only read, so they may overlap each other. Returns the number of nodes
 // after i that were covered by the launch (0 if no group of at least two copies starts at i) and launches it.
 // stream_busy (computed by the caller): the graph has concurrent stream regions (stream_context().concurrent_events
 // non-empty) or a phased side stream has an unjoined read (wp_phase::pending() non-empty). The batch skips the loop's

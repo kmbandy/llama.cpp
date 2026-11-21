@@ -42,6 +42,72 @@ static bool gdn_glue_overlap(const char * a, int64_t na, const char * b, int64_t
     return a < b + nb && b < a + na;
 }
 
+static const ggml_tensor * gdn_glue_view_root(const ggml_tensor * t) {
+    while (t->view_src != nullptr) {
+        t = t->view_src;
+    }
+    return t;
+}
+
+// Splits a strided view into a contiguous run and a period: collapse leading dims while dim d+1 continues the
+// contiguous bytes (nb[d+1] == bytes so far), giving run = those bytes. The first dim that does not continue is the
+// period P = its stride; every higher stride must be a multiple of P. Then each element's byte offset mod P lies in
+// the arc [off, off + run) mod P, whatever the higher indices are. Returns false for a fully contiguous view (no period).
+static bool gdn_glue_run_period(const ggml_tensor * t, int64_t * run, int64_t * period) {
+    int64_t bytes = (int64_t) t->nb[0] * t->ne[0];
+    int     brk   = 1;
+    while (brk < GGML_MAX_DIMS && (int64_t) t->nb[brk] == bytes) {
+        bytes *= t->ne[brk];
+        ++brk;
+    }
+    if (brk >= GGML_MAX_DIMS) {
+        return false;
+    }
+    const int64_t P = (int64_t) t->nb[brk];
+    if (P <= 0) {
+        return false;
+    }
+    for (int d = brk + 1; d < GGML_MAX_DIMS; ++d) {
+        if ((int64_t) t->nb[d] % P != 0) {
+            return false;
+        }
+    }
+    *run    = bytes;
+    *period = P;
+    return true;
+}
+
+// Exact disjointness of two destinations that are views of one base buffer, tighter than their byte extents.
+// Each view has (run, P) from gdn_glue_run_period, and element byte offsets mod P lie in [off, off + run) mod P.
+// If both views share P and run <= P, two arcs on the circle of length P that do not intersect give disjoint element
+// sets. The arcs are checked with b shifted by -P, 0, +P to cover wraparound. Any other case returns false, and the
+// caller falls back to the extent test.
+static bool gdn_glue_dst_disjoint(const ggml_tensor * a, const ggml_tensor * b) {
+    const ggml_tensor * ra = gdn_glue_view_root(a);
+    if (ra != gdn_glue_view_root(b)) {
+        return false;
+    }
+    int64_t la = 0, lb = 0, P_a = 0, P_b = 0;
+    if (!gdn_glue_run_period(a, &la, &P_a) || !gdn_glue_run_period(b, &lb, &P_b)) {
+        return false;
+    }
+    if (P_a != P_b || la > P_a || lb > P_a) {
+        return false;
+    }
+    const int64_t P = P_a;
+    int64_t oa = (int64_t) ((const char *) a->data - (const char *) ra->data) % P;
+    int64_t ob = (int64_t) ((const char *) b->data - (const char *) ra->data) % P;
+    oa += oa < 0 ? P : 0;
+    ob += ob < 0 ? P : 0;
+    for (int k = -1; k <= 1; ++k) {
+        const int64_t bs = ob + k * P;
+        if (oa < bs + lb && bs < oa + la) {
+            return false;
+        }
+    }
+    return true;
+}
+
 // a copy the group can take: F32 -> F32, identical element shape, contiguous first dimension on both sides
 static bool gdn_glue_cpy_ok(const ggml_tensor * n) {
     if (n->op != GGML_OP_CPY || (n->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
@@ -112,6 +178,7 @@ int ggml_cuda_try_gdn_glue_cpy_group(ggml_backend_cuda_context * cuda_ctx, ggml_
     g.n_seg = 0;
     g.total = 0;
     int last = i;
+    const ggml_tensor * dst_t[GGML_CUDA_GDN_GLUE_MAX_SEG];  // destination tensor of each member, for the view test
 
     if (dbg) {
         fprintf(stderr, "gdn-glue: start at node %d\n", i);
@@ -151,8 +218,10 @@ int ggml_cuda_try_gdn_glue_cpy_group(ggml_backend_cuda_context * cuda_ctx, ggml_
         bool clash = false;
         for (int j = 0; j < g.n_seg && !clash; ++j) {
             const ggml_cuda_gdn_glue_cpy_seg & q = g.seg[j];
+            // dst vs dst: extents may interleave for strided views of one buffer, so prove disjointness exactly first
             clash = gdn_glue_overlap((const char *) d->data, d_ext, q.src, q.src_ext) ||
-                    gdn_glue_overlap((const char *) d->data, d_ext, q.dst, q.dst_ext) ||
+                    (gdn_glue_overlap((const char *) d->data, d_ext, q.dst, q.dst_ext) &&
+                     !gdn_glue_dst_disjoint(d, dst_t[j])) ||
                     gdn_glue_overlap((const char *) s->data, s_ext, q.dst, q.dst_ext) ||
                     gdn_glue_overlap((const char *) d->data, d_ext, (const char *) s->data, s_ext);
         }
@@ -168,6 +237,7 @@ int ggml_cuda_try_gdn_glue_cpy_group(ggml_backend_cuda_context * cuda_ctx, ggml_
         q.dst = (char *) d->data;
         q.src_ext = s_ext;
         q.dst_ext = d_ext;
+        dst_t[g.n_seg] = d;
         for (int a = 0; a < 4; ++a) {
             q.ne[a]  = s->ne[a];
             q.snb[a] = (int64_t) s->nb[a];
