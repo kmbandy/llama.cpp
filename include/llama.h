@@ -1443,6 +1443,12 @@ extern "C" {
     // first index on ties). LLAMA_TOKEN_NULL when not available for this output.
     LLAMA_API llama_token llama_get_argmax_ith(struct llama_context * ctx, int32_t i);
 
+    // LLAMA_GPU_TOPK: the graph's top-Kc candidates of output i, as ids and their exact logits (unordered).
+    // Writes min(n, Kc) entries when ids and vals are non-null. Returns Kc, or 0 when not available for this
+    // output (llama_get_logits_ith is always valid). Pass ids = vals = NULL to query Kc. Does not materialize
+    // the full logits row.
+    LLAMA_API int32_t llama_get_topk_ith(struct llama_context * ctx, int32_t i, llama_token * ids, float * vals, int32_t n);
+
     // Get the backend sampled probabilities for the ith token
     // The index matches llama_get_sampled_token_ith().
     // Returns NULL if no probabilities were generated.

@@ -10,6 +10,8 @@
 #include "ggml.h"
 
 #include <algorithm>
+#include <atomic>
+#include <cstdio>
 #include <condition_variable>
 #include <mutex>
 #include <thread>
@@ -123,6 +125,14 @@ bool common_sampler_topk_select(const float * logits, int n, int k, std::vector<
     if (k <= 0 || k > 128 || k >= n) {
         return false;
     }
+    // LLAMA_GPU_TOPK>0 orders ties by token id (llama-sampler.cpp); this heap selection does not, so it defers to the chain
+    static const bool canonical = [] {
+        const char * e = getenv("LLAMA_GPU_TOPK");
+        return e == nullptr || atoi(e) > 0;
+    }();
+    if (canonical) {
+        return false;
+    }
 
     // same call sequence as std::partial_sort(first, first + k, last, comp) on the identity-ordered
     // vocab array: make_heap on the first k, then pop_heap for each element that beats the heap top
@@ -146,6 +156,54 @@ bool common_sampler_topk_select(const float * logits, int n, int k, std::vector<
 
     return true;
 }
+
+// LLAMA_GPU_TOPK (default 21 = K+1 candidates; 0 disables): the GPU top-Kc candidates of each row (see llama-graph.cpp)
+static int32_t gpu_topk_env() {
+    static const int32_t v = [] {
+        const char * e = getenv("LLAMA_GPU_TOPK");
+        return e != nullptr ? atoi(e) : 21;
+    }();
+    return v;
+}
+
+// LLAMA_GPU_TOPK_SHADOW=1: also read the full row and compare the candidate array built from it (ids, logits, order)
+static bool gpu_topk_shadow_on() {
+    static const bool on = [] {
+        const char * e = getenv("LLAMA_GPU_TOPK_SHADOW");
+        return e != nullptr && atoi(e) != 0;
+    }();
+    return on;
+}
+
+static std::atomic<uint64_t> g_topk_rows_served{0};
+static std::atomic<uint64_t> g_topk_tie_fallbacks{0};   // total of the three reasons below
+static std::atomic<uint64_t> g_topk_nonfinite{0};       // NaN/inf among the unmasked Kc candidates
+static std::atomic<uint64_t> g_topk_tie_below_k{0};     // strict decrease fails inside the first k values
+static std::atomic<uint64_t> g_topk_tie_boundary{0};    // strict decrease fails at the k / k+1 boundary
+static std::atomic<uint64_t> g_topk_inelig_fallbacks{0};
+static std::atomic<uint64_t> g_topk_shadow_checked{0};
+static std::atomic<uint64_t> g_topk_shadow_mismatch{0};
+static std::atomic<uint64_t> g_topk_diag_printed{0};
+
+// printed once at process exit (only when the GPU top-K path was used at all)
+struct gpu_topk_stats_report {
+    ~gpu_topk_stats_report() {
+        const uint64_t served = g_topk_rows_served.load();
+        const uint64_t tie    = g_topk_tie_fallbacks.load();
+        const uint64_t inel   = g_topk_inelig_fallbacks.load();
+        if (served + tie + inel == 0) {
+            return;
+        }
+        fprintf(stderr, "llama: GPU top-K sampler stats: rows served=%llu, tie/non-finite fallbacks=%llu "
+                "(nonfinite=%llu, tie_below_k=%llu, tie_boundary=%llu), ineligible fallbacks=%llu, "
+                "shadow checked=%llu, shadow mismatches=%llu\n",
+                (unsigned long long) served, (unsigned long long) tie,
+                (unsigned long long) g_topk_nonfinite.load(), (unsigned long long) g_topk_tie_below_k.load(),
+                (unsigned long long) g_topk_tie_boundary.load(), (unsigned long long) inel,
+                (unsigned long long) g_topk_shadow_checked.load(), (unsigned long long) g_topk_shadow_mismatch.load());
+    }
+};
+static gpu_topk_stats_report g_topk_stats_report;
 
 struct common_sampler {
     common_params_sampling params;
@@ -171,6 +229,13 @@ struct common_sampler {
     // top-k fast path: the chain's first effective sampler is top-k, so cur is filled with the top-k pairs only
     bool fast_topk = false;
     int32_t fast_topk_k = 0;
+    bool fast_topk_gpu = false;                  // GPU top-Kc candidates (LLAMA_GPU_TOPK) may serve this chain
+    bool fast_topk_wp  = false;                  // WP_SAMPLE_FAST_TOPK full-row selection (no biases at all)
+    bool gpu_topk_allowed = true;                // caller-side eligibility (common_sampler_set_gpu_topk_allowed)
+    std::vector<llama_token> topk_masks;         // -inf biased and suppressed ids: removed from the GPU candidates
+    std::vector<llama_token> topk_ids;           // scratch: llama_get_topk_ith output
+    std::vector<float>       topk_vals;          // scratch
+    std::vector<llama_token_data> topk_cand;     // scratch
 
     void reset() {
         prev.clear();
@@ -528,16 +593,29 @@ struct common_sampler * common_sampler_init(
 
     // exact top-k fast path: the chain's first effective sampler is top-k and no earlier sampler
     // (or logit bias / reasoning budget / grammar) reads or moves the full candidate set.
-    // WP_SAMPLE_FAST_TOPK=1 enables (default OFF: end-to-end equality not yet proven, gain was small).
+    // WP_SAMPLE_FAST_TOPK=1 enables the full-row CPU selection (default OFF; no logit biases at all).
+    // LLAMA_GPU_TOPK (default on) enables the GPU top-Kc candidates, which also admit -inf biases (masked on the CPU).
     {
-        static const bool enabled = [] {
+        static const bool wp_enabled = [] {
             const char * e = getenv("WP_SAMPLE_FAST_TOPK");
             return e != nullptr && atoi(e) != 0;
         }();
         int32_t n_suppress = 0;
-        llama_vocab_get_suppress_tokens(vocab, &n_suppress);
-        bool ok = enabled && params.mirostat == 0 && !grmr && !rbudget && !params.backend_sampling &&
-                  params.logit_bias.empty() && n_suppress == 0;
+        const llama_token * suppress = llama_vocab_get_suppress_tokens(vocab, &n_suppress);
+        bool ok = params.mirostat == 0 && !grmr && !rbudget && !params.backend_sampling;
+        // a -inf bias masks its token out of the chain exactly; any other bias changes candidate values
+        bool bias_ok = true;
+        std::vector<llama_token> masks;
+        for (const auto & lb : params.logit_bias) {
+            if (std::isinf(lb.bias) && lb.bias < 0.0f) {
+                masks.push_back(lb.token);
+            } else {
+                bias_ok = false;
+            }
+        }
+        for (int32_t i = 0; i < n_suppress; ++i) {
+            masks.push_back(suppress[i]);
+        }
         int32_t k = 0;
         for (const auto & cnstr : params.samplers) {
             if (cnstr == COMMON_SAMPLER_TYPE_PENALTIES) {
@@ -556,8 +634,13 @@ struct common_sampler * common_sampler_init(
                 break;
             }
         }
-        result->fast_topk   = ok && k > 0 && k <= 128;
-        result->fast_topk_k = k;
+        const bool wp_ok  = wp_enabled && ok && params.logit_bias.empty() && n_suppress == 0;
+        const bool gpu_ok = ok && bias_ok && masks.size() <= 8 && params.n_probs == 0 && gpu_topk_env() > 0;
+        result->fast_topk_wp  = wp_ok  && k > 0 && k <= 128;
+        result->fast_topk_gpu = gpu_ok && k > 0 && k <= 128;
+        result->fast_topk    = result->fast_topk_wp || result->fast_topk_gpu;
+        result->fast_topk_k  = k;
+        result->topk_masks   = masks;
     }
 
     return result;
@@ -645,6 +728,10 @@ struct common_sampler * common_sampler_clone(common_sampler * gsmpl) {
     };
     res->fast_topk   = gsmpl->fast_topk;
     res->fast_topk_k = gsmpl->fast_topk_k;
+    res->fast_topk_gpu   = gsmpl->fast_topk_gpu;
+    res->fast_topk_wp    = gsmpl->fast_topk_wp;
+    res->gpu_topk_allowed = gsmpl->gpu_topk_allowed;
+    res->topk_masks      = gsmpl->topk_masks;
     return res;
 }
 
@@ -683,6 +770,10 @@ void common_sampler_copy(const common_sampler * src, common_sampler * dst) {
     dst->t_total_us = src->t_total_us;
     dst->fast_topk   = src->fast_topk;
     dst->fast_topk_k = src->fast_topk_k;
+    dst->fast_topk_gpu    = src->fast_topk_gpu;
+    dst->fast_topk_wp     = src->fast_topk_wp;
+    dst->gpu_topk_allowed = src->gpu_topk_allowed;
+    dst->topk_masks       = src->topk_masks;
 }
 
 void common_perf_print(const struct llama_context * ctx, const struct common_sampler * gsmpl) {
@@ -860,6 +951,135 @@ static int common_argmax_row(const float * x, int n, float & best) {
     return b;
 }
 
+enum class topk_gpu_status { OK, TIE, INELIGIBLE };
+
+// exact top-k from the GPU top-Kc candidates. Accepted only when the k+1 leading candidates (after dropping the
+// masked ids) have strictly decreasing logits: then the top-k set and its order are unique, and equal the full-row
+// selection, since every candidate outside the list has a logit <= the Kc-th listed logit <= cand[k]. On success
+// out holds the k pairs in descending order.
+// LLAMA_GPU_TOPK_DIAG=1: one line per fallback row (first 20 only)
+static bool gpu_topk_diag_on() {
+    static const bool on = [] {
+        const char * e = getenv("LLAMA_GPU_TOPK_DIAG");
+        return e != nullptr && atoi(e) != 0;
+    }();
+    return on;
+}
+
+static void gpu_topk_diag(const char * reason, int k, int kc, int n_masked, const std::vector<llama_token_data> & cand, bool sorted) {
+    if (!gpu_topk_diag_on() || g_topk_diag_printed.fetch_add(1) >= 20) {
+        return;
+    }
+    fprintf(stderr, "llama: GPU top-K diag reason=%s k=%d Kc=%d masked_dropped=%d sorted=%d first_cand:",
+            reason, k, kc, n_masked, sorted ? 1 : 0);
+    const size_t m = std::min<size_t>(cand.size(), (size_t) k + 2);
+    for (size_t i = 0; i < m; ++i) {
+        fprintf(stderr, " (%d, %.9g)", cand[i].id, cand[i].logit);
+    }
+    fprintf(stderr, "\n");
+}
+
+// NOTE: the non-finite check covers every unmasked Kc candidate, not only the first k+1. Sorting needs finite
+// values (NaN breaks the order), so the first k+1 cannot be selected before the check.
+static topk_gpu_status gpu_topk_candidates(struct common_sampler * gsmpl, struct llama_context * ctx, int idx, int k,
+        std::vector<llama_token_data> & out) {
+    const int32_t kc = llama_get_topk_ith(ctx, idx, nullptr, nullptr, 0);
+    if (kc <= 0) {
+        return topk_gpu_status::INELIGIBLE;
+    }
+    auto & ids  = gsmpl->topk_ids;
+    auto & vals = gsmpl->topk_vals;
+    ids.resize(kc);
+    vals.resize(kc);
+    if (llama_get_topk_ith(ctx, idx, ids.data(), vals.data(), kc) != kc) {
+        return topk_gpu_status::INELIGIBLE;
+    }
+
+    auto & cand = gsmpl->topk_cand;
+    cand.clear();
+    int32_t n_masked = 0;
+    bool nonfinite = false;
+    for (int32_t i = 0; i < kc; ++i) {
+        if (std::find(gsmpl->topk_masks.begin(), gsmpl->topk_masks.end(), ids[i]) != gsmpl->topk_masks.end()) {
+            n_masked++; // -inf bias: the chain removes this token, so it is not a candidate
+            continue;
+        }
+        nonfinite = nonfinite || !std::isfinite(vals[i]);
+        cand.push_back(llama_token_data{ ids[i], vals[i], 0.0f });
+    }
+    if (nonfinite) {
+        g_topk_nonfinite++;
+        gpu_topk_diag("nonfinite", k, kc, n_masked, cand, false);
+        return topk_gpu_status::TIE;
+    }
+    if ((int64_t) cand.size() < (int64_t) k + 1) {
+        gpu_topk_diag("short", k, kc, n_masked, cand, false);
+        return topk_gpu_status::INELIGIBLE;
+    }
+
+    std::sort(cand.begin(), cand.end(), [](const llama_token_data & a, const llama_token_data & b) {
+        return a.logit > b.logit || (a.logit == b.logit && a.id < b.id);
+    });
+    // the k-th value must be strictly above the smallest listed value. Then every logit >= it is listed (any
+    // unlisted logit is <= the smallest listed one), so the whole tie block around the k-th element is inside the
+    // list and the (logit desc, id asc) order over the list equals the full-row order.
+    if (!(cand[k - 1].logit > cand.back().logit)) {
+        g_topk_tie_boundary++;
+        gpu_topk_diag("tie_boundary", k, kc, n_masked, cand, true);
+        return topk_gpu_status::TIE;
+    }
+
+    out.assign(cand.begin(), cand.begin() + k);
+    return topk_gpu_status::OK;
+}
+
+// LLAMA_GPU_TOPK_SHADOW: rebuild the candidates from the full row (masked ids at -inf) and compare them with got
+static void gpu_topk_shadow_check(struct common_sampler * gsmpl, struct llama_context * ctx, int idx, int k,
+        const std::vector<llama_token_data> & got) {
+    const int n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(ctx)));
+    const float * logits = llama_get_logits_ith(ctx, idx);
+    if (logits == nullptr) {
+        return;
+    }
+    std::vector<float> row(logits, logits + n_vocab);
+    for (llama_token m : gsmpl->topk_masks) {
+        if (m >= 0 && m < n_vocab) {
+            row[m] = -INFINITY;
+        }
+    }
+    // reference: the full row under the same total order the chain uses (logit desc, id asc)
+    std::vector<llama_token_data> all(n_vocab);
+    for (int i = 0; i < n_vocab; ++i) {
+        all[i] = llama_token_data{ i, row[i], 0.0f };
+    }
+    std::partial_sort(all.begin(), all.begin() + k, all.end(), [](const llama_token_data & a, const llama_token_data & b) {
+        return a.logit > b.logit || (a.logit == b.logit && a.id < b.id);
+    });
+    const std::vector<llama_token_data> ref(all.begin(), all.begin() + k);
+    g_topk_shadow_checked++;
+
+    bool same = ref.size() == got.size();
+    size_t first = 0;
+    for (size_t i = 0; same && i < ref.size(); ++i) {
+        if (ref[i].id != got[i].id || ref[i].logit != got[i].logit) {
+            same = false;
+            first = i;
+        }
+    }
+    if (!same) {
+        g_topk_shadow_mismatch++;
+        fprintf(stderr, "llama: GPU top-K shadow MISMATCH idx=%d k=%d sizes(full=%zu gpu=%zu) first_diff=%zu", idx, k, ref.size(), got.size(), first);
+        if (first < ref.size() && first < got.size()) {
+            fprintf(stderr, " full=(%d, %.9g) gpu=(%d, %.9g)", ref[first].id, ref[first].logit, got[first].id, got[first].logit);
+        }
+        fprintf(stderr, "\n");
+    }
+}
+
+void common_sampler_set_gpu_topk_allowed(struct common_sampler * gsmpl, bool allowed) {
+    gsmpl->gpu_topk_allowed = allowed;
+}
+
 llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_context * ctx, int idx, bool grammar_first) {
     {
         wp_spec_timers::scope tm_sync(wp_spec_timers::PH_SAMPLE_SYNC);
@@ -935,12 +1155,32 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
 
         // top-k fast path: only raw full-vocab logits (no backend-sampled candidates or token)
         bool topk_done = false;
-        if (gsmpl->fast_topk && llama_get_sampled_token_ith(ctx, idx) == LLAMA_TOKEN_NULL &&
+        if (llama_get_sampled_token_ith(ctx, idx) == LLAMA_TOKEN_NULL &&
                 llama_get_sampled_logits_ith(ctx, idx) == nullptr && llama_get_sampled_probs_ith(ctx, idx) == nullptr) {
-            const float * logits = llama_get_logits_ith(ctx, idx);
-            GGML_ASSERT(logits != nullptr);
-            const int n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(ctx)));
-            topk_done = common_sampler_topk_select(logits, n_vocab, gsmpl->fast_topk_k, gsmpl->cur);
+            if (gpu_topk_env() > 0) {
+                if (gsmpl->fast_topk_gpu && gsmpl->gpu_topk_allowed) {
+                    const topk_gpu_status st = gpu_topk_candidates(gsmpl, ctx, idx, gsmpl->fast_topk_k, gsmpl->cur);
+                    if (st == topk_gpu_status::OK) {
+                        topk_done = true;
+                        g_topk_rows_served++;
+                        if (gpu_topk_shadow_on()) {
+                            gpu_topk_shadow_check(gsmpl, ctx, idx, gsmpl->fast_topk_k, gsmpl->cur);
+                        }
+                    } else if (st == topk_gpu_status::TIE) {
+                        g_topk_tie_fallbacks++;
+                    } else {
+                        g_topk_inelig_fallbacks++;
+                    }
+                } else {
+                    g_topk_inelig_fallbacks++;
+                }
+            }
+            if (!topk_done && gsmpl->fast_topk_wp) {
+                const float * logits = llama_get_logits_ith(ctx, idx);
+                GGML_ASSERT(logits != nullptr);
+                const int n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(ctx)));
+                topk_done = common_sampler_topk_select(logits, n_vocab, gsmpl->fast_topk_k, gsmpl->cur);
+            }
             if (topk_done) {
                 // already sorted and sized to k: the chain's top-k step is then a no-op
                 cur_p = { gsmpl->cur.data(), gsmpl->cur.size(), -1, true };

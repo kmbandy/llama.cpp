@@ -132,10 +132,21 @@ struct ring_buffer {
     std::vector<T> data;
 };
 
+// LLAMA_GPU_TOPK>0 (default on): equal logits are ordered by token id ascending, a total order shared with the
+// GPU top-K candidates in common/sampling.cpp. LLAMA_GPU_TOPK=0 keeps the logit-only order (today's behaviour).
+static bool llama_topk_canonical_ties() {
+    static const bool on = [] {
+        const char * e = getenv("LLAMA_GPU_TOPK");
+        return e == nullptr || atoi(e) > 0;
+    }();
+    return on;
+}
+
 // writes result in res, does not mutate cur
 static void llama_token_data_array_partial_sort(const llama_token_data_array & cur, int npartial, std::vector<llama_token_data> & res) {
-    static const auto comp = [](const llama_token_data & a, const llama_token_data & b) {
-        return a.logit > b.logit;
+    const bool canon = llama_topk_canonical_ties();
+    const auto comp = [canon](const llama_token_data & a, const llama_token_data & b) {
+        return a.logit > b.logit || (canon && a.logit == b.logit && a.id < b.id);
     };
 
     constexpr int   nbuckets     = 128;
@@ -192,8 +203,9 @@ static void llama_token_data_array_partial_sort(const llama_token_data_array & c
 
 // reduces the size of cur_p to npartial, keeping only the top npartial elements
 static void llama_token_data_array_partial_sort_inplace(llama_token_data_array * cur_p, int npartial) {
-    static const auto comp = [](const llama_token_data & a, const llama_token_data & b) {
-        return a.logit > b.logit;
+    const bool canon = llama_topk_canonical_ties();
+    const auto comp = [canon](const llama_token_data & a, const llama_token_data & b) {
+        return a.logit > b.logit || (canon && a.logit == b.logit && a.id < b.id);
     };
 
     if (npartial <= 128) {

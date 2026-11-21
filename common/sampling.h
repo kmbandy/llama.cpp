@@ -74,6 +74,10 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
 // llama_token_data_array_partial_sort_inplace on the full vocab array. Returns false if k is out of range (k <= 0 or k > 128 or k >= n)
 bool common_sampler_topk_select(const float * logits, int n, int k, std::vector<llama_token_data> & out);
 
+// caller-side eligibility for the GPU top-K candidate path (LLAMA_GPU_TOPK); e.g. clear it for decision-label
+// requests. Default: allowed. Only affects the top-k fast path.
+void common_sampler_set_gpu_topk_allowed(struct common_sampler * gsmpl, bool allowed);
+
 // generalized version of common_sampler_sample
 //
 // will cross-reference the sampled tokens with a batch of draft tokens and accept those that match

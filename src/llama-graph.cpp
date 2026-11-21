@@ -2221,6 +2221,8 @@ void llm_graph_result::reset() {
     layer_inp_skipped = false;
 
     t_argmax = nullptr;
+    t_topk_ids  = nullptr;
+    t_topk_vals = nullptr;
 
     t_sampled.clear();
     t_sampled_probs.clear();
@@ -6478,7 +6480,54 @@ bool llama_gpu_argmax_enabled() {
     return on;
 }
 
+// LLAMA_GPU_TOPK: the candidate count K+1 (default 21; 0 disables). The graph computes Kc = K+1 + 8 ids so that up to
+// 8 -inf-biased (masked) tokens can be dropped on the CPU and still leave K+1 candidates.
+static int32_t llama_gpu_topk_kc() {
+    static const int32_t kc = [] {
+        const char * e = getenv("LLAMA_GPU_TOPK");
+        const int32_t v = e != nullptr ? atoi(e) : 21;
+        return v > 0 ? v + 8 : 0;
+    }();
+    return kc;
+}
+
+void llm_graph_context::build_topk() const {
+    // same gating as build_argmax
+    const int32_t kc = llama_gpu_topk_kc();
+    if (kc <= 0 || cparams.tensor_split || cparams.ctx_other != nullptr || !samplers.empty() || !res->t_logits ||
+            res->t_logits->type != GGML_TYPE_F32 || !ggml_is_matrix(res->t_logits) || res->t_logits->ne[0] < kc) {
+        return;
+    }
+
+    ggml_tensor * t_logits = res->t_logits;
+    const int64_t n_vocab  = t_logits->ne[0];
+    const int64_t n_rows   = t_logits->ne[1];
+
+    // ids: I32 [kc, n_rows]; vals: gather of the f32 logits at those ids (bit-exact copy of the row entries)
+    ggml_tensor * t_ids  = ggml_top_k(ctx0, t_logits, kc);
+    ggml_tensor * t_col  = ggml_reshape_3d(ctx0, t_logits, 1, n_vocab, n_rows); // [1, n_vocab, n_rows]
+    ggml_tensor * t_vals = ggml_reshape_2d(ctx0, ggml_get_rows(ctx0, t_col, t_ids), kc, n_rows); // [kc, n_rows]
+
+    ggml_set_name(t_ids,  "result_topk_ids");
+    ggml_set_name(t_vals, "result_topk_vals");
+    ggml_set_output(t_ids);
+    ggml_set_output(t_vals);
+    ggml_build_forward_expand(gf, t_ids);
+    ggml_build_forward_expand(gf, t_vals);
+
+    res->t_topk_ids  = t_ids;
+    res->t_topk_vals = t_vals;
+
+    static bool logged = false;
+    if (!logged) {
+        logged = true;
+        LLAMA_LOG_INFO("llama: GPU top-K logits engaged (Kc=%d)\n", (int) kc);
+    }
+}
+
 void llm_graph_context::build_argmax() const {
+    build_topk();
+
     // the target context only (a draft context's "logits" are its own head/selector output), and not
     // alongside backend sampling, which has its own sampled-token outputs
     // (and not under tensor parallelism: the logits are split by vocab row across devices, and ARGMAX is a

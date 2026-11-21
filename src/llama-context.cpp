@@ -3095,6 +3095,7 @@ bool llama_context::output_project(const float * hidden, int32_t n_tokens, float
     // these logits replace whatever a decode left (deferred or not)
     wp_lazy_logits.pending = false;
     wp_argmax_valid        = false;
+    wp_topk_valid          = false;
 
     if (!sched_proj) {
         // input leaf + mul_mat (+ optional output_s scale); the meta backend may
@@ -3271,6 +3272,7 @@ bool llama_context::dspark_markov_head(const float * base,
 
     wp_lazy_logits.pending = false;
     wp_argmax_valid        = false;
+    wp_topk_valid          = false;
 
     output_reorder();
 
@@ -3590,6 +3592,36 @@ llama_token llama_context::get_argmax_ith(int32_t i) {
         return wp_argmax[r];
     } catch (const std::exception &) {
         return LLAMA_TOKEN_NULL;
+    }
+}
+
+// returns Kc when the top-Kc candidates of output i are available (writes min(n, Kc) entries when ids and vals are
+// non-null), 0 otherwise. Does not materialize the deferred full logits row.
+int32_t llama_context::get_topk_ith(int32_t i, llama_token * ids, float * vals, int32_t n) {
+    if (!wp_topk_valid || wp_topk_kc <= 0) {
+        return 0;
+    }
+    output_reorder();
+    try {
+        const int64_t kc = wp_topk_kc;
+        const int64_t j = output_resolve_row(i);
+        const int64_t n_vocab = model.vocab.n_tokens();
+        const int64_t n_logit_rows = n_vocab > 0 ? (int64_t) (logits.size / (size_t) n_vocab) : 0;
+        const int64_t first_logit = std::max<int64_t>(0, (int64_t) n_outputs - n_logit_rows);
+        const int64_t r = j - first_logit;
+        if (r < 0 || (r + 1)*kc > (int64_t) wp_topk_ids.size()) {
+            return 0;
+        }
+        if (ids != nullptr && vals != nullptr) {
+            const int64_t m = std::min<int64_t>(n, kc);
+            for (int64_t k = 0; k < m; ++k) {
+                ids[k]  = wp_topk_ids [r*kc + k];
+                vals[k] = wp_topk_vals[r*kc + k];
+            }
+        }
+        return (int32_t) kc;
+    } catch (const std::exception &) {
+        return 0;
     }
 }
 
@@ -5846,6 +5878,7 @@ static size_t llama_batch_fork_n_embd(const llama_context & ctx, const llama_bat
 
 int llama_context::encode(const llama_batch_ext & batch_inp, bool sparse_outputs) {
     wp_argmax_valid        = false;
+    wp_topk_valid          = false;
     wp_lazy_logits.pending = false;
     if (batch_inp.tokens.empty()) {
         LLAMA_LOG_ERROR("%s: n_tokens == 0\n", __func__);
@@ -6146,6 +6179,7 @@ static bool needs_raw_logits(const llama_ubatch & ubatch, const std::map<llama_s
 int llama_context::decode(const llama_batch_ext & batch_inp) {
     const ggml_host_phase_scope host_phase_decode(GGML_HOST_PHASE_DECODE);
     wp_argmax_valid        = false;
+    wp_topk_valid          = false;
     wp_lazy_logits.pending = false;
     // WP_STEP_STATS=1: reset the per-decode-call graph_compute accumulator
     // (see wp_last_graph_compute_ns() in llama-context.h) so process_ubatch()
@@ -6773,7 +6807,8 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                 // LLAMA_GPU_ARGMAX: this ubatch holds every output of the call and its argmax is read back,
                 // so a greedy reader needs no logits -- defer the copy until something reads them
                 // (wp_materialize_logits; t_logits stays valid until this context's next graph compute)
-                if ((res->get_argmax() != nullptr || tp_argmax) && n_outputs_ubatch == n_outputs_all && n_copy == n_outputs_ubatch) {
+                // LLAMA_GPU_TOPK: the sampler reads the top-Kc candidates copied below, so the full row can wait too
+                if ((res->get_argmax() != nullptr || res->get_topk_ids() != nullptr || tp_argmax) && n_outputs_ubatch == n_outputs_all && n_copy == n_outputs_ubatch) {
                     wp_lazy_logits.pending = true;
                     wp_lazy_logits.t       = t_logits;
                     wp_lazy_logits.backend = backend_res;
@@ -6794,6 +6829,24 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                 // deferred logits (wp_lazy_logits.pending) are then materialized by the sampler's get_logits path
                 wp_argmax_valid = false;
                 wp_tp_argmax_read(t_logits, backend_res, n_copy, dst_row);
+            }
+
+            // LLAMA_GPU_TOPK: this ubatch's top-Kc ids and their exact logits (async, a few KB per row)
+            if (ggml_tensor * t_ids = res->get_topk_ids(); t_ids != nullptr && res->get_topk_vals() != nullptr && n_copy > 0) {
+                ggml_tensor * t_vals = res->get_topk_vals();
+                ggml_backend_t backend_topk = ggml_backend_sched_get_tensor_backend(sched_active, t_ids);
+                const int64_t kc = t_ids->ne[0];
+                GGML_ASSERT(kc > 0 && t_vals->ne[0] == kc && backend_topk != nullptr);
+                const size_t need = (size_t) (dst_row + n_copy) * (size_t) kc;
+                if (wp_topk_ids.size() < need) {
+                    const size_t cap = std::max<size_t>(need, (size_t) n_outputs_all * (size_t) kc);
+                    wp_topk_ids.resize(cap);
+                    wp_topk_vals.resize(cap);
+                }
+                wp_topk_kc = kc;
+                ggml_backend_tensor_get_async(backend_topk, t_ids,  wp_topk_ids.data()  + dst_row*kc, 0, n_copy*kc*sizeof(int32_t));
+                ggml_backend_tensor_get_async(backend_topk, t_vals, wp_topk_vals.data() + dst_row*kc, 0, n_copy*kc*sizeof(float));
+                wp_topk_valid = true;
             }
         }
 
@@ -8130,6 +8183,12 @@ void llama_context::output_reorder() {
         const uint64_t n_logit_rows = n_vocab > 0 ? (uint64_t) (logits.size / n_vocab) : 0;
         if (wp_argmax_valid && i0 < wp_argmax.size() && i1 < wp_argmax.size()) {
             std::swap(wp_argmax[i0], wp_argmax[i1]);
+        }
+        if (wp_topk_valid && wp_topk_kc > 0 && (i0 + 1)*wp_topk_kc <= wp_topk_ids.size() && (i1 + 1)*wp_topk_kc <= wp_topk_ids.size()) {
+            for (int64_t k = 0; k < wp_topk_kc; ++k) {
+                std::swap(wp_topk_ids[i0*wp_topk_kc + k], wp_topk_ids[i1*wp_topk_kc + k]);
+                std::swap(wp_topk_vals[i0*wp_topk_kc + k], wp_topk_vals[i1*wp_topk_kc + k]);
+            }
         }
         if (logits.size > 0 && i0 < n_logit_rows && i1 < n_logit_rows) {
             for (uint64_t k = 0; k < n_vocab; k++) {
@@ -10787,6 +10846,12 @@ llama_token llama_get_argmax_ith(llama_context * ctx, int32_t i) {
     ctx->synchronize();
 
     return ctx->get_argmax_ith(i);
+}
+
+int32_t llama_get_topk_ith(llama_context * ctx, int32_t i, llama_token * ids, float * vals, int32_t n) {
+    ctx->synchronize();
+
+    return ctx->get_topk_ith(i, ids, vals, n);
 }
 
 llama_token llama_get_sampled_token_ith(llama_context * ctx, int32_t i) {

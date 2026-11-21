@@ -1268,6 +1268,8 @@ public:
     ggml_tensor * get_inp_tokens()  const { return t_inp_tokens; }
     ggml_tensor * get_logits()      const { return t_logits; }
     ggml_tensor * get_argmax()      const { return t_argmax; }
+    ggml_tensor * get_topk_ids()    const { return t_topk_ids; }  // LLAMA_GPU_TOPK: I32 [Kc, n_outputs]
+    ggml_tensor * get_topk_vals()   const { return t_topk_vals; } // LLAMA_GPU_TOPK: F32 [Kc, n_outputs], logits at get_topk_ids
     ggml_tensor * get_embd()        const { return t_embd; }
     ggml_tensor * get_embd_pooled() const { return t_embd_pooled; }
     ggml_tensor * get_h_nextn()     const { return t_h_nextn; }
@@ -1336,6 +1338,8 @@ public:
     bool layer_inp_skipped = false;
 
     ggml_tensor * t_argmax = nullptr; // LLAMA_GPU_ARGMAX: I32 [n_outputs]
+    ggml_tensor * t_topk_ids  = nullptr; // LLAMA_GPU_TOPK: I32 [Kc, n_outputs] top-Kc ids of the logits
+    ggml_tensor * t_topk_vals = nullptr; // LLAMA_GPU_TOPK: F32 [Kc, n_outputs] logits at t_topk_ids (bit-exact)
 
     std::vector<ggml_tensor *> t_sampled;
     std::vector<ggml_tensor *> t_sampled_probs;
@@ -2076,6 +2080,10 @@ struct llm_graph_context {
 
     // LLAMA_GPU_ARGMAX=1: per-output argmax of the logits, computed in the graph (see llama_get_argmax_ith)
     void build_argmax() const;
+
+    // LLAMA_GPU_TOPK (default 21 = K+1 candidates, +8 mask slots; 0 disables): per-output top-Kc ids and their
+    // exact logits, read back by llama-context so the sampler does not need the full row. Called from build_argmax.
+    void build_topk() const;
 
     // write enabled layer inputs into layer_inp_dev at their batch rows
     void build_layer_inp_dev() const;

@@ -450,6 +450,11 @@ private:
     // logits readback of a single-ubatch decode deferred until something reads the logits
     std::vector<int32_t> wp_argmax;
     bool                 wp_argmax_valid = false;
+    // LLAMA_GPU_TOPK: per-row top-Kc ids and their exact logits (row stride wp_topk_kc)
+    std::vector<int32_t> wp_topk_ids;
+    std::vector<float>   wp_topk_vals;
+    int64_t              wp_topk_kc    = 0;
+    bool                 wp_topk_valid = false;
     struct {
         bool           pending = false;
         ggml_tensor *  t       = nullptr;
@@ -477,6 +482,7 @@ private:
 
 public:
     llama_token get_argmax_ith(int32_t i);
+    int32_t     get_topk_ith(int32_t i, llama_token * ids, float * vals, int32_t n);
 
 private:
 
