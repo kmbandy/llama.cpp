@@ -27,6 +27,8 @@ add_library(${TARGET} STATIC
     server-mcp.h
     server-schema.cpp
     server-schema.h
+    server-slot-sched.cpp
+    server-slot-sched.h
 )
 
 if (BUILD_SHARED_LIBS)
@@ -41,6 +43,7 @@ if(GGML_HIP)
     target_compile_definitions(${TARGET} PRIVATE __HIP_PLATFORM_AMD__)
 endif()
 target_link_libraries(${TARGET} PUBLIC llama-common llama-expert-dispatch mtmd ${CMAKE_THREAD_LIBS_INIT})
+target_link_libraries(${TARGET} PRIVATE vendor::hash)
 
 # [MAD-445] CPU-only unit test for the cross-request prefix-cache token matching logic.
 # No GPU, no model load -- see tools/server/tests-cpp/test-prefix-cache-match.cpp.

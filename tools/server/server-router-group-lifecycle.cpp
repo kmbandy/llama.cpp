@@ -476,6 +476,8 @@ const std::vector<std::string> & router_reserved_option_keys() {
         "LLAMA_ARG_NODE_BIND",
         "LLAMA_ARG_CONNECT",
         "LLAMA_ARG_CONNECT_CODE",
+        "LLAMA_ARG_MCP_SERVERS_CONFIG",
+        "LLAMA_ARG_MCP_SERVERS_JSON",
     };
     return keys;
 }

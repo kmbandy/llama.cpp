@@ -267,6 +267,11 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
 
         per_layer_tok_embd = create_tensor(tn(LLM_TENSOR_PER_LAYER_TOKEN_EMBD, "weight"),
                                            { ple_cols, ple_rows }, TENSOR_READ_LAZY);
+        // an FP8 table keeps its checkpoint bytes, so its per-tensor scale is applied after the gather
+        per_layer_tok_embd_s = create_tensor(tn(LLM_TENSOR_PER_LAYER_TOKEN_EMBD, "scale"), { 1 }, TENSOR_NOT_REQUIRED);
+        if (per_layer_tok_embd_s && per_layer_tok_embd_s->type != GGML_TYPE_F32) {
+            throw std::runtime_error(format("%s must be F32", per_layer_tok_embd_s->name));
+        }
 
         if (per_layer_tok_embd->type == GGML_TYPE_ML8_4) {
             // same sidecar convention as the other ml8 weights: "<tensor name without .weight>.centroids"
@@ -2562,10 +2567,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
             LLM_FFN_SILU, true,
             hparams.expert_weights_scale,
             LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX, il,
-            nullptr, layer.ffn_gate_up_exps,
-            layer.ffn_up_exps_s,
-            layer.ffn_gate_exps_s,
-            layer.ffn_down_exps_s, nullptr, nullptr, 1e-5f, disp_fuse_req ? &shf : nullptr);
+            nullptr, layer.ffn_gate_up_exps, nullptr, nullptr, 1e-5f, disp_fuse_req ? &shf : nullptr);
     }
     cb(moe_out, "ffn_moe_out", il);
 
@@ -2666,10 +2668,7 @@ std::pair<ggml_tensor *, ggml_tensor *> llama_model_qwen4exp::graph::build_layer
             LLM_FFN_SILU, true,
             hparams.expert_weights_scale,
             LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX, il,
-            nullptr, layer.ffn_gate_up_exps,
-            layer.ffn_up_exps_s,
-            layer.ffn_gate_exps_s,
-            layer.ffn_down_exps_s, nullptr, nullptr, 1e-5f, disp_fuse_req ? &shf : nullptr);
+            nullptr, layer.ffn_gate_up_exps, nullptr, nullptr, 1e-5f, disp_fuse_req ? &shf : nullptr);
     }
     cb(moe_out, "ffn_moe_out", il);
 
@@ -3124,6 +3123,10 @@ ggml_tensor * llama_model_qwen4exp::graph::build_ple(
         emb = ggml_cont(ctx0, emb);
     } else {
         emb = ggml_get_rows(ctx0, model.per_layer_tok_embd, rows);
+    }
+    // per-tensor scale of the table (upstream .scale handling), applied after the gather
+    if (model.per_layer_tok_embd_s) {
+        emb = ggml_scale(ctx0, emb, model.per_layer_tok_embd_scale);
     }
     emb = ggml_reshape_2d(ctx0, emb, hparams.ple_head_dim * n_heads, n_tokens);
     cb(emb, "ple_embd", il);
