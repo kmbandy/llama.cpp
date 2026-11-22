@@ -213,6 +213,10 @@ static void unset_reserved_args(common_preset & preset, bool unset_model_args) {
     preset.unset_option(ROUTER_ARG_WORKER_PORT);
     preset.unset_option(ROUTER_ARG_KV_PRESERVE);
     preset.unset_option(ROUTER_ARG_KV_PRESERVE_MB);
+    // SYNC-TODO: upstream unsets these MCP discovery options for router children (1719dbb0e).
+    // router_reserved_option_keys() (server-router-group-lifecycle.cpp, outside this round's allowlist) should list them too.
+    preset.unset_option("LLAMA_ARG_MCP_SERVERS_CONFIG");
+    preset.unset_option("LLAMA_ARG_MCP_SERVERS_JSON");
     if (unset_model_args) {
         preset.unset_option("LLAMA_ARG_MODEL");
         preset.unset_option("LLAMA_ARG_SHARD");
@@ -6111,7 +6115,7 @@ void server_models_routes::init_routes() {
             // main instance
             auto res = std::make_unique<server_http_res>();
             json props = {
-                // TODO: add support for this on web UI
+                // TODO: add support for this in Llama Chat
                 {"role",                 "router"},
                 {"max_instances",        params.models_max},
                 {"models_autoload",      params.models_autoload},

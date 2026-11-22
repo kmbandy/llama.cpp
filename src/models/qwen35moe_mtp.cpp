@@ -206,10 +206,7 @@ llama_model_qwen35moe_mtp::graph::graph(const llm_graph_params & params)
             LLM_FFN_SILU, true,
             hparams.expert_weights_scale,
             LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX, il,
-            nullptr, layer.ffn_gate_up_exps,
-            layer.ffn_up_exps_s,
-            layer.ffn_gate_exps_s,
-            layer.ffn_down_exps_s);
+            nullptr, layer.ffn_gate_up_exps);
     }
     cb(moe_out, "mtp_ffn_moe_out", il);
 

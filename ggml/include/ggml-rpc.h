@@ -24,10 +24,11 @@ extern "C" {
 // fork patch version 16: 119 + GGML_OP_GDN_MIX (fused qwen4exp GatedDeltaNet token mixer) = 120
 // fork patch version 17: 120 + GGML_OP_MOE_ROUTE_POST + GGML_OP_MOE_TAIL (fused qwen4exp MoE routing and tail) = 122
 // fork patch version 18: 122 + GGML_OP_QSA_POOL_QPREP/SCORE/SELECT_MASK/PROLOGUE/EPILOGUE (fused qwen4exp QSA) = 127
-#define RPC_PROTO_PATCH_VERSION    18
+// fork patch version 19: 127 + GGML_OP_SLEEP + GGML_OP_SIGMOID_BACK (upstream ops, appended after all fork ops so fork op ids are unchanged) = 129
+#define RPC_PROTO_PATCH_VERSION    19
 
 #ifdef  __cplusplus
-static_assert(GGML_OP_COUNT == 127, "GGML_OP_COUNT has changed - update RPC_PROTO_PATCH_VERSION");
+static_assert(GGML_OP_COUNT == 129, "GGML_OP_COUNT has changed - update RPC_PROTO_PATCH_VERSION");
 #endif
 
 #define GGML_RPC_MAX_SERVERS       16

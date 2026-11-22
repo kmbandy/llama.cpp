@@ -1,6 +1,8 @@
 #include "convert.cuh"
 #include "ggml-cuda/common.cuh"
 #include "ggml.h"
+// SYNC-TODO: upstream 7fce5439f adds a BF16 src -> F16 dst ROPE dispatch (ggml_cuda_cast-based store). Not ported:
+// this file keeps the fork version (fork-only mrope/imrope and trivial-mrope paths are absent upstream). Port on a follow-up.
 #include "rope.cuh"
 #include <cstdlib>
 
