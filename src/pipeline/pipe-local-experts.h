@@ -241,6 +241,11 @@ class provider {
     virtual ggml_tensor * mask(int il) = 0;       // I32 [n_expert], contiguous; nonzero = computed locally
     virtual ggml_tensor * h_a_gu(int il) = 0;     // F32 [a,a] Kronecker factor for gate/up (nullptr = no rotation)
     virtual ggml_tensor * h_a_dn(int il) = 0;     // F32 [a,a] Kronecker factor for down (nullptr = no rotation)
+    // Link codec fp8 (WP_LINK_CODEC_A): h_a_gu mirrored on backend `spine` (same 25 floats). nullptr = no rotation.
+    virtual ggml_tensor * h_a_gu_spine(int il, ggml_backend_t spine) {
+        (void) il; (void) spine;
+        return nullptr;
+    }
     // WP_LOCAL_DEVTABLE: the layer's static device tables (I64 [n_expert] each, arena-relative like the slot tables).
     // false = no device tables (the node keeps the per-slot tables written by prepare()).
     virtual bool devtable(int il, ggml_tensor ** gate, ggml_tensor ** up, ggml_tensor ** down) {

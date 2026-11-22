@@ -254,6 +254,15 @@ bool ring_lend_knob() {
     return on;
 }
 
+// WP_LOCAL_RING_SHARE=1 (default off): the ring's slots are decode write-through cache slots while no ring node runs.
+bool ring_share_knob() {
+    static const bool on = [] {
+        const char * v = env_or_null("WP_LOCAL_RING_SHARE");
+        return v != nullptr && std::string(v) == "1";
+    }();
+    return on;
+}
+
 struct OffsetSet {
     ggml_tensor * gate = nullptr;
     ggml_tensor * up   = nullptr;
@@ -497,6 +506,14 @@ public:
                              (unsigned long long) st.n_zc, (unsigned long long) st.n_zc_fill,
                              (unsigned long long) st.n_zc_refused);
             }
+            std::string rsx;
+            if (ring_share_) {
+                char rb[160];
+                std::snprintf(rb, sizeof(rb), " ring_share_lends=%llu returns=%llu evicted=%llu lend_ms=%.1f",
+                              (unsigned long long) rs_lends_, (unsigned long long) rs_returns_,
+                              (unsigned long long) rs_evicted_, rs_lend_ms_);
+                rsx = rb;
+            }
             std::fprintf(stderr, "wp_local_provider: shutdown prepares=%llu empty=%llu slot_overlap=%llu "
                           "ensure=%llu experts_requested=%llu resident_hit=%llu pagein=%llu host_hit=%llu "
                           "bytes_h2d=%llu prefetch_calls=%llu prefetch_submitted=%llu prefetch_hit=%llu "
@@ -505,7 +522,7 @@ public:
                           "pred_pin_calls=%llu pred_pin_tokens=%llu pred_pin_pagein=%llu pred_pin_errors=%llu "
                           "pred_pin_replaced=%llu pred_pin_consumed=%llu pred_cover_req=%llu pred_cover_hit=%llu "
                           "pred_none_at_prepare=%llu "
-                          "ring_lend_dropped=%llu ring_lend_reclaims=%llu "
+                          "ring_lend_dropped=%llu ring_lend_reclaims=%llu%s "
                           "live=%llu%s%s\n",
                           (unsigned long long) n_prepare_, (unsigned long long) n_prepare_empty_,
                           (unsigned long long) n_slot_overlap_,
@@ -521,7 +538,7 @@ public:
                           (unsigned long long) pred_pin_replaced_, (unsigned long long) pred_pin_consumed_,
                           (unsigned long long) pred_cover_req_, (unsigned long long) pred_cover_hit_,
                           (unsigned long long) pred_none_at_prepare_,
-                          (unsigned long long) st.n_ring_lend_dropped, (unsigned long long) ring_lend_reclaims_,
+                          (unsigned long long) st.n_ring_lend_dropped, (unsigned long long) ring_lend_reclaims_, rsx.c_str(),
                           (unsigned long long) st.n_live_tokens, dyn.c_str(), prep.c_str());
         }
         live_.clear();
@@ -552,6 +569,15 @@ public:
             std::fprintf(stderr, "wp_local_provider: WP_LOCAL_DEVTABLE prepares_skipped=%llu\n",
                          (unsigned long long) n_dt_skipped_.load());
         }
+        for (auto & kv : spine_ha_) {
+            if (kv.second.buf != nullptr) {
+                ggml_backend_buffer_free(kv.second.buf);
+            }
+            if (kv.second.ctx != nullptr) {
+                ggml_free(kv.second.ctx);
+            }
+        }
+        spine_ha_.clear();
         if (dt_buf_ != nullptr) {
             ggml_backend_buffer_free(dt_buf_);
             dt_buf_ = nullptr;
@@ -799,7 +825,7 @@ public:
     };
     struct CSlot {
         uint64_t off  = 0;
-        int8_t   st   = 0;     // 0 free, 1 copying, 2 resident (published), 3 quarantined
+        int8_t   st   = 0;     // 0 free, 1 copying, 2 resident (published), 3 quarantined, 4 handed out empty (wt), 5 lent to ring
         int32_t  unit = -1;    // li * ne + expert
     };
     struct MvBatch {
@@ -818,6 +844,15 @@ public:
     std::unique_ptr<std::atomic<uint32_t>[]> dt_cnt_;     // [L][ne] routing histogram of the current step
     std::vector<CSlot>                       cslots_;
     std::vector<int32_t>                     cfree_;
+    // WP_LOCAL_RING_SHARE
+    bool                                     ring_share_ = false;   // knob on and init succeeded
+    bool                                     ring_share_verify_ = false;   // WP_LOCAL_RING_SHARE_VERIFY=1
+    bool                                     ring_lent_  = true;    // cslots_[rs_lo_ .. rs_lo_+rs_n_) are st==5 (owned by the ring)
+    bool                                     ring_used_  = false;   // a ring commit with work ran since the last devtable_step
+    size_t                                   rs_lo_ = 0, rs_n_ = 0;
+    ggml_backend_t                           mv_compute_ = nullptr; // compute stream of the last devtable_step
+    uint64_t                                 rs_lends_ = 0, rs_returns_ = 0, rs_evicted_ = 0;
+    double                                   rs_lend_ms_ = 0.0;
     std::deque<MvBatch>                      mv_copies_;  // promotions in flight (pool copy stream), oldest first
     std::deque<MvBatch>                      mv_fences_;  // quarantined slots behind a compute-stream fence
     int64_t *                                mv_stage_[2] = { nullptr, nullptr };
@@ -1655,6 +1690,40 @@ public:
             dt_cslot_[(size_t) pr.u] = (int32_t) cslots_.size();
             cslots_.push_back(cs);
         }
+        if (ring_share_knob()) {
+            const char * why = nullptr;
+            const wp_expert_pool::RingRegion rg = ring_ ? pool_->ring_region() : wp_expert_pool::RingRegion{};
+            if (!ring_)                                 why = "WP_LOCAL_EXPERT_RING is off";
+            else if (!wt_knob_)                         why = "needs WP_LOCAL_DEVTABLE_WRITETHROUGH=1";
+            else if (lz_on_)                            why = "incompatible with WP_LOCAL_DEVTABLE_WT_PINNED";
+            else if (ring_lend_knob())                  why = "incompatible with WP_LOCAL_RING_LEND";
+            else if (rg.count <= 0)                     why = "no ring region";
+            else if (max_bytes > rg.slot_bytes)         why = "expert blob larger than a ring slot";
+            if (why != nullptr) {
+                std::fprintf(stderr, "wp_local_provider: WP_LOCAL_RING_SHARE=1: %s; OFF\n", why);
+            } else {
+                rs_lo_ = cslots_.size();
+                rs_n_  = (size_t) rg.count;
+                for (size_t k = 0; k < rs_n_; ++k) {
+                    CSlot cs;
+                    cs.off  = rg.first_offset + (uint64_t) k * rg.slot_bytes;
+                    cs.st   = 5;      // lent: not on cfree_, not a resident
+                    cs.unit = -1;
+                    cslots_.push_back(cs);
+                }
+                ring_share_ = true;
+                ring_lent_  = true;
+                const char * vv = env_or_null("WP_LOCAL_RING_SHARE_VERIFY");
+                ring_share_verify_ = vv != nullptr && std::string(vv) == "1";
+                if ((uint64_t) pipe_local_experts::devtable_max_tokens() + 1 < ring_min_tokens_) {
+                    std::fprintf(stderr, "wp_local_provider: WP_LOCAL_RING_SHARE=1: WP_LOCAL_DEVTABLE_MAX_TOKENS + 1 < "
+                                 "WP_LOCAL_EXPERT_RING_MIN_TOKENS: tokens in the gap take the ids path\n");
+                }
+                std::fprintf(stderr, "wp_local_provider: WP_LOCAL_RING_SHARE=1: %zu ring slots join the write-through cache "
+                             "(lent to the ring until the first step without ring work); %zu cache slots + %zu lendable\n",
+                             rs_n_, rs_lo_, rs_n_);
+            }
+        }
         const size_t stage_bytes = (dt_shadow_.size() + (wt_knob_ ? wt_fill_h_.size() + 2 * wt_pool_h_.size() +
                                                                     wt_ctl_h_.size() + dt_home_.size() + 8 : 0)) *
                                    sizeof(int64_t);
@@ -1667,6 +1736,9 @@ public:
         if (wt_knob_) {
             init_writethrough();
             pfs_setup();
+        }
+        if (!wt_on_) {
+            ring_share_ = false;   // WP_LOCAL_RING_SHARE: no write-through, the ring keeps its slots (st 5, unused)
         }
         mv_on_.store(true, std::memory_order_release);
         std::fprintf(stderr, "wp_local_provider: WP_LOCAL_DEVTABLE_CACHE=1: %zu cache slots (pool keeps %llu), %zu movable "
@@ -1866,7 +1938,7 @@ public:
     }
 
     // Histogram credit (heat, LRU stamps, hit statistics). Graph thread.
-    void credit_step() {
+    void credit_step(bool ring_step) {
         const size_t ne = (size_t) dt_ne_;
         const size_t L  = dt_layers_.size();
         thread_local std::vector<uint32_t> cnt;
@@ -1901,7 +1973,7 @@ public:
                             ++wss_host_li_[li];
                         }
                     }
-                    if (!wt_stamp_.empty()) {
+                    if (!wt_stamp_.empty() && !ring_step) {   // a ring (prefill) step does not flatten the LRU order
                         wt_stamp_[u] = mvs_.steps;
                     }
                 }
@@ -1982,17 +2054,11 @@ public:
 
     // WP_LOCAL_DEVTABLE_WRITETHROUGH step. The compute stream is synchronized first (free under WP_ASYNC_ISSUE_DECODE,
     // whose end_decode already did it): every claim, victim retirement and fill of this step has landed.
-    void mover_step_wt(ggml_backend_t compute) {
-        ggml_backend_synchronize(compute);
-        ++mvs_.steps;
-        if (pfs_on_) {
-            pfs_boundary(compute);   // before any table write of this step: nothing stays staged
-        }
+    // mover_step_wt step 2, also run by ring_share_lend: adopt this step's device claims into the host mirror.
+    void wt_reconcile() {
         const size_t ne = (size_t) dt_ne_;
         const size_t L  = dt_layers_.size();
         const size_t W  = 2 + 2 * wt_Q_;
-        // 1. Hit statistics and LRU stamps against the placement this step's kernels started from (before publishing).
-        credit_step();
         // 2. This step's claims: entry i of layer li went to expert ctl[2 + 2i] (-1 = skipped) and retired victim ctl[3 + 2i].
         ggml_backend_tensor_get(wt_ctl_, wt_ctl_h_.data(), 0, wt_ctl_h_.size() * sizeof(int32_t));
         for (size_t li = 0; li < L; ++li) {
@@ -2054,14 +2120,13 @@ public:
             }
             hand.clear();
         }
-        if (mvs_.steps > 64) {
-            ++wts_.late_steps;
-        }
-        if (wss_on_) {
-            wss_record();
-        }
-        // WP_LOCAL_DEVTABLE_WT_PINNED: land background reads, keep the backfill copies within budget.
-        lz_boundary();
+    }
+
+    // mover_step_wt steps 3-4 and the table upload, also run by ring_share_lend.
+    void wt_plan_and_upload(ggml_backend_t compute) {
+        const size_t ne = (size_t) dt_ne_;
+        const size_t L  = dt_layers_.size();
+        const size_t W  = 2 + 2 * wt_Q_;
         // 3. Next step's pools: empty slots first (any layer may take them), then the layer's least recently used
         //    residents. Victims stay resident and readable until a claim actually retires them. A resident without a
         //    host copy (pinned origin, WP_LOCAL_DEVTABLE_WT_PINNED) cannot leave yet: its read is queued instead.
@@ -2123,7 +2188,169 @@ public:
         }
         MvBatch none;
         upload_step(compute, none, true);
+    }
+
+    void mover_step_wt(ggml_backend_t compute) {
+        ggml_backend_synchronize(compute);
+        ++mvs_.steps;
+        if (pfs_on_) {
+            pfs_boundary(compute);   // before any table write of this step: nothing stays staged
+        }
+        // 1. Hit statistics and LRU stamps against the placement this step's kernels started from (before publishing).
+        credit_step(ring_used_);
+        wt_reconcile();
+        if (mvs_.steps > 64) {
+            ++wts_.late_steps;
+        }
+        if (wss_on_) {
+            wss_record();
+        }
+        // WP_LOCAL_DEVTABLE_WT_PINNED: land background reads, keep the backfill copies within budget.
+        lz_boundary();
+        if (ring_share_) {                       // WP_LOCAL_RING_SHARE: give the slots back when no ring work ran
+            if (ring_lent_ && !ring_used_ && ring_share_may_return()) {
+                ring_share_return();
+            }
+            ring_used_ = false;
+        }
+        wt_plan_and_upload(compute);
+        if (ring_share_verify_ && ring_lent_) {
+            ring_share_verify();   // before the pf launch: the program is disarmed here
+        }
         pfs_launch(compute);   // ordered after this step's table upload on the compute stream
+    }
+
+    // WP_LOCAL_RING_SHARE: may the lent ring slots go back to the cache? Graph thread, compute already synced.
+    // Never while the ring can still touch them.
+    bool ring_share_may_return() {
+        std::lock_guard<std::mutex> lk(mu_);   // ring_gen_/pending_ are guarded by mu_ (step_boundary does the same)
+        return pending_.empty() && ring_idle() && *ring_->fail_latch() == 0 && !ring_->failed();
+    }
+    void ring_share_return() {
+        size_t n = 0;
+        for (size_t k = 0; k < rs_n_; ++k) {
+            CSlot & cs = cslots_[rs_lo_ + k];
+            cs.st   = 0;
+            cs.unit = -1;
+            cfree_.push_back((int32_t) (rs_lo_ + k));
+            ++n;
+        }
+        ring_lent_ = false;
+        ++rs_returns_;
+        std::fprintf(stderr, "wp_local_provider: RING_SHARE return #%llu step=%llu: %zu ring slots -> cache free pool "
+                     "(cache %zu slots, free %zu)\n", (unsigned long long) rs_returns_, (unsigned long long) mvs_.steps,
+                     n, cslots_.size() - rs_n_, cfree_.size());
+    }
+    // ring_commit(), mu_ held, graph thread, ring work pending. Idempotent while lent.
+    void ring_share_lend() {
+        if (!ring_share_) {
+            return;
+        }
+        ring_used_ = true;   // keeps the slots lent through the next devtable_step
+        if (ring_lent_) {
+            return;
+        }
+        if (pipe_local_experts::multi_context_seen() || mv_compute_ == nullptr || !mv_on_.load()) {
+            pending_.clear();   // as the other ring_commit throw paths: no ring work is left pending
+            throw std::runtime_error("WP_LOCAL_RING_SHARE: ring commit while the cache owns the ring slots and the cache "
+                                     "cannot be fenced (several contexts or no step boundary); run one context");
+        }
+        const auto t0 = std::chrono::steady_clock::now();
+        ggml_backend_t c = mv_compute_;
+        if (pfs_armed_ != nullptr) {
+            *pfs_armed_ = 0;
+        }
+        ggml_backend_synchronize(c);
+        if (pfs_on_) {
+            pfs_boundary(c);   // restore BEFORE touching the shadow
+        }
+        wt_reconcile();
+        size_t evicted = 0, empty = 0;
+        for (size_t k = 0; k < rs_n_; ++k) {
+            CSlot & cs = cslots_[rs_lo_ + k];
+            if (cs.st == 2) {   // resident: point it back to its host blob
+                const size_t u = (size_t) cs.unit;
+                dt_cslot_[u] = -1;
+                dt_set_home(u);   // shadow := home, mv_dirty_[li] = 1
+                ++evicted;
+            } else {
+                ++empty;          // st 0 (free). st 4 cannot remain after wt_reconcile().
+            }
+            cs.st   = 5;
+            cs.unit = -1;
+        }
+        cfree_.erase(std::remove_if(cfree_.begin(), cfree_.end(),
+                     [&](int32_t si) { return (size_t) si >= rs_lo_ && (size_t) si < rs_lo_ + rs_n_; }), cfree_.end());
+        ring_lent_ = true;
+        wt_plan_and_upload(c);   // pools/vict/ctl/fill rebuilt without the range, uploaded (stream ordered)
+        if (ring_share_verify_) {
+            ring_share_verify();
+        }
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        ++rs_lends_;
+        rs_evicted_ += evicted;
+        rs_lend_ms_ += ms;
+        std::fprintf(stderr, "wp_local_provider: RING_SHARE lend #%llu step=%llu: evicted %zu residents, %zu empty/free, "
+                     "cache now %zu slots (free %zu), %.2f ms\n", (unsigned long long) rs_lends_,
+                     (unsigned long long) mvs_.steps, evicted, empty, cslots_.size() - rs_n_, cfree_.size(), ms);
+    }
+    // WP_LOCAL_RING_SHARE_VERIFY=1: while lent, the device tables, fill, pool and victim tables equal the host mirror,
+    // and nothing points into the lent range. A mismatch aborts (correctness gate, not a soft-off).
+    void ring_share_verify() {
+        ggml_backend_synchronize(mv_compute_);
+        const size_t L = dt_layers_.size(), ne = (size_t) dt_ne_;
+        const long long lo = (long long) cslots_[rs_lo_].off;
+        const long long hi = (long long) (cslots_[rs_lo_ + rs_n_ - 1].off + pool_->ring_region().slot_bytes);
+        size_t bad = 0;
+        auto report = [&bad](const char * what, size_t i, long long dev, long long host) {
+            if (bad < 4) {
+                std::fprintf(stderr, "wp_local_provider: WP_LOCAL_RING_SHARE_VERIFY: %s at %zu: device %lld host %lld\n",
+                             what, i, dev, host);
+            }
+            ++bad;
+        };
+        std::vector<int64_t> dv(L * 3 * ne);
+        ggml_backend_tensor_get(dt_all_, dv.data(), 0, dv.size() * sizeof(int64_t));
+        for (size_t i = 0; i < dv.size(); ++i) {
+            if (dv[i] != dt_shadow_[i]) {
+                report("table != host mirror", i, (long long) dv[i], (long long) dt_shadow_[i]);
+            }
+            if (dv[i] >= lo && dv[i] < hi) {
+                report("table entry in lent range", i, (long long) dv[i], lo);
+            }
+        }
+        std::vector<int64_t> fv(wt_fill_h_.size());
+        ggml_backend_tensor_get(wt_fill_, fv.data(), 0, fv.size() * sizeof(int64_t));
+        for (size_t i = 0; i < fv.size(); ++i) {
+            if (fv[i] != wt_fill_h_[i]) {
+                report("fill != host mirror", i, (long long) fv[i], (long long) wt_fill_h_[i]);
+            }
+        }
+        std::vector<int64_t> pv(wt_pool_h_.size());
+        ggml_backend_tensor_get(wt_pool_, pv.data(), 0, pv.size() * sizeof(int64_t));
+        for (size_t i = 0; i < pv.size(); ++i) {
+            if (pv[i] != wt_pool_h_[i]) {
+                report("pool != host mirror", i, (long long) pv[i], (long long) wt_pool_h_[i]);
+            }
+            if (pv[i] >= lo && pv[i] < hi) {
+                report("pool slot in lent range", i, (long long) pv[i], lo);
+            }
+        }
+        for (size_t k = 0; k < rs_n_; ++k) {
+            if (cslots_[rs_lo_ + k].st != 5) {
+                report("lent slot not owned by ring", k, (long long) cslots_[rs_lo_ + k].st, 5);
+            }
+        }
+        for (size_t u = 0; u < dt_cslot_.size(); ++u) {
+            const int32_t s = dt_cslot_[u];
+            if (s >= 0 && (size_t) s >= rs_lo_ && (size_t) s < rs_lo_ + rs_n_) {
+                report("unit resident in lent range", u, (long long) s, -1);
+            }
+        }
+        if (bad != 0) {
+            std::fprintf(stderr, "wp_local_provider: WP_LOCAL_RING_SHARE_VERIFY: %zu mismatches; aborting\n", bad);
+            std::abort();
+        }
     }
 
     // WP_LOCAL_STEP_STATS: one window record per decode step. Deltas of the credit_step / wt_ctl_ counters; logs
@@ -2300,6 +2527,7 @@ public:
         if (compute == nullptr) {
             return;
         }
+        mv_compute_ = compute;   // WP_LOCAL_RING_SHARE: the stream the lend/return fence on
         if (pipe_local_experts::multi_context_seen()) {
             // Several contexts read the same tables from their own streams: one compute-stream fence cannot cover them.
             pfs_stop("several contexts seen");
@@ -2327,7 +2555,7 @@ public:
         ++mvs_.steps;
         // 1. Credit this step's histogram (heat.cpp: decay every position, then credit; the credit cap scales the
         //    whole histogram of a layer, so a prefill chunk cannot swamp decode's ranking).
-        credit_step();
+        credit_step(false);
         // 2. Publish promotions whose copy landed. The compute stream also waits on the (complete) copy event, so the
         //    next step's kernels are ordered after the DMA by the runtime, not only by the host query.
         while (!mv_copies_.empty() && ggml_backend_cuda_wp_event_query(mv_copies_.front().ev)) {
@@ -2578,6 +2806,9 @@ public:
                                          " has ring consumers but its last consumer is not armed");
             }
         }
+        if (!pending_.empty()) {
+            ring_share_lend();   // WP_LOCAL_RING_SHARE: the cache gives the ring slots up before any ring copy is queued
+        }
         // WP_LOCAL_RING_LEND: take back the lent reserved slots before any ring source is resolved or copied into them.
         // A refused reclaim throws here (the commit fails; nothing was copied).
         if (lending_ && !pending_.empty()) {   // only a commit with ring work reclaims (decode graphs commit too)
@@ -2662,6 +2893,31 @@ public:
     ggml_tensor * mask(int il) override { return layer(il).mask; }
     ggml_tensor * h_a_gu(int il) override { return layer(il).rot.h_a_gu; }
     ggml_tensor * h_a_dn(int il) override { return layer(il).rot.h_a_dn; }
+    ggml_tensor * h_a_gu_spine(int il, ggml_backend_t spine) override {
+        ggml_tensor * src = layer(il).rot.h_a_gu;
+        if (src == nullptr || spine == nullptr) {
+            return nullptr;
+        }
+        std::lock_guard<std::mutex> lk(spine_ha_mu_);
+        SpineHa & m = spine_ha_[il];
+        if (m.t == nullptr) {
+            ggml_init_params ip = {
+                /* .mem_size = */ ggml_tensor_overhead() * 2,
+                /* .mem_base = */ nullptr,
+                /* .no_alloc = */ true,
+            };
+            m.ctx = ggml_init(ip);
+            m.t   = m.ctx != nullptr ? ggml_new_tensor_2d(m.ctx, GGML_TYPE_F32, 5, 5) : nullptr;
+            m.buf = m.t != nullptr ? ggml_backend_alloc_ctx_tensors(m.ctx, spine) : nullptr;
+            if (m.buf == nullptr) {
+                throw std::runtime_error("WP_LINK_CODEC_A: spine h_a alloc failed");
+            }
+            float tmp[25];
+            ggml_backend_tensor_get(src, tmp, 0, sizeof(tmp));
+            ggml_backend_tensor_set(m.t, tmp, 0, sizeof(tmp));
+        }
+        return m.t;
+    }
     bool devtable(int il, ggml_tensor ** gate, ggml_tensor ** up, ggml_tensor ** down) override {
         if (!dt_on_) {
             return false;
@@ -4094,6 +4350,14 @@ private:
     std::map<int, uint64_t>      ring_gen_;          // last generation committed per layer (monotone)
     // Process-wide ring token (ring_try_acquire/ring_release). Owner = the dispatcher of the context that may arm and
     // commit ring work; released = its batch was issued, the token moves once the ring is idle.
+    // WP_LINK_CODEC_A=fp8: per-layer mirror of h_a_gu on the spine GPU (built on first use, graph build thread).
+    struct SpineHa {
+        ggml_context *        ctx = nullptr;
+        ggml_backend_buffer_t buf = nullptr;
+        ggml_tensor *         t   = nullptr;
+    };
+    std::mutex                   spine_ha_mu_;
+    std::map<int, SpineHa>       spine_ha_;
     std::mutex                   ring_tok_mu_;
     const void *                 ring_owner_ = nullptr;
     bool                         ring_owner_released_ = false;
