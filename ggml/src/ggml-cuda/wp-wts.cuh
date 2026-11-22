@@ -7,7 +7,8 @@
 struct wp_wts_rec { uint32_t valid, dev; uint64_t t_enter, t_ok; };
 static constexpr uint32_t k_wp_wts_cap  = 1u << 20;
 static constexpr int      k_wp_wts_ndev = GGML_CUDA_MAX_DEVICES;  // was 4: silently dropped devices >= 4 (debug ring only)
-enum { WP_WTS_WAIT = 0, WP_WTS_PUBLISH = 1, WP_WTS_ASSIGN = 2, WP_WTS_EXPERT_DONE = 3 };
+enum { WP_WTS_WAIT = 0, WP_WTS_PUBLISH = 1, WP_WTS_ASSIGN = 2, WP_WTS_EXPERT_DONE = 3,
+       WP_WTS_PF_SPIN_IN = 4, WP_WTS_PF_SPIN_OUT = 5, WP_WTS_PF_PUB = 6 };  // PF_*: staging prefetch (ml8-moe-pf.cu)
 // host: ring + counter for this device (nullptr when disabled)
 void wp_wts_dev(int dev, wp_wts_rec ** ring, uint32_t ** ctr);
 #if defined(__HIPCC__) || defined(__CUDACC__)

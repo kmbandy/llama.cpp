@@ -15,6 +15,9 @@
 #include "ml8-moe-quant.cuh"
 #include "ml8-moe-route.cuh"
 
+#define GGML_CUDA_ML8_PF_INTERNAL
+#include "ggml-cuda-ml8-pf.h"
+
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
@@ -492,6 +495,12 @@ void ggml_cuda_ml8_moe_ffn(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     hipStream_t stream = ctx.stream();
     ggml_cuda_pool & pool = ctx.pool();
 
+    // Lookahead expert prefetch (no-op unless the key is bound). Every bound layer must run both hooks every step:
+    // an ineligible node signals skip and still restores staged table entries.
+    const bool pf_elig = !fused_decode && T <= 16 && x->type == GGML_TYPE_F32 && x->nb[0] == sizeof(float) &&
+                         x->nb[1] == kNEmbd * sizeof(float);
+    ml8_pf_node_begin(o_g->data, pf_elig ? x->data : nullptr, T, pf_elig ? 1 : 0, stream);
+
     // Routing scratch. Sizes depend on shapes only.
     ggml_cuda_pool_alloc<int32_t> sorted(pool, (size_t) S);
     ggml_cuda_pool_alloc<int32_t> off(pool, (size_t) n_as + 1);
@@ -609,6 +618,7 @@ void ggml_cuda_ml8_moe_ffn(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
         }
         ml8_moe::down<kNFF, kNEmbd, true>(a, stream);
         ML8_MOE_CHECK(hipGetLastError());
+        ml8_pf_node_end(o_g->data, off.get(), stream);
     } else {
         ggml_cuda_pool_alloc<uint8_t> xq(pool, (size_t) T * kNEmbd);
         ggml_cuda_pool_alloc<float>   xs(pool, (size_t) T * (kNEmbd / ml8moe::ML8Q_GROUP));
@@ -644,6 +654,7 @@ void ggml_cuda_ml8_moe_ffn(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
         }
         ml8_moe::down_fp8_auto<kNFF, kNEmbd>(a, stream);
         ML8_MOE_CHECK(hipGetLastError());
+        ml8_pf_node_end(o_g->data, off.get(), stream);
     }
 
     if (fused_decode) {

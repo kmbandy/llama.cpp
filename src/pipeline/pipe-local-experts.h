@@ -340,6 +340,8 @@ class provider {
     // Called by the dispatcher at end_decode, after the step's GPU work has been synchronized. Appends every gate with a
     // latched fail word to out and clears those words (each failure is reported once). Graph thread only.
     virtual void decode_gates_take_failures(std::vector<decode_gate_failure> & out) { (void) out; }
+    // WP_LOCAL_PF_STAGE: the dispatcher calls this for a build whose local node cannot use prefetch (T > 16, row group, or chunked).
+    virtual void pf_disarm() {}
 };
 
 // Process-global, non-owning. Install once before graph build; nullptr clears it. The caller owns the object.

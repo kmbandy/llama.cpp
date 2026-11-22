@@ -1098,6 +1098,14 @@ if (GGML_HIP AND GGML_HIP_ML8_MOE)
     llama_build(test-ml8kv-fattn.hip LINK ggml ggml-hip)
     set_source_files_properties(test-ml8kv-fattn.hip PROPERTIES LANGUAGE HIP)
     set_target_properties(test-ml8kv-fattn PROPERTIES HIP_ARCHITECTURES "${AMDGPU_TARGETS}")
+
+    # T5 lookahead expert prefetch: links ggml-hip, which already globs ggml-cuda/ml8-moe/*.cu (the pf .cu files are
+    # compiled there). Compiling them into the test too would define the same symbols twice, so they are not listed here.
+    # Built but not registered with ctest. Run by hand: build/bin/test-ml8-pf [device].
+    llama_build(test-ml8-pf.cpp LINK ggml ggml-hip)
+    set_source_files_properties(test-ml8-pf.cpp PROPERTIES LANGUAGE HIP)
+    target_include_directories(test-ml8-pf PRIVATE ${ML8_MOE_DIR} ${CMAKE_SOURCE_DIR}/ggml/src)
+    set_target_properties(test-ml8-pf PROPERTIES HIP_ARCHITECTURES "${AMDGPU_TARGETS}")
 endif()
 
 # MAD-137: mt:: tier primitive unit tests

@@ -2238,6 +2238,11 @@ ggml_tensor * graph_dispatcher::build_issue(ggml_context * ctx,
     decode_gate_built_[{ layer, gate_slot }] = false;
     context->local_gated_built = false;   // set again by note_local_gated if the local node of this build is gated
     context->local_devtable_built = false;   // set again by note_local_devtable (static device tables, no prepare work)
+    if (activations->ne[1] > 16 || group >= 0 || chunk_count > 1) {   // local node not prefetch-eligible
+        if (pipe_local_experts::provider * local = pipe_local_experts::get_provider()) {
+            local->pf_disarm();
+        }
+    }
     {   // WP_ASYNC_DECODE_GATE_FIX: the poller reads this snapshot, not the live fields (written under decode_mu_).
         // The rebuilt snapshot has skip_wait = false (default member initializer): a rebuild never inherits a true bit.
         std::lock_guard<std::mutex> lock(decode_mu_);

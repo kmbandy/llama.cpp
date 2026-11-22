@@ -30,7 +30,12 @@
 
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
+#include "ggml-cuda-ml8-pf.h"
 #include "ggml.h"
+#include "gguf.h"
+
+#include <fcntl.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <atomic>
@@ -79,6 +84,15 @@ void ggml_backend_cuda_wp_phase_bind_stages(int32_t key, const uint64_t * prog, 
 void ggml_backend_cuda_wp_wt_bind(const void * off_gate_key, int64_t * fill, const int64_t * pool, const int32_t * vict,
                                   int32_t * ctl, const int64_t * home, int64_t * tg, int64_t * tu, int64_t * td,
                                   const int64_t * role_off) __attribute__((weak));
+// WP_LOCAL_PF_STAGE (ml8-moe-pf.cu): API declared in ggml-cuda-ml8-pf.h; weak so a build without the op turns the knob off.
+int  ggml_backend_cuda_ml8_pf_bind(const struct ml8_pf_layer_desc * descs, int n, volatile uint64_t * armed_host,
+                                   uint64_t * stats_dev, const struct ml8_pf_params * params) __attribute__((weak));
+void ggml_backend_cuda_ml8_pf_launch(ggml_backend_t backend, void * after_event) __attribute__((weak));
+int  ggml_backend_cuda_ml8_pf_boundary(ggml_backend_t backend) __attribute__((weak));
+void ggml_backend_cuda_ml8_pf_drain(ggml_backend_t backend) __attribute__((weak));
+int  ggml_backend_cuda_ml8_pf_timeouts(ggml_backend_t backend, struct ml8_pf_timeout out[ML8_PF_TIMEOUT_RING]) __attribute__((weak));
+void ggml_backend_cuda_ml8_pf_stats(ggml_backend_t backend, uint64_t out[ML8_PF_STATS_N]) __attribute__((weak));
+void ggml_backend_cuda_ml8_pf_unbind(ggml_backend_t backend) __attribute__((weak));
 }
 #include <cmath>
 #include <cstdint>
@@ -532,6 +546,7 @@ public:
             ggml_backend_cuda_host_free_coherent(phase_tables_);
             phase_tables_ = nullptr;
         }
+        pfs_shutdown();     // WP_LOCAL_PF_STAGE: the prefetch program reads and writes the tables, so it stops first
         mover_shutdown();   // WP_LOCAL_DEVTABLE_CACHE: settles in-flight copies/fences before the tables and the pool go
         if (dt_on_) {
             std::fprintf(stderr, "wp_local_provider: WP_LOCAL_DEVTABLE prepares_skipped=%llu\n",
@@ -884,6 +899,535 @@ public:
     WssSnap                                  wss_prev_{ 0, 0, 0, 0, 0 };
     WssWin                                   wss_w_;
 
+    // ---- WP_LOCAL_PF_STAGE=1: lookahead expert prefetch into a reserved staging region (ml8-moe-pf, ggml-cuda-ml8-pf.h).
+    // The 2N staging slots come from the pool before the cache claim (same slot size, so role offsets match the cache).
+    // The prefetch device program writes only tg/tu/td of the target layer and its own state; never fill, pool, vict, ctl.
+    bool                                     pfs_want_ = false;        // requested and every check so far passed
+    bool                                     pfs_on_   = false;        // bound; one program is launched per step
+    bool                                     pfs_reserve_only_ = false;
+    bool                                     pfs_verify_ = false;
+    bool                                     pfs_no_publish_ = false;
+    int32_t                                  pfs_N_ = 10, pfs_spin_ms_ = 20, pfs_copy_wg_ = 16;
+    float                                    pfs_min_p_ = 0.0f;
+    std::string                              pfs_router_path_;
+    std::vector<int64_t>                     pfs_stage_off_;           // [2N] arena offsets: parity * N + c
+    uint64_t                                 pfs_slot_bytes_ = 0;      // capacity of each reserved slot (cache slot size)
+    int64_t                                  wt_ro_[3] = { 0, 0, 0 };  // write-through role offsets inside a slot
+    volatile uint64_t *                      pfs_armed_ = nullptr;     // host-mapped generation word (0 = disarmed)
+    uint64_t                                 pfs_gen_ = 0;
+    uint64_t *                               pfs_stats_ = nullptr;     // device u64 [ML8_PF_STATS_N]
+    ggml_context *                           pfs_ctx_ = nullptr;
+    ggml_backend_buffer_t                    pfs_buf_ = nullptr;
+    ggml_tensor *                            pfs_stats_t_ = nullptr;
+    ggml_tensor *                            pfs_router_ = nullptr;    // bf16 [L][n_as][n_embd]; slot t = router of table index t
+    ggml_backend_event_t                     pfs_ev_ = nullptr;        // compute-stream event after the table upload (reused)
+    ggml_backend_t                           pfs_be_ = nullptr;        // compute stream seen at the last step boundary
+    uint64_t                                 pfs_safety_ = 0;          // entries restored by the step boundary (must be 0)
+    uint64_t                                 pfs_disarms_ = 0;
+    uint64_t                                 pfs_launches_ = 0;
+    std::atomic<bool>                        pfs_disarm_latch_{ false };  // a build disarmed since the last launch
+    bool                                     pfs_bound_ = false;       // ml8_pf_bind succeeded; released only by unbind
+    ggml_backend_t                           pfs_bind_be_ = nullptr;   // unbind target when no boundary ran yet
+    bool                                     pfs_ref_set_ = false;     // reference expert layout captured in pfs_setup
+    uint64_t                                 pfs_ref_bytes_ = 0;       // reference unit (first DT_HOST) blob bytes
+    uint64_t                                 pfs_ref_role_off_[3] = { 0, 0, 0 };
+    std::vector<std::array<uint64_t, 3>>     pfs_tmo_seen_;            // {gen, layer, which} of ring entries already logged
+
+    static uint16_t pfs_bf16(float f) {
+        uint32_t u;
+        std::memcpy(&u, &f, sizeof u);
+        if ((u & 0x7fffffffu) > 0x7f800000u) {
+            return (uint16_t) ((u >> 16) | 0x40u);
+        }
+        u += 0x7fffu + ((u >> 16) & 1u);   // round to nearest even
+        return (uint16_t) (u >> 16);
+    }
+
+    void pfs_parse_env() {
+        const auto is1 = [](const char * n) {
+            const char * v = std::getenv(n);
+            return v != nullptr && v[0] == '1' && v[1] == '\0';
+        };
+        pfs_want_ = is1("WP_LOCAL_PF_STAGE");
+        if (!pfs_want_) {
+            return;
+        }
+        if (!wt_knob_) {
+            std::fprintf(stderr, "wp_local_provider: WP_LOCAL_PF_STAGE=1 needs WP_LOCAL_DEVTABLE_WRITETHROUGH=1; OFF\n");
+            pfs_want_ = false;
+            return;
+        }
+        const char * rp = env_or_null("WP_LOCAL_PREFETCH_ROUTER_GGUF");
+        if (rp == nullptr) {
+            std::fprintf(stderr, "wp_local_provider: WP_LOCAL_PF_STAGE=1 needs WP_LOCAL_PREFETCH_ROUTER_GGUF; OFF\n");
+            pfs_want_ = false;
+            return;
+        }
+        pfs_router_path_  = rp;
+        pfs_N_            = (int32_t) std::min<uint64_t>(std::max<uint64_t>(env_u64_or("WP_LOCAL_PF_STAGE_N", 10), 1), 16);
+        pfs_min_p_        = env_f32("WP_LOCAL_PF_STAGE_MIN_P", 0.0f);
+        pfs_spin_ms_      = (int32_t) std::max<uint64_t>(1, env_u64_or("WP_LOCAL_PF_STAGE_SPIN_MS", 20));
+        pfs_copy_wg_      = (int32_t) std::max<uint64_t>(1, env_u64_or("WP_LOCAL_PF_STAGE_COPY_WG", 16));
+        pfs_verify_       = is1("WP_LOCAL_PF_STAGE_VERIFY");
+        pfs_reserve_only_ = is1("WP_LOCAL_PF_STAGE_RESERVE_ONLY");
+        pfs_no_publish_   = is1("WP_LOCAL_PF_STAGE_NO_PUBLISH");
+    }
+
+    // Logs why the feature is off and frees what it allocated. Only called before the program is bound.
+    void pfs_off(const char * why) {
+        std::fprintf(stderr, "wp_local_provider: WP_LOCAL_PF_STAGE=1: %s; OFF\n", why);
+        pfs_want_ = false;
+        pfs_release();
+    }
+
+    // Frees everything the feature allocated. If bound, the program's hooks and descriptors point into that memory, so
+    // unbind (drains the pf stream, frees the bind's allocations) comes first. Only shutdown and pfs_off reach here.
+    void pfs_release() {
+        if (pfs_bound_) {
+            ggml_backend_cuda_ml8_pf_unbind(pfs_be_ != nullptr ? pfs_be_ : pfs_bind_be_);
+            pfs_bound_ = false;
+        }
+        pfs_on_ = false;
+        if (pfs_armed_ != nullptr) {
+            ggml_backend_cuda_host_free_coherent((void *) pfs_armed_);
+            pfs_armed_ = nullptr;
+        }
+        if (pfs_ev_ != nullptr) {
+            ggml_backend_event_free(pfs_ev_);
+            pfs_ev_ = nullptr;
+        }
+        if (pfs_buf_ != nullptr) {
+            ggml_backend_buffer_free(pfs_buf_);
+            pfs_buf_ = nullptr;
+        }
+        if (pfs_ctx_ != nullptr) {
+            ggml_free(pfs_ctx_);
+            pfs_ctx_ = nullptr;
+        }
+        pfs_stats_   = nullptr;
+        pfs_stats_t_ = nullptr;
+        pfs_router_ = nullptr;
+    }
+
+    // Claims the 2N staging slots from the pool, before the cache claim (same capacity: max_bytes). The pool has no
+    // give-back for devcache_claim, so a short claim turns the feature off (the slots it did return stay out of the pool).
+    void pfs_reserve(uint64_t max_bytes, uint64_t keep) {
+        const size_t want = 2 * (size_t) pfs_N_;
+        const std::vector<uint64_t> offs = pool_->devcache_claim(want, (size_t) keep, max_bytes);
+        if (offs.size() != want) {
+            std::fprintf(stderr, "wp_local_provider: WP_LOCAL_PF_STAGE=1: the pool gave %zu of %zu staging slots and has no "
+                         "give-back; the %zu given stay out of the cache too; OFF\n", offs.size(), want, offs.size());
+            pfs_want_ = false;
+            return;
+        }
+        pfs_stage_off_.assign(offs.size(), 0);
+        for (size_t i = 0; i < offs.size(); ++i) {
+            pfs_stage_off_[i] = (int64_t) offs[i];
+        }
+        pfs_slot_bytes_ = max_bytes;
+        std::fprintf(stderr, "wp_local_provider: WP_LOCAL_PF_STAGE=1: reserved %zu staging slots of %.2f MB (pool keep %llu) "
+                     "before the cache claim\n", want, (double) (want * max_bytes) / 1048576.0, (unsigned long long) keep);
+    }
+
+    // Router weights (F32 in the GGUF, [n_embd][n_as] per layer) of table indices 1..L-1 as bf16 at out[t * ne * n_embd].
+    // Index 0 stays zero. On failure *why names the problem.
+    bool pfs_load_routers(const std::vector<int> & layers, size_t ne, std::vector<uint16_t> & out, size_t & n_embd,
+                          const char ** why) {
+        gguf_init_params gp{};
+        gp.no_alloc = true;
+        gp.ctx      = nullptr;
+        gguf_context * gc = gguf_init_from_file(pfs_router_path_.c_str(), gp);
+        if (gc == nullptr) {
+            *why = "cannot read WP_LOCAL_PREFETCH_ROUTER_GGUF";
+            return false;
+        }
+        const int fd = ::open(pfs_router_path_.c_str(), O_RDONLY);
+        bool ok = fd >= 0;
+        if (!ok) {
+            *why = "cannot open WP_LOCAL_PREFETCH_ROUTER_GGUF";
+        }
+        std::vector<int64_t> tid(layers.size(), -1);
+        n_embd = 0;
+        for (size_t t = 1; ok && t < layers.size(); ++t) {
+            char name[64];
+            std::snprintf(name, sizeof name, "blk.%d.ffn_gate_inp.weight", layers[t]);
+            const int64_t id = gguf_find_tensor(gc, name);
+            if (id < 0 || gguf_get_tensor_type(gc, id) != GGML_TYPE_F32) {
+                ok  = false;
+                *why = "router tensor missing or not F32";
+                break;
+            }
+            const size_t sz = gguf_get_tensor_size(gc, id);
+            if (sz == 0 || sz % (4 * ne) != 0 || (n_embd != 0 && sz / (4 * ne) != n_embd)) {
+                ok  = false;
+                *why = "router tensor shape does not match the expert count";
+                break;
+            }
+            n_embd = sz / (4 * ne);
+            tid[t] = id;
+        }
+        if (ok) {
+            out.assign(layers.size() * ne * n_embd, 0);
+            std::vector<float> wf(ne * n_embd);
+            const size_t data_off = gguf_get_data_offset(gc);
+            const size_t nbytes   = ne * n_embd * sizeof(float);
+            for (size_t t = 1; ok && t < layers.size(); ++t) {
+                const size_t base = data_off + gguf_get_tensor_offset(gc, tid[t]);
+                size_t done = 0;
+                while (done < nbytes) {
+                    const ssize_t r = ::pread(fd, (char *) wf.data() + done, nbytes - done, (off_t) (base + done));
+                    if (r <= 0) {
+                        break;
+                    }
+                    done += (size_t) r;
+                }
+                if (done != nbytes) {
+                    ok  = false;
+                    *why = "router weight read failed";
+                    break;
+                }
+                uint16_t * dst = out.data() + t * ne * n_embd;
+                for (size_t i = 0; i < wf.size(); ++i) {
+                    dst[i] = pfs_bf16(wf[i]);
+                }
+            }
+        }
+        if (fd >= 0) {
+            ::close(fd);
+        }
+        gguf_free(gc);
+        return ok;
+    }
+
+    // Called after init_writethrough. Builds one descriptor per bound layer, loads the routers, binds the program.
+    void pfs_setup() {
+        if (!pfs_want_) {
+            return;
+        }
+        if (!wt_on_) {
+            pfs_off("write-through is not on (the reserved staging slots are lost to the cache)");
+            return;
+        }
+        if (pfs_reserve_only_) {
+            std::fprintf(stderr, "wp_local_provider: WP_LOCAL_PF_STAGE_RESERVE_ONLY=1: %zu staging slots reserved, nothing "
+                         "bound or armed; cache slots %zu\n", pfs_stage_off_.size(), cslots_.size());
+            pfs_want_ = false;
+            pfs_release();
+            return;
+        }
+        if (wt_multi_.load()) {
+            pfs_off("GGML_CUDA_GRAPH_OPT multi-stream is on");
+            return;
+        }
+        if (ggml_backend_cuda_ml8_pf_bind == nullptr || ggml_backend_cuda_ml8_pf_launch == nullptr ||
+            ggml_backend_cuda_ml8_pf_boundary == nullptr || ggml_backend_cuda_ml8_pf_drain == nullptr ||
+            ggml_backend_cuda_ml8_pf_timeouts == nullptr || ggml_backend_cuda_ml8_pf_stats == nullptr ||
+            ggml_backend_cuda_host_alloc_coherent == nullptr || arena_ == nullptr) {
+            pfs_off("the ML8 prefetch op or the arena is missing");
+            return;
+        }
+        const size_t L = dt_layers_.size(), ne = (size_t) dt_ne_, N = (size_t) pfs_N_;
+        if (L < 2) {
+            pfs_off("fewer than two MoE layers");
+            return;
+        }
+        for (size_t li = 0; li + 1 < L; ++li) {
+            if (dt_layers_[li + 1] != dt_layers_[li] + 1) {
+                pfs_off("MoE layers are not consecutive");
+                return;
+            }
+        }
+        // Role sizes: the blob's roles split it at their offsets (sorted); the last role runs to the blob end.
+        size_t u0 = dt_kind_.size();
+        for (size_t u = 0; u < dt_kind_.size(); ++u) {
+            if (dt_kind_[u] == DT_HOST) {
+                u0 = u;
+                break;
+            }
+        }
+        if (u0 == dt_kind_.size()) {
+            pfs_off("no copyable host experts");
+            return;
+        }
+        // Uniform expert blobs: every host-resident unit must share the reference unit's bytes and role offsets, since
+        // the staging slots and the per-role descriptors are sized and placed once for the whole layer set.
+        pfs_ref_bytes_ = dt_src_[u0].bytes;
+        for (int r = 0; r < 3; ++r) {
+            pfs_ref_role_off_[r] = dt_src_[u0].role_off[r];
+        }
+        pfs_ref_set_ = true;
+        for (size_t u = u0 + 1; u < dt_kind_.size(); ++u) {
+            if (dt_kind_[u] != DT_HOST) {
+                continue;
+            }
+            const DtSrc & s = dt_src_[u];
+            bool same = s.bytes == pfs_ref_bytes_;
+            for (int r = 0; r < 3; ++r) {
+                same = same && s.role_off[r] == pfs_ref_role_off_[r];
+            }
+            if (!same) {
+                std::fprintf(stderr, "wp_local_provider: WP_LOCAL_PF_STAGE: non-uniform expert blob: unit %zu (layer %d "
+                             "expert %zu) bytes %llu role_off [%llu %llu %llu] vs reference unit %zu bytes %llu role_off "
+                             "[%llu %llu %llu]\n", u, dt_layers_[u / ne], u % ne, (unsigned long long) s.bytes,
+                             (unsigned long long) s.role_off[0], (unsigned long long) s.role_off[1],
+                             (unsigned long long) s.role_off[2], u0, (unsigned long long) pfs_ref_bytes_,
+                             (unsigned long long) pfs_ref_role_off_[0], (unsigned long long) pfs_ref_role_off_[1],
+                             (unsigned long long) pfs_ref_role_off_[2]);
+                pfs_off("non-uniform expert blob");
+                return;
+            }
+        }
+        int64_t rb[3] = { 0, 0, 0 };
+        {
+            const DtSrc & s0 = dt_src_[u0];
+            int order[3] = { 0, 1, 2 };
+            std::sort(order, order + 3, [&s0](int a, int b) { return s0.role_off[a] < s0.role_off[b]; });
+            for (int k = 0; k < 3; ++k) {
+                const int r = order[k];
+                const uint64_t end = k < 2 ? s0.role_off[order[k + 1]] : s0.bytes;
+                if (end <= s0.role_off[r] || end > s0.bytes || (int64_t) s0.role_off[r] != wt_ro_[r]) {
+                    pfs_off("expert role layout is not a split of the blob");
+                    return;
+                }
+                rb[r] = (int64_t) (end - s0.role_off[r]);
+            }
+        }
+        std::vector<uint16_t> rw;
+        size_t n_embd = 0;
+        const char * why = "";
+        if (!pfs_load_routers(dt_layers_, ne, rw, n_embd, &why)) {
+            pfs_off(why);
+            return;
+        }
+        ggml_init_params ip = { ggml_tensor_overhead() * 4 + 1024, nullptr, true };
+        pfs_ctx_ = ggml_init(ip);
+        if (pfs_ctx_ == nullptr) {
+            pfs_off("metadata alloc failed");
+            return;
+        }
+        pfs_router_  = ggml_new_tensor_1d(pfs_ctx_, GGML_TYPE_I8, (int64_t) (L * ne * n_embd * 2));
+        pfs_stats_t_ = ggml_new_tensor_1d(pfs_ctx_, GGML_TYPE_I64, ML8_PF_STATS_N);
+        pfs_buf_ = ggml_backend_alloc_ctx_tensors_from_buft(
+            pfs_ctx_, ggml_backend_dev_buffer_type(ggml_backend_get_device(pool_->backend())));
+        if (pfs_buf_ == nullptr) {
+            pfs_off("device alloc failed");
+            return;
+        }
+        ggml_backend_tensor_set(pfs_router_, rw.data(), 0, rw.size() * sizeof(uint16_t));
+        {
+            const std::vector<uint64_t> z(ML8_PF_STATS_N, 0);
+            ggml_backend_tensor_set(pfs_stats_t_, z.data(), 0, z.size() * sizeof(uint64_t));
+        }
+        pfs_stats_ = (uint64_t *) pfs_stats_t_->data;
+        pfs_armed_ = (volatile uint64_t *) ggml_backend_cuda_host_alloc_coherent(sizeof(uint64_t));
+        if (pfs_armed_ == nullptr) {
+            pfs_off("host coherent alloc failed");
+            return;
+        }
+        *pfs_armed_ = 0;
+
+        // One descriptor per bound layer M = dt_layers_[li]. Target fields are M's own; w_next is the router of M+1.
+        std::vector<ml8_pf_layer_desc> d(L);
+        for (size_t li = 0; li < L; ++li) {
+            ml8_pf_layer_desc & D = d[li];
+            D = ml8_pf_layer_desc{};
+            const std::array<ggml_tensor *, 3> & tt = dt_.at(dt_layers_[li]);
+            D.key      = tt[0]->data;
+            D.fill     = (const int64_t *) wt_fill_->data + li * ne;
+            D.home     = (const int64_t *) wt_home_->data + li * 3 * ne;
+            D.tg       = (int64_t *) tt[0]->data;
+            D.tu       = (int64_t *) tt[1]->data;
+            D.td       = (int64_t *) tt[2]->data;
+            for (int r = 0; r < 3; ++r) {
+                D.role_off[r]   = wt_ro_[r];
+                D.role_bytes[r] = rb[r];
+            }
+            for (int c = 0; c < ML8_PF_MAX_N; ++c) {
+                D.stage_base[c] = -1;
+            }
+            for (size_t c = 0; c < N; ++c) {
+                D.stage_base[c] = pfs_stage_off_[(li % 2) * N + c];
+            }
+            if (li + 1 < L) {
+                D.w_next = (const char *) pfs_router_->data + (li + 1) * ne * n_embd * 2;
+            }
+            D.arena       = (const uint8_t *) arena_->data;
+            D.arena_bytes = (uint64_t) ggml_nbytes(arena_);   // the op's host_arena_bytes (ml8-moe-op.cu)
+            D.n_as        = (int32_t) ne;
+            D.n_embd      = (int32_t) n_embd;
+        }
+        ml8_pf_params P = {};
+        P.N           = pfs_N_;
+        P.MIN_P       = pfs_min_p_;
+        P.SPIN_MS     = pfs_spin_ms_;
+        P.COPY_WG     = pfs_copy_wg_;
+        P.NO_PUBLISH  = pfs_no_publish_ ? 1 : 0;
+        if (ggml_backend_cuda_ml8_pf_bind(d.data(), (int) L, pfs_armed_, pfs_stats_, &P) != 0) {
+            pfs_off("ggml_backend_cuda_ml8_pf_bind failed");
+            return;
+        }
+        pfs_bound_   = true;
+        pfs_bind_be_ = pool_->backend();
+        pfs_on_ = true;
+        std::fprintf(stderr, "wp_local_provider: WP_LOCAL_PF_STAGE=1: staging prefetch ON: N=%d SPIN_MS=%d COPY_WG=%d "
+                     "MIN_P=%.3f NO_PUBLISH=%d stage slots 2N=%zu (%.2f MB) cache slots %zu router %.2f MB\n",
+                     (int) pfs_N_, (int) pfs_spin_ms_, (int) pfs_copy_wg_, (double) pfs_min_p_, (int) (pfs_no_publish_ ? 1 : 0),
+                     2 * N, (double) (2 * N * pfs_slot_bytes_) / 1048576.0, cslots_.size(),
+                     (double) (L * ne * n_embd * 2) / 1048576.0);
+    }
+
+    // Step boundary, compute stream synchronized: disarm, restore anything a pub list still holds (counted), verify.
+    void pfs_boundary(ggml_backend_t compute) {
+        pfs_be_ = compute;
+        *pfs_armed_ = 0;
+        const int n = ggml_backend_cuda_ml8_pf_boundary(compute);
+        if (n > 0) {
+            pfs_safety_ += (uint64_t) n;
+        }
+        if (pfs_verify_) {
+            pfs_verify();   // may stop the feature
+        }
+        if (pfs_on_ && mvs_.steps % 200 == 0) {
+            pfs_stats_print("step");
+        }
+    }
+
+    // Device tables against the host mirror, for layers the mover has not touched since its last upload.
+    void pfs_verify() {
+        const size_t L = dt_layers_.size(), ne = (size_t) dt_ne_, per = 3 * ne;
+        std::vector<int64_t> dv(L * per);
+        ggml_backend_tensor_get(dt_all_, dv.data(), 0, dv.size() * sizeof(int64_t));
+        size_t bad = 0;
+        for (size_t li = 0; li < L; ++li) {
+            if (mv_dirty_[li] != 0) {
+                continue;
+            }
+            for (size_t i = li * per; i < (li + 1) * per; ++i) {
+                if (dv[i] != dt_shadow_[i]) {
+                    if (bad < 4) {
+                        std::fprintf(stderr, "wp_local_provider: WP_LOCAL_PF_STAGE_VERIFY: layer %zu entry %zu device %lld "
+                                     "host %lld\n", li, i, (long long) dv[i], (long long) dt_shadow_[i]);
+                    }
+                    ++bad;
+                }
+            }
+        }
+        if (bad != 0) {
+            pfs_stop("verify: device tables differ from the host mirror");
+        }
+    }
+
+    // F2 after setup: a (re)assigned dt_src_[u] must keep the reference layout, or the prefetch stops.
+    void pfs_check_src(size_t u) {
+        if (!pfs_on_ || !pfs_ref_set_ || u >= dt_src_.size()) {
+            return;
+        }
+        const DtSrc & s = dt_src_[u];
+        bool same = s.bytes == pfs_ref_bytes_;
+        for (int r = 0; r < 3; ++r) {
+            same = same && s.role_off[r] == pfs_ref_role_off_[r];
+        }
+        if (!same) {
+            std::fprintf(stderr, "wp_local_provider: WP_LOCAL_PF_STAGE: unit %zu (layer %d expert %zu) bytes %llu vs "
+                         "reference %llu, role_off differ or bytes differ\n", u, dt_layers_[u / (size_t) dt_ne_],
+                         u % (size_t) dt_ne_, (unsigned long long) s.bytes, (unsigned long long) pfs_ref_bytes_);
+            pfs_stop("non-uniform expert blob");
+        }
+    }
+
+    // Arms the generation and launches the program after this step's table upload (compute stream order).
+    void pfs_launch(ggml_backend_t compute) {
+        if (!pfs_on_ || compute == nullptr) {
+            return;
+        }
+        if (pfs_disarm_latch_.exchange(false)) {   // a build disarmed since the last launch: stay disarmed this step
+            return;
+        }
+        if (pfs_ev_ == nullptr) {
+            pfs_ev_ = ggml_backend_event_new(ggml_backend_get_device(compute));
+            if (pfs_ev_ == nullptr) {
+                pfs_stop("no backend event");
+                return;
+            }
+        }
+        ggml_backend_event_record(pfs_ev_, compute);
+        *pfs_armed_ = ++pfs_gen_;
+        ++pfs_launches_;
+        ggml_backend_cuda_ml8_pf_launch(compute, (void *) pfs_ev_);
+    }
+
+    // Stops the program: disarm, drain and restore (boundary), log the reason and the final stats. Idempotent.
+    void pfs_stop(const char * why) {
+        if (!pfs_on_) {
+            return;
+        }
+        pfs_on_ = false;
+        if (pfs_armed_ != nullptr) {
+            *pfs_armed_ = 0;
+        }
+        if (pfs_be_ != nullptr) {
+            const int n = ggml_backend_cuda_ml8_pf_boundary(pfs_be_);
+            if (n > 0) {
+                pfs_safety_ += (uint64_t) n;
+            }
+            pfs_stats_print("final");
+        }
+        std::fprintf(stderr, "wp_local_provider: WP_LOCAL_PF_STAGE off: %s\n", why);
+    }
+
+    // One stats line (cumulative since bind) and any spin timeouts not logged before.
+    void pfs_stats_print(const char * tag) {
+        if (pfs_be_ == nullptr) {
+            return;
+        }
+        uint64_t d[ML8_PF_STATS_N] = {};
+        ggml_backend_cuda_ml8_pf_stats(pfs_be_, d);
+        const double hpn = d[ML8_PF_STAT_NODES] != 0 ? (double) d[ML8_PF_STAT_HOST_READS] / (double) d[ML8_PF_STAT_NODES] : 0.0;
+        const double usp = d[ML8_PF_STAT_PUBLISHED] != 0 ? (double) d[ML8_PF_STAT_USED] / (double) d[ML8_PF_STAT_PUBLISHED] : 0.0;
+        std::fprintf(stderr, "wp_local_provider: WP_LOCAL_PF_STAGE %s step %llu: candidates=%llu published=%llu used=%llu "
+                     "unused=%llu admitted=%llu aborted=%llu rejected=%llu skip_layers=%llu tmo_begin=%llu tmo_end=%llu "
+                     "gate_spins=%llu host_reads=%llu routed=%llu nodes=%llu safety=%llu window_miss=%llu "
+                     "host_reads/node=%.3f used/published=%.3f disarms=%llu launches=%llu\n",
+                     tag, (unsigned long long) mvs_.steps,
+                     (unsigned long long) d[ML8_PF_STAT_CANDIDATES], (unsigned long long) d[ML8_PF_STAT_PUBLISHED],
+                     (unsigned long long) d[ML8_PF_STAT_USED], (unsigned long long) d[ML8_PF_STAT_UNUSED],
+                     (unsigned long long) d[ML8_PF_STAT_ADMITTED], (unsigned long long) d[ML8_PF_STAT_ABORTED],
+                     (unsigned long long) d[ML8_PF_STAT_REJECTED], (unsigned long long) d[ML8_PF_STAT_SKIP_LAYERS],
+                     (unsigned long long) d[ML8_PF_STAT_TMO_BEGIN], (unsigned long long) d[ML8_PF_STAT_TMO_END],
+                     (unsigned long long) d[ML8_PF_STAT_GATE_SPINS], (unsigned long long) d[ML8_PF_STAT_HOST_READS],
+                     (unsigned long long) d[ML8_PF_STAT_ROUTED], (unsigned long long) d[ML8_PF_STAT_NODES],
+                     (unsigned long long) pfs_safety_, (unsigned long long) d[ML8_PF_STAT_WINDOW_MISS], hpn, usp,
+                     (unsigned long long) pfs_disarms_, (unsigned long long) pfs_launches_);
+        ml8_pf_timeout ring[ML8_PF_TIMEOUT_RING] = {};
+        const int n = ggml_backend_cuda_ml8_pf_timeouts(pfs_be_, ring);
+        std::vector<std::array<uint64_t, 3>> now;
+        for (int i = 0; i < n && i < ML8_PF_TIMEOUT_RING; ++i) {
+            const std::array<uint64_t, 3> key = { ring[i].gen, (uint64_t) (uint32_t) ring[i].layer,
+                                                  (uint64_t) (uint32_t) ring[i].which };
+            now.push_back(key);
+            if (std::find(pfs_tmo_seen_.begin(), pfs_tmo_seen_.end(), key) == pfs_tmo_seen_.end()) {
+                std::fprintf(stderr, "wp_local_provider: WP_LOCAL_PF_STAGE spin timeout: gen=%llu layer=%d which=%s\n",
+                             (unsigned long long) ring[i].gen, (int) ring[i].layer,
+                             ring[i].which == 0 ? "sig_begin" : "sig_end");
+            }
+        }
+        pfs_tmo_seen_ = now;
+    }
+
+    // Any pf_disarm(): a build whose local node cannot use prefetch. Store 0 at once; the next launch stays disarmed.
+    void pf_disarm() override {
+        ++pfs_disarms_;
+        pfs_disarm_latch_.store(true, std::memory_order_release);   // latch first: a launch after this stays disarmed
+        if (pfs_armed_ != nullptr) {
+            *pfs_armed_ = 0;   // volatile host-mapped word, read by the GPU
+        }
+    }
+
+    void pfs_shutdown() {
+        pfs_stop("shutdown");
+        pfs_release();
+    }
+
     static float env_f32(const char * name, float def) {
         const char * v = std::getenv(name);
         return (v != nullptr && v[0] != '\0') ? (float) std::atof(v) : def;
@@ -928,6 +1472,7 @@ public:
         }
         if (wt_knob_) {
             wt_Q_    = (size_t) std::max<uint64_t>(1, env_u64_or("WP_LOCAL_DEVTABLE_WT_LAYER_POOL", 32));
+            pfs_parse_env();
             const char * wa = std::getenv("WP_LOCAL_DEVTABLE_WT_ALL");
             wt_all_  = wa != nullptr && wa[0] == '1' && wa[1] == '\0';
             const char * wl = std::getenv("WP_LOCAL_DEVTABLE_WT_PINNED");
@@ -1081,6 +1626,9 @@ public:
         }
         const uint64_t want = env_u64_or("WP_LOCAL_DEVTABLE_CACHE_SLOTS", UINT64_MAX);
         const uint64_t keep = env_u64_or("WP_LOCAL_DEVTABLE_POOL_KEEP", ring_ ? 0 : 1024);
+        if (pfs_want_) {
+            pfs_reserve(max_bytes, keep);   // staging slots first: the cache takes what is left
+        }
         const std::vector<uint64_t> offs =
             pool_->devcache_claim((size_t) std::min<uint64_t>(want, n_movable), (size_t) keep, max_bytes);
         if (offs.empty()) {
@@ -1112,6 +1660,7 @@ public:
         }
         if (wt_knob_) {
             init_writethrough();
+            pfs_setup();
         }
         mv_on_.store(true, std::memory_order_release);
         std::fprintf(stderr, "wp_local_provider: WP_LOCAL_DEVTABLE_CACHE=1: %zu cache slots (pool keeps %llu), %zu movable "
@@ -1145,6 +1694,9 @@ public:
         }
         if (ro[0] < 0) {
             return;
+        }
+        for (int r = 0; r < 3; ++r) {
+            wt_ro_[r] = ro[r];
         }
         ggml_backend_tensor_set(wt_home_, dt_home_.data(), 0, dt_home_.size() * sizeof(int64_t));
         const size_t W = 2 + 2 * wt_Q_;
@@ -1254,6 +1806,7 @@ public:
                 dt_src_[u].role_off[k] = r.role_off[k];
                 dt_home_[(li * 3 + (size_t) k) * ne + e] = r.home[k];
             }
+            pfs_check_src(u);   // WP_LOCAL_DEVTABLE_WT_PINNED backfill: new bytes/role_off must match the reference
             wt_home_dirty_[li] = 1;
             lz_held_bytes_ += r.bytes;
             ++lzs_.landed;
@@ -1426,6 +1979,9 @@ public:
     void mover_step_wt(ggml_backend_t compute) {
         ggml_backend_synchronize(compute);
         ++mvs_.steps;
+        if (pfs_on_) {
+            pfs_boundary(compute);   // before any table write of this step: nothing stays staged
+        }
         const size_t ne = (size_t) dt_ne_;
         const size_t L  = dt_layers_.size();
         const size_t W  = 2 + 2 * wt_Q_;
@@ -1561,6 +2117,7 @@ public:
         }
         MvBatch none;
         upload_step(compute, none, true);
+        pfs_launch(compute);   // ordered after this step's table upload on the compute stream
     }
 
     // WP_LOCAL_STEP_STATS: one window record per decode step. Deltas of the credit_step / wt_ctl_ counters; logs
@@ -1730,11 +2287,16 @@ public:
     }
 
     void devtable_step(ggml_backend_t compute) override {
-        if (!mv_on_.load(std::memory_order_acquire) || compute == nullptr) {
+        if (!mv_on_.load(std::memory_order_acquire)) {
+            pfs_stop("mover off");   // no-op unless the prefetch is on; leaves nothing staged
+            return;
+        }
+        if (compute == nullptr) {
             return;
         }
         if (pipe_local_experts::multi_context_seen()) {
             // Several contexts read the same tables from their own streams: one compute-stream fence cannot cover them.
+            pfs_stop("several contexts seen");
             if (!mv_multi_logged_) {
                 mv_multi_logged_ = true;
                 std::fprintf(stderr, "wp_local_provider: WP_LOCAL_DEVTABLE_CACHE: several contexts; placement frozen\n");
@@ -1750,6 +2312,7 @@ public:
         } catch (const std::exception & e) {
             std::fprintf(stderr, "wp_local_provider: WP_LOCAL_DEVTABLE_CACHE: mover failed (%s); placement frozen\n",
                          e.what());
+            pfs_stop("mover failed");
             mv_on_.store(false, std::memory_order_release);
         }
     }
