@@ -44,6 +44,26 @@ int layer_of(const void * key) {
 
 namespace {
 
+// Restores the caller's current HIP device on scope exit. Host entry points switch to the bound device with
+// hipSetDevice; this puts the caller's device back on every return path.
+struct device_restore {
+    int  saved = 0;
+    bool ok    = false;
+    device_restore() {
+        ok = hipGetDevice(&saved) == hipSuccess;
+        if (!ok) {
+            (void) hipGetLastError();
+        }
+    }
+    ~device_restore() {
+        if (ok) {
+            (void) hipSetDevice(saved);
+        }
+    }
+    device_restore(const device_restore &) = delete;
+    device_restore & operator=(const device_restore &) = delete;
+};
+
 constexpr int kMaxRows = ML8_PF_MAX_ROWS;
 constexpr int kWarpMax = 32;   // logits reduction assumes at most 32 lanes per wave
 
@@ -73,7 +93,9 @@ __device__ __forceinline__ uint32_t cand_chunks(const ml8_pf_layer_desc & t) {
 
 // Waits until (sig >> 1) == gen. Gives up when armed reads 0 (SPIN_DISARMED) or after SPIN_MS (SPIN_TMO, counted and
 // pushed to the ring). On SPIN_OK the matched word is returned in w. which: 0 = sig_begin, 1 = sig_end.
-__device__ int pf_spin_sig(const dev_ctx & ctx, const uint64_t * sig, uint64_t gen, int L, int which, uint64_t & w) {
+// spin_limit: timeout in wall_clock64 ticks (callers pass ctx.spin_ticks, or a multiple of it).
+__device__ int pf_spin_sig(const dev_ctx & ctx, const uint64_t * sig, uint64_t gen, int L, int which,
+                           long long spin_limit, uint64_t & w) {
     const uint64_t t0 = (uint64_t) wall_clock64();
     pf_stamp(ctx, WP_WTS_PF_SPIN_IN, t0, t0);
     int r = SPIN_OK;
@@ -87,7 +109,7 @@ __device__ int pf_spin_sig(const dev_ctx & ctx, const uint64_t * sig, uint64_t g
         if ((w >> 1) == gen) {
             break;
         }
-        if ((long long) wall_clock64() - (long long) t0 > ctx.spin_ticks) {
+        if ((long long) wall_clock64() - (long long) t0 > spin_limit) {
             r = SPIN_TMO;
             stat_add(ctx, which == 0 ? ML8_PF_STAT_TMO_BEGIN : ML8_PF_STAT_TMO_END, 1);
             const uint64_t slot = (uint64_t) atomicAdd((unsigned long long *) ctx.tmo_count, 1ull);
@@ -170,7 +192,9 @@ __global__ void pf_spin_begin_kernel(const ml8_pf_layer_desc * __restrict__ dd, 
     }
     const ml8_pf_layer_desc & d = dd[L];
     uint64_t w = 0;
-    const int r = pf_spin_sig(ctx, d.sig_begin, gen, L, 0, w);
+    // Layer 0 starts at the step boundary, before the step's compute, so it gets 10x SPIN_MS; disarm still ends it early.
+    const long long limit = (L == 0) ? ctx.spin_ticks * 10 : ctx.spin_ticks;
+    const int r = pf_spin_sig(ctx, d.sig_begin, gen, L, 0, limit, w);
     if (r == SPIN_OK && (w & ML8_PF_SIG_SKIP) == 0) {
         return;
     }
@@ -380,7 +404,7 @@ __global__ void pf_spin_end_kernel(const ml8_pf_layer_desc * __restrict__ dd, in
     }
     const ml8_pf_layer_desc & d = dd[L];
     uint64_t w = 0;
-    if (pf_spin_sig(ctx, d.sig_end, gen, L, 1, w) == SPIN_OK) {
+    if (pf_spin_sig(ctx, d.sig_end, gen, L, 1, ctx.spin_ticks, w) == SPIN_OK) {
         return;
     }
     pf_cancel_cands(d, ctx.N, ctx, true);
@@ -573,6 +597,7 @@ void * pf_or_alloc(state & s, void * given, size_t bytes) {
 }
 
 void pf_release(state & s) {
+    device_restore restore_dev;
     if (s.stream != nullptr) {
         (void) hipSetDevice(s.device);
         (void) hipStreamSynchronize(s.stream);
@@ -580,6 +605,10 @@ void pf_release(state & s) {
     if (s.exec != nullptr) {
         (void) hipGraphExecDestroy(s.exec);
         s.exec = nullptr;
+    }
+    if (s.restore_exec != nullptr) {
+        (void) hipGraphExecDestroy(s.restore_exec);
+        s.restore_exec = nullptr;
     }
     for (void * p : s.owned) {
         (void) hipFree(p);
@@ -594,6 +623,7 @@ void pf_release(state & s) {
 
 // Builds the per-step graph on the pf stream. Called outside any compute capture.
 bool pf_build(state & s) {
+    device_restore restore_dev;
     if (s.exec != nullptr) {
         (void) hipGraphExecDestroy(s.exec);
         s.exec = nullptr;
@@ -626,6 +656,35 @@ bool pf_build(state & s) {
     return true;
 }
 
+// Boundary restore (memset of the counter + pf_restore_kernel) captured as a graph. A direct <<<>>> launch from the
+// decode thread at every step boundary corrupts the HIP runtime heap; graph launches do not (bisected 2026-11-21).
+bool pf_build_restore(state & s) {
+    device_restore restore_dev;
+    if (s.restore_exec != nullptr) {
+        (void) hipGraphExecDestroy(s.restore_exec);
+        s.restore_exec = nullptr;
+    }
+    if (hipStreamBeginCapture(s.stream, hipStreamCaptureModeThreadLocal) != hipSuccess) {
+        (void) hipGetLastError();
+        return false;
+    }
+    (void) hipMemsetAsync(g_restored, 0, sizeof(uint64_t), s.stream);
+    pf_restore_kernel<<<s.n, kTpb, 0, s.stream>>>(s.dd, s.n, g_restored, s.ctx);
+    hipGraph_t graph = nullptr;
+    if (hipStreamEndCapture(s.stream, &graph) != hipSuccess) {
+        (void) hipGetLastError();
+        return false;
+    }
+    const hipError_t err = hipGraphInstantiate(&s.restore_exec, graph, nullptr, nullptr, 0);
+    (void) hipGraphDestroy(graph);
+    if (err != hipSuccess) {
+        (void) hipGetLastError();
+        s.restore_exec = nullptr;
+        return false;
+    }
+    return true;
+}
+
 int bind_fail(int code, int L, const char * why) {
     std::fprintf(stderr, "ml8-pf: bind failed (code %d): %s [desc %d]\n", code, why, L);
     return code;
@@ -640,6 +699,7 @@ int bind_fail(int code, int L, const char * why) {
 int ggml_backend_cuda_ml8_pf_bind(const struct ml8_pf_layer_desc * descs, int n, volatile uint64_t * armed_host,
                                   uint64_t * stats_dev, const struct ml8_pf_params * params) {
     using namespace ml8_pf;
+    device_restore restore_dev;
     if (descs == nullptr || n < 2 || armed_host == nullptr || stats_dev == nullptr || params == nullptr) {
         return bind_fail(1, -1, "bad arguments, need >= 2 layers");
     }
@@ -794,6 +854,10 @@ int ggml_backend_cuda_ml8_pf_bind(const struct ml8_pf_layer_desc * descs, int n,
     s.built_gen = 0;
     s.bind_gen++;
     s.bound = true;
+    if (!pf_build_restore(s)) {
+        pf_release(s);
+        return bind_fail(15, -1, "boundary restore graph build failed");
+    }
 
     const char * hwq = std::getenv("GPU_MAX_HW_QUEUES");
     std::fprintf(stderr,
@@ -806,6 +870,7 @@ int ggml_backend_cuda_ml8_pf_bind(const struct ml8_pf_layer_desc * descs, int n,
 
 void ggml_backend_cuda_ml8_pf_launch(ggml_backend_t backend, void * after_event) {
     using namespace ml8_pf;
+    device_restore restore_dev;
     std::lock_guard<std::mutex> lock(mu());
     state & s = g();
     if (!s.bound) {
@@ -835,7 +900,7 @@ void ggml_backend_cuda_ml8_pf_launch(ggml_backend_t backend, void * after_event)
     if (s.exec == nullptr || s.built_gen != s.bind_gen) {
         if (!pf_build(s)) {
             std::fprintf(stderr, "ml8-pf: graph build failed; prefetch disabled for this bind\n");
-            s.bound = false;
+            pf_release(s);
             return;
         }
     }
@@ -844,6 +909,7 @@ void ggml_backend_cuda_ml8_pf_launch(ggml_backend_t backend, void * after_event)
 
 void ggml_backend_cuda_ml8_pf_drain(ggml_backend_t backend) {
     (void) backend;
+    ml8_pf::device_restore restore_dev;
     std::lock_guard<std::mutex> lock(ml8_pf::mu());
     const ml8_pf::state & s = ml8_pf::g();
     if (!s.bound) {
@@ -856,6 +922,7 @@ void ggml_backend_cuda_ml8_pf_drain(ggml_backend_t backend) {
 int ggml_backend_cuda_ml8_pf_boundary(ggml_backend_t backend) {
     (void) backend;
     using namespace ml8_pf;
+    device_restore restore_dev;
     std::lock_guard<std::mutex> lock(mu());
     state & s = g();
     if (!s.bound) {
@@ -863,8 +930,9 @@ int ggml_backend_cuda_ml8_pf_boundary(ggml_backend_t backend) {
     }
     (void) hipSetDevice(s.device);
     (void) hipStreamSynchronize(s.stream);
-    (void) hipMemsetAsync(g_restored, 0, sizeof(uint64_t), s.stream);
-    pf_restore_kernel<<<s.n, kTpb, 0, s.stream>>>(s.dd, s.n, g_restored, s.ctx);
+    if (s.restore_exec != nullptr) {
+        (void) hipGraphLaunch(s.restore_exec, s.stream);   // memset + pf_restore_kernel, captured at bind
+    }
     (void) hipStreamSynchronize(s.stream);
     uint64_t cnt = 0;
     (void) hipMemcpy(&cnt, g_restored, sizeof(cnt), hipMemcpyDeviceToHost);
@@ -874,6 +942,7 @@ int ggml_backend_cuda_ml8_pf_boundary(ggml_backend_t backend) {
 void ggml_backend_cuda_ml8_pf_unbind(ggml_backend_t backend) {
     (void) backend;
     using namespace ml8_pf;
+    device_restore restore_dev;
     std::lock_guard<std::mutex> lock(mu());
     state & s = g();
     if (!s.bound) {
@@ -881,11 +950,19 @@ void ggml_backend_cuda_ml8_pf_unbind(ggml_backend_t backend) {
     }
     (void) hipSetDevice(s.device);
     (void) hipStreamSynchronize(s.stream);
-    pf_release(s);   // destroys exec, frees every bind allocation, clears layer_of_key, bound = false; keeps the stream
+    pf_release(s);   // destroys exec, frees every bind allocation, clears layer_of_key, bound = false
+    // Destroy the pf stream too, so no HIP stream from this module outlives unbind. bind recreates it when
+    // s.stream == nullptr; with s.device = -1 the bind check "stream exists and s.device != dev" stays false.
+    if (s.stream != nullptr) {
+        (void) hipStreamDestroy(s.stream);
+        s.stream = nullptr;
+    }
+    s.device = -1;
 }
 
 int ggml_backend_cuda_ml8_pf_timeouts(ggml_backend_t backend, struct ml8_pf_timeout out[ML8_PF_TIMEOUT_RING]) {
     (void) backend;
+    ml8_pf::device_restore restore_dev;
     std::lock_guard<std::mutex> lock(ml8_pf::mu());
     const ml8_pf::state & s = ml8_pf::g();
     if (!s.bound) {
@@ -911,6 +988,7 @@ int ggml_backend_cuda_ml8_pf_timeouts(ggml_backend_t backend, struct ml8_pf_time
 
 void ggml_backend_cuda_ml8_pf_stats(ggml_backend_t backend, uint64_t out[ML8_PF_STATS_N]) {
     (void) backend;
+    ml8_pf::device_restore restore_dev;
     std::lock_guard<std::mutex> lock(ml8_pf::mu());
     const ml8_pf::state & s = ml8_pf::g();
     if (!s.bound) {

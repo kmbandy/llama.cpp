@@ -56,6 +56,7 @@ struct state {
     int                  device     = -1;     // physical ordinal
     hipStream_t          stream     = nullptr; // dedicated pf stream (created with hipStreamCreateWithPriority)
     hipGraphExec_t       exec       = nullptr;
+    hipGraphExec_t       restore_exec = nullptr;   // boundary: memset(restored) + pf_restore_kernel, captured at bind
     uint64_t             bind_gen   = 0;
     uint64_t             built_gen  = 0;
     int                  n          = 0;
