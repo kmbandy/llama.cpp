@@ -2597,7 +2597,7 @@ int graph_dispatcher::wait_mode(int32_t layer, int64_t n_tokens, int chunk_count
     const int mode_out = [&]() -> int {
     int mode = wait_knob_mode();
     if (mode == 0 || chunk_count != 1 || remote.dispatch_chunks() == 2 || n_tokens <= 0 ||
-        local_skip_wait_active()) {
+        local_skip_wait_active(n_tokens)) {
         return 0;
     }
     // Prefill-sized waits resolve to a ring slot (wait_slot_for, same test), which has its own token capacity.
@@ -2645,8 +2645,19 @@ int graph_dispatcher::wait_mode(int32_t layer, int64_t n_tokens, int chunk_count
     return mode_out;
 }
 
-bool graph_dispatcher::local_skip_wait_active() const {
-    return remote.local_skip_wait_add() && !issue_offload_enabled() && !async_issue_decode_on();
+bool graph_dispatcher::local_skip_wait_active(int64_t n_tokens) const {
+    if (!remote.local_skip_wait_add() || issue_offload_enabled()) {
+        return false;
+    }
+    if (!async_issue_decode_on()) {
+        return true;
+    }
+    // Async decode on: skip only when no wait slot can exist for this batch (wait_mode() == 0, never a publish).
+    if (remote.dispatch_chunks() == 2) {
+        return false;
+    }
+    const int64_t cap = std::max<int64_t>(wait_slot_tokens(), wait_ring_depth_ > 0 ? wait_ring_slot_tokens() : 0);
+    return n_tokens > cap;
 }
 
 bool graph_dispatcher::local_async_skip_ok(int32_t layer, int32_t group) {
@@ -2719,7 +2730,7 @@ void graph_dispatcher::local_async_skip_diag(int32_t layer, int32_t group, char 
 }
 
 int graph_dispatcher::wait_add_mode(const ggml_tensor * shexp, int32_t layer, int32_t group) {
-    if (wait_knob_mode() == 0 || shexp == nullptr || local_skip_wait_active()) {
+    if (wait_knob_mode() == 0 || shexp == nullptr || local_skip_wait_active(shexp->ne[1])) {
         return 0;
     }
     const auto it = op_contexts.find(op_context_key(layer, group, 0));
@@ -5731,7 +5742,7 @@ void graph_dispatcher::local_prepare_issue(op_context * context, const ggml_tens
     // shexp + partial sum), so the scheduler runs those local nodes first. release() then records its last-use fence on
     // the compute stream AFTER those nodes, and the pool holds the slots until that fence passes. Pins are dropped here
     // instead of by a CPU wait node. Decode publishes run on the poller: no walk over op_contexts there.
-    const bool skip_wait = local_skip_wait_active();
+    const bool skip_wait = local_skip_wait_active(selected_experts->ne[1]);
     if (!decode && (local_defer_release_on() || skip_wait)) {
         for (auto & kv : op_contexts) {
             op_context * other = kv.second.get();
@@ -6036,7 +6047,7 @@ void graph_dispatcher::local_release_leaked() noexcept {
         }
         const uint64_t n = ++local_leaked_releases_;
         // Local-only skip mode: the last layer of every forward is released here by design (no wait exists), not a leak.
-        if (n <= 16 && !local_skip_wait_active()) {
+        if (n <= 16 && !(remote.local_skip_wait_add() && !issue_offload_enabled())) {
             std::fprintf(stderr, "WP_LOCAL_EXPERT_OWNER: end_decode backstop released a prepare with no wait: "
                          "layer=%d group=%d chunk=%d count=%llu\n", context->layer, (int) context->group,
                          (int) context->chunk_index, (unsigned long long) n);

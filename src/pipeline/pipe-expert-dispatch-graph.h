@@ -142,9 +142,9 @@ class graph_dispatcher {
     int           wait_add_mode(const ggml_tensor * shexp, int32_t layer, int32_t group = -1);
     // WP_LOCAL_SKIP_WAIT_ADD in local-only mode (no remote endpoint, see dispatcher::local_skip_wait_add): no wait node,
     // no wait slot, no zero publish. The local release is driven by the next layer's issue (local_prepare_issue) and by
-    // the end_decode backstop. Also requires WP_ISSUE_OFFLOAD and WP_ASYNC_ISSUE_DECODE off (their joins and gates
-    // live in the wait).
-    bool          local_skip_wait_active() const;
+    // the end_decode backstop. Also requires WP_ISSUE_OFFLOAD off. n_tokens = issue rows; under WP_ASYNC_ISSUE_DECODE
+    // true only when the batch exceeds every wait slot (no publish / wait mode possible).
+    bool          local_skip_wait_active(int64_t n_tokens) const;
     // WP_LOCAL_SKIP_WAIT_ADD under WP_ASYNC_ISSUE_DECODE (local-only): true when (layer, group) is a single-chunk decode
     // publish whose local node was built gated (note_local_gated), with a non-doorbell publish slot. Pure predicate.
     bool          local_async_skip_ok(int32_t layer, int32_t group);

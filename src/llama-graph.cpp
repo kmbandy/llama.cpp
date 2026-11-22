@@ -2714,7 +2714,7 @@ ggml_tensor * llm_graph_context::complete_moe_dispatch(ggml_tensor * moe_or_issu
         // WP_LOCAL_SKIP_WAIT_ADD (local-only, see local_skip_wait_active): there is no remote partial, so the sum is the
         // shexp with the local partial already added above. No wait node, no wait-add, no zero add. Only when the local
         // partial was found; otherwise the legacy path below runs.
-        if (local_added && expert_dispatch->local_skip_wait_active()) {
+        if (local_added && expert_dispatch->local_skip_wait_active(shexp->ne[1])) {
             expert_dispatch->note_wait_expanded(ctx0, il, row_group_idx);
             return shexp;
         }
