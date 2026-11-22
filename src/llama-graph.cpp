@@ -2641,32 +2641,25 @@ ggml_tensor * llm_graph_context::build_local_experts_partial(ggml_tensor * x,
 
     // Input x. A=f32 (default): a fresh copy of x, pinned after the issue op (same pattern as shexp_after_issue), so the
     // page-ins prepare() enqueued for this chunk are issued before the node runs.
-    // A=fp8: x is rotated and quantised on the spine (ML8_WIRE_PACK fp8 mode) and the packed carrier crosses. The issue
-    // gate moves to the router weights (devtable nodes need no page-in ordering).
+    // A=fp8: x is rotated and quantised on the spine (ML8_WIRE_PACK fp8 mode) and the packed carrier crosses.
+    // A=bf16: x is cast to bf16 on the spine and the bf16 tensor crosses. Both gate on x, pinned to the spine.
     ggml_tensor * x_in = nullptr;
     ggml_tensor * rw2  = nullptr;
-    if (codec_a == link_codec::fp8) {
-        ggml_tensor * h_a_sp = local->h_a_gu_spine(il, spine_be);
-        GGML_ASSERT(h_a_sp != nullptr);
-        x_in = ggml_fp8_wire_pack(ctx0, x, h_a_sp, cl.rot_kind_gu);
+    if (codec_a == link_codec::fp8 || codec_a == link_codec::bf16) {
+        // Ordering gate on x (as the f32 arm), on the spine. The spine-side codec reads the gated copy.
+        ggml_tensor * x_cp = ggml_scale(ctx0, x, 1.0f);
+        ggml_backend_sched_set_tensor_backend(sched, x_cp, spine_be);
+        ggml_tensor * x_g = expert_dispatch->after_issue(ctx0, x_cp, il, row_group_idx);
+        ggml_backend_sched_set_tensor_backend(sched, x_g, spine_be);
+        if (codec_a == link_codec::fp8) {
+            ggml_tensor * h_a_sp = local->h_a_gu_spine(il, spine_be);
+            GGML_ASSERT(h_a_sp != nullptr);
+            x_in = ggml_fp8_wire_pack(ctx0, x_g, h_a_sp, cl.rot_kind_gu);
+        } else {
+            x_in = ggml_cast(ctx0, x_g, GGML_TYPE_BF16);
+        }
         ggml_backend_sched_set_tensor_backend(sched, x_in, spine_be);
-        ggml_tensor * rw_cp = ggml_scale(ctx0, weights, 1.0f);
-        ggml_backend_sched_set_tensor_backend(sched, rw_cp, local_backend);
-        rw_cp = expert_dispatch->after_issue(ctx0, rw_cp, il, row_group_idx);
-        ggml_backend_sched_set_tensor_backend(sched, rw_cp, local_backend);
-        rw2 = ggml_reshape_2d(ctx0, rw_cp, n_used, n_tok);
-    } else if (codec_a == link_codec::bf16) {
-        // A=bf16: the bf16 cast runs on the spine and the bf16 tensor crosses (2 B/value). The op consumes it as x.
-        // after_issue is f32-only (ggml_acc), so the issue gate rides on the router weights (f32), as in the fp8 arm.
-        // The op consumes rw2 too, so it still cannot start before the issue. Same for ring and prepare nodes:
-        // x feeds only the op (src[0]); the ring and decode gates act on ids_in.
-        x_in = ggml_cast(ctx0, x, GGML_TYPE_BF16);
-        ggml_backend_sched_set_tensor_backend(sched, x_in, spine_be);
-        ggml_tensor * rw_cp = ggml_scale(ctx0, weights, 1.0f);
-        ggml_backend_sched_set_tensor_backend(sched, rw_cp, local_backend);
-        rw_cp = expert_dispatch->after_issue(ctx0, rw_cp, il, row_group_idx);
-        ggml_backend_sched_set_tensor_backend(sched, rw_cp, local_backend);
-        rw2 = ggml_reshape_2d(ctx0, rw_cp, n_used, n_tok);
+        rw2 = ggml_reshape_2d(ctx0, weights, n_used, n_tok);
     } else {
         ggml_tensor * x_cp = ggml_scale(ctx0, x, 1.0f);
         ggml_backend_sched_set_tensor_backend(sched, x_cp, local_backend);
@@ -2676,8 +2669,9 @@ ggml_tensor * llm_graph_context::build_local_experts_partial(ggml_tensor * x,
         rw2 = ggml_reshape_2d(ctx0, weights, n_used, n_tok);
     }
     // The spine's top-k ids are an argsort view (row stride n_expert), but the op needs dense [top_k, T] I32.
+    // A=fp8/bf16: the contiguous copy runs on the spine (batched P2P path, no host-staged copy).
     ggml_tensor * ids_in = ggml_cont(ctx0, selected);
-    ggml_backend_sched_set_tensor_backend(sched, ids_in, local_backend);
+    ggml_backend_sched_set_tensor_backend(sched, ids_in, codec_a != link_codec::f32 ? spine_be : local_backend);
 
     // Ring mode (WP_LOCAL_EXPERT_RING, prefill): the pager's copy stream fills this layer's ring slot. The GATE
     // spins on the device until that copy is done and passes the ids through, so the masked node reads the ring
