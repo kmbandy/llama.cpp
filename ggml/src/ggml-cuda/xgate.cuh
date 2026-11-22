@@ -24,6 +24,16 @@ struct xgate_dbg_buf { unsigned cnt, pad[31]; xgate_dbg_rec rec[4096]; };
 #else
 #define XGATE_GB 2
 #endif
+
+// F1: monotonic publish. Advance ctl[0] to seq only if seq is ahead of the current value (modular compare), so a
+// stale or duplicated seq can never move the published counter backwards.
+__device__ __forceinline__ void xgate_pub_max(unsigned *c, unsigned seq) {
+  unsigned cur = __hip_atomic_load(c, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+  while (cur != seq && ((seq - cur) & XGATE_SEQ_MASK) < (1u << (XGATE_SEQ_BITS - 1))) {
+    if (__hip_atomic_compare_exchange_strong(c, &cur, seq, __ATOMIC_RELEASE, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT)) break;
+  }
+}
+
 template <bool SINV> struct xgate_scope_t {
   unsigned *ctl;   // ctl[0] = published seq, ctl[32] = finished-thread count (separate 128 B lines)
   unsigned seq;
@@ -84,7 +94,7 @@ template <bool SINV> struct xgate_scope_t {
         if (cur != ((seq - 1u) & XGATE_SEQ_MASK)) rec(3, cur, old, n, total);
 #endif
         __hip_atomic_store(&ctl[32], 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
-        __hip_atomic_store(&ctl[0], seq, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+        xgate_pub_max(&ctl[0], seq);
       }
     }
   }
