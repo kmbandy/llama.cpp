@@ -2504,10 +2504,13 @@ static link_codec link_codec_a_knob() {
         if (e == nullptr || e[0] == '\0' || std::strcmp(e, "f32") == 0) {
             return link_codec::f32;
         }
+        if (std::strcmp(e, "bf16") == 0) {
+            return link_codec::bf16;
+        }
         if (std::strcmp(e, "fp8") == 0) {
             return link_codec::fp8;
         }
-        LLAMA_LOG_WARN("WP_LINK_CODEC_A=%s not supported (f32 or fp8), using f32\n", e);
+        LLAMA_LOG_WARN("WP_LINK_CODEC_A=%s not supported (f32, bf16 or fp8), using f32\n", e);
         return link_codec::f32;
     }();
     return c;
@@ -2620,13 +2623,17 @@ ggml_tensor * llm_graph_context::build_local_experts_partial(ggml_tensor * x,
         fp8_a = devtable && !gate_active && !bf16_act && S > 1024 &&
                 cl.rot_kind_gu == GGML_ML8_ROTATION_KIND_KRONECKER_ORTH_SYLVESTER;
     }
-    const link_codec codec_a = fp8_a ? link_codec::fp8 : link_codec::f32;
+    // A=bf16: x is cast to bf16 on the spine and the bf16 tensor crosses. The op reads bf16 x directly (both the bf16
+    // and the fp8 activation paths). codec_x_ok implies codec_pre, so n_tok >= WP_LINK_CODEC_MIN_TOKENS holds here.
+    const bool       bf16_a   = codec_a_req == link_codec::bf16 && codec_x_ok;
+    const link_codec codec_a  = fp8_a ? link_codec::fp8 : (bf16_a ? link_codec::bf16 : link_codec::f32);
 
     static std::atomic<bool> warned_a{false};
     static std::atomic<bool> warned_b{false};
     if (codec_pre && codec_a != codec_a_req && !warned_a.exchange(true)) {
-        LLAMA_LOG_WARN("WP_LINK_CODEC_A=fp8 not applied to this node (needs a devtable prefill node with KRON rotation, "
-                       "fp8 activations and n_tok*top_k > 1024): using f32\n");
+        LLAMA_LOG_WARN("WP_LINK_CODEC_A=%s not applied to this node (fp8: needs a devtable prefill node with KRON rotation, "
+                       "fp8 activations and n_tok*top_k > 1024; bf16: needs a second GPU and f32 contiguous x): using f32\n",
+                       codec_a_req == link_codec::fp8 ? "fp8" : "bf16");
     }
     if (codec_pre && codec_b != codec_b_req && !warned_b.exchange(true)) {
         LLAMA_LOG_WARN("WP_LINK_CODEC_B=bf16 not applied (needs a second GPU and f32 contiguous x): using f32\n");
@@ -2642,6 +2649,18 @@ ggml_tensor * llm_graph_context::build_local_experts_partial(ggml_tensor * x,
         ggml_tensor * h_a_sp = local->h_a_gu_spine(il, spine_be);
         GGML_ASSERT(h_a_sp != nullptr);
         x_in = ggml_fp8_wire_pack(ctx0, x, h_a_sp, cl.rot_kind_gu);
+        ggml_backend_sched_set_tensor_backend(sched, x_in, spine_be);
+        ggml_tensor * rw_cp = ggml_scale(ctx0, weights, 1.0f);
+        ggml_backend_sched_set_tensor_backend(sched, rw_cp, local_backend);
+        rw_cp = expert_dispatch->after_issue(ctx0, rw_cp, il, row_group_idx);
+        ggml_backend_sched_set_tensor_backend(sched, rw_cp, local_backend);
+        rw2 = ggml_reshape_2d(ctx0, rw_cp, n_used, n_tok);
+    } else if (codec_a == link_codec::bf16) {
+        // A=bf16: the bf16 cast runs on the spine and the bf16 tensor crosses (2 B/value). The op consumes it as x.
+        // after_issue is f32-only (ggml_acc), so the issue gate rides on the router weights (f32), as in the fp8 arm.
+        // The op consumes rw2 too, so it still cannot start before the issue. Same for ring and prepare nodes:
+        // x feeds only the op (src[0]); the ring and decode gates act on ids_in.
+        x_in = ggml_cast(ctx0, x, GGML_TYPE_BF16);
         ggml_backend_sched_set_tensor_backend(sched, x_in, spine_be);
         ggml_tensor * rw_cp = ggml_scale(ctx0, weights, 1.0f);
         ggml_backend_sched_set_tensor_backend(sched, rw_cp, local_backend);
