@@ -446,7 +446,9 @@ struct ggml_tensor * ggml_ml8_moe_ffn_masked(
         GGML_ASSERT(expert_mask->ne[0] == n_as && expert_mask->ne[1] == 1 &&
                     expert_mask->ne[2] == 1 && expert_mask->ne[3] == 1);
     }
-    GGML_ASSERT(x->type == GGML_TYPE_F32 || x->type == GGML_TYPE_BF16);
+    // I8 x: fp8 link-codec carrier [n_embd + 4*(n_embd/128), T] from ggml_fp8_wire_pack (already rotated and quantised).
+    const bool x_packed = x->type == GGML_TYPE_I8;
+    GGML_ASSERT(x->type == GGML_TYPE_F32 || x->type == GGML_TYPE_BF16 || x_packed);
     GGML_ASSERT(ids->type == GGML_TYPE_I32);
     GGML_ASSERT(route_w->type == GGML_TYPE_F32);
     // Expert blobs are addressed as arena->data + off[e]; the arena must be one contiguous
@@ -461,7 +463,12 @@ struct ggml_tensor * ggml_ml8_moe_ffn_masked(
     GGML_ASSERT(n_ff   % 128 == 0 && "n_ff must be a multiple of 128");
 
     const int64_t T = x->ne[1];
-    GGML_ASSERT(x->ne[0] == n_embd && x->ne[2] == 1 && x->ne[3] == 1);
+    if (x_packed) {
+        GGML_ASSERT(ggml_is_contiguous(x));
+        GGML_ASSERT(x->ne[0] == n_embd + 4 * (n_embd / 128) && x->ne[2] == 1 && x->ne[3] == 1);
+    } else {
+        GGML_ASSERT(x->ne[0] == n_embd && x->ne[2] == 1 && x->ne[3] == 1);
+    }
     GGML_ASSERT(ids->ne[0] == top_k && ids->ne[1] == T && ids->ne[2] == 1 && ids->ne[3] == 1);
     GGML_ASSERT(route_w->ne[0] == top_k && route_w->ne[1] == T && route_w->ne[2] == 1 && route_w->ne[3] == 1);
     GGML_ASSERT(off_gate->ne[0] == n_as && off_up->ne[0] == n_as && off_down->ne[0] == n_as);

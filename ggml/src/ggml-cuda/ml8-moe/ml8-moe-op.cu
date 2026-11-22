@@ -355,6 +355,17 @@ static std::string tensor_desc(const ggml_tensor * t) {
         return false;                                                              \
     } while (0)
 
+void ggml_cuda_ml8_wire_pack_fp8_async(const ggml_tensor * src, const float * h_a, void * dst, int kind, hipStream_t stream) {
+    const int T = (int) src->ne[1];
+    uint8_t * aq     = (uint8_t *) dst;
+    float *   scales = (float *) ((uint8_t *) dst + (size_t) T * kNEmbd);
+    const hipError_t err = ml8moe::rot_quant_x((const float *) src->data, h_a, aq, scales, nullptr, T,
+                                               (ml8moe::ml8q_rot_kind) kind, stream);
+    if (err != hipSuccess) {
+        GGML_ABORT("ml8_wire_pack fp8: rot_quant_x failed: %s", hipGetErrorString(err));
+    }
+}
+
 bool ggml_cuda_ml8_moe_ffn_supported(const ggml_tensor * op) {
     if (op->op != GGML_OP_ML8_MOE_FFN || op->type != GGML_TYPE_BF16) {
         ML8_SUPPORT_REJECT("op=%s out=%s", ggml_op_name(op->op), ggml_type_name(op->type));
@@ -375,7 +386,9 @@ bool ggml_cuda_ml8_moe_ffn_supported(const ggml_tensor * op) {
     if (!ggml_is_contiguous(arena)) {
         ML8_SUPPORT_REJECT("arena not contiguous: %s", tensor_desc(arena).c_str());
     }
-    if (x->type != GGML_TYPE_F32 && x->type != GGML_TYPE_BF16) {
+    // I8 x = pre-rotated, pre-quantised fp8 carrier from GGML_OP_ML8_WIRE_PACK (fp8 mode), checked below.
+    const bool x_packed = x->type == GGML_TYPE_I8;
+    if (x->type != GGML_TYPE_F32 && x->type != GGML_TYPE_BF16 && !x_packed) {
         ML8_SUPPORT_REJECT("x type: %s", tensor_desc(x).c_str());
     }
     if (ids->type != GGML_TYPE_I32 || rw->type != GGML_TYPE_F32) {
@@ -427,7 +440,17 @@ bool ggml_cuda_ml8_moe_ffn_supported(const ggml_tensor * op) {
     if (!dense_2d(op, n_embd, T, sizeof(uint16_t))) {
         ML8_SUPPORT_REJECT("out not dense_2d: %s", tensor_desc(op).c_str());
     }
-    if (!dense_2d(x, n_embd, T, ggml_type_size(x->type))) {
+    if (x_packed) {
+        // Carrier [n + 4*(n/128), T] bytes: aq then scales. Only the fp8 activation path consumes it (no fused decode).
+        const bool bf16_act = ml8_moe_pick_bf16_act(pp[12], T * top_k, n_as);
+        if (bf16_act || pp[13] != 0) {
+            ML8_SUPPORT_REJECT("packed x needs the fp8 path: act_mode=%d fused=%d", (int) pp[12], (int) pp[13]);
+        }
+        if (!dense_2d(x, n_embd + 4 * (n_embd / ml8moe::ML8Q_GROUP), T, 1)) {
+            ML8_SUPPORT_REJECT("packed x not dense_2d [%lld,%lld]: %s", (long long) n_embd, (long long) T,
+                               tensor_desc(x).c_str());
+        }
+    } else if (!dense_2d(x, n_embd, T, ggml_type_size(x->type))) {
         ML8_SUPPORT_REJECT("x not dense_2d [%lld,%lld]: %s", (long long) n_embd, (long long) T,
                            tensor_desc(x).c_str());
     }
@@ -539,6 +562,11 @@ void ggml_cuda_ml8_moe_ffn(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     // Small path (S <= 1024): the sort runs in the x-rotation launch (block T). Otherwise, or with the
     // env switch off, it is its own launch first.
     const bool fuse = fuse_launch_enabled() && small;
+    // Packed x (fp8 link codec) is already rotated and quantised: only the plain fp8 path may consume it.
+    const bool x_packed = x->type == GGML_TYPE_I8;
+    if (x_packed && (bf16_act || fuse || fused_decode)) {
+        GGML_ABORT("ml8_moe_ffn: packed x reached a bf16, fused or small-route path");
+    }
     if (fused_decode && (!fuse || !sink.packed_x || !sink.result_f32 || !sink.packed_out)) {
         GGML_ABORT("ml8_moe_ffn: fused-decode needs the small fused-route path and a complete sink");
     }
@@ -620,12 +648,14 @@ void ggml_cuda_ml8_moe_ffn(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
         ML8_MOE_CHECK(hipGetLastError());
         ml8_pf_node_end(o_g->data, off.get(), stream);
     } else {
-        ggml_cuda_pool_alloc<uint8_t> xq(pool, (size_t) T * kNEmbd);
-        ggml_cuda_pool_alloc<float>   xs(pool, (size_t) T * (kNEmbd / ml8moe::ML8Q_GROUP));
+        ggml_cuda_pool_alloc<uint8_t> xq(pool, x_packed ? 1 : (size_t) T * kNEmbd);
+        ggml_cuda_pool_alloc<float>   xs(pool, x_packed ? 1 : (size_t) T * (kNEmbd / ml8moe::ML8Q_GROUP));
         ggml_cuda_pool_alloc<uint8_t> hq(pool, (size_t) S * kNFF);
         ggml_cuda_pool_alloc<float>   hs(pool, (size_t) S * (kNFF / ml8moe::ML8Q_GROUP));
 
-        if (fused_decode) {
+        if (x_packed) {
+            // Already rotated and quantised on the producer GPU: no rotation here.
+        } else if (fused_decode) {
             ML8_MOE_CHECK(ml8moe::rot_quant_x_route_w4((const ml8moe::wire4_x *) sink.packed_x, ha_gu, xq.get(),
                                                        xs.get(), T, kind_gu, ra, stream));
         } else if (fuse) {
@@ -633,8 +663,9 @@ void ggml_cuda_ml8_moe_ffn(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
         } else {
             ML8_MOE_CHECK(rot_x_fp8(x, ha_gu, xq.get(), xs.get(), T, kind_gu, stream));
         }
-        a.aq = xq.get();
-        a.as = xs.get();
+        // Packed carrier: aq [T][2560] bytes, then scales [T][20] f32 (ggml_cuda_ml8_wire_pack_fp8_async).
+        a.aq = x_packed ? (const uint8_t *) x->data : xq.get();
+        a.as = x_packed ? (const float *) ((const uint8_t *) x->data + (size_t) T * kNEmbd) : xs.get();
         if (ml8_moe::select_mt(S, n_as) == 1) {
             host_first();
             wt_arm(a, o_g->data, stream);   // WP_LOCAL_DEVTABLE_WRITETHROUGH: MT=1 kernels only

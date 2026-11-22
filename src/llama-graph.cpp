@@ -2495,6 +2495,71 @@ ggml_tensor * llm_graph_context::shexp_after_issue(ggml_tensor * cur, int il, co
     return gated;
 }
 
+// Link codecs for the cross-device copies of the local-expert MoE (prefill only). Knobs read once per process.
+enum class link_codec { f32, bf16, fp8 };
+
+static link_codec link_codec_a_knob() {
+    static const link_codec c = [] {
+        const char * e = std::getenv("WP_LINK_CODEC_A");
+        if (e == nullptr || e[0] == '\0' || std::strcmp(e, "f32") == 0) {
+            return link_codec::f32;
+        }
+        if (std::strcmp(e, "fp8") == 0) {
+            return link_codec::fp8;
+        }
+        LLAMA_LOG_WARN("WP_LINK_CODEC_A=%s not supported (f32 or fp8), using f32\n", e);
+        return link_codec::f32;
+    }();
+    return c;
+}
+
+static link_codec link_codec_b_knob() {
+    static const link_codec c = [] {
+        const char * e = std::getenv("WP_LINK_CODEC_B");
+        if (e == nullptr || e[0] == '\0' || std::strcmp(e, "f32") == 0) {
+            return link_codec::f32;
+        }
+        if (std::strcmp(e, "bf16") == 0) {
+            return link_codec::bf16;
+        }
+        LLAMA_LOG_WARN("WP_LINK_CODEC_B=%s not supported (f32 or bf16), using f32\n", e);
+        return link_codec::f32;
+    }();
+    return c;
+}
+
+static int64_t link_codec_min_tokens() {
+    static const int64_t v = [] {
+        const char * e = std::getenv("WP_LINK_CODEC_MIN_TOKENS");
+        const long long n = (e != nullptr && e[0] != '\0') ? std::atoll(e) : 513;
+        return (int64_t) (n > 0 ? n : 513);
+    }();
+    return v;
+}
+
+// WP_LOCAL_EXPERT_ACT_MODE as the MoE op sees it (0 auto, 1 fp8, 2 bf16). Same parse as the override below.
+static int link_codec_act_mode() {
+    const char * e = std::getenv("WP_LOCAL_EXPERT_ACT_MODE");
+    if (e != nullptr && e[0] == '1' && e[1] == '\0') {
+        return 1;
+    }
+    if (e != nullptr && e[0] == '2' && e[1] == '\0') {
+        return 2;
+    }
+    return 0;
+}
+
+// First GPU backend of the schedule that is not the local expert GPU (the spine: the rest of the graph).
+static ggml_backend_t link_codec_spine_backend(ggml_backend_sched_t sched, ggml_backend_t local_be) {
+    for (int i = 0; i < ggml_backend_sched_get_n_backends(sched); ++i) {
+        ggml_backend_t b = ggml_backend_sched_get_backend(sched, i);
+        if (b != local_be && ggml_backend_dev_type(ggml_backend_get_device(b)) == GGML_BACKEND_DEVICE_TYPE_GPU) {
+            return b;
+        }
+    }
+    return nullptr;
+}
+
 ggml_tensor * llm_graph_context::build_local_experts_partial(ggml_tensor * x,
                                                              ggml_tensor * selected,
                                                              ggml_tensor * weights,
@@ -2522,14 +2587,75 @@ ggml_tensor * llm_graph_context::build_local_experts_partial(ggml_tensor * x,
     ggml_backend_t local_backend = expert_dispatch->local_compute_backend();
     GGML_ASSERT(local_backend != nullptr);
 
-    // Input: a fresh copy of x, pinned after the issue op (same pattern as shexp_after_issue), so the
+    // Link codecs (WP_LINK_CODEC_A/B, prefill only). Default f32: nothing below changes the graph.
+    const link_codec codec_a_req = link_codec_a_knob();
+    const link_codec codec_b_req = link_codec_b_knob();
+    const bool       codec_pre   = (codec_a_req != link_codec::f32 || codec_b_req != link_codec::f32) &&
+                                   n_tok >= link_codec_min_tokens();
+    ggml_backend_t   spine_be    = codec_pre ? link_codec_spine_backend(sched, local_backend) : nullptr;
+    const bool       codec_x_ok  = spine_be != nullptr && x->type == GGML_TYPE_F32 && ggml_is_contiguous(x);
+    const link_codec codec_b     = codec_x_ok ? codec_b_req : link_codec::f32;
+
+    // WP_LOCAL_DEVTABLE: decode-sized nodes (and every decode publish) read the provider's static per-layer device
+    // tables (pinned VRAM slot or in-place pinned host blob per expert): no ring, no decode gate, no phase tag.
+    ggml_tensor * dt_g = nullptr;
+    ggml_tensor * dt_u = nullptr;
+    ggml_tensor * dt_d = nullptr;
+    const bool devtable = pipe_local_experts::devtable_knob() &&
+                          (n_tok <= pipe_local_experts::devtable_max_tokens() ||
+                           expert_dispatch->decode_gate_active(il, slot)) &&
+                          local->devtable(il, &dt_g, &dt_u, &dt_d);
+    // Same condition as before, with the terms named. decode_gate_active is a const lookup, so evaluating it first is safe.
+    const bool gate_active  = expert_dispatch->decode_gate_active(il, slot);
+
+    // A=fp8 is exact only on devtable nodes without a decode gate (no ring: the ring path orders page-ins on x).
+    // The op's own activation rule must pick fp8, and S must be above the small-route cut-off (1024, the op's
+    // kRouteSmallSlots), so the packed x never reaches the bf16 or fused path.
+    bool fp8_a = false;
+    if (codec_a_req == link_codec::fp8 && codec_x_ok) {
+        const int64_t S      = n_tok * n_used;
+        const int64_t n_as   = mask->ne[0];
+        const int     act    = link_codec_act_mode();
+        const bool    bf16_act = act == 2 || (act != 1 && S <= 10 * n_as);
+        fp8_a = devtable && !gate_active && !bf16_act && S > 1024 &&
+                cl.rot_kind_gu == GGML_ML8_ROTATION_KIND_KRONECKER_ORTH_SYLVESTER;
+    }
+    const link_codec codec_a = fp8_a ? link_codec::fp8 : link_codec::f32;
+
+    static std::atomic<bool> warned_a{false};
+    static std::atomic<bool> warned_b{false};
+    if (codec_pre && codec_a != codec_a_req && !warned_a.exchange(true)) {
+        LLAMA_LOG_WARN("WP_LINK_CODEC_A=fp8 not applied to this node (needs a devtable prefill node with KRON rotation, "
+                       "fp8 activations and n_tok*top_k > 1024): using f32\n");
+    }
+    if (codec_pre && codec_b != codec_b_req && !warned_b.exchange(true)) {
+        LLAMA_LOG_WARN("WP_LINK_CODEC_B=bf16 not applied (needs a second GPU and f32 contiguous x): using f32\n");
+    }
+
+    // Input x. A=f32 (default): a fresh copy of x, pinned after the issue op (same pattern as shexp_after_issue), so the
     // page-ins prepare() enqueued for this chunk are issued before the node runs.
-    ggml_tensor * x_cp = ggml_scale(ctx0, x, 1.0f);
-    ggml_backend_sched_set_tensor_backend(sched, x_cp, local_backend);
-    ggml_tensor * x_in = expert_dispatch->after_issue(ctx0, x_cp, il, row_group_idx);
-    ggml_backend_sched_set_tensor_backend(sched, x_in, local_backend);
-    x_in = ggml_reshape_2d(ctx0, x_in, n_embd, n_tok);
-    ggml_tensor * rw2 = ggml_reshape_2d(ctx0, weights, n_used, n_tok);
+    // A=fp8: x is rotated and quantised on the spine (ML8_WIRE_PACK fp8 mode) and the packed carrier crosses. The issue
+    // gate moves to the router weights (devtable nodes need no page-in ordering).
+    ggml_tensor * x_in = nullptr;
+    ggml_tensor * rw2  = nullptr;
+    if (codec_a == link_codec::fp8) {
+        ggml_tensor * h_a_sp = local->h_a_gu_spine(il, spine_be);
+        GGML_ASSERT(h_a_sp != nullptr);
+        x_in = ggml_fp8_wire_pack(ctx0, x, h_a_sp, cl.rot_kind_gu);
+        ggml_backend_sched_set_tensor_backend(sched, x_in, spine_be);
+        ggml_tensor * rw_cp = ggml_scale(ctx0, weights, 1.0f);
+        ggml_backend_sched_set_tensor_backend(sched, rw_cp, local_backend);
+        rw_cp = expert_dispatch->after_issue(ctx0, rw_cp, il, row_group_idx);
+        ggml_backend_sched_set_tensor_backend(sched, rw_cp, local_backend);
+        rw2 = ggml_reshape_2d(ctx0, rw_cp, n_used, n_tok);
+    } else {
+        ggml_tensor * x_cp = ggml_scale(ctx0, x, 1.0f);
+        ggml_backend_sched_set_tensor_backend(sched, x_cp, local_backend);
+        x_in = expert_dispatch->after_issue(ctx0, x_cp, il, row_group_idx);
+        ggml_backend_sched_set_tensor_backend(sched, x_in, local_backend);
+        x_in = ggml_reshape_2d(ctx0, x_in, n_embd, n_tok);
+        rw2 = ggml_reshape_2d(ctx0, weights, n_used, n_tok);
+    }
     // The spine's top-k ids are an argsort view (row stride n_expert), but the op needs dense [top_k, T] I32.
     ggml_tensor * ids_in = ggml_cont(ctx0, selected);
     ggml_backend_sched_set_tensor_backend(sched, ids_in, local_backend);
@@ -2542,15 +2668,6 @@ ggml_tensor * llm_graph_context::build_local_experts_partial(ggml_tensor * x,
     // Last consumer of the layer in this graph: the last chunk, and with row groups the last lane (lane G-1). Only
     // the last consumer's SIGNAL advances gen_done; every arm's GATE reads it (expect = gen_done + 1 at run time).
     const bool ring_last = last_chunk && (row_group_idx < 0 || row_group_idx == row_group_count - 1);
-    // WP_LOCAL_DEVTABLE: decode-sized nodes (and every decode publish) read the provider's static per-layer device
-    // tables (pinned VRAM slot or in-place pinned host blob per expert): no ring, no decode gate, no phase tag.
-    ggml_tensor * dt_g = nullptr;
-    ggml_tensor * dt_u = nullptr;
-    ggml_tensor * dt_d = nullptr;
-    const bool devtable = pipe_local_experts::devtable_knob() &&
-                          (n_tok <= pipe_local_experts::devtable_max_tokens() ||
-                           expert_dispatch->decode_gate_active(il, slot)) &&
-                          local->devtable(il, &dt_g, &dt_u, &dt_d);
     const pipe_local_experts::ring_bind ring =
         devtable ? pipe_local_experts::ring_bind{} : local->ring_arm(il, n_tok, ring_last, expert_dispatch->ring_granted());
     ggml_tensor * arena_in = local->arena(il);
@@ -2569,8 +2686,6 @@ ggml_tensor * llm_graph_context::build_local_experts_partial(ggml_tensor * x,
     // device gate that prepare_signal() writes on the compute stream; the SIGNAL after the node advances gen_done. The
     // pool arena and the slot's offset tables are used, as without the gate.
     pipe_local_experts::decode_gate dgate{};
-    // Same condition as before, with the terms named. decode_gate_active is a const lookup, so evaluating it first is safe.
-    const bool gate_active  = expert_dispatch->decode_gate_active(il, slot);
     const bool gate_pre     = !devtable && ring.flag == nullptr && gate_active;
     // decode_gate_bind runs only when gate_pre holds (diagnostic prints gate_bind=0 when it did not run).
     const bool gate_bind    = gate_pre && local->decode_gate_bind(il, slot, dgate);
@@ -2673,8 +2788,9 @@ ggml_tensor * llm_graph_context::build_local_experts_partial(ggml_tensor * x,
             ggml_build_forward_expand(gf, sig);
         }
     }
+    // WP_LINK_CODEC_B=bf16: fy (bf16, the op's own output) crosses as-is and the f32 cast runs on the spine.
     ggml_tensor * out = ggml_cast(ctx0, fy, GGML_TYPE_F32);
-    ggml_backend_sched_set_tensor_backend(sched, out, local_backend);
+    ggml_backend_sched_set_tensor_backend(sched, out, codec_b == link_codec::bf16 ? spine_be : local_backend);
     cb(out, "ffn_moe_local", il);
     if (!defer) {
         ggml_build_forward_expand(gf, out);

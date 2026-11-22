@@ -6121,7 +6121,15 @@ static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
 static void ggml_cuda_op_ml8_wire_pack(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * src = dst->src[0];
     const int32_t       mode = ((const int32_t *) dst->op_params)[0];
-    if (mode == GGML_ML8_WIRE_MODE_BF16) {
+    if (mode == GGML_ML8_WIRE_MODE_FP8) {
+#if defined(GGML_USE_HIP) && defined(GGML_HIP_ML8_MOE)
+        const int32_t    rot_kind = ((const int32_t *) dst->op_params)[1];
+        const float *    h_a      = dst->src[1] != nullptr ? (const float *) dst->src[1]->data : nullptr;
+        ggml_cuda_ml8_wire_pack_fp8_async(src, h_a, dst->data, rot_kind, ctx.stream());
+#else
+        GGML_ABORT("ML8_WIRE_PACK fp8 mode needs the HIP ML8 MoE build");
+#endif
+    } else if (mode == GGML_ML8_WIRE_MODE_BF16) {
         ggml_cuda_bf16_wire_pack_async((const float *) src->data, dst->data, src->ne[0] * src->ne[1], ctx.stream());
     } else {
         ggml_cuda_ml8_wire_pack_async((const float *) src->data, dst->data, src->ne[0] * src->ne[1], ctx.stream());
@@ -18083,6 +18091,22 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                 // (buffer == nullptr then), and a host-resident src is copied in by the scheduler.
                 // op_params[0] selects the wire: ml8_4 (18 bytes per 32 values) or bf16 (2 bytes per value).
                 const int32_t mode = ((const int32_t *) op->op_params)[0];
+                if (mode == GGML_ML8_WIRE_MODE_FP8) {
+#if defined(GGML_USE_HIP) && defined(GGML_HIP_ML8_MOE)
+                    // Link codec fp8 (ggml_fp8_wire_pack): f32 [2560, T] -> planar aq + scales carrier, KRON or none.
+                    const int32_t rot_kind = ((const int32_t *) op->op_params)[1];
+                    const ggml_tensor * h_a = op->src[1];
+                    const bool rot_ok = rot_kind == 0 ? h_a == nullptr :
+                        (rot_kind == 1 && h_a != nullptr && h_a->type == GGML_TYPE_F32 &&
+                         h_a->ne[0] == 5 && h_a->ne[1] == 5 && h_a->nb[0] == sizeof(float));
+                    return src != nullptr && src->type == GGML_TYPE_F32 && ggml_is_contiguous(src) &&
+                           src->ne[0] == 2560 && src->ne[2] == 1 && src->ne[3] == 1 && rot_ok &&
+                           op->type == GGML_TYPE_I8 && ggml_is_contiguous(op) &&
+                           op->ne[0] == src->ne[0] + 4 * (src->ne[0] / 128) && op->ne[1] == src->ne[1];
+#else
+                    return false;
+#endif
+                }
                 const int64_t row_bytes =
                     mode == GGML_ML8_WIRE_MODE_BF16  ? src->ne[0] * 2 :
                     mode == GGML_ML8_WIRE_MODE_ML8_4 ? src->ne[0] / 32 * 18 : -1;

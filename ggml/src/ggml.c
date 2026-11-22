@@ -3700,6 +3700,28 @@ struct ggml_tensor * ggml_bf16_wire_pack(
     return result;
 }
 
+struct ggml_tensor * ggml_fp8_wire_pack(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * a,
+        struct ggml_tensor  * h_a,
+        int                   rot_kind) {
+    GGML_ASSERT(a->type == GGML_TYPE_F32 && ggml_is_contiguous(a));
+    GGML_ASSERT(a->ne[0] % 128 == 0 && a->ne[2] == 1 && a->ne[3] == 1);
+    GGML_ASSERT(rot_kind == 0 || rot_kind == 1);
+    GGML_ASSERT((rot_kind == 0) == (h_a == NULL));
+    // planar over the whole tensor: T * n aq bytes, then T * (n / 128) f32 scales (not row-interleaved)
+    const int64_t n = a->ne[0];
+    struct ggml_tensor * result = ggml_new_tensor_2d(ctx, GGML_TYPE_I8, n + 4 * (n / 128), a->ne[1]);
+
+    result->op     = GGML_OP_ML8_WIRE_PACK;
+    result->src[0] = a;
+    result->src[1] = h_a;
+    ggml_set_op_params_i32(result, 0, GGML_ML8_WIRE_MODE_FP8);
+    ggml_set_op_params_i32(result, 1, rot_kind);
+
+    return result;
+}
+
 // ggml_prec
 
 bool ggml_prec_set_acc(

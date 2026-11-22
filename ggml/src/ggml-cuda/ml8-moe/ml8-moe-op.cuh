@@ -15,3 +15,7 @@ void ggml_cuda_ml8_moe_ffn(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 
 // WP_WORKER_FUSED_DECODE: true when T tokens x top_k experts take the small fused-route path.
 bool ggml_cuda_ml8_moe_fused_decode_ok(int T, int top_k, int n_as);
+
+// GGML_OP_ML8_WIRE_PACK, fp8 mode: f32 src [2560, T] -> dst carrier (T*2560 aq bytes, then T*20 f32 scales), rotated with
+// kind (0 none, 1 KRON; h_a F32 5x5 for KRON) exactly as the MoE op rotates its own x. Runs on `stream`.
+void ggml_cuda_ml8_wire_pack_fp8_async(const ggml_tensor * src, const float * h_a, void * dst, int kind, hipStream_t stream);

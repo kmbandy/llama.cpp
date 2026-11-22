@@ -3051,9 +3051,11 @@ extern "C" {
     // with n_embd % 32 == 0; the result is GGML_TYPE_I8 [n_embd/32*18, n_tokens]: one packed row per token,
     // row-major, no padding. CUDA/HIP only (no CPU implementation: the CPU backend reports it unsupported).
     // GGML_OP_ML8_WIRE_PACK mode, op_params[0] (int32). 0 = ml8_4 blocks (ggml_ml8_wire_pack), 1 = bf16 values.
+    // GGML_ML8_WIRE_MODE_FP8 (2): ggml_fp8_wire_pack(). op_params[1] = rot kind (0 none, 1 Kronecker), src[1] = h_a (F32 5x5 or NULL).
     enum ggml_ml8_wire_mode {
         GGML_ML8_WIRE_MODE_ML8_4 = 0,
         GGML_ML8_WIRE_MODE_BF16  = 1,
+        GGML_ML8_WIRE_MODE_FP8   = 2,
     };
 
     GGML_API struct ggml_tensor * ggml_ml8_wire_pack(
@@ -3066,6 +3068,16 @@ extern "C" {
     GGML_API struct ggml_tensor * ggml_bf16_wire_pack(
             struct ggml_context * ctx,
             struct ggml_tensor  * a);
+
+    // Link codec fp8 (WP_LINK_CODEC_A=fp8): the MoE op's own x rotation + per-128 E4M3 quantisation (ml8moe::rot_quant_x),
+    // run on the backend that holds `a`. a is contiguous f32 [2560, T]; h_a is F32 [5,5] (KRON) or NULL (rot_kind 0).
+    // Result: GGML_TYPE_I8 [n + 4*(n/128), T], planar over the tensor: [T*n aq bytes | T*(n/128) f32 scales]. CUDA/HIP
+    // (gfx12) only. GGML_OP_ML8_MOE_FFN accepts this carrier as x (bit-exact vs. the op rotating x itself).
+    GGML_API struct ggml_tensor * ggml_fp8_wire_pack(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * a,
+            struct ggml_tensor  * h_a,
+            int                   rot_kind);
 
     // TurboQuant Walsh-Hadamard Transform (O(d log d) rotation for KV cache compression)
     // Applies WHT rotation to 128-element groups along ne[0]: sign1 → butterfly → sign2 → normalize
