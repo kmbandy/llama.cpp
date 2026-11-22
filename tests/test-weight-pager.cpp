@@ -2673,41 +2673,10 @@ static int test_file_io_advise_prefetch() {
 // MAD-234 — UMA detection + MemAvailable parse
 // ---------------------------------------------------------------------------
 //
-// Pure-function tests for is_uma_archname() (no HIP needed) and a runtime
-// sanity check on read_mem_available_bytes(). is_uma_device() needs a real
-// HIP device so it's only smoke-tested under GGML_USE_HIP — and even then
-// it can't fail-fast because the actual UMA-vs-discrete state depends on
-// the host machine. We log what it sees and move on.
-
-static int test_is_uma_archname() {
-    int fails = 0;
-
-    // Known UMA prefixes — match by prefix (HIP appends sram/xnack suffixes).
-    EXPECT(wp::is_uma_archname("gfx1151"),                    "gfx1151 (Strix Halo)");
-    EXPECT(wp::is_uma_archname("gfx1150:sramecc+:xnack-"),    "gfx1150 with suffix");
-    EXPECT(wp::is_uma_archname("gfx1152"),                    "gfx1152");
-    EXPECT(wp::is_uma_archname("gfx1103"),                    "gfx1103 (Phoenix)");
-    EXPECT(wp::is_uma_archname("gfx1103:sramecc-:xnack-"),    "gfx1103 with suffix");
-    EXPECT(wp::is_uma_archname("gfx90c"),                     "gfx90c (Renoir/Cezanne)");
-    EXPECT(wp::is_uma_archname("gfx940"),                     "gfx940 (MI300A)");
-
-    // Discrete GPUs (RDNA2/3/4 desktop) — must be reported as non-UMA.
-    EXPECT(!wp::is_uma_archname("gfx1030"),                   "gfx1030 (6900 XT) NOT UMA");
-    EXPECT(!wp::is_uma_archname("gfx1031"),                   "gfx1031 (6800)    NOT UMA");
-    EXPECT(!wp::is_uma_archname("gfx1101"),                   "gfx1101 (7800)    NOT UMA");
-    EXPECT(!wp::is_uma_archname("gfx1200"),                   "gfx1200 (9070)    NOT UMA");
-    EXPECT(!wp::is_uma_archname("gfx1201"),                   "gfx1201 (R9700)   NOT UMA");
-    EXPECT(!wp::is_uma_archname("gfx906"),                    "gfx906 (MI50)     NOT UMA");
-    EXPECT(!wp::is_uma_archname("gfx908"),                    "gfx908 (MI100)    NOT UMA");
-
-    // Edge cases.
-    EXPECT(!wp::is_uma_archname(nullptr),                     "nullptr returns false");
-    EXPECT(!wp::is_uma_archname(""),                          "empty string returns false");
-    EXPECT(!wp::is_uma_archname("gfx"),                       "too-short prefix returns false");
-    EXPECT(!wp::is_uma_archname("not-a-gfx-string"),          "non-gfx prefix returns false");
-
-    return fails;
-}
+// A runtime sanity check on read_mem_available_bytes() and a smoke test for
+// is_uma_device(). The UMA-vs-discrete result depends on the host GPU
+// topology, so it is logged, not asserted. The pure archname parser
+// (is_uma_archname) was removed in 3c34e80db; its tests were dropped with it.
 
 static int test_read_mem_available_bytes() {
     int fails = 0;
@@ -3263,7 +3232,6 @@ int main() {
         { "compute_odirect_read_plan_unaligned_offset", test_compute_odirect_read_plan_unaligned_offset },
         { "compute_odirect_read_plan_never_exceeds_buf_cap", test_compute_odirect_read_plan_never_exceeds_buf_cap },
         { "compute_odirect_read_plan_eof_clamp", test_compute_odirect_read_plan_eof_clamp },
-        { "is_uma_archname",          test_is_uma_archname          },
         { "read_mem_available_bytes", test_read_mem_available_bytes },
         { "is_uma_device_smoke",      test_is_uma_device_smoke      },
         { "pool_allocator",     test_pool_allocator     },

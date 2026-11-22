@@ -815,6 +815,7 @@ add_executable(
     test-pipe-protocol.cpp
     ${CMAKE_SOURCE_DIR}/src/pipeline/pipe-channel.cpp
     ${CMAKE_SOURCE_DIR}/src/pipeline/pipe-protocol.cpp
+    ${CMAKE_SOURCE_DIR}/src/pipeline/pipe-doorbell.cpp
     ${CMAKE_SOURCE_DIR}/src/pipeline/pipe-reduce-simd.cpp
     ${CMAKE_SOURCE_DIR}/src/pipeline/pipe-transport.cpp
     ${CMAKE_SOURCE_DIR}/src/llama-pipeline.cpp
@@ -828,6 +829,11 @@ target_include_directories(test-pipe-protocol PRIVATE
 # the WP_EXPERT_PARTIAL_DTYPE=f16 wire path (2026-08-17), and pipe_simd_convert_f16_to_f32
 # (pipe-reduce-simd.cpp) for the decode-side f16->f32 convert (2026-08-17).
 target_link_libraries(test-pipe-protocol PRIVATE ggml)
+if (GGML_HIP)
+    # pipe-doorbell.cpp is compiled into this target directly and needs the HIP headers/runtime.
+    find_package(hip REQUIRED)
+    target_link_libraries(test-pipe-protocol PRIVATE hip::host)
+endif()
 target_compile_features(test-pipe-protocol PRIVATE cxx_std_17)
 llama_test(test-pipe-protocol)
 
@@ -844,6 +850,7 @@ add_executable(
     test-wp-expert-plan-encode-bench.cpp
     ${CMAKE_SOURCE_DIR}/src/pipeline/pipe-channel.cpp
     ${CMAKE_SOURCE_DIR}/src/pipeline/pipe-protocol.cpp
+    ${CMAKE_SOURCE_DIR}/src/pipeline/pipe-doorbell.cpp
     ${CMAKE_SOURCE_DIR}/src/pipeline/pipe-reduce-simd.cpp
     ${CMAKE_SOURCE_DIR}/src/pipeline/pipe-transport.cpp
     ${CMAKE_SOURCE_DIR}/src/llama-pipeline.cpp
@@ -858,6 +865,11 @@ target_include_directories(test-wp-expert-plan-encode-bench PRIVATE
     ${CMAKE_SOURCE_DIR}/vendor/hash
 )
 target_link_libraries(test-wp-expert-plan-encode-bench PRIVATE ggml ${CMAKE_THREAD_LIBS_INIT})
+if (GGML_HIP)
+    # pipe-doorbell.cpp is compiled into this target directly and needs the HIP headers/runtime.
+    find_package(hip REQUIRED)
+    target_link_libraries(test-wp-expert-plan-encode-bench PRIVATE hip::host)
+endif()
 target_compile_features(test-wp-expert-plan-encode-bench PRIVATE cxx_std_17)
 llama_test(test-wp-expert-plan-encode-bench)
 

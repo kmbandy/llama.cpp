@@ -5655,8 +5655,13 @@ static __device__ __forceinline__ float rad_e4m3_decode(uint32_t b) {
 #endif
 }
 static __device__ __forceinline__ uint8_t rad_f32_to_e4m3(float v) {
+#if defined(CDNA3) || defined(CDNA4) || defined(RDNA4)  // gfx942 / gfx950 / gfx12: fp8-conversion-insts
     v = fminf(fmaxf(v, -448.0f), 448.0f);
     return (uint8_t) (__builtin_amdgcn_cvt_pk_fp8_f32(v, 0.0f, 0, false) & 0xFF);
+#else
+    NO_DEVICE_CODE;
+    return 0;
+#endif
 }
 
 // rq != nullptr (WP_RAD_FUSED_LINEAR=2, M <= 64, kind NONE): the same launch also writes the radiance
@@ -5754,7 +5759,11 @@ static void ml8_qrot_pack32_launch(const float * x, int8_t * y, int n_rows, int 
     int       Kp = 0;
     unsigned  grid_y = (unsigned) ((n_groups + 31) / 32);
     if (kind == GGML_FP8_QUANT_ROT_KIND_NONE &&
+#if defined(GGML_HIP_R4D_FP8A8)
         ml8fp8_radiance_act_plane_begin((const void *) y, n_rows, K, stream, &rq, &rs)) {
+#else
+        false) {
+#endif
         Kp = ((K + 127) / 128) * 128;
         grid_y = (unsigned) ((Kp / 128 + 7) / 8);
     } else {
@@ -8899,6 +8908,7 @@ bool ggml_cuda_ml8_fp8_radiance_ensure(ggml_backend_cuda_context & ctx, const gg
 // tensor (the loader hands them to ggml_cuda_ml8_fp8_radiance_aux_provide by weight name) and
 // its own payload stays the original ML8 bytes.
 bool ggml_cuda_ml8_fp8_radiance_offline_plan(const ggml_tensor * w, size_t * wq_bytes, size_t * ws_bytes, bool * in_place) {
+#if defined(GGML_HIP_R4D_FP8A8)
     if (!ggml_cuda_ml8_fp8_radiance_eligible(w) || w->ne[2] != 1 || w->ne[3] != 1) {
         return false;
     }
@@ -8911,6 +8921,10 @@ bool ggml_cuda_ml8_fp8_radiance_offline_plan(const ggml_tensor * w, size_t * wq_
     if (ws_bytes) *ws_bytes = ws;
     if (in_place) *in_place = wq + ws <= trfeed;
     return true;
+#else
+    GGML_UNUSED(w); GGML_UNUSED(wq_bytes); GGML_UNUSED(ws_bytes); GGML_UNUSED(in_place);
+    return false;
+#endif
 }
 
 // Converts one raw GGUF ML8_FP8 weight (host bytes, ggml_nbytes(w)) to radiance layout on `device`.
