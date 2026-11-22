@@ -1,1 +1,1 @@
-ae932beb20881ba055af124e6055de7ee9602e54  # pinned 2026-09-23: upstream main b7fdaf802 + madlab RDNA2 swizzle (64f12ea20 cherry-picked; LOCAL-ONLY commit, branch madlab/rdna2-on-main-0923). Previous: 007ef1530 (2026-06-14)
+36828c38dc5e12cb3eac81c0f655c89ec47002f1  # pinned 2026-11-22: ROCm/triton release/3.9.x 0a6e13e6e (TheRock torch 2.15.0+rocm10.2.0 pin) + madlab RDNA2 swizzle (cherry-picked; LOCAL-ONLY, branch madlab/rocm-3.9.x-1122); driverless-AOT compile.py patch applied by the build. Previous: ae932beb2 (2026-09-23)
