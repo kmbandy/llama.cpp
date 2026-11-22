@@ -8356,15 +8356,15 @@ static bool ml8_fp8_radiance_skipped(const char * name) {
     return false;
 }
 
-// WARN once per distinct (shape, reason) that radiance declines.
+// WARN once per distinct reason that radiance declines.
 static void ml8_fp8_rad_decline(const std::string & shape, const char * why) {
     static std::mutex mu;
     static std::unordered_set<std::string> seen;
     std::lock_guard<std::mutex> lock(mu);
-    if (!seen.insert(shape + " | " + why).second) {
+    if (!seen.insert(why).second) {
         return;
     }
-    fprintf(stderr, "[ml8-fp8-radiance] WARN: declined %s: %s; using trfeed path\n", shape.c_str(), why);
+    fprintf(stderr, "[ml8-fp8-radiance] WARN: declined %s: %s; using trfeed path (further declines for this reason are not logged)\n", shape.c_str(), why);
     fflush(stderr);
 }
 

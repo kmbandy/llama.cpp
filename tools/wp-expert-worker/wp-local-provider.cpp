@@ -1287,7 +1287,7 @@ public:
         if (pfs_verify_) {
             pfs_verify();   // may stop the feature
         }
-        if (pfs_on_ && mvs_.steps % 200 == 0) {
+        if (pfs_on_ && mvs_.steps % 2000 == 0) {
             pfs_stats_print("step");
         }
     }
@@ -1401,15 +1401,21 @@ public:
         ml8_pf_timeout ring[ML8_PF_TIMEOUT_RING] = {};
         const int n = ggml_backend_cuda_ml8_pf_timeouts(pfs_be_, ring);
         std::vector<std::array<uint64_t, 3>> now;
+        int n_new = 0;
+        int last_new = -1;
         for (int i = 0; i < n && i < ML8_PF_TIMEOUT_RING; ++i) {
             const std::array<uint64_t, 3> key = { ring[i].gen, (uint64_t) (uint32_t) ring[i].layer,
                                                   (uint64_t) (uint32_t) ring[i].which };
             now.push_back(key);
             if (std::find(pfs_tmo_seen_.begin(), pfs_tmo_seen_.end(), key) == pfs_tmo_seen_.end()) {
-                std::fprintf(stderr, "wp_local_provider: WP_LOCAL_PF_STAGE spin timeout: gen=%llu layer=%d which=%s\n",
-                             (unsigned long long) ring[i].gen, (int) ring[i].layer,
-                             ring[i].which == 0 ? "sig_begin" : "sig_end");
+                ++n_new;
+                last_new = i;
             }
+        }
+        if (n_new > 0) {
+            std::fprintf(stderr, "wp_local_provider: WP_LOCAL_PF_STAGE spin timeouts: %d new (last gen=%llu layer=%d which=%s)\n",
+                         n_new, (unsigned long long) ring[last_new].gen, (int) ring[last_new].layer,
+                         ring[last_new].which == 0 ? "sig_begin" : "sig_end");
         }
         pfs_tmo_seen_ = now;
     }

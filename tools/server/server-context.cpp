@@ -9525,7 +9525,7 @@ private:
                 slot.stats.update_gen_last();
 
                 // MAD-LAB: periodic generation trace (reasoning-budget state included)
-                if (slot.stats.n_gen % 64 == 0 || slot.stats.n_gen == 1) {
+                if (slot.stats.n_gen % 1024 == 0 || slot.stats.n_gen == 1) {
                     const auto * rbudget  = common_sampler_get_rbudget(slot.smpl.get());
                     const int32_t n_think = common_reasoning_budget_get_n_thinking(rbudget);
                     const auto    rb_st   = common_reasoning_budget_get_state(rbudget);
