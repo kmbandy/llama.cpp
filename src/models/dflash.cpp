@@ -2662,7 +2662,10 @@ static const dspark_shortlist_state & dspark_shortlist_get(const llama_model & m
     if (model.dspark_markov_w1 == nullptr || model.dspark_markov_w1->buffer == nullptr) {
         throw std::runtime_error("DSPARK_SHORTLIST: drafter buffer not ready");
     }
-    ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(model.dspark_markov_w1->buffer);
+    // DSPARK_SHORTLIST_HOST=1: the shortlist copies stay in host memory (the fast path reads them via devp / wptr)
+    static const bool sl_host = [] { const char * e = std::getenv("DSPARK_SHORTLIST_HOST"); return e && std::atoi(e) != 0; }();
+    ggml_backend_buffer_type_t buft = sl_host ? ggml_backend_cpu_buffer_type()
+                                              : ggml_backend_buffer_get_type(model.dspark_markov_w1->buffer);
 
     ggml_init_params ip = {
         /*.mem_size   =*/ ggml_tensor_overhead() * 8 + 1024,

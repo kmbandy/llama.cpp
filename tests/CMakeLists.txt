@@ -1141,6 +1141,11 @@ if (GGML_HIP)
     llama_build(test-rw-moe-bench.cpp LINK ggml ggml-hip)
     set_source_files_properties(test-rw-moe-bench.cpp PROPERTIES LANGUAGE HIP)
     set_target_properties(test-rw-moe-bench PROPERTIES HIP_ARCHITECTURES "${AMDGPU_TARGETS}")
+
+    # ikf_attn (Inkling decode / verify attention: split-KV + combine) at long context, ML8_4 KV. NOT a ctest test: run by hand.
+    llama_build(test-ikf-attn-bench.cpp LINK ggml ggml-hip)
+    set_source_files_properties(test-ikf-attn-bench.cpp PROPERTIES LANGUAGE HIP)
+    set_target_properties(test-ikf-attn-bench PROPERTIES HIP_ARCHITECTURES "${AMDGPU_TARGETS}")
 endif()
 
 # MAD-137: mt:: tier primitive unit tests

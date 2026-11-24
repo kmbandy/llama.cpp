@@ -22,6 +22,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <initializer_list>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -70,6 +71,24 @@ const void * dev_data(const ggml_tensor * t, ggml_backend_buffer_type_t dbuft) {
     ggml_backend_tensor_set(c, t->data, 0, ggml_nbytes(t));   // host-readable source (CPU_Mapped / ROCm_Host)
     copies.emplace(t, c);                                      // ctx + buf live for the process (constant weights)
     return c->data;
+}
+
+// device buffer type of the first device-resident tensor (drafter layer weights may be host-resident)
+ggml_backend_buffer_type_t dev_buft_of(std::initializer_list<const ggml_tensor *> ts) {
+    for (const ggml_tensor * t : ts) {
+        if (on_dev(t)) return ggml_backend_buffer_get_type(t->buffer);
+    }
+    return nullptr;
+}
+
+// device pointer of a GEMV weight: host-resident ones pass their host pointer when ml8 is on (the device quantizes it
+// once, DSPARK_FAST_ML8 / DSPARK_FAST_HEAD_ML8); otherwise dev_data (small host tensors are copied, others null)
+const void * wptr(const ggml_tensor * t, bool ml8, ggml_backend_buffer_type_t dbuft) {
+    if (on_dev(t)) return t->data;
+    if (ml8 && t != nullptr && t->buffer != nullptr && ggml_backend_buffer_is_host(t->buffer) && t->data != nullptr) {
+        return t->data;
+    }
+    return dev_data(t, dbuft);
 }
 
 // ml8_4_kv K / V cache (GGML_TYPE_TURBO4_FP8_BS256, one type for both): ne[0] = nkv * 128, row = nkv / 2 blocks of 162 B
@@ -254,8 +273,9 @@ static bool llama_dspark_fast_draft_impl(llama_context * ctx_dft, const llama_co
     a.tok_embd  = tok_embd->data;
     a.tok_embd_f32 = tok_embd->type == GGML_TYPE_F32 ? 1 : 0;
     // every tensor the kernels dereference must be device-resident: small host ones get a one-time device copy
-    ggml_backend_buffer_t wbuf0 = dm->layers[0].wq->buffer;
-    ggml_backend_buffer_type_t dbuft = (wbuf0 != nullptr && !ggml_backend_buffer_is_host(wbuf0)) ? ggml_backend_buffer_get_type(wbuf0) : nullptr;
+    ggml_backend_buffer_type_t dbuft = dev_buft_of({ dm->layers[0].wq, dm->dspark_markov_w1, dm->output_norm });
+    static const bool ml8_layers = [] { const char * e = std::getenv("DSPARK_FAST_ML8"); return e && std::atoi(e) != 0; }();
+    static const bool ml8_head   = [] { const char * e = std::getenv("DSPARK_FAST_HEAD_ML8"); return e && std::atoi(e) != 0; }();
     auto devp = [&](const ggml_tensor * t) -> const void * {
         const void * p = dev_data(t, dbuft);
         if (p == nullptr) {
@@ -295,8 +315,8 @@ static bool llama_dspark_fast_draft_impl(llama_context * ctx_dft, const llama_co
     a.joint_w      = devp(dm->dspark_joint_proj);
     a.joint_b      = (const float *) devp(dm->dspark_joint_proj_b);
     a.markov_w1    = devp(dm->dspark_markov_w1);
-    a.sl_out_w     = devp(sl_w);
-    a.sl_fold_w    = devp(sl_fw);
+    a.sl_out_w     = wptr(sl_w, ml8_head, dbuft);
+    a.sl_fold_w    = wptr(sl_fw, ml8_layers, dbuft);
     a.sl_fold_b    = (const float *) devp(sl_fb);
     a.sl_ids       = (const int32_t *) devp(sl_ids);
     a.ring         = (const float *) (on_dev(ring) ? ring->data : nullptr);   // written per step: never copied
@@ -323,16 +343,16 @@ static bool llama_dspark_fast_draft_impl(llama_context * ctx_dft, const llama_co
         const llama_layer & ly = dm->layers[il];
         dspark_fast_layer & d = a.layer[il];
         d.attn_norm = devp(ly.attn_norm);
-        d.wq = devp(ly.wq);
-        d.wk = devp(ly.wk);
-        d.wv = devp(ly.wv);
-        d.wo = devp(ly.wo);
+        d.wq = wptr(ly.wq, ml8_layers, dbuft);
+        d.wk = wptr(ly.wk, ml8_layers, dbuft);
+        d.wv = wptr(ly.wv, ml8_layers, dbuft);
+        d.wo = wptr(ly.wo, ml8_layers, dbuft);
         d.q_norm = devp(ly.attn_q_norm);
         d.k_norm = devp(ly.attn_k_norm);
         d.ffn_norm = devp(ly.ffn_norm);
-        d.ffn_gate = devp(ly.ffn_gate);
-        d.ffn_up   = devp(ly.ffn_up);
-        d.ffn_down = devp(ly.ffn_down);
+        d.ffn_gate = wptr(ly.ffn_gate, ml8_layers, dbuft);
+        d.ffn_up   = wptr(ly.ffn_up, ml8_layers, dbuft);
+        d.ffn_down = wptr(ly.ffn_down, ml8_layers, dbuft);
         if (!d.attn_norm || !d.wq || !d.wk || !d.wv || !d.wo || !d.q_norm || !d.k_norm || !d.ffn_norm || !d.ffn_gate ||
                 !d.ffn_up || !d.ffn_down) {
             DSF_REJECT();
@@ -384,12 +404,10 @@ static bool llama_dspark_fast_draft_impl(llama_context * ctx_dft, const llama_co
     }
 
     // dispatch: the backend registry of the draft weights' device exposes the device entry point
-    ggml_backend_buffer_t wbuf = dm->layers[0].wq->buffer;
-    if (wbuf == nullptr || ggml_backend_buffer_get_type(wbuf) == nullptr ||
-            ggml_backend_buft_is_host(ggml_backend_buffer_get_type(wbuf))) {
+    if (dbuft == nullptr || ggml_backend_buft_is_host(dbuft)) {
         { DSF_REJECT(); }
     }
-    ggml_backend_dev_t dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(wbuf));
+    ggml_backend_dev_t dev = ggml_backend_buft_get_device(dbuft);
     ggml_backend_reg_t reg = dev != nullptr ? ggml_backend_dev_backend_reg(dev) : nullptr;
     if (reg == nullptr) {
         { DSF_REJECT(); }
@@ -569,8 +587,8 @@ bool llama_dspark_fast_inject(llama_context * ctx_dft, const llama_context * ctx
         }
     }
 
-    ggml_backend_buffer_t wbuf0 = dm->layers[0].dflash_wk_ctx->buffer;
-    ggml_backend_buffer_type_t dbuft = (wbuf0 != nullptr && !ggml_backend_buffer_is_host(wbuf0)) ? ggml_backend_buffer_get_type(wbuf0) : nullptr;
+    ggml_backend_buffer_type_t dbuft = dev_buft_of({ dm->layers[0].dflash_wk_ctx, dm->layers[0].wq, dm->dspark_markov_w1, dm->output_norm });
+    static const bool ml8_layers = [] { const char * e = std::getenv("DSPARK_FAST_ML8"); return e && std::atoi(e) != 0; }();
     dspark_fast_inj_args a;
     std::memset(&a, 0, sizeof(a));
     a.n = n; a.E = E; a.n_layer = L; a.nkv = (int32_t) hp.n_head_kv(0); a.hd = 128; a.n_taps = n_taps;
@@ -594,8 +612,11 @@ bool llama_dspark_fast_inject(llama_context * ctx_dft, const llama_context * ctx
         const llama_layer & ly = dm->layers[il];
         const int k = hp.is_swa(il) ? 1 : 0;
         dspark_fast_inj_layer & d = a.layer[il];
-        d.wk = dev_data(ly.dflash_wk_ctx, dbuft);
-        d.wv = dev_data(ly.dflash_wv_ctx, dbuft);
+        // check mode runs the bf16 K/V GEMMs (no ML8 copy), so a host-resident wk / wv cannot be used there
+        if (a.check && (!on_dev(ly.dflash_wk_ctx) || !on_dev(ly.dflash_wv_ctx))) return fail("host weights in check mode");
+        const bool ml8_gemm = ml8_layers && !a.check;   // same as gemm_ml8 in dspark_fast_inject_run
+        d.wk = wptr(ly.dflash_wk_ctx, ml8_gemm, dbuft);
+        d.wv = wptr(ly.dflash_wv_ctx, ml8_gemm, dbuft);
         d.dflare_norm = (const float *) dev_data(ly.dflash_dflare_norm, dbuft);
         d.k_norm = (const float *) dev_data(ly.dflash_k_norm_ctx, dbuft);
         ggml_tensor * kt = kvs[k]->get_k_storage(il);
@@ -620,6 +641,7 @@ bool llama_dspark_fast_inject(llama_context * ctx_dft, const llama_context * ctx
         d.is_swa = k;
     }
 
+    if (dbuft == nullptr) return fail("no device buffer type");
     ggml_backend_dev_t dev = ggml_backend_buft_get_device(dbuft);
     ggml_backend_reg_t reg = dev != nullptr ? ggml_backend_dev_backend_reg(dev) : nullptr;
     void * fp = reg != nullptr ? ggml_backend_reg_get_proc_address(reg, "dspark_fast_inject_run") : nullptr;

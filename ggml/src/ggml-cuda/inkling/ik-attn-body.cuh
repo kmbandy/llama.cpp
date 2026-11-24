@@ -1580,11 +1580,14 @@ static __device__ __forceinline__ ikf_h8 ikf_w_vfrag(const uint8_t * sVr, int kr
     for (int q = 0; q < 4; ++q) w[q] = u[2 * q] | (u[2 * q + 1] << 16);
     return __builtin_bit_cast(ikf_h8, w);
 }
-// raw tile load (2 * UNITS uint2 units: K then V), NTHR threads, NU units per thread
+// raw tile load (2 * UNITS uint2 units: K then V), NTHR threads, NU units per thread. Ring row = (p0 + row) % cap with one
+// modulo per tile (r0 < cap, row < KT <= cap: one conditional subtraction wraps). Unit addressing is recomputed from tid
+// (constant divisors) instead of a per-thread table, which spilled.
 template <int NTHR, int NU, int SC>
 static __device__ __forceinline__ void ikf_w_issue(const uint8_t * kc, const uint8_t * vc, int cap, int p0, int kend,
                                                    int tid, uint2 (&pf)[NU]) {
     using L = ikf_ml8_layout<SC>;
+    const int r0 = cap > 0 ? p0 % cap : 0;   // cap == 0: full attention, row = p (no ring)
 #pragma unroll
     for (int i = 0; i < NU; ++i) {
         const int u = tid + i * NTHR;
@@ -1594,10 +1597,13 @@ static __device__ __forceinline__ void ikf_w_issue(const uint8_t * kc, const uin
             const int uu    = which ? u - L::UNITS : u;
             const int row   = uu / (L::ROW / 8);
             const int w     = uu - row * (L::ROW / 8);
-            const int p     = p0 + row;
-            if (p < kend) {
+            if (p0 + row < kend) {
+                int rr;
+                if (cap == 0)               rr = p0 + row;
+                else if (cap >= IKF_DEC_KT) { rr = r0 + row; rr -= (rr >= cap) ? cap : 0; }
+                else                        rr = (p0 + row) % cap;
                 const uint8_t * base = which ? vc : kc;
-                pf[i] = *(const uint2 *)(base + (size_t)(p % cap) * L::ROW + (size_t)w * 8);
+                pf[i] = *(const uint2 *)(base + (size_t)rr * L::ROW + (size_t)w * 8);
             }
         }
     }
@@ -1744,7 +1750,7 @@ __device__ __forceinline__ void ikf_attn_wmma_seg_body(const ikf_attn_dec_wmma_a
     float relpf[RPN];
     int wlo_pf = 0, wn_pf = 0;
     if (kstart < kend) {
-        ikf_w_issue<NTHR, NU, SC>(kc, vc, cap, kstart, kend, tid, pf);
+        ikf_w_issue<NTHR, NU, SC>(kc, vc, is_swa ? cap : 0, kstart, kend, tid, pf);
         ikf_dec_win(kstart, ptmin, ptmax, extent, wlo_pf, wn_pf);
         ikf_w_relload<NTHR, RPN>(rel_bias, wlo_pf, wn_pf, tid, relpf);
     }
@@ -1767,7 +1773,7 @@ __device__ __forceinline__ void ikf_attn_wmma_seg_body(const ikf_attn_dec_wmma_a
         // (b) prefetch the next tile (in flight during (c))
         const int p1 = p0 + KT;
         if (p1 < kend) {
-            ikf_w_issue<NTHR, NU, SC>(kc, vc, cap, p1, kend, tid, pf);
+            ikf_w_issue<NTHR, NU, SC>(kc, vc, is_swa ? cap : 0, p1, kend, tid, pf);
             ikf_dec_win(p1, ptmin, ptmax, extent, wlo_pf, wn_pf);
             ikf_w_relload<NTHR, RPN>(rel_bias, wlo_pf, wn_pf, tid, relpf);
         }

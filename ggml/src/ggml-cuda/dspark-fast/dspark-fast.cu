@@ -1140,8 +1140,30 @@ static bool df_alloc(const dspark_fast_args * a) {
     return true;
 }
 
+// host (pageable / unregistered) memory is not device-accessible. Memoized by pointer (128 entries, then uncached).
+static bool df_is_host_ptr(const void * p) {
+    struct HostPtr { const void * p; bool host; };
+    static HostPtr memo[128];
+    static int n_memo = 0;
+    for (int i = 0; i < n_memo; ++i) {
+        if (memo[i].p == p) return memo[i].host;
+    }
+    hipPointerAttribute_t attr = {};
+    bool host = true;
+    if (hipPointerGetAttributes(&attr, p) != hipSuccess) {
+        (void) hipGetLastError();
+    } else {
+        host = attr.type == hipMemoryTypeHost || attr.type == hipMemoryTypeUnregistered;
+    }
+    if (n_memo < 128) memo[n_memo++] = { p, host };
+    return host;
+}
+
 static bool df_repack_joint(const dspark_fast_args * a) {
     DfState & s = g_df;
+    if (df_is_host_ptr(a->joint_w)) {
+        return false;
+    }
     if (s.joint_src == a->joint_w) {
         return true;
     }
@@ -1161,8 +1183,23 @@ static bool df_repack_joint(const dspark_fast_args * a) {
     return ok;
 }
 
+// a segment with W == nullptr is a host-resident weight without an ML8 copy: never launched
+static bool df_segs_ok(const ikf_seg * segs, int n) {
+    for (int i = 0; i < n; ++i) {
+        if (segs[i].W == nullptr) {
+            static bool logged = false;
+            if (!logged) {
+                logged = true;
+                fprintf(stderr, "DSPARK_FAST: host-resident weight without an ML8 copy\n");
+            }
+            return false;
+        }
+    }
+    return true;
+}
+
 static bool df_gemv(const ikf_seg * segs, int n, int T) {
-    return ikf_gemv_multi(segs, n, T, g_df.st);
+    return df_segs_ok(segs, n) && ikf_gemv_multi(segs, n, T, g_df.st);
 }
 
 // DSPARK_FAST_ML8=1: drafter GEMV weights (layers, joint, fold) as engine ML8 (IKF_W_ML8: e4m3 + fp16 per-32 scale,
@@ -1180,9 +1217,32 @@ static int       g_n_ml8 = 0;
 static const void * df_ml8_of(const void * W, int rows, int K, hipStream_t st) {
     for (int i = 0; i < g_n_ml8; ++i) if (g_ml8[i].src == W) return g_ml8[i].dst;
     if (g_n_ml8 >= 64 || K % 32 != 0) return nullptr;
+    // host-resident source: staged through a temp device copy (raw hipMalloc, not in the df_mem total)
+    const bool host = df_is_host_ptr(W);
+    const size_t src_bytes = (size_t) rows * K * 2;
+    void * tmp = nullptr;
+    const void * src = W;
+    if (host) {
+        if (hipMalloc(&tmp, src_bytes) != hipSuccess) { (void) hipGetLastError(); return nullptr; }
+        if (hipMemcpy(tmp, W, src_bytes, hipMemcpyHostToDevice) != hipSuccess) {
+            (void) hipGetLastError();
+            hipFree(tmp);
+            return nullptr;
+        }
+        src = tmp;
+    }
     void * dst = nullptr;
-    if (df_hip_malloc((void **) &dst, (size_t) rows * K + (size_t) rows * (K / 32) * 2) != hipSuccess) return nullptr;
-    if (!ikf_ml8_quantize_bf16(W, rows, K, dst, st)) { hipFree(dst); return nullptr; }
+    if (df_hip_malloc((void **) &dst, (size_t) rows * K + (size_t) rows * (K / 32) * 2) != hipSuccess) {
+        if (tmp) hipFree(tmp);
+        return nullptr;
+    }
+    const bool ok = ikf_ml8_quantize_bf16(src, rows, K, dst, st);
+    if (tmp) {
+        hipStreamSynchronize(st);   // the quantize reads tmp on st
+        hipFree(tmp);
+    }
+    if (!ok) { hipFree(dst); return nullptr; }
+    if (host && df_mem_log()) fprintf(stderr, "DSPARK_FAST ml8 from host %d x %d\n", rows, K);
     g_ml8[g_n_ml8++] = { W, dst };
     return dst;
 }
@@ -1191,8 +1251,11 @@ static ikf_seg df_seg(const void * W, int rows, int K, const float * x, int x_ld
                       bool ml8 = false, hipStream_t st = nullptr) {
     ikf_seg s;
     s.W = W; s.wtype = IKF_W_BF16; s.rows = rows; s.K = K;
-    if (ml8) {
-        if (const void * q = df_ml8_of(W, rows, K, st)) { s.W = q; s.wtype = IKF_W_ML8; }
+    const void * q = ml8 ? df_ml8_of(W, rows, K, st) : nullptr;
+    if (q) {
+        s.W = q; s.wtype = IKF_W_ML8;
+    } else if (df_is_host_ptr(W)) {
+        s.W = nullptr;   // a host pointer never reaches a kernel; the caller's gemv fails cleanly
     }
     s.x = x; s.x_ld = x_ld; s.y = y; s.y_ld = y_ld; s.accumulate = acc;
     return s;
@@ -1761,7 +1824,7 @@ extern "C" int dspark_fast_inject_run(const dspark_fast_inj_args * a) {
     // ikf_gemv_multi takes at most IKF_MAX_SEG segments per launch
     for (int s0 = 0; s0 < 2 * L; s0 += IKF_MAX_SEG) {
         const int ns = 2 * L - s0 < IKF_MAX_SEG ? 2 * L - s0 : IKF_MAX_SEG;
-        if (!ikf_gemv_multi(segs + s0, ns, n, st)) return -5;
+        if (!df_segs_ok(segs + s0, ns) || !ikf_gemv_multi(segs + s0, ns, n, st)) return -5;
     }
     if (ml8) {
         inj_kv_ml8_k<<<dim3(n, L, a->nkv / 2), DF_BLK, 0, st>>>(s.kcur, s.vcur, s.d_pos, s.d_cell[0], s.d_cell[1], a->nkv,

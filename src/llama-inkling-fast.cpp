@@ -1661,7 +1661,9 @@ struct llama_inkling_fast::impl {
         for (float x : h) { sum += x; sq += (double) x * x; }
         const float * last = h.data() + (size_t) (T - 1) * W;
         if (const char * dir = std::getenv("IKF_FAST_DUMP_DIR")) {
-            const std::string path = std::string(dir) + "/" + tag + "-" + std::to_string(slot) + ".bin";
+            static int dump_call = 0;
+            if (std::strcmp(tag, "embd") == 0) ++dump_call;   // one file set per engine call (IKF_FAST_DUMP_DIR)
+            const std::string path = std::string(dir) + "/c" + std::to_string(dump_call) + "-" + tag + "-" + std::to_string(slot) + ".bin";
             if (FILE * f = std::fopen(path.c_str(), "wbx")) { std::fwrite(h.data(), sizeof(float), h.size(), f); std::fclose(f); }
         }
         LLAMA_LOG_WARN("IKF %-6s v=%2d slot=%2d sum=%.6g sq=%.6g last[0..3]=%.5g %.5g %.5g %.5g\n", tag, v, slot, sum, sq,

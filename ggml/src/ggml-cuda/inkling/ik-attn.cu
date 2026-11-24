@@ -74,6 +74,16 @@
 // split plan: nsplit and keys per split from an upper bound on the key range. Host and device agree by construction.
 // decode (dec: T <= 16, or a multi-sequence batch with T <= IKF_MS_T): at most IKF_MAX_NS splits (IKF_DEC1_MAX_NS for
 // T == 1); keys per split >= 32, multiple of 32.
+// T = 2..16 decode split cap: IKF_ATT_NS_CAP_T (default IKF_MAX_NS, at most IKF_DEC1_MAX_NS; the ws stride follows it)
+static int ikf_decT_ns_cap() {
+    static const int v = [] {
+        const char * e = getenv("IKF_ATT_NS_CAP_T");
+        const int c = e ? atoi(e) : IKF_MAX_NS;
+        return c >= 1 && c <= IKF_DEC1_MAX_NS ? c : IKF_MAX_NS;
+    }();
+    return v;
+}
+
 static void ikf_attn_plan(int T, int n_kv, bool dec, int * nsplit, int * kps) {
     if (dec) {
         // T == 1 split cap: IKF_ATT_NS_CAP (default IKF_DEC1_MAX_NS, unchanged). Lower = fewer blocks and a shorter combine
@@ -83,7 +93,7 @@ static void ikf_attn_plan(int T, int n_kv, bool dec, int * nsplit, int * kps) {
             const int v = e ? atoi(e) : IKF_DEC1_MAX_NS;
             return v >= 1 && v <= IKF_DEC1_MAX_NS ? v : IKF_DEC1_MAX_NS;
         }();
-        const int cap_ns = T == 1 ? dec1_ns_cap : IKF_MAX_NS;
+        const int cap_ns = T == 1 ? dec1_ns_cap : ikf_decT_ns_cap();
         int per = (n_kv + cap_ns - 1) / cap_ns;
         if (per < IKF_KTILE) per = IKF_KTILE;
         per = (per + IKF_KTILE - 1) / IKF_KTILE * IKF_KTILE;
@@ -105,7 +115,7 @@ static void ikf_attn_plan(int T, int n_kv, bool dec, int * nsplit, int * kps) {
 // split count stride of the ws layout. Decode uses a fixed stride so that any launch split count <= IKF_MAX_NS fits.
 static int ikf_attn_ns_ws(int T, int n_kv_max, bool dec) {
     if (T == 1) return IKF_DEC1_MAX_NS;
-    if (dec) return IKF_MAX_NS;
+    if (dec) return ikf_decT_ns_cap() > IKF_MAX_NS ? ikf_decT_ns_cap() : IKF_MAX_NS;
     int ns = 1, kps = 1;
     ikf_attn_plan(T, n_kv_max, false, &ns, &kps);
     return ns;
