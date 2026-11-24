@@ -363,6 +363,12 @@ extern "C" bool ikf_ctrl_fused2(int, const float *, const float *, const float *
                                 int, const float *, float *, int64_t, float, int, int, int, void *);   // ik-small.cu (IKF_CTRL_FUSED=2)
 extern "C" bool ikf_conv_steps2(const float *, const float *, int, int, int, const float *, size_t, float *, size_t, size_t,
                                 const int32_t *, int, void *);   // ik-small.cu (IKF_CONV_STEPS1)
+extern "C" int ikf_wo_post_mix(const ikf_seg * segs, int n_seg, const float * x, const float * conv_w, float * conv_state,
+                               int ch_offset, int n_ch_state, int L, const float * res, float * z, float * copy,
+                               const float * const * states, int n_states, const float * query, int n_q, const float * msg,
+                               float * const * mix_out, float * const * normed_out, const float * const * norm_w, float * pair,
+                               float eps, const int32_t * ms, size_t conv_seq, int T, int D, float * cs, size_t cs_seq,
+                               size_t cs_step, hipStream_t st);   // ik-small.cu (IKF_WO_PMA)
 extern "C" bool ikf_post_mix_cs(const float *, const float *, float *, int, int, int, const float *, float *, float *,
                                 const float * const *, int, const float *, int, const float *, float * const *,
                                 float * const *, const float * const *, float *, float, const int32_t *, size_t, int, int,
@@ -389,6 +395,7 @@ void * ikf_proc_address(const char * name) {
     IKF_PROC(ikf_post_mix)
     IKF_PROC(ikf_post_mix_ms)
     IKF_PROC(ikf_post_mix_cs)
+    IKF_PROC(ikf_wo_post_mix)   // IKF_WO_PMA (was never registered: the engine bound nullptr and never took the path)
     IKF_PROC(ikf_router)
     IKF_PROC(ikf_attn_prep)
     IKF_PROC(ikf_post_conv)

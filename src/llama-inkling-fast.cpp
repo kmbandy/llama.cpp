@@ -1212,7 +1212,22 @@ struct llama_inkling_fast::impl {
         // IKF_WO_PMA: the WO GEMV runs inside the post conv + mix below (no WO dense launch). -1: not supported for this
         // shape (nothing launched), the dense WO and the plain post mix run as before.
         bool wo_done = false;
+        // IKF_WO_PMA_CHECK=1 (debug): run the WO_PMA path into scratch copies (conv state snapshot / restore), then the
+        // plain path as usual, and log the max abs difference of Y, the mix outputs and the conv history.
+        static const bool pma_check = [] { const char * e = std::getenv("IKF_WO_PMA_CHECK"); return e && std::atoi(e) == 1; }();
+        bool pma_cmp = false;
+        const size_t conv_bytes = (size_t) n_seq * conv_seq * sizeof(float);
+        static float *pc_cs0 = nullptr, *pc_csp = nullptr, *pc_y = nullptr, *pc_a = nullptr, *pc_b = nullptr;
+        const bool pma_chk_t = pma_check && T >= 4 && T <= 32;   // the WO_PMA route needs T >= 4 (eager with IKF_GRAPH_MULTI=0)
+        if (pma_chk_t && wo_pma && !pc_cs0) {
+            pc_cs0 = (float *) api.rt_malloc(conv_bytes);
+            pc_csp = (float *) api.rt_malloc(conv_bytes);
+            pc_y = (float *) api.rt_malloc((size_t) 32 * D * sizeof(float));
+            pc_a = (float *) api.rt_malloc((size_t) 32 * D * sizeof(float));
+            pc_b = (float *) api.rt_malloc((size_t) 3 * 32 * 2 * D * sizeof(float));
+        }
         if (wo_pma && f1 && slot != dump_slot() && (!rec_steps || fold_wo)) {
+            if (pma_chk_t) api.memcpy(pc_cs0, conv_all, conv_bytes, 2, st);
             int fr;
             if (!msg) {
                 float * normed[1] = { NF };
@@ -1228,6 +1243,16 @@ struct llama_inkling_fast::impl {
             }
             if (fr == 0) IKF_FAIL_NULL;
             wo_done = fr > 0;
+            if (pma_chk_t && wo_done) {
+                api.memcpy(pc_y, Y, (size_t) T * D * sizeof(float), 2, st);
+                if (!msg) api.memcpy(pc_a, NF, (size_t) T * D * sizeof(float), 2, st);
+                else { api.memcpy(pc_a, MF, (size_t) T * D * sizeof(float), 2, st);
+                       api.memcpy(pc_b, PAIR, (size_t) T * 2 * D * sizeof(float), 2, st); }
+                api.memcpy(pc_csp, conv_all, conv_bytes, 2, st);
+                api.memcpy(conv_all, pc_cs0, conv_bytes, 2, st);   // restore: the plain path runs on the same state
+                wo_done = false;
+                pma_cmp = true;
+            }
         }
         if (!wo_done) {
             if (!dense(&wo, 1, T)) IKF_FAIL_NULL;
@@ -1279,6 +1304,26 @@ struct llama_inkling_fast::impl {
             }
         }
 
+        if (pma_cmp) {
+            static int n_cmp = 0;
+            api.stream_sync(st);
+            auto maxdiff = [&](const float * dev_a, const float * dev_b, size_t n) {
+                std::vector<float> ha(n), hb(n);
+                api.memcpy(ha.data(), dev_a, n * sizeof(float), 1, st);
+                api.memcpy(hb.data(), dev_b, n * sizeof(float), 1, st);
+                float mx = 0.0f; size_t at = 0;
+                for (size_t i = 0; i < n; ++i) { const float d = std::fabs(ha[i] - hb[i]); if (d > mx) { mx = d; at = i; } }
+                return std::make_pair(mx, at);
+            };
+            const auto dy = maxdiff(pc_y, Y, (size_t) T * D);
+            const auto da = maxdiff(pc_a, msg ? MF : NF, (size_t) T * D);
+            const auto db = msg ? maxdiff(pc_b, PAIR, (size_t) T * 2 * D) : std::make_pair(0.0f, (size_t) 0);
+            const auto dc = maxdiff(pc_csp, conv_all, (size_t) n_seq * conv_seq);
+            if (n_cmp++ < 24)
+                LLAMA_LOG_WARN("IKF_WO_PMA_CHECK slot %d T %d msg %d: Y %.3g@%zu | %s %.3g@%zu | PAIR %.3g@%zu | conv %.3g@%zu\n",
+                               slot, T, msg ? 1 : 0, dy.first, dy.second, msg ? "MF" : "NF", da.first, da.second,
+                               db.first, db.second, dc.first, dc.second);
+        }
         const int k = l.k, F = l.F;
         if (slot == dump_slot()) { dump("Y", 0, 0, Y, T); dump("NF", 0, 0, NF, T); }
         // decode path with 16 < T <= cap: the T <= 16 router (per-expert-wave kernel) in 16-token chunks; every chunk

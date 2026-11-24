@@ -325,8 +325,14 @@ static int rfp_gemv_wmma_impl(const struct rfp_seg * segs, int n_seg, int T, hip
                 const ikf_pm_p & p = *static_cast<const ikf_pm_p *>(pm);
                 const rfp_seg & sg = segs[0];
                 if (n_seg != 1 || mode != 0 || f16 || v5_on || sg.accumulate || sg.rows % 32 != 0 || sg.rows != p.m.D ||
-                    sg.y_ld != sg.rows || p.x != sg.y || !p.part || p.npart != sg.rows / 32 || (!p.ms && T > 1))
+                    sg.y_ld != sg.rows || p.x != sg.y || !p.part || p.npart != sg.rows / 32 || (!p.ms && T > 1)) {
+                    static int n_log = 0;
+                    if (getenv("IKF_WO_PMA_LOG") && n_log++ < 3)
+                        fprintf(stderr, "IKF_WO_PMA reject: T=%d n_seg=%d mode=%d f16=%d v5=%d acc=%d rows=%d D=%d y_ld=%d x==y=%d part=%p npart=%d ms=%p\n",
+                                T, n_seg, mode, (int) f16, (int) v5_on, sg.accumulate, sg.rows, p.m.D, sg.y_ld, (int) (p.x == sg.y),
+                                (void *) p.part, p.npart, (const void *) p.ms);
                     return -1;
+                }
                 if (nt == 2) hipLaunchKernelGGL((rfp_gemv_wmma_pm_kernel<2>), dim3(grid), dim3(RFP_GEMV_THREADS), 0, st, w, T, p);
                 else         hipLaunchKernelGGL((rfp_gemv_wmma_pm_kernel<1>), dim3(grid), dim3(RFP_GEMV_THREADS), 0, st, w, T, p);
                 return hipGetLastError() == hipSuccess ? 1 : 0;

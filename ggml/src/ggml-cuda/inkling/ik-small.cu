@@ -224,6 +224,74 @@ __global__ void __launch_bounds__(IKS_NT) ikf_post_mix_sb_k(const ikf_pm_p a) {
     ikf_post_mix_b_body(a, rfp_vb_hw(), sb);
 }
 
+// IKF_PM_LB=1: post conv + mix in ONE launch without a grid barrier. Every (slice, token) block runs body A; the last
+// block to arrive for token t (per-token counter) then runs body B for all nsl slices of t, in slice order, with the
+// same partial sums (body B is unchanged, so the outputs are bit-identical to sa + sb). The conv history, which body B
+// writes for the last token of each segment and which every body A of the segment reads, is written by the last block
+// of the whole grid (all bodies A done), with the loop of body B. Tail work: one row of body B per token (tokens in
+// parallel) plus the history rows of each segment.
+__device__ unsigned int ikf_pmlb_tok[IKF_MS_T];
+__device__ unsigned int ikf_pmlb_all;
+__global__ void __launch_bounds__(IKS_NT) ikf_post_mix_lb_k(const ikf_pm_p a) {
+    __shared__ ikf_post_mix_a_lds sa;
+    __shared__ ikf_post_mix_b_lds sb;
+    __shared__ int s_last;
+    const rfp_vb vb = rfp_vb_hw();
+    ikf_post_mix_a_body(a, vb, sa);
+    const int t = vb.y, nsl = vb.gx, T = vb.gy, tid = threadIdx.x;
+    __syncthreads();
+    if (tid == 0) {
+        __threadfence();
+        const unsigned int prev = __hip_atomic_fetch_add(&ikf_pmlb_tok[t], 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
+        s_last = prev + 1u == (unsigned int) nsl;
+    }
+    __syncthreads();
+    if (s_last) {
+        __threadfence();
+        ikf_pm_p b = a;
+        b.skip_hist = 1;
+        for (int cb = 0; cb < nsl; ++cb) {
+            const rfp_vb v2 = { cb, t, 0, nsl, T, 1 };
+            ikf_post_mix_b_body(b, v2, sb);
+            __syncthreads();
+        }
+        if (tid == 0) __hip_atomic_store(&ikf_pmlb_tok[t], 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+    }
+    __syncthreads();
+    if (tid == 0) {
+        __threadfence();
+        const unsigned int prev = __hip_atomic_fetch_add(&ikf_pmlb_all, 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
+        s_last = prev + 1u == (unsigned int) (nsl * T);
+    }
+    __syncthreads();
+    if (!s_last) return;
+    __threadfence();
+    if (!a.skip_hist) {
+        const int D = ikf_mix_tok(a.m, 0).D, Lm1 = a.L - 1;
+        for (int t2 = 0; t2 < T; ++t2) {
+            int seq = 0, g0 = 0, gn = T;
+            if (a.ms) { seq = a.ms[t2]; g0 = a.ms[IKF_MS_T + t2]; gn = a.ms[2 * IKF_MS_T + t2]; }
+            if (t2 - g0 != gn - 1) continue;   // the segment's last token writes its history (body B rule)
+            for (int c = tid; c < D; c += IKS_NT) {
+                float * hbase = a.st + (size_t) seq * a.conv_seq + (size_t) (a.ch_off + c) * Lm1;
+#pragma unroll
+                for (int k = 0; k < IKS_MAXL - 1; ++k) {
+                    if (k < Lm1) {
+                        const int jj = gn + k;   // position in [old history (Lm1) | segment inputs (gn)]
+                        hbase[k] = jj < Lm1 ? hbase[jj] : a.x[(size_t) (g0 + jj - Lm1) * D + c];
+                    }
+                }
+            }
+        }
+    }
+    if (tid == 0) __hip_atomic_store(&ikf_pmlb_all, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+}
+
+static bool ikf_pm_lb_on() {
+    static const bool v = [] { const char * e = getenv("IKF_PM_LB"); return e && atoi(e) == 1; }();
+    return v;
+}
+
 __global__ void __launch_bounds__(IKS_NT) ikf_mixp_k(const ikf_mix_in base) {
     __shared__ ikf_mixp_lds s;
     ikf_mixp_body(base, rfp_vb_hw(), s);
@@ -609,6 +677,10 @@ static bool ikf_post_mix_impl(const float * x, const float * conv_w, float * con
         p.fold_dn = fold_dn;
         p.fold_y = const_cast<float *>(x);
         p.fold_k = fold_k;
+        if (ikf_pm_lb_on() && T <= IKF_MS_T) {
+            ikf_post_mix_lb_k<<<dim3(ikf_nslice(D), T), IKS_NT, 0, st>>>(p);
+            return hipGetLastError() == hipSuccess;
+        }
         ikf_post_mix_sa_k<<<dim3(ikf_nslice(D), T), IKS_NT, 0, st>>>(p);
         ikf_post_mix_sb_k<<<dim3(ikf_nslice(D), T), IKS_NT, 0, st>>>(p);
         return hipGetLastError() == hipSuccess;
@@ -630,6 +702,10 @@ static bool ikf_post_mix_impl(const float * x, const float * conv_w, float * con
         // the spin barrier needs all nslice*T blocks resident: not guaranteed at T > 16 (nb up to 9*32 = 288 blocks,
         // more than the occupancy check was run for), a non-resident block hangs the first wave. Two launches instead.
         // IKF_PM_ONE: the same when the grid is not resident (the old per-CU estimate is not used there).
+        if (ikf_pm_lb_on() && T <= IKF_MS_T) {
+            ikf_post_mix_lb_k<<<dim3(ikf_nslice(D), T), IKS_NT, 0, st>>>(p);
+            return hipGetLastError() == hipSuccess;
+        }
         ikf_post_mix_sa_k<<<dim3(ikf_nslice(D), T), IKS_NT, 0, st>>>(p);
         ikf_post_mix_sb_k<<<dim3(ikf_nslice(D), T), IKS_NT, 0, st>>>(p);
         return hipGetLastError() == hipSuccess;
@@ -671,9 +747,16 @@ extern "C" int ikf_wo_post_mix(const ikf_seg * segs, int n_seg, const float * x,
         return (e && atoi(e) != 0) || (f && atoi(f) != 0);
     }();
     static const int wmma_t = [] { const char * e = getenv("IKF_GEMV_WMMA_T"); return e ? atoi(e) : 2; }();
+    static const bool pma_log = getenv("IKF_WO_PMA_LOG") != nullptr;
+    static int n_log = 0;
     if (IK_REC || v3_or_v4 || wmma_t <= 0 || n_seg != 1 || !segs || segs[0].y != x || segs[0].y_ld != D || segs[0].rows != D ||
-        segs[0].accumulate || D % 32 != 0 || D > IKS_MIX_MAXD || D % 4 != 0)
+        segs[0].accumulate || D % 32 != 0 || D > IKS_MIX_MAXD || D % 4 != 0) {
+        if (pma_log && n_log++ < 3)
+            fprintf(stderr, "IKF_WO_PMA reject A: T=%d rec=%d v3v4=%d n_seg=%d y==x=%d y_ld=%d rows=%d D=%d acc=%d\n", T, (int) IK_REC,
+                    (int) v3_or_v4, n_seg, segs ? (int) (segs[0].y == x) : -1, segs ? segs[0].y_ld : -1, segs ? segs[0].rows : -1, D,
+                    segs ? segs[0].accumulate : -1);
         return -1;
+    }
     // the WMMA route of ikf_gemv_multi: T 4..16 with rows >= (T >= 8 ? 1024 : 2048), T 17..32 for every BF16 / ML8 segment
     const bool wtype_ok = segs[0].wtype == IKF_W_BF16 || segs[0].wtype == IKF_W_ML8;
     const bool wmma_route = T > 16 ? T <= 32 : (T >= 4 && D >= (T >= 8 ? 1024 : 2048));
