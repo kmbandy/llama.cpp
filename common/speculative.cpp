@@ -2602,6 +2602,13 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             }
         }
 
+        // DSPARK_NMAX_SOLO=<n>: when a single sequence drafts this step, its block uses min(n_max, n) drafts (single
+        // stream measured best at n_max 3 vs 4 at np4: 116.8 vs 112.7 t/s; np4 itself stays best at 4)
+        static const int32_t nmax_solo = [] { const char * e = std::getenv("DSPARK_NMAX_SOLO"); return e ? std::atoi(e) : 0; }();
+        int32_t n_drafting = 0;
+        for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+            n_drafting += dparams[seq_id].drafting ? 1 : 0;
+        }
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
             auto & dp = dparams[seq_id];
             if (!dp.drafting) {
@@ -2612,7 +2619,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
 
             const int32_t n = (int32_t) dp.pos0;
 
-            const int32_t n_draft = params.n_max;
+            const int32_t n_draft = (nmax_solo > 0 && n_drafting == 1) ? std::min<int32_t>(params.n_max, nmax_solo) : params.n_max;
 
             const int32_t n_block_tokens = n_draft + (is_dspark && sample_from_anchor ? 0 : 1);
             const int32_t const_shape_width = wp_ds4_const_shape_width();
