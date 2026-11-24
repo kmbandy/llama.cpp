@@ -347,3 +347,161 @@ bool llama_dspark_fast_draft(llama_context * ctx_dft, const llama_context * ctx_
     }
     return ok;
 }
+
+// ---- DSPARK_FAST_INJ ---------------------------------------------------------------------------------------------
+
+bool llama_dspark_fast_inj_enabled() {
+    static const bool v = llama_dspark_fast_env("DSPARK_FAST_INJ");
+    return v;
+}
+
+bool llama_dspark_fast_inj_check_enabled() {
+    static const bool v = llama_dspark_fast_env("DSPARK_FAST_INJ_CHECK");
+    return v;
+}
+
+bool llama_dspark_fast_inj_applies(const llama_model * dm, int32_t n_tokens) {
+    if (!llama_dspark_fast_inj_enabled() || dm == nullptr || n_tokens < 1 || n_tokens > DSPARK_INJ_MAX_T) {
+        return false;
+    }
+    if (dm->arch != LLM_ARCH_DFLASH || !dm->hparams.dflash_rnn_hidden || dm->dflash_fuse_weight == nullptr) {
+        return false;
+    }
+    const llama_hparams & hp = dm->hparams;
+    const int64_t E = hp.n_embd, L = hp.n_layer();
+    if (L <= 0 || L > DSPARK_FAST_MAX_LAYERS || hp.n_embd_inp_enc() % E != 0 || hp.n_embd_head_k_full != 128 ||
+            hp.n_embd_head_k_swa != 128) {
+        return false;
+    }
+    const int64_t n_taps = hp.n_embd_inp_enc() / E;
+    const ggml_tensor * fw = dm->dflash_fuse_weight;
+    if (n_taps < 1 || n_taps > 8 || !is_f32(fw) || fw->ne[0] != n_taps || fw->ne[1] != L + 1) {
+        return false;
+    }
+    const int64_t KD = (int64_t) hp.n_head_kv(0) * 128;
+    for (int64_t il = 0; il < L; ++il) {
+        const llama_layer & ly = dm->layers[il];
+        if (!is_bf16(ly.dflash_wk_ctx) || !is_bf16(ly.dflash_wv_ctx) || !is_f32(ly.dflash_dflare_norm) ||
+                !is_f32(ly.dflash_k_norm_ctx) || ly.dflash_wk_ctx->ne[0] != E || ly.dflash_wk_ctx->ne[1] != KD ||
+                ly.dflash_wv_ctx->ne[0] != E || ly.dflash_wv_ctx->ne[1] != KD || ly.dflash_k_norm_ctx->ne[0] != 128 ||
+                (int64_t) hp.n_head_kv(il) * 128 != KD) {
+            return false;
+        }
+    }
+    return llama_model_rope_type(dm) == LLAMA_ROPE_TYPE_NEOX;
+}
+
+bool llama_dspark_fast_inj_skip_graph(const llama_model * dm, int32_t n_tokens) {
+    return !llama_dspark_fast_inj_check_enabled() && llama_dspark_fast_inj_applies(dm, n_tokens);
+}
+
+bool llama_dspark_fast_inject(llama_context * ctx_dft, const llama_context * ctx_tgt, int32_t n, const int32_t * rows,
+                              const llama_pos * pos, const llama_seq_id * seq, const int64_t * ring_idx) {
+    static int n_fail_log = 0;
+    auto fail = [&](const char * why) {
+        if (n_fail_log++ < 4) LLAMA_LOG_WARN("DSPARK_FAST_INJ: %s\n", why);
+        return false;
+    };
+    const llama_model * dm = llama_get_model(ctx_dft);
+    if (!llama_dspark_fast_inj_applies(dm, n)) return fail("not applicable");
+    const llama_hparams & hp = dm->hparams;
+    const int32_t E = (int32_t) hp.n_embd, L = (int32_t) hp.n_layer();
+    const int32_t n_taps = (int32_t) (hp.n_embd_inp_enc() / E);
+    if (ctx_dft->get_rope_freq_scale() != 1.0f) return fail("rope freq scale");
+
+    const ggml_tensor * taps = ctx_tgt->get_layer_inp_dev();
+    if (!on_dev(taps) || taps->type != GGML_TYPE_F32 || taps->ne[0] != (int64_t) n_taps * E) return fail("target taps buffer");
+    const ggml_tensor * ring = ctx_dft->get_dspark_frnn_ring();
+    if (!on_dev(ring) || !is_f32(ring) || ring->ne[0] != E) return fail("f_rnn ring");
+
+    llama_memory_t mem = llama_get_memory(ctx_dft);
+    auto * iswa = dynamic_cast<llama_kv_cache_iswa *>(mem);
+    if (iswa == nullptr || iswa->get_base() == nullptr || iswa->get_swa() == nullptr) return fail("cache is not iswa");
+    llama_kv_cache * kvs[2] = { iswa->get_base(), iswa->get_swa() };
+
+    // cell of every token in each sub-cache: the last applied ubatch (this injection) matched by (seq, pos)
+    std::vector<int32_t> cell[2];
+    for (int k = 0; k < 2; ++k) {
+        if (kvs[k]->get_n_stream() != 1 || kvs[k]->is_v_transposed()) return fail("cache layout");
+        const auto & li = kvs[k]->dspark_last_idx();
+        const auto & lp = kvs[k]->dspark_last_pos();
+        const auto & ls = kvs[k]->dspark_last_seq();
+        if ((int32_t) li.size() != n) return fail("last ubatch size != injection rows");
+        cell[k].assign(n, -1);
+        for (int32_t t = 0; t < n; ++t) {
+            for (size_t j = 0; j < li.size(); ++j) {
+                if (lp[j] == pos[t] && ls[j] == seq[t]) { cell[k][t] = li[j]; break; }
+            }
+            if (cell[k][t] < 0) return fail("token cell not found");
+        }
+    }
+
+    ggml_backend_buffer_t wbuf0 = dm->layers[0].dflash_wk_ctx->buffer;
+    ggml_backend_buffer_type_t dbuft = (wbuf0 != nullptr && !ggml_backend_buffer_is_host(wbuf0)) ? ggml_backend_buffer_get_type(wbuf0) : nullptr;
+    dspark_fast_inj_args a;
+    std::memset(&a, 0, sizeof(a));
+    a.n = n; a.E = E; a.n_layer = L; a.nkv = (int32_t) hp.n_head_kv(0); a.hd = 128; a.n_taps = n_taps;
+    a.eps = hp.f_norm_rms_eps;
+    a.rope_base = ctx_dft->get_rope_freq_base();
+    a.taps = (const float *) taps->data;
+    a.taps_ld = taps->ne[0];
+    a.fuse_w = (const float *) dev_data(dm->dflash_fuse_weight, dbuft);
+    a.ring = (float *) ring->data;
+    a.h_rows = rows;
+    a.h_ring_idx = ring_idx;
+    static_assert(sizeof(llama_pos) == sizeof(int32_t), "llama_pos must be int32");
+    a.h_pos = reinterpret_cast<const int32_t *>(pos);
+    a.h_cell[0] = cell[0].data();
+    a.h_cell[1] = cell[1].data();
+    float err[6] = {};
+    a.check = llama_dspark_fast_inj_check_enabled() ? 1 : 0;
+    a.h_err = err;
+    if (a.fuse_w == nullptr) return fail("fuse weight not device-resident");
+    for (int32_t il = 0; il < L; ++il) {
+        const llama_layer & ly = dm->layers[il];
+        const int k = hp.is_swa(il) ? 1 : 0;
+        dspark_fast_inj_layer & d = a.layer[il];
+        d.wk = dev_data(ly.dflash_wk_ctx, dbuft);
+        d.wv = dev_data(ly.dflash_wv_ctx, dbuft);
+        d.dflare_norm = (const float *) dev_data(ly.dflash_dflare_norm, dbuft);
+        d.k_norm = (const float *) dev_data(ly.dflash_k_norm_ctx, dbuft);
+        ggml_tensor * kt = kvs[k]->get_k_storage(il);
+        ggml_tensor * vt = kvs[k]->get_v_storage(il);
+        if (!d.wk || !d.wv || !d.dflare_norm || !d.k_norm) return fail("weights not device-resident");
+        if (kt == nullptr || vt == nullptr || kt->type != GGML_TYPE_F16 || vt->type != GGML_TYPE_F16 ||
+                kt->ne[0] != (int64_t) a.nkv * 128 || vt->ne[0] != (int64_t) a.nkv * 128 || kt->nb[1] != vt->nb[1] ||
+                !on_dev(kt) || !on_dev(vt)) {
+            return fail("cache K/V storage");
+        }
+        d.k_cache = kt->data;
+        d.v_cache = vt->data;
+        d.cache_row_halves = (int64_t) (kt->nb[1] / sizeof(uint16_t));
+        d.is_swa = k;
+    }
+
+    ggml_backend_dev_t dev = ggml_backend_buft_get_device(dbuft);
+    ggml_backend_reg_t reg = dev != nullptr ? ggml_backend_dev_backend_reg(dev) : nullptr;
+    void * fp = reg != nullptr ? ggml_backend_reg_get_proc_address(reg, "dspark_fast_inject_run") : nullptr;
+    if (fp == nullptr) return fail("no dspark_fast_inject_run entry");
+
+    // the injection graph (cell bookkeeping, and in check mode the K/V / ring writes) must be complete
+    llama_synchronize(ctx_dft);
+    using run_fn = int (*)(const dspark_fast_inj_args *);
+    const int rc = reinterpret_cast<run_fn>(fp)(&a);
+    if (rc != 0) return fail("device run failed");
+
+    static int n_ok = 0;
+    if (n_ok++ == 0) LLAMA_LOG_WARN("DSPARK_FAST_INJ: injection K/V and f_rnn rows on engine kernels (%s)\n", a.check ? "check" : "active");
+    if (a.check) {
+        static float worst[6] = {};
+        static int n_chk = 0;
+        for (int i = 0; i < 6; ++i) worst[i] = std::max(worst[i], err[i]);
+        if (n_chk < 5 || n_chk % 100 == 0) {
+            LLAMA_LOG_WARN("DSPARK_FAST_INJ_CHECK #%d n=%d: K abs %.3g rel %.3g | V abs %.3g rel %.3g | ring abs %.3g rel %.3g "
+                           "(worst so far K %.3g/%.3g V %.3g/%.3g ring %.3g/%.3g)\n", n_chk, n, err[0], err[1], err[2], err[3],
+                           err[4], err[5], worst[0], worst[1], worst[2], worst[3], worst[4], worst[5]);
+        }
+        ++n_chk;
+    }
+    return true;
+}

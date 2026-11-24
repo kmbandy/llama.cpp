@@ -26,17 +26,21 @@
 namespace {
 
 // raw loaded values of one batch of C steps (steps s0 + c * RFP_GEMV_WAVES)
-template <bool ML8, int C>
+template <bool ML8, int C, int RT>
 struct ik_mlp_wbuf {
-    uint4    w[C][IK_WM_RT][ML8 ? 1 : 2];   // ML8: 16 e4m3 bytes in one uint4; bf16: two 16 B halves
-    uint16_t s[C][IK_WM_RT];                // ML8: raw f16 group scale (converted in compute)
+    uint4    w[C][RT][ML8 ? 1 : 2];         // ML8: 16 e4m3 bytes in one uint4; bf16: two 16 B halves
+    uint16_t s[C][RT];                      // ML8: raw f16 group scale (converted in compute)
 };
 template <int NT, int C>
 struct ik_mlp_xbuf {
     float4 v[C][NT][2][2];                  // [step][token tile][K sub-step][half of its 8 floats]
 };
 
-template <bool ML8, int NT, int C>
+// RT: 16-row tiles per wave (IK_WM_RT = 2 by default; 4 for ML8 segments with IKF_GEMV_ML8_RT4=1). The activation
+// split (x -> bf16 hi + lo, the bulk of the VALU work of a K step) is shared by the RT row tiles of a wave, so RT = 4
+// halves it per weight byte. Every row's operands, WMMA order, K split (ks is computed for 32-row tiles by the host
+// either way) and reduction order are those of RT = 2: same bits.
+template <bool ML8, int NT, int C, int RT = IK_WM_RT>
 __device__ __forceinline__ void ik_wm_tile_mlp(const rfp_seg & sg, int bt, int T_, int tid, float * s_red, int kk, int ks,
                                                int part0, int ctr_id, int & s_last) {
     constexpr int TOKW = 16 * NT;                      // tokens of the block
@@ -46,18 +50,18 @@ __device__ __forceinline__ void ik_wm_tile_mlp(const rfp_seg & sg, int bt, int T
     const int K = sg.K, nst_all = K / 32;
     const int per = (nst_all + ks - 1) / ks;
     const int st_lo = kk * per, nst = min(nst_all, st_lo + per);   // this block's K steps [st_lo, nst)
-    ik_f8 acc[NT][IK_WM_RT];
-    const uint8_t * wrow[IK_WM_RT];
-    const uint16_t * scrow[IK_WM_RT];
-    bool rv[IK_WM_RT];
+    ik_f8 acc[NT][RT];
+    const uint8_t * wrow[RT];
+    const uint16_t * scrow[RT];
+    bool rv[RT];
     #pragma unroll
-    for (int j = 0; j < IK_WM_RT; ++j) {
+    for (int j = 0; j < RT; ++j) {
         #pragma unroll
         for (int n = 0; n < NT; ++n) {
             #pragma unroll
             for (int i = 0; i < 8; ++i) acc[n][j][i] = 0.0f;
         }
-        const int row = (bt * IK_WM_RT + j) * 16 + r;
+        const int row = (bt * RT + j) * 16 + r;
         rv[j] = row < sg.rows;
         const int rr = rv[j] ? row : 0;
         wrow[j] = static_cast<const uint8_t *>(sg.W) + (size_t) rr * K * (ML8 ? 1 : 2);
@@ -72,7 +76,7 @@ __device__ __forceinline__ void ik_wm_tile_mlp(const rfp_seg & sg, int bt, int T
         xr[n] = sg.x + (size_t) (xv_ok[n] ? n * 16 + r : 0) * sg.x_ld;
     }
 
-    using WB = ik_mlp_wbuf<ML8, C>;
+    using WB = ik_mlp_wbuf<ML8, C, RT>;
     using XB = ik_mlp_xbuf<NT, C>;
 
     // all loads of the batch starting at step s0: unconditional. A step past nst_all - 1 reads the last K step (valid
@@ -83,7 +87,7 @@ __device__ __forceinline__ void ik_wm_tile_mlp(const rfp_seg & sg, int bt, int T
             const int stc = min(s0 + c * RFP_GEMV_WAVES, nst_all - 1);
             const int k0 = stc * 32 + 16 * h;
             #pragma unroll
-            for (int j = 0; j < IK_WM_RT; ++j) {
+            for (int j = 0; j < RT; ++j) {
                 if constexpr (ML8) {
                     W.w[c][j][0] = __ldg(reinterpret_cast<const uint4 *>(wrow[j] + k0));
                     W.s[c][j] = __ldg(scrow[j] + stc);
@@ -135,7 +139,7 @@ __device__ __forceinline__ void ik_wm_tile_mlp(const rfp_seg & sg, int bt, int T
                 }
             }
             #pragma unroll
-            for (int j = 0; j < IK_WM_RT; ++j) {
+            for (int j = 0; j < RT; ++j) {
                 const bool m = act && rv[j];           // MODE 0: weights and scale of this row are zero / 1.0 unless m
                 ik_s8 af[2];
                 if constexpr (ML8) {
@@ -200,29 +204,38 @@ __device__ __forceinline__ void ik_wm_tile_mlp(const rfp_seg & sg, int bt, int T
 
     // D: lane holds token r of each N tile n (column r), rows 8h + i of each row tile j. Same reduction as
     // ik_wm_tile_old: the N tiles one at a time through s_red, each output summed over the 8 waves in wave order.
-    constexpr int NO = IK_WM_RT * 16 * TOKW;           // outputs of the block: row x token
-    float * pp = ks > 1 ? ik_wm_part + ((size_t) part0 + kk) * NO : nullptr;   // this K range's partial (ks > 1)
+    constexpr int NO = RT * 16 * TOKW;                 // outputs of the block: row x token
+    constexpr int JC = IK_WM_RT;                       // row tiles per s_red pass (s_red holds IK_WM_RT tiles per wave)
+    static_assert(RT % JC == 0, "RT must be a multiple of IK_WM_RT");
+    // partial slots are 32-row units (IK_WM_RT tiles: NOS floats); a block of RT tiles owns RT / IK_WM_RT consecutive slots
+    // per K range. part0 = slot of K range 0 of this tile.
+    constexpr int NOS = IK_WM_RT * 16 * TOKW;
+    constexpr int SPB = RT / IK_WM_RT;
+    float * pp = ks > 1 ? ik_wm_part + ((size_t) part0 + (size_t) kk * SPB) * NOS : nullptr;   // this K range's partial
     #pragma unroll
     for (int n = 0; n < NT; ++n) {
-        if (n > 0) __syncthreads();                    // tile n-1 fully read before s_red is overwritten
         #pragma unroll
-        for (int j = 0; j < IK_WM_RT; ++j)
+        for (int j0 = 0; j0 < RT; j0 += JC) {
+            if (n > 0 || j0 > 0) __syncthreads();      // previous pass fully read before s_red is overwritten
             #pragma unroll
-            for (int i = 0; i < 8; ++i)
-                s_red[(wave * IK_WM_RT * 16 + j * 16 + 8 * h + i) * SR + r] = acc[n][j][i];
-        __syncthreads();
-        for (int o = tid; o < IK_WM_RT * 16 * 16; o += RFP_GEMV_THREADS) {
-            const int orow = o / 16, tk = n * 16 + o % 16;   // output row, token
-            float v = 0.0f;
-            #pragma unroll
-            for (int w = 0; w < RFP_GEMV_WAVES; ++w) v += s_red[(w * IK_WM_RT * 16 + orow) * SR + o % 16];
-            if (ks > 1) {
-                pp[orow * TOKW + tk] = v;
-            } else {
-                const int grow = bt * IK_WM_RT * 16 + orow;
-                if (tk < T_ && grow < sg.rows) {
-                    float * yp = sg.y + (size_t) tk * sg.y_ld + grow;
-                    if (sg.accumulate) *yp += v; else *yp = v;
+            for (int j = 0; j < JC; ++j)
+                #pragma unroll
+                for (int i = 0; i < 8; ++i)
+                    s_red[(wave * JC * 16 + j * 16 + 8 * h + i) * SR + r] = acc[n][j0 + j][i];
+            __syncthreads();
+            for (int o = tid; o < JC * 16 * 16; o += RFP_GEMV_THREADS) {
+                const int orow = j0 * 16 + o / 16, tk = n * 16 + o % 16;   // output row (of the block), token
+                float v = 0.0f;
+                #pragma unroll
+                for (int w = 0; w < RFP_GEMV_WAVES; ++w) v += s_red[(w * JC * 16 + o / 16) * SR + o % 16];
+                if (ks > 1) {
+                    pp[orow * TOKW + tk] = v;
+                } else {
+                    const int grow = bt * RT * 16 + orow;
+                    if (tk < T_ && grow < sg.rows) {
+                        float * yp = sg.y + (size_t) tk * sg.y_ld + grow;
+                        if (sg.accumulate) *yp += v; else *yp = v;
+                    }
                 }
             }
         }
@@ -240,10 +253,10 @@ __device__ __forceinline__ void ik_wm_tile_mlp(const rfp_seg & sg, int bt, int T
         __threadfence();
         for (int o = tid; o < NO; o += RFP_GEMV_THREADS) {
             const int orow = o / TOKW, tok = o % TOKW;
-            const int grow = bt * IK_WM_RT * 16 + orow;
+            const int grow = bt * RT * 16 + orow;
             if (tok < T_ && grow < sg.rows) {
                 float v = 0.0f;
-                for (int q = 0; q < ks; ++q) v += ((const volatile float *) ik_wm_part)[((size_t) part0 + q) * NO + o];
+                for (int q = 0; q < ks; ++q) v += ((const volatile float *) ik_wm_part)[((size_t) part0 + (size_t) q * SPB) * NOS + o];
                 float * yp = sg.y + (size_t) tok * sg.y_ld + grow;
                 if (sg.accumulate) *yp += v; else *yp = v;
             }
@@ -253,7 +266,7 @@ __device__ __forceinline__ void ik_wm_tile_mlp(const rfp_seg & sg, int bt, int T
 }
 
 // block -> (segment, row tile, K range), as rfp_gemv_wmma_body_nt MODE 0; one tile body (no MODE dispatch)
-template <int NT, int C, class L>
+template <int NT, int C, bool R4, class L>
 __device__ __forceinline__ void rfp_gemv_wmma_mlp_body(const RfpWmmaArgs a, int T, const rfp_vb & vb, L & s) {
     const int blk = vb.x;
     if (blk >= a.n_tiles) return;
@@ -267,21 +280,25 @@ __device__ __forceinline__ void rfp_gemv_wmma_mlp_body(const RfpWmmaArgs a, int 
     for (int i = 1; i < RFP_MAX_SEG; ++i)
         if (i == seg_i) { sg = a.seg[i]; b0 = a.tile_start[i]; ks = a.ks[i]; part0 = a.part0[i]; ctr0 = a.ctr0[i]; }
     const int local = blk - b0, bt = local / ks, kk = local % ks;
-    const int pb = part0 + bt * ks, cb = ctr0 + bt;
-    if (sg.wtype == RFP_W_ML8) ik_wm_tile_mlp<true, NT, C>(sg, bt, T, threadIdx.x, s.s_red, kk, ks, pb, cb, s.s_last);
+    const int pb = part0 + bt * ks, cb = ctr0 + bt;   // RT = IK_WM_RT: one slot per K range
+    if (sg.wtype == RFP_W_ML8) {
+        if constexpr (R4) ik_wm_tile_mlp<true, NT, C, 4>(sg, bt, T, threadIdx.x, s.s_red, kk, ks, part0 + bt * ks * (4 / IK_WM_RT), cb, s.s_last);
+        else              ik_wm_tile_mlp<true, NT, C>(sg, bt, T, threadIdx.x, s.s_red, kk, ks, pb, cb, s.s_last);
+    }
     else                       ik_wm_tile_mlp<false, NT, C>(sg, bt, T, threadIdx.x, s.s_red, kk, ks, pb, cb, s.s_last);
 }
 
-template <int NT, int C>
+template <int NT, int C, bool R4 = false>
 __global__ void __launch_bounds__(RFP_GEMV_THREADS) rfp_gemv_wmma_mlp_kernel(const RfpWmmaArgs a, int T) {
     __shared__ rfp_gemv_wmma_lds_nt<NT> s;
-    rfp_gemv_wmma_mlp_body<NT, C>(a, T, rfp_vb_hw(), s);
+    rfp_gemv_wmma_mlp_body<NT, C, R4>(a, T, rfp_vb_hw(), s);
 }
 
 // host side: the batch size C from IKF_GEMV_MLP_C (read once per process), 1 by default. C is clamped to 1..3.
 template <int NT>
 void rfp_gemv_wmma_mlp_launch(unsigned grid, const RfpWmmaArgs & w, int T, hipStream_t st) {
     static const int c = [] { const char * e = getenv("IKF_GEMV_MLP_C"); const int v = e ? atoi(e) : 1; return v < 1 ? 1 : (v > 3 ? 3 : v); }();
+    if (w.ml8_rt4) { hipLaunchKernelGGL((rfp_gemv_wmma_mlp_kernel<NT, 1, true>), dim3(grid), dim3(RFP_GEMV_THREADS), 0, st, w, T); return; }
     if (c == 3)      hipLaunchKernelGGL((rfp_gemv_wmma_mlp_kernel<NT, 3>), dim3(grid), dim3(RFP_GEMV_THREADS), 0, st, w, T);
     else if (c == 2) hipLaunchKernelGGL((rfp_gemv_wmma_mlp_kernel<NT, 2>), dim3(grid), dim3(RFP_GEMV_THREADS), 0, st, w, T);
     else             hipLaunchKernelGGL((rfp_gemv_wmma_mlp_kernel<NT, 1>), dim3(grid), dim3(RFP_GEMV_THREADS), 0, st, w, T);

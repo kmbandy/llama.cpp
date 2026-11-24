@@ -282,12 +282,24 @@ static int rfp_gemv_wmma_impl(const struct rfp_seg * segs, int n_seg, int T, hip
             RfpWmmaArgs w{};
             w.n_seg = n_seg;
             w.mode = mode;
+            // IKF_GEMV_ML8_RT4=1 (with IKF_GEMV_MLP): the MLP kernel runs ML8 segments in blocks of 4 row tiles (64 rows),
+            // sharing the activation split over twice the rows. ks stays that of 32-row tiles, so the K ranges and the
+            // per-row sums are unchanged (same bits). Only where the MLP kernel will run (mode 0, T 17..32, no f16 / V5 /
+            // post-mix epilogue / runner recording).
+            static const bool mlp_env = [] { const char * e = getenv("IKF_GEMV_MLP"); return e && atoi(e) == 1; }();
+            static const bool rt4_env = [] { const char * e = getenv("IKF_GEMV_ML8_RT4"); return e && atoi(e) == 1; }();
+            static const bool v5_env  = [] { const char * e = getenv("IKF_GEMV_V5"); return e && atoi(e) == 1; }();
+            const bool rt4 = rt4_env && mlp_env && !v5_env && mode == 0 && !f16 && T > 16 && !pm && !rfp_rec_active();
+            w.ml8_rt4 = rt4 ? 1 : 0;
             int tiles = 0, parts = 0, ctrs = 0, x16_cur = 0;
+            size_t part_floats = 0;
             for (int i = 0; i < n_seg; ++i) {
-                const int rt = (segs[i].rows + br - 1) / br;
+                const bool seg4 = rt4 && segs[i].wtype == RFP_W_ML8;
+                const int rt32 = (segs[i].rows + br - 1) / br;               // 32-row tiles: decides ks
+                const int rt = seg4 ? (segs[i].rows + 4 * 16 - 1) / (4 * 16) : rt32;
                 const int nst = segs[i].K / 32;
                 int ks = 1;
-                if (minb > 0 && rt < minb) ks = std::max(1, std::min(nst / ks_div, (minb + rt - 1) / rt));
+                if (minb > 0 && rt32 < minb) ks = std::max(1, std::min(nst / ks_div, (minb + rt32 - 1) / rt32));
                 w.x16_off[i] = -1;
                 if (f16 && segs[i].wtype == RFP_W_ML8) { w.x16_off[i] = x16_cur; x16_cur += T * segs[i].K; }
                 w.seg[i] = segs[i];
@@ -296,11 +308,11 @@ static int rfp_gemv_wmma_impl(const struct rfp_seg * segs, int n_seg, int T, hip
                 w.part0[i] = parts;
                 w.ctr0[i] = ctrs;
                 tiles += rt * ks;
-                if (ks > 1) { parts += rt * ks; ctrs += rt; }
+                if (ks > 1) { parts += rt * ks * (seg4 ? 2 : 1); ctrs += rt; part_floats += (size_t) rt * ks * (seg4 ? 64 : br) * 16 * (T > 16 ? 2 : 1); }
             }
             const int nt = T > 16 ? 2 : 1;                       // 16-token N tiles of the launch
             // partial scratch: v3 at 128-row blocks and a full 4-segment launch needs ~2.2M floats at T 17..32
-            if ((size_t) parts * br * 16 * nt > (1u << 22) || ctrs > 8192) return nope;
+            if ((size_t) parts * br * 16 * nt > (1u << 22) || part_floats > (1u << 22) || ctrs > 8192) return nope;
             w.tile_start[n_seg] = tiles;
             w.n_tiles = tiles;
             unsigned grid = (unsigned) tiles;

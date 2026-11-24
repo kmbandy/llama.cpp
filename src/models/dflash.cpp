@@ -1,4 +1,5 @@
 #include "models.h"
+#include "../llama-dspark-fast.h"
 
 #include "llama-impl.h"
 #include "llama-kv-cache.h"
@@ -2963,6 +2964,18 @@ llama_model_dflash::graph_inkling_dspark::graph_inkling_dspark(const llm_graph_p
         cb(inp_target, "inp_target_features", -1);
 
         res->add_input(std::move(inp));
+
+        // DSPARK_FAST_INJ: the driver writes the context K/V and the f_rnn ring rows of this ubatch on the engine
+        // kernels right after this decode (llama_dspark_fast_inject, same deterministic predicate). The graph keeps
+        // only the cell bookkeeping of llama_process; t_embd is a placeholder (the driver reads f_rnn from the ring).
+        if (ubatch.embd_row && cparams.dspark_state && cparams.dspark_state->frnn_ring &&
+                llama_dspark_fast_inj_skip_graph(&model, (int32_t) n_tokens)) {
+            ggml_tensor * ph = ggml_view_2d(ctx0, inp_target, n_embd, n_tokens, inp_target->nb[1], 0);
+            ph = ggml_get_rows(ctx0, ph, build_inp_out_ids());
+            res->t_embd = ph;
+            ggml_build_forward_expand(gf, ph);
+            return;
+        }
 
         for (int il = 0; il < n_layer; ++il) {
             const auto & layer = model.layers[il];

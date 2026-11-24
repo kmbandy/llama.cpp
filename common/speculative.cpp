@@ -2248,6 +2248,21 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                 llama_dspark_set_frnn_inj_idx(ctx_dft, frnn_inj_idx.data(), batch_inject.n_tokens);
             }
             const int32_t rc = dspark_drafter_decode_dev(ctx_dft, dev_inject, batch_inject, inj_dev_rows);
+            // DSPARK_FAST_INJ: the injection graph skipped the context K/V + f_rnn ring work for this ubatch (same
+            // deterministic predicate as the graph builder); write it on the engine kernels now. In check mode the
+            // graph ran in full and this only compares.
+            if (rc == 0 && frnn_dev && llama_dspark_fast_inj_applies(llama_get_model(ctx_dft), batch_inject.n_tokens)) {
+                const int32_t n_inj = batch_inject.n_tokens;
+                std::vector<llama_seq_id> inj_seq((size_t) n_inj);
+                for (int32_t i = 0; i < n_inj; ++i) {
+                    inj_seq[i] = batch_inject.seq_id[i][0];
+                }
+                const bool ok = llama_dspark_fast_inject(ctx_dft, ctx_tgt, n_inj, inj_dev_rows.data(), batch_inject.pos,
+                                                         inj_seq.data(), frnn_inj_idx.data());
+                if (!ok && !llama_dspark_fast_inj_check_enabled()) {
+                    GGML_ABORT("DSPARK_FAST_INJ: the injection graph skipped the K/V / f_rnn work but the engine path failed");
+                }
+            }
             inj_dev_rows.clear();
             return rc;
         };

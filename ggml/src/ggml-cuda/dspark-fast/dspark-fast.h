@@ -96,6 +96,43 @@ struct dspark_fast_args {
 // Callers check every argument before the call: nothing is launched for an unsupported shape.
 int dspark_fast_run(const struct dspark_fast_args * a);
 
+// ---- DSPARK_FAST_INJ: the injection decode on engine kernels ---------------------------------------------------
+// Math of graph_inkling_dspark's injection branch (src/models/dflash.cpp): per committed token t (target tap rows)
+//   alpha = softmax(fuse_w row), m_row = sum_k alpha[row][k] * tap_k (sequential mul then add, as the ggml chain)
+//   rows 0..n_layer-1: c = rms(m) * dflare_norm; K = rms_head(wk_ctx . c) * k_norm_ctx, RoPE NEOX at pos; V = wv_ctx . c
+//     K, V -> f16 cache rows of the token's cell in the layer's sub-cache (base: dense layers, SWA: SWA layers)
+//   row n_layer: m -> f_rnn ring row ring_idx[t] (f32)
+// check != 0: nothing is written; the values are compared with what the ggml injection graph wrote (run before) and
+// the max abs / max rel error per kind is returned in h_err[0..5] (K abs, K rel, V abs, V rel, ring abs, ring rel).
+#define DSPARK_INJ_MAX_T 32
+struct dspark_fast_inj_layer {
+    const void  * wk;         // bf16 [nkv*hd][E]
+    const void  * wv;         // bf16 [nkv*hd][E]
+    const float * dflare_norm;// f32 [E]
+    const float * k_norm;     // f32 [hd]
+    void        * k_cache;    // f16 rows of the layer's sub-cache
+    void        * v_cache;
+    int64_t       cache_row_halves;
+    int32_t       is_swa;
+};
+struct dspark_fast_inj_args {
+    int32_t n;                // tokens (<= DSPARK_INJ_MAX_T)
+    int32_t E, n_layer, nkv, hd, n_taps;
+    float   eps, rope_base;
+    const float * taps;       // device: target layer-input taps [rows][taps_ld]
+    int64_t       taps_ld;    // floats per tap row (n_taps * E)
+    const float * fuse_w;     // device f32 [n_layer+1][n_taps]
+    float       * ring;       // device f32 f_rnn ring [slots][E]
+    const int32_t * h_rows;   // [n] tap row of each token
+    const int32_t * h_pos;    // [n]
+    const int32_t * h_cell[2];// [kind][n] cell of each token (kind 0 base, 1 SWA)
+    const int64_t * h_ring_idx; // [n] ring slot of each token
+    int32_t check;
+    float * h_err;            // [6] (check)
+    struct dspark_fast_inj_layer layer[DSPARK_FAST_MAX_LAYERS];
+};
+int dspark_fast_inject_run(const struct dspark_fast_inj_args * a);
+
 // ggml_backend_reg_get_proc_address hook (ggml-cuda.cu, GGML_HIP_INKLING).
 void * dspark_fast_proc_address(const char * name);
 

@@ -617,6 +617,7 @@ struct RfpWmmaArgs {
                                            // 3: old kernel with the f16 path for ML8 segments (IKF_GEMV_F16, needs the prologue)
     int     x16_off[RFP_MAX_SEG];          // mode 3: element offset of the segment's f16 x in ik_x16, -1: not converted
     int     x16_total;                     // mode 3: elements of ik_x16 in use (multiple of 4)
+    int     ml8_rt4;                       // MLP path: ML8 segments in blocks of 4 row tiles (IKF_GEMV_ML8_RT4)
 };
 
 // mode 3 prologue: 4 x elements per lane, converted to f16 (RNE) into ik_x16. |x| > 65504 (and NaN) become f16 inf, which

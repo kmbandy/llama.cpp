@@ -844,9 +844,205 @@ extern "C" int dspark_fast_run(const dspark_fast_args * a) {
     return ok ? 0 : -12;
 }
 
+// ---- DSPARK_FAST_INJ ------------------------------------------------------------------------------------------
+namespace {
+
+struct InjLayerPtrs { const float * dflare[DSPARK_FAST_MAX_LAYERS]; };
+
+__device__ __forceinline__ void inj_err_max(unsigned int * slot, float v) {
+    if (v > 0.f) atomicMax(slot, __float_as_uint(v));   // non-negative floats order as their bit patterns
+}
+
+// one workgroup per (token, mix row): alpha = softmax(fuse_w[row]) (warp-butterfly sum order of ggml soft_max_f32 at
+// 32 threads), m = sequential sum of alpha * tap (separate rounded mul and add, as the ggml mul/add chain).
+// rows < L: c = rms(m) * dflare_norm (rms, then the weight, as build_norm). row == L: m -> f_rnn ring row.
+__global__ void __launch_bounds__(DF_BLK) inj_mix_k(const float * taps, int64_t taps_ld, const int32_t * rows,
+        const float * fuse_w, int n_taps, int L, int E, float eps, InjLayerPtrs lp, float * c, float * ring,
+        const int64_t * ring_idx, int check, unsigned int * err) {
+    __shared__ float red[DF_BLK];
+    const int t = blockIdx.x, row = blockIdx.y, tid = threadIdx.x;
+    float al[8];
+    {
+        float v[8], mx = -INFINITY;
+        for (int k = 0; k < n_taps; ++k) { v[k] = fuse_w[row * n_taps + k]; mx = fmaxf(mx, v[k]); }
+        float w[32];
+        #pragma unroll
+        for (int l = 0; l < 32; ++l) w[l] = l < n_taps ? expf(v[l < 8 ? l : 0] - mx) : 0.f;
+        float e[8];
+        for (int k = 0; k < n_taps; ++k) e[k] = w[k];
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            float nw[32];
+            #pragma unroll
+            for (int l = 0; l < 32; ++l) nw[l] = __fadd_rn(w[l], w[l ^ off]);
+            #pragma unroll
+            for (int l = 0; l < 32; ++l) w[l] = nw[l];
+        }
+        const float inv = 1.0f / w[0];
+        for (int k = 0; k < n_taps; ++k) al[k] = __fmul_rn(e[k], inv);
+    }
+    const float * tr = taps + (size_t) rows[t] * taps_ld;
+    float * cr = c + ((size_t) row * DSPARK_INJ_MAX_T + t) * E;
+    float ss = 0.f;
+    for (int i = tid; i < E; i += DF_BLK) {
+        float m = __fmul_rn(tr[i], al[0]);
+        for (int k = 1; k < n_taps; ++k) m = __fadd_rn(m, __fmul_rn(tr[(size_t) k * E + i], al[k]));
+        if (row == L) {
+            float * rp = ring + (size_t) ring_idx[t] * E + i;
+            if (check) {
+                const float d = fabsf(*rp - m);
+                inj_err_max(&err[4], d);
+                inj_err_max(&err[5], d / fmaxf(fabsf(m), 1e-3f));
+            } else {
+                *rp = m;
+            }
+        } else {
+            cr[i] = m;
+            ss += m * m;
+        }
+    }
+    if (row == L) return;
+    ss = df_block_sum<DF_BLK>(ss, red);
+    const float sc = rsqrtf(ss / (float) E + eps);
+    const float * w = lp.dflare[row];
+    for (int i = tid; i < E; i += DF_BLK) cr[i] = cr[i] * sc * w[i];
+}
+
+// one workgroup (DF_HD threads) per (token, layer): per kv head K = rms(Kc) * k_norm, RoPE NEOX at pos (as
+// df_qkv_prep_k), V = Vc; both to f16 cache rows of the token's cell (or compared with them, check).
+struct InjKvLayer { const float * k_norm[DSPARK_FAST_MAX_LAYERS]; __half * kc[DSPARK_FAST_MAX_LAYERS]; __half * vc[DSPARK_FAST_MAX_LAYERS];
+                    int64_t rh[DSPARK_FAST_MAX_LAYERS]; int swa[DSPARK_FAST_MAX_LAYERS]; };
+__global__ void __launch_bounds__(DF_HD) inj_kv_k(const float * kcur, const float * vcur, const int32_t * pos,
+        const int32_t * cell0, const int32_t * cell1, int nkv, float eps, float base, InjKvLayer lk, int check,
+        unsigned int * err) {
+    __shared__ float sh[DF_HD];
+    __shared__ float red[DF_HD];
+    const int t = blockIdx.x, il = blockIdx.y, d = threadIdx.x;
+    const int KD = nkv * DF_HD;
+    const float p = (float) pos[t];
+    const float th_scale = powf(base, -2.0f * (float) (d & 63) / (float) DF_HD);
+    const int cell = lk.swa[il] ? cell1[t] : cell0[t];
+    __half * kdst = lk.kc[il] + (size_t) cell * lk.rh[il];
+    __half * vdst = lk.vc[il] + (size_t) cell * lk.rh[il];
+    const float * kn = lk.k_norm[il];
+    for (int h = 0; h < nkv; ++h) {
+        const size_t off = ((size_t) il * DSPARK_INJ_MAX_T + t) * KD + h * DF_HD;
+        const float val = kcur[off + d];
+        const float ssq = df_block_sum<DF_HD>(val * val, red);
+        sh[d] = val * rsqrtf(ssq / (float) DF_HD + eps) * kn[d];
+        __syncthreads();
+        if (d < 64) {
+            const float th = p * th_scale;
+            const float cs = cosf(th), sn = sinf(th);
+            const float x0 = sh[d], x1 = sh[d + 64];
+            const __half k0 = __float2half(x0 * cs - x1 * sn), k1 = __float2half(x0 * sn + x1 * cs);
+            if (check) {
+                const float a0 = __half2float(kdst[h * DF_HD + d]), a1 = __half2float(kdst[h * DF_HD + d + 64]);
+                const float b0 = __half2float(k0), b1 = __half2float(k1);
+                inj_err_max(&err[0], fmaxf(fabsf(a0 - b0), fabsf(a1 - b1)));
+                inj_err_max(&err[1], fmaxf(fabsf(a0 - b0) / fmaxf(fabsf(b0), 1e-2f), fabsf(a1 - b1) / fmaxf(fabsf(b1), 1e-2f)));
+            } else {
+                kdst[h * DF_HD + d] = k0; kdst[h * DF_HD + d + 64] = k1;
+            }
+        }
+        const __half v0 = __float2half(vcur[off + d]);
+        if (check) {
+            const float a = __half2float(vdst[h * DF_HD + d]), b = __half2float(v0);
+            inj_err_max(&err[2], fabsf(a - b));
+            inj_err_max(&err[3], fabsf(a - b) / fmaxf(fabsf(b), 1e-2f));
+        } else {
+            vdst[h * DF_HD + d] = v0;
+        }
+        __syncthreads();
+    }
+}
+
+struct InjState {
+    bool ready = false;
+    hipStream_t st = nullptr;
+    int E = 0, L = 0, KD = 0;
+    float * c = nullptr, * kcur = nullptr, * vcur = nullptr;
+    int32_t * d_rows = nullptr, * d_pos = nullptr, * d_cell[2] = { nullptr, nullptr };
+    int64_t * d_ring = nullptr;
+    unsigned int * d_err = nullptr;
+};
+InjState g_inj;
+
+} // namespace
+
+extern "C" int dspark_fast_inject_run(const dspark_fast_inj_args * a) {
+    InjState & s = g_inj;
+    if (a == nullptr || a->n <= 0 || a->n > DSPARK_INJ_MAX_T || a->hd != DF_HD || a->n_layer <= 0 ||
+            a->n_layer > DSPARK_FAST_MAX_LAYERS || a->n_taps < 1 || a->n_taps > 8 || a->E <= 0) {
+        return -1;
+    }
+    const int T = DSPARK_INJ_MAX_T, E = a->E, L = a->n_layer, KD = a->nkv * a->hd, n = a->n;
+    if (!s.ready) {
+        bool ok = df_check(hipStreamCreateWithFlags(&s.st, hipStreamNonBlocking), "inj stream");
+        ok = ok && df_malloc(&s.c, (size_t) L * T * E, "inj c");
+        ok = ok && df_malloc(&s.kcur, (size_t) L * T * KD, "inj k");
+        ok = ok && df_malloc(&s.vcur, (size_t) L * T * KD, "inj v");
+        ok = ok && df_malloc(&s.d_rows, (size_t) T, "inj rows");
+        ok = ok && df_malloc(&s.d_pos, (size_t) T, "inj pos");
+        ok = ok && df_malloc(&s.d_cell[0], (size_t) T, "inj cell0");
+        ok = ok && df_malloc(&s.d_cell[1], (size_t) T, "inj cell1");
+        ok = ok && df_malloc(&s.d_ring, (size_t) T, "inj ring");
+        ok = ok && df_malloc(&s.d_err, (size_t) 8, "inj err");
+        if (!ok) return -2;
+        s.E = E; s.L = L; s.KD = KD; s.ready = true;
+    }
+    if (s.E != E || s.L != L || s.KD != KD) return -3;
+    hipStream_t st = s.st;
+    bool ok = true;
+    ok = ok && df_check(hipMemcpyAsync(s.d_rows, a->h_rows, sizeof(int32_t) * n, hipMemcpyHostToDevice, st), "inj up rows");
+    ok = ok && df_check(hipMemcpyAsync(s.d_pos, a->h_pos, sizeof(int32_t) * n, hipMemcpyHostToDevice, st), "inj up pos");
+    ok = ok && df_check(hipMemcpyAsync(s.d_cell[0], a->h_cell[0], sizeof(int32_t) * n, hipMemcpyHostToDevice, st), "inj up cell0");
+    ok = ok && df_check(hipMemcpyAsync(s.d_cell[1], a->h_cell[1], sizeof(int32_t) * n, hipMemcpyHostToDevice, st), "inj up cell1");
+    ok = ok && df_check(hipMemcpyAsync(s.d_ring, a->h_ring_idx, sizeof(int64_t) * n, hipMemcpyHostToDevice, st), "inj up ring");
+    if (a->check) ok = ok && df_check(hipMemsetAsync(s.d_err, 0, sizeof(unsigned int) * 8, st), "inj err clr");
+    if (!ok) return -4;
+
+    InjLayerPtrs lp{};
+    InjKvLayer lk{};
+    ikf_seg segs[2 * DSPARK_FAST_MAX_LAYERS];
+    for (int il = 0; il < L; ++il) {
+        const dspark_fast_inj_layer & ly = a->layer[il];
+        lp.dflare[il] = ly.dflare_norm;
+        lk.k_norm[il] = ly.k_norm;
+        lk.kc[il] = (__half *) ly.k_cache;
+        lk.vc[il] = (__half *) ly.v_cache;
+        lk.rh[il] = ly.cache_row_halves;
+        lk.swa[il] = ly.is_swa;
+        const float * cx = s.c + (size_t) il * T * E;
+        segs[2 * il]     = df_seg(ly.wk, KD, E, cx, E, s.kcur + (size_t) il * T * KD, KD, 0, df_ml8_on(), st);
+        segs[2 * il + 1] = df_seg(ly.wv, KD, E, cx, E, s.vcur + (size_t) il * T * KD, KD, 0, df_ml8_on(), st);
+    }
+    inj_mix_k<<<dim3(n, L + 1), DF_BLK, 0, st>>>(a->taps, a->taps_ld, s.d_rows, a->fuse_w, a->n_taps, L, E, a->eps, lp,
+            s.c, a->ring, s.d_ring, a->check, s.d_err);
+    // ikf_gemv_multi takes at most IKF_MAX_SEG segments per launch
+    for (int s0 = 0; s0 < 2 * L; s0 += IKF_MAX_SEG) {
+        const int ns = 2 * L - s0 < IKF_MAX_SEG ? 2 * L - s0 : IKF_MAX_SEG;
+        if (!ikf_gemv_multi(segs + s0, ns, n, st)) return -5;
+    }
+    inj_kv_k<<<dim3(n, L), DF_HD, 0, st>>>(s.kcur, s.vcur, s.d_pos, s.d_cell[0], s.d_cell[1], a->nkv, a->eps,
+            a->rope_base, lk, a->check, s.d_err);
+    unsigned int herr[8] = {};
+    if (a->check) ok = ok && df_check(hipMemcpyAsync(herr, s.d_err, sizeof(herr), hipMemcpyDeviceToHost, st), "inj err down");
+    ok = ok && df_check(hipGetLastError(), "inj launch");
+    ok = ok && df_check(hipStreamSynchronize(st), "inj sync");
+    if (!ok) return -6;
+    if (a->check && a->h_err) {
+        for (int i = 0; i < 6; ++i) { float f; memcpy(&f, &herr[i], 4); a->h_err[i] = f; }
+    }
+    return 0;
+}
+
 extern "C" void * dspark_fast_proc_address(const char * name) {
     if (name != nullptr && strcmp(name, "dspark_fast_run") == 0) {
         return (void *) &dspark_fast_run;
+    }
+    if (name != nullptr && strcmp(name, "dspark_fast_inject_run") == 0) {
+        return (void *) &dspark_fast_inject_run;
     }
     return nullptr;
 }

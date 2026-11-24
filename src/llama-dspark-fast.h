@@ -30,3 +30,19 @@ bool llama_dspark_fast_check_enabled();
 // Runs the draft step. Returns false, with nothing launched, when the drafter / target / shape / memory layout is not
 // supported; the caller then uses the ggml path. Syncs ctx_dft before and waits for the step before returning.
 bool llama_dspark_fast_draft(llama_context * ctx_dft, const llama_context * ctx_tgt, const llama_dspark_fast_step & st);
+
+// DSPARK_FAST_INJ=1: the injection decode's context K/V and f_rnn ring rows are computed on the engine kernels.
+// The drafter's llama_process still runs for the injection ubatch (cell allocation and all cache bookkeeping stay on
+// the ggml path); for ubatches this path takes, the graph skips the K/V / ring work (llama_dspark_fast_inj_skip_graph,
+// called by the graph builder) and the driver calls llama_dspark_fast_inject right after, which writes them into the
+// cells ggml allocated. DSPARK_FAST_INJ_CHECK=1: the graph runs in full and llama_dspark_fast_inject compares instead
+// of writing (max abs / rel error of K, V and the ring rows, logged).
+bool llama_dspark_fast_inj_enabled();
+bool llama_dspark_fast_inj_check_enabled();
+// deterministic (model + shape only), shared by the graph builder and the driver so they always agree
+bool llama_dspark_fast_inj_applies(const llama_model * dm, int32_t n_tokens);
+bool llama_dspark_fast_inj_skip_graph(const llama_model * dm, int32_t n_tokens);
+// rows: target layer-input row of each token; pos / seq: of each token; ring_idx: f_rnn ring slot of each token.
+// Returns false on any unsupported layout or device error (the caller aborts when the graph skipped the work).
+bool llama_dspark_fast_inject(llama_context * ctx_dft, const llama_context * ctx_tgt, int32_t n, const int32_t * rows,
+                              const llama_pos * pos, const llama_seq_id * seq, const int64_t * ring_idx);

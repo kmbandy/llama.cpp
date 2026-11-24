@@ -1568,6 +1568,7 @@ void llama_kv_cache::apply_ubatch(const slot_info & sinfo, const llama_ubatch & 
 
     assert(ubatch.n_tokens == sinfo.n_stream()*sinfo.size());
 
+    dsf_last_idx.clear(); dsf_last_pos.clear(); dsf_last_seq.clear();
     for (uint32_t s = 0; s < sinfo.n_stream(); ++s) {
         for (uint32_t ii = 0; ii < sinfo.size(); ++ii) {
             const uint32_t i = s*sinfo.size() + ii;
@@ -1575,6 +1576,11 @@ void llama_kv_cache::apply_ubatch(const slot_info & sinfo, const llama_ubatch & 
             auto & cells = v_cells[sinfo.strm[s]];
 
             const auto idx = sinfo.idxs[s][ii];
+            if (s == 0) {
+                dsf_last_idx.push_back((int32_t) idx);
+                dsf_last_pos.push_back((int32_t) ubatch.pos[i]);
+                dsf_last_seq.push_back((int32_t) ubatch.seq_id[i][0]);
+            }
 
             if (!cells.is_empty(idx)) {
                 assert(cells.seq_count(idx) == 1);
