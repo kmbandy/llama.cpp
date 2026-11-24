@@ -1410,12 +1410,19 @@ __device__ __forceinline__ void ikf_post_mix_b_body(const ikf_pm_p & a, const rf
     const float * pp = a.part ? a.part : ikf_pm_part;
     if (tid < IKS_PM_NV) {
         float g = 0.0f;
-        if constexpr (VOL) {
-            for (int b = 0; b < npart; ++b) g += ((const volatile float *) pp)[((size_t) t * npart + b) * IKS_PM_NV + tid];
-        } else {
-            const float * __restrict__ pr = pp + (size_t) t * npart * IKS_PM_NV + tid;
-            for (int b = 0; b < npart; ++b) g += __builtin_nontemporal_load(pr + (size_t) b * IKS_PM_NV);
+        // loads issued 8 at a time before their adds (the adds stay in partial order: same bits); a load -> wait -> add
+        // chain over npart (72 with IKF_WO_PMA) was ~72 dependent L2 round trips
+        const volatile float * pv = (const volatile float *) pp + (size_t) t * npart * IKS_PM_NV + tid;
+        const float * __restrict__ pr = pp + (size_t) t * npart * IKS_PM_NV + tid;
+        int b = 0;
+        for (; b + 8 <= npart; b += 8) {
+            float v[8];
+#pragma unroll
+            for (int u = 0; u < 8; ++u) v[u] = VOL ? pv[(size_t) (b + u) * IKS_PM_NV] : __builtin_nontemporal_load(pr + (size_t) (b + u) * IKS_PM_NV);
+#pragma unroll
+            for (int u = 0; u < 8; ++u) g += v[u];
         }
+        for (; b < npart; ++b) g += VOL ? pv[(size_t) b * IKS_PM_NV] : __builtin_nontemporal_load(pr + (size_t) b * IKS_PM_NV);
         tot[tid] = g;
     }
     // conv history of the segment: written by its last token, after every block read the old history (barrier)
