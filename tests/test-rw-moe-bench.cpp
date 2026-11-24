@@ -64,6 +64,20 @@ void fill_expert(uint8_t * base, int N, int K, size_t P, std::mt19937 & rng) {
     for (int n = 0; n < N; n++) g[n] = 0.5f + (float) (rng() % 1000u) / 1000.f;
 }
 
+// The same expert matrix in the 16-byte lane layout (RFP_E_NVFP4W): W words and scale bytes permuted, G copied.
+void to_w16(const uint8_t * src, uint8_t * dst, int N, int K, size_t P) {
+    std::memcpy(dst, src, P);
+    const uint32_t * w = reinterpret_cast<const uint32_t *>(src);
+    uint32_t * o = reinterpret_cast<uint32_t *>(dst);
+    const uint8_t * S = src + nvfp4r_off_s(N, K);
+    uint8_t * So = dst + nvfp4r_off_s(N, K);
+    for (int n = 0; n < N; n++)
+        for (int g = 0; g < K / 16; g++) {
+            for (int h = 0; h < 2; h++) o[nvfp4r_w16_word(K, n, g, 8 * h)] = w[nvfp4r_w_word(K, n, g, 8 * h)];
+            So[nvfp4r_w16_s_index(K, g, n)] = S[nvfp4r_s_index(N, g, n)];
+        }
+}
+
 // One random expert matrix in the ML8 layout: e4m3 codes (no NaN codes), fp32 scales (index g*N + n, g = k/32).
 void fill_ml8(uint8_t * base, int N, int K, size_t P, std::mt19937 & rng) {
     std::memset(base, 0, P);
@@ -152,6 +166,18 @@ int main(int argc, char ** argv) {
     CHECK(hipMalloc(&d_down, h_down.size()));
     CHECK(hipMemcpy(d_gate, h_gate.data(), h_gate.size(), hipMemcpyHostToDevice));
     CHECK(hipMemcpy(d_down, h_down.data(), h_down.size(), hipMemcpyHostToDevice));
+    uint8_t *d_gatew = nullptr, *d_downw = nullptr;   // W16 copies of the same NVFP4 experts
+    {
+        std::vector<uint8_t> wg(h_gate.size()), wd(h_down.size());
+        for (int e = 0; e < kE; e++) {
+            to_w16(h_gate.data() + (size_t) e * kPgu, wg.data() + (size_t) e * kPgu, 2 * kF, kD, kPgu);
+            to_w16(h_down.data() + (size_t) e * kPdn, wd.data() + (size_t) e * kPdn, kD, kF, kPdn);
+        }
+        CHECK(hipMalloc(&d_gatew, wg.size()));
+        CHECK(hipMalloc(&d_downw, wd.size()));
+        CHECK(hipMemcpy(d_gatew, wg.data(), wg.size(), hipMemcpyHostToDevice));
+        CHECK(hipMemcpy(d_downw, wd.data(), wd.size(), hipMemcpyHostToDevice));
+    }
     h_gate.clear();
     h_gate.shrink_to_fit();
     h_down.clear();
@@ -199,8 +225,8 @@ int main(int argc, char ** argv) {
         { "T=5  skew=1.0 ML8",              5,  0,  1.0, true  },
         { "T=1  pool=8 ML8",                1,  8,  0.0, true  },
     };
-    const int n_var = 4;
-    const char * var_name[n_var] = { "fused", "fused-v2", "split", "fused-v2-lut" };
+    const int n_var = 6;
+    const char * var_name[n_var] = { "fused", "fused-v2", "split", "fused-v2-lut", "v2-w16", "v2-lut-w16" };
     std::vector<float> h_x((size_t) T_max * kD), h_y0, h_yv;
 
     printf("case,T,union,max_members,variant,us_per_call,gbs_union,pct_roof,match_v0\n");
@@ -222,6 +248,18 @@ int main(int argc, char ** argv) {
         }
         CHECK(hipMemcpy(d_gp, hg.data(), P * sizeof(void *), hipMemcpyHostToDevice));
         CHECK(hipMemcpy(d_dp, hd.data(), P * sizeof(void *), hipMemcpyHostToDevice));
+        const uint8_t ** d_gpw = nullptr, ** d_dpw = nullptr;   // W16 pointer tables (same experts)
+        CHECK(hipMalloc(&d_gpw, (size_t) P * sizeof(void *)));
+        CHECK(hipMalloc(&d_dpw, (size_t) P * sizeof(void *)));
+        if (!c.ml8) {
+            std::vector<const uint8_t *> wg(P), wd(P);
+            for (int p = 0; p < P; p++) {
+                wg[p] = d_gatew + (size_t) ex[p] * kPgu;
+                wd[p] = d_downw + (size_t) ex[p] * kPdn;
+            }
+            CHECK(hipMemcpy(d_gpw, wg.data(), P * sizeof(void *), hipMemcpyHostToDevice));
+            CHECK(hipMemcpy(d_dpw, wd.data(), P * sizeof(void *), hipMemcpyHostToDevice));
+        }
 
         for (auto & v : h_x) v = (float) (rng() % 2001u) / 1000.f - 1.f;
         CHECK(hipMemcpy(d_x, h_x.data(), (size_t) c.T * kD * sizeof(float), hipMemcpyHostToDevice));
@@ -254,8 +292,13 @@ int main(int argc, char ** argv) {
         CHECK(hipEventCreate(&e1));
 
         for (int v = 0; v < n_var; v++) {
+            const bool w16 = v >= 4;
+            if (w16 && c.ml8) continue;
+            rfp_moe_desc dv = d;
+            if (w16) { dv.etype = RFP_E_NVFP4W; dv.gate_ptr = d_gpw; dv.down_ptr = d_dpw; }
+            const int vv = w16 ? (v == 4 ? 1 : 3) : v;
             bool ok = true;
-            for (int i = 0; i < 5 && ok; i++) ok = rfp_moe_wmma_v(&d, st, v);   // warmup
+            for (int i = 0; i < 5 && ok; i++) ok = rfp_moe_wmma_v(&dv, st, vv);   // warmup
             CHECK(hipStreamSynchronize(st));
             if (!ok) {
                 printf("%s,%d,%d,%d,%s,unsupported,,,\n", c.name, c.T, uni, max_mem, var_name[v]);
@@ -269,7 +312,7 @@ int main(int argc, char ** argv) {
             double best_us = 1e30;
             for (int win = 0; win < 3; win++) {
                 CHECK(hipEventRecord(e0, st));
-                for (int i = 0; i < iters; i++) rfp_moe_wmma_v(&d, st, v);
+                for (int i = 0; i < iters; i++) rfp_moe_wmma_v(&dv, st, vv);
                 CHECK(hipEventRecord(e1, st));
                 CHECK(hipEventSynchronize(e1));
                 float ms = 0.f;
@@ -285,6 +328,8 @@ int main(int argc, char ** argv) {
             fflush(stdout);
         }
 
+        CHECK(hipFree(d_gpw));
+        CHECK(hipFree(d_dpw));
         CHECK(hipEventDestroy(e0));
         CHECK(hipEventDestroy(e1));
         CHECK(hipStreamDestroy(st));

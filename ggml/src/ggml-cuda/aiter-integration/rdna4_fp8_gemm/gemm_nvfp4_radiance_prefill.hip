@@ -113,7 +113,7 @@ __global__ void __launch_bounds__(WM * WN * WAVE32) nvfp4r_prefill_kernel(
     const uint8_t* __restrict__ A_hi, const uint8_t* __restrict__ A_lo, const float* __restrict__ As,
     const unsigned char* __restrict__ packed, int64_t estride, int off_s, int off_g,
     const float* __restrict__ topk_w, float* __restrict__ C, const int* __restrict__ sorted_ids,
-    const int* __restrict__ expert_ids, const int* __restrict__ ntpp, int a_row_div, int K, int N, int numel) {
+    const int* __restrict__ expert_ids, const int* __restrict__ ntpp, int a_row_div, int K, int N, int numel, int w16) {
     constexpr int BK = 64;
     constexpr int BM = WM * TM * 16, BN = WN * TN * 16, NT = WM * WN * WAVE32;
     constexpr int ASTR = BK + 8;                       // padded A row stride: conflict-free 8 B fragment reads
@@ -204,6 +204,8 @@ __global__ void __launch_bounds__(WM * WN * WAVE32) nvfp4r_prefill_kernel(
             const int ntg = nt0 + ntl < ntmax ? nt0 + ntl : ntmax;
             w_src[q] = (unsigned)((ntg * ksteps + ks) * WAVE32 * 4 + lane_ * 4);
             w_dst[q] = (unsigned)((ntl * KSPS + ks) * WAVE32 * 8 + lane_ * 8);
+            // W16 (KSPS == 4 = one quad per slab): the same 16 source bytes are one lane's 4 K steps
+            if (w16) w_dst[q] = (unsigned)((ntl * KSPS * WAVE32 + (cc % WAVE32)) * 8);
         }
     }
     // Scale values t = tid + it*NT -> (group t / BN, column t % BN): element index g*N + n within a slab's groups.
@@ -213,7 +215,10 @@ __global__ void __launch_bounds__(WM * WN * WAVE32) nvfp4r_prefill_kernel(
         const int t = tid + it * NT, g = t / BN, nl = t % BN;
         const int ntg = nt0 + nl / 16 < ntmax ? nt0 + nl / 16 : ntmax;
         s_src[it] = (unsigned)(g * N + ntg * 16 + (nl & 15));
+        if (!ML8 && w16) s_src[it] = (unsigned)((ntg * (K / 64) * 16 + (nl & 15)) * 4 + g);   // W16: slab = quad
     }
+    const unsigned s_slab = (!ML8 && w16) ? 64u : (unsigned)(G * N);
+    const unsigned w_rstr = w16 ? (unsigned)(WAVE32 * 8) : 8u;
 
     v8f acc[TM][TN];
 #pragma unroll
@@ -241,7 +246,7 @@ __global__ void __launch_bounds__(WM * WN * WAVE32) nvfp4r_prefill_kernel(
             if constexpr (ML8) {
                 ps[it] = reinterpret_cast<const float*>(blob + off_s)[s_src[it] + (unsigned)(s * G * N)];
             } else {
-                ps[it] = __builtin_amdgcn_cvt_f32_fp8((int)blob[off_s + s_src[it] + (unsigned)(s * G * N)], 0);
+                ps[it] = __builtin_amdgcn_cvt_f32_fp8((int)blob[off_s + s_src[it] + (unsigned)s * s_slab], 0);
             }
         }
     };
@@ -272,7 +277,7 @@ __global__ void __launch_bounds__(WM * WN * WAVE32) nvfp4r_prefill_kernel(
 #pragma unroll
                 for (int r = 0; r < 4; r++) {
                     const v2i o = e2m1x8_to_e4m3(w32[r]);
-                    *(uint2*)(bb + SA_BYTES + w_dst[q] + r * 8) = make_uint2((unsigned)o[0], (unsigned)o[1]);
+                    *(uint2*)(bb + SA_BYTES + w_dst[q] + r * w_rstr) = make_uint2((unsigned)o[0], (unsigned)o[1]);
                 }
             }
         }
@@ -475,7 +480,7 @@ bool pf_launch(const PfCfg& c, const uint8_t* A_hi, const uint8_t* A_lo, const f
     const dim3 grid((N / 16 + BN / 16 - 1) / (BN / 16), (unsigned)max_blocks), block(NT);
     hipLaunchKernelGGL((nvfp4r_prefill_kernel<TM, TN, WM, WN, HILO, ML8>), grid, block, smem, stream, A_hi, A_lo, As,
                        packed, estride, off_s, off_g, topk_w, dst, sorted_ids, expert_ids, ntpp, a_row_div, K, N,
-                       numel);
+                       numel, (!ML8 && nvfp4r_w16_env()) ? 1 : 0);
     return hipGetLastError() == hipSuccess;
 }
 

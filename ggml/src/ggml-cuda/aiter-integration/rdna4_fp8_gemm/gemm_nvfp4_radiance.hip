@@ -65,7 +65,7 @@ __global__ void __launch_bounds__(1024) nvfp4r_decode_kernel(
     const uint8_t* __restrict__ A_hi, const uint8_t* __restrict__ A_lo, const float* __restrict__ As,
     const unsigned char* __restrict__ packed, int64_t estride, const float* __restrict__ topk_w,
     float* __restrict__ C, const int* __restrict__ sorted_ids, const int* __restrict__ expert_ids,
-    const int* __restrict__ ntpp, int a_row_div, int K, int N, int numel, int WV, int SK) {
+    const int* __restrict__ ntpp, int a_row_div, int K, int N, int numel, int WV, int SK, int w16) {
   // One workgroup row = one routing block of BLK sorted rows (K:202). Early exits are block-uniform.
   constexpr int BLK = 16 * MT;
   constexpr int KG = 16, SPG = 1;                   // NVFP4 scale group = 16 K (K:307, NV)
@@ -114,6 +114,10 @@ __global__ void __launch_bounds__(1024) nvfp4r_decode_kernel(
     const int wt = t < ntmax ? t : ntmax;
     woff[j] = ((unsigned)wt * (unsigned)ksteps * WAVE32 + lane) * 4u;   // (K:283-284)
     soff[j] = (unsigned)(wt * 16 + nlane);                              // (K:285)
+    if (w16) {   // W16 order (nvfp4_radiance_layout.h): lane's quad of words at +lane*16, its quad of scales at +nlane*4
+      woff[j] = (unsigned)wt * (unsigned)ksteps * 128u + (unsigned)lane * 16u;
+      soff[j] = (unsigned)wt * (unsigned)(K / 64) * 64u + (unsigned)nlane * 4u;
+    }
   }
 
   // Per-group step (macro, not lambda: the lambda form made the compiler wait for each K step's loads before
@@ -125,7 +129,7 @@ __global__ void __launch_bounds__(1024) nvfp4r_decode_kernel(
     const int g_ = (KGV) / KG;                                                                                    \
     _Pragma("unroll")                                                                                             \
     for (int j = 0; j < NPW; j++) {                                                                               \
-      const unsigned int sb = ld_nt_u32off<(MT == 1)>(Ws, (unsigned)g_ * (unsigned)N + soff[j]);                 \
+      const unsigned int sb = ld_nt_u32off<(MT == 1)>(Ws, (w16 ? ((unsigned)(g_ >> 2) * 64u + (unsigned)(g_ & 3)) : (unsigned)g_ * (unsigned)N) + soff[j]);                 \
       v8f t[MT];                                                                                                  \
       _Pragma("unroll")                                                                                           \
       for (int i = 0; i < MT; i++) t[i] = (v8f)(0.f);                                                             \
@@ -158,7 +162,8 @@ __global__ void __launch_bounds__(1024) nvfp4r_decode_kernel(
     for (int sidx = 0; sidx < SPG; sidx++) {
 #pragma unroll
       for (int j = 0; j < NPW; j++)
-        wv[j][sidx] = ld_nt_u32off<(MT == 1)>(Wp, woff[j] + (unsigned)(kg / 16 + sidx) * (WAVE32 * 4));   // (K:357)
+        wv[j][sidx] = ld_nt_u32off<(MT == 1)>(Wp, woff[j] + (w16 ? (unsigned)((kg / 16 + sidx) >> 2) * 512u + (unsigned)((kg / 16 + sidx) & 3) * 4u
+                                                           : (unsigned)(kg / 16 + sidx) * (WAVE32 * 4)));   // (K:357)
 #pragma unroll
       for (int i = 0; i < MT; i++) {
         af[sidx][i] = ld_u32off((const v2i*)A_hi, aoff[i] + (unsigned)(kg + sidx * 16));    // (K:369)
@@ -216,7 +221,7 @@ bool rdna4_nvfp4_radiance_gemm_decode(const int* sorted_ids, const int* expert_i
 #define NVFP4R_LAUNCH(MTv, NPv)                                                                                    \
   hipLaunchKernelGGL((nvfp4r_decode_kernel<MTv, NPv>), grid, block, smem, stream,                                  \
       A_hi, A_lo, a_scale, packed, estride, topk_w, dst, sorted_ids, expert_ids, ntpp, a_row_div, K, N, numel,    \
-      WV, SK)
+      WV, SK, nvfp4r_w16_env() ? 1 : 0)
 #define NVFP4R_NPW(MTv)                                                                                            \
   switch (NPW) {                                                                                                   \
     case 1: NVFP4R_LAUNCH(MTv, 1); break;                                                                          \

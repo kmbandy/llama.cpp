@@ -64,7 +64,10 @@ bool rfp_ml8_to_bf16(const void * W, int rows, int K, uint16_t * w16, hipStream_
 //   RFP_E_NVFP4R: radiance NVFP4 (aiter-integration/rdna4_fp8_gemm/nvfp4_radiance_layout.h)
 //   RFP_E_ML8FP8: radiance ML8 FP8 (ml8fp8_moe_layout.h)
 // Both are stored in WMMA A-fragment order, so a lane's word is its fragment.
-enum rfp_etype { RFP_E_NVFP4R = 0, RFP_E_ML8FP8 = 1 };
+//   RFP_E_NVFP4W: NVFP4 radiance values in the 16-byte lane layout (nvfp4r_w16_* in nvfp4_radiance_layout.h): per
+//                 (16-row tile, quad of 16-K groups) a lane's 4 W words are one uint4 and its 4 scale bytes one u32.
+//                 V2 paths only (variants 1 and 3).
+enum rfp_etype { RFP_E_NVFP4R = 0, RFP_E_ML8FP8 = 1, RFP_E_NVFP4W = 2 };
 
 // Gated activation h = act(g, u) applied to the gate (g) and up (u) projections.
 //   RFP_ACT_SITU:   a*tanh(g/a)*sigmoid(g) * b*tanh(u/b)    (b <= 0: plain u)   (Inkling-2 LLM_FFN_SITU)

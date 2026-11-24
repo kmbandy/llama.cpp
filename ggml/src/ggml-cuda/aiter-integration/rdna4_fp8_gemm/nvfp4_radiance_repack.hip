@@ -31,7 +31,7 @@ __device__ unsigned int g_nvfp4r_bad_scale;
 // qs[s*8+kk] and kk>=8 the HIGH nibble of qs[s*8+kk-8] (ggml-quants.c:605-611), so h=0 takes the low nibbles
 // and h=1 the high nibbles of the same 8 bytes. The word is assembled in registers and stored once.
 __global__ __launch_bounds__(128) void nvfp4r_repack_kernel(const uint8_t* __restrict__ src, int N, int K,
-                                                            float scale2, uint8_t* __restrict__ dst) {
+                                                            float scale2, uint8_t* __restrict__ dst, int w16) {
     const int n = blockIdx.x, tid = threadIdx.x;
     const int nb = K / 64, ng = K / 16;
     const uint8_t* row = src + (size_t)n * nb * kNvfp4BlockBytes;
@@ -48,7 +48,7 @@ __global__ __launch_bounds__(128) void nvfp4r_repack_kernel(const uint8_t* __res
             // Scale byte (0x7F -> 0, as ggml decodes it); bit 7 set is rejected (layout header, Scales).
             const uint8_t sc = blk[s];
             if (sc & 0x80) atomicOr(&g_nvfp4r_bad_scale, 1u);
-            S[nvfp4r_s_index(N, g, n)] = (sc == 0x7F) ? 0 : sc;
+            S[w16 ? nvfp4r_w16_s_index(K, g, n) : nvfp4r_s_index(N, g, n)] = (sc == 0x7F) ? 0 : sc;
         }
 
         uint32_t word = 0;
@@ -57,7 +57,7 @@ __global__ __launch_bounds__(128) void nvfp4r_repack_kernel(const uint8_t* __res
             const uint8_t code = h ? (uint8_t)(qs[j] >> 4) : (uint8_t)(qs[j] & 0xF);
             word |= (uint32_t)code << nvfp4r_w_shift(8 * h + j);
         }
-        *reinterpret_cast<uint32_t*>(dst + 4 * nvfp4r_w_word(K, n, g, 8 * h)) = word;
+        *reinterpret_cast<uint32_t*>(dst + 4 * (w16 ? nvfp4r_w16_word(K, n, g, 8 * h) : nvfp4r_w_word(K, n, g, 8 * h))) = word;
     }
 
     // Global multiplier: G[n] = scale2 for every row (plan 2.2).
@@ -77,7 +77,7 @@ __global__ __launch_bounds__(128) void nvfp4r_repack_kernel(const uint8_t* __res
 // unpack: C1 blob -> block_nvfp4[N][K/64]. Inverse of the repack (G dropped; 0x7F reads back as 0).
 // One 128-thread block per row n; each thread rebuilds whole 64-element blocks from the W words and S bytes.
 __global__ __launch_bounds__(128) void nvfp4r_unpack_kernel(const uint8_t* __restrict__ packed, int N, int K,
-                                                            uint8_t* __restrict__ dst) {
+                                                            uint8_t* __restrict__ dst, int w16) {
     const int n = blockIdx.x, tid = threadIdx.x;
     const int nb = K / 64;
     const uint8_t* W = packed;
@@ -88,11 +88,11 @@ __global__ __launch_bounds__(128) void nvfp4r_unpack_kernel(const uint8_t* __res
         uint8_t* blk = row + (size_t)b * kNvfp4BlockBytes;
         for (int s = 0; s < 4; ++s) {
             const int g = 4 * b + s;
-            blk[s] = S[nvfp4r_s_index(N, g, n)];
+            blk[s] = S[w16 ? nvfp4r_w16_s_index(K, g, n) : nvfp4r_s_index(N, g, n)];
             for (int j = 0; j < 8; ++j) {
                 // low nibble = element j (word h=0), high nibble = element j+8 (word h=1)
-                const uint32_t w0 = *reinterpret_cast<const uint32_t*>(W + 4 * nvfp4r_w_word(K, n, g, j));
-                const uint32_t w1 = *reinterpret_cast<const uint32_t*>(W + 4 * nvfp4r_w_word(K, n, g, 8 + j));
+                const uint32_t w0 = *reinterpret_cast<const uint32_t*>(W + 4 * (w16 ? nvfp4r_w16_word(K, n, g, j) : nvfp4r_w_word(K, n, g, j)));
+                const uint32_t w1 = *reinterpret_cast<const uint32_t*>(W + 4 * (w16 ? nvfp4r_w16_word(K, n, g, 8 + j) : nvfp4r_w_word(K, n, g, 8 + j)));
                 const uint8_t c0 = (uint8_t)((w0 >> nvfp4r_w_shift(j)) & 0xF);
                 const uint8_t c1 = (uint8_t)((w1 >> nvfp4r_w_shift(8 + j)) & 0xF);
                 blk[4 + s * 8 + j] = (uint8_t)(c0 | (c1 << 4));
@@ -111,7 +111,7 @@ bool rdna4_nvfp4_radiance_repack(const void* src_blocks, int N, int K, float sca
 
     hipLaunchKernelGGL(nvfp4r_repack_kernel, dim3(N), dim3(128), 0, stream,
                        static_cast<const uint8_t*>(src_blocks), N, K, scale2,
-                       static_cast<uint8_t*>(dst_packed));
+                       static_cast<uint8_t*>(dst_packed), nvfp4r_w16_env() ? 1 : 0);
 
     unsigned int bad = 0;
     if (hipMemcpyAsync(&bad, flag, sizeof bad, hipMemcpyDeviceToHost, stream) != hipSuccess) return false;
@@ -122,7 +122,8 @@ bool rdna4_nvfp4_radiance_repack(const void* src_blocks, int N, int K, float sca
 bool rdna4_nvfp4_radiance_unpack(const void* packed, int N, int K, void* dst_blocks, hipStream_t stream) {
     if (!nvfp4r_shape_ok(N, K) || !packed || !dst_blocks) return false;
     hipLaunchKernelGGL(nvfp4r_unpack_kernel, dim3(N), dim3(128), 0, stream,
-                       static_cast<const uint8_t*>(packed), N, K, static_cast<uint8_t*>(dst_blocks));
+                       static_cast<const uint8_t*>(packed), N, K, static_cast<uint8_t*>(dst_blocks),
+                       nvfp4r_w16_env() ? 1 : 0);
     return hipGetLastError() == hipSuccess;
 }
 

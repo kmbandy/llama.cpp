@@ -167,12 +167,15 @@ extern "C" bool rfp_moe_wmma_v(const struct rfp_moe_desc * d, hipStream_t st, in
     if (!d || d->k < 1 || d->k > 16 || d->T < 1 || d->T > RFP_MOE_MAX_T || d->T * d->k > RW_MAXP) return false;
     if (d->D <= 0 || d->F <= 0 || d->D % 128 != 0 || d->F % 128 != 0 || d->D > RFP_MOE_MAX_D || d->F > RFP_MOE_MAX_F) return false;
     if (!d->gate_ptr || !d->down_ptr || !d->x || !d->w || !d->y || d->x_ld < d->D || (d->x_ld & 3) != 0 || d->y_ld < d->D) return false;
-    if (d->etype != RFP_E_NVFP4R && d->etype != RFP_E_ML8FP8) return false;
+    if (d->etype != RFP_E_NVFP4R && d->etype != RFP_E_ML8FP8 && d->etype != RFP_E_NVFP4W) return false;
+    const bool w16 = d->etype == RFP_E_NVFP4W;
+    if (w16 && variant != 1 && variant != 3) return false;   // the 16-byte layout has V2 kernels only
     if (d->act < RFP_ACT_SITU || d->act > RFP_ACT_GEGLU || (d->act == RFP_ACT_SITU && !(d->act_a > 0.f))) return false;
     const int P = d->T * d->k;
     const dim3 blk(RW_THREADS);
     rfp_rec_seg_heavy(st);
     if (rfp_rec_active() && !rfp_rec_segmented()) {
+        if (w16) return false;
         const rw_prep_args pa = { d->gate_ptr, P, d->x, d->x_ld, d->T, d->D, rw_prep_par() };
         const bool nv = d->etype == RFP_E_NVFP4R;
         const rw_combine_args ca = { d->y, d->y_ld, d->k, d->D, d->accumulate };
@@ -194,8 +197,12 @@ extern "C" bool rfp_moe_wmma_v(const struct rfp_moe_desc * d, hipStream_t st, in
         rw_pend_launch(c);
     }
     hipLaunchKernelGGL(rw_prep_k, dim3(1 + 18), blk, 0, st, d->gate_ptr, P, d->x, d->x_ld, d->T, d->D, rw_prep_par());
-    const bool nv = d->etype == RFP_E_NVFP4R;
-    if (variant != 2) {
+    const bool nv = d->etype != RFP_E_ML8FP8;
+    if (w16) {
+        const dim3 fgrid(rw_fused_grid());
+        if (variant == 3) hipLaunchKernelGGL((rw_moe2_k<RFP_E_NVFP4W, true>), fgrid, blk, 0, st, *d);
+        else              hipLaunchKernelGGL((rw_moe2_k<RFP_E_NVFP4W, false>), fgrid, blk, 0, st, *d);
+    } else if (variant != 2) {
         // fused gate/up + down over one wave-tile queue (the queue and the handshake counters are reset by prep)
         const dim3 fgrid(rw_fused_grid());
         if (variant == 1 || variant == 3) {

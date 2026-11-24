@@ -269,7 +269,8 @@ const uint8_t * ikf_kv_lut(int layer, int which);
 // ---------------------------------------------------------------------------------------------------------------
 // 4. MoE (ik-moe.cu, agent A4). Weights in the radiance packed layouts; ptr tables from ikf_route.
 // ---------------------------------------------------------------------------------------------------------------
-enum ikf_etype { IKF_E_NVFP4R = 0, IKF_E_ML8FP8 = 1 };
+// IKF_E_NVFP4W: NVFP4 radiance blobs in the W16 order (RDNA4_NVFP4_W16=1, nvfp4_radiance_layout.h)
+enum ikf_etype { IKF_E_NVFP4R = 0, IKF_E_ML8FP8 = 1, IKF_E_NVFP4W = 2 };
 // h[t*k+s][0..F) = situ(gate, up) * w[t][s] where [gate|up] = Wgu(ptr) . x[t]  (Wgu rows 2F: gate rows 0..F, up F..2F
 //   -- llama-graph.cpp:4015-4019), situ(g,u) = beta*tanh(g/beta)*sigmoid(g) * lb*tanh(u/lb).
 //   The graph applies the routing weight after down (llama-graph.cpp:4169); down is linear, so applying it here

@@ -437,6 +437,8 @@ extern "C" int ikf_wo_post_mix(const ikf_seg * segs, int n_seg, const float * x,
                                float * const * mix_out, float * const * normed_out, const float * const * norm_w, float * pair,
                                float eps, const int32_t * ms, size_t conv_seq, int T, int D, float * cs, size_t cs_seq,
                                size_t cs_step, hipStream_t st);   // ik-small.cu (IKF_WO_PMA)
+extern "C" int ikf_qkv_prep(const ikf_seg * segs, int n_seg, const int * base, const int * rpr, int T,
+                            const struct ikf_attn_prep_args * a, hipStream_t st);   // ik-small.cu (IKF_QKV_PREP)
 extern "C" bool ikf_post_mix_cs(const float *, const float *, float *, int, int, int, const float *, float *, float *,
                                 const float * const *, int, const float *, int, const float *, float * const *,
                                 float * const *, const float * const *, float *, float, const int32_t *, size_t, int, int,
@@ -466,6 +468,7 @@ void * ikf_proc_address(const char * name) {
     IKF_PROC(ikf_wo_post_mix)   // IKF_WO_PMA (was never registered: the engine bound nullptr and never took the path)
     IKF_PROC(ikf_router)
     IKF_PROC(ikf_attn_prep)
+    IKF_PROC(ikf_qkv_prep)
     IKF_PROC(ikf_post_conv)
     IKF_PROC(ikf_post_conv_ms)
     IKF_PROC(ikf_conv_steps)

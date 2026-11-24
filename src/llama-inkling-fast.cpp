@@ -157,6 +157,9 @@ struct Api {
     bool (*router)(const float *, const float *, float *, const float *, int, int, float, int32_t *, float *,
                    const uint8_t *, int64_t, const uint8_t *, int64_t, const uint8_t **, const uint8_t **, int, int, void *);
     bool (*attn_prep)(const ikf_attn_prep_args *, int, void *);
+    // IKF_QKV_PREP: the qkv GEMV (one WMMA launch) with the attention prep folded in; -1: not supported, nothing launched
+    int (*qkv_prep)(const ikf_seg *, int, const int *, const int *, int, const ikf_attn_prep_args *, void *) = nullptr;
+    bool (*gemv_wmma)(const ikf_seg *, int, int, void *) = nullptr;   // rfp_gemv_wmma (IKF_QKV_ALLWMMA / the check)
     bool (*post_conv)(const float *, const float *, float *, int, int, int, const float *, float *, const int32_t *, size_t,
                       int, int, void *);
     bool (*conv_steps)(const float *, int, int, int, int, const float *, size_t, float *, size_t, size_t, const int32_t *,
@@ -779,6 +782,100 @@ struct llama_inkling_fast::impl {
 
     // Dense projections, any T. T <= 16: one multi-GEMV launch. T > 16: BF16 via the prefill GEMM,
     // F32 via 16-row GEMV chunks (no F32 prefill GEMM yet).
+    // IKF_QKV_PREP_CHECK=1 (debug, eager): (1) the default qkv route, its GEMV outputs saved; (2) snapshot of the prep's
+    // state (layer conv history, K / V cache, conv steps), the single WMMA launch + ikf_attn_prep, GEMV route diff logged,
+    // results saved; (3) the snapshot restored, the folded launch (ikf_qkv_prep), its outputs compared bitwise with (2).
+    // The state after the call is the fold's (or (2)'s if the fold is not supported). False: a launch failed.
+    bool qkv_check(const ikf_seg * segs, int ns, const ikf_seg * qs, int nq, const int * qb, const int * qr,
+                   const ikf_attn_prep_args & pa, const Layer & l, float * lconv, void * lkc, void * lvc, bool swa, int T) {
+        (void) lconv;   // the layer's history is interleaved in conv_all: the whole buffer is snapshot
+        static int n_chk = 0;
+        const size_t cb = (size_t) n_seq * conv_seq * sizeof(float);
+        const size_t kb = (size_t) n_seq * l.cap * kv_row_bytes(l);
+        const size_t sb = pa.cs ? (size_t) n_seq * n_tok * conv_seq * sizeof(float) : 0;
+        const size_t qob = (size_t) T * pa.n_head * pa.hd * sizeof(float), rob = (size_t) T * pa.n_head * pa.n_rel * sizeof(float);
+        size_t yb = 0;
+        for (int i = 0; i < ns; ++i) yb += (size_t) T * segs[i].y_ld * sizeof(float);
+        const size_t need = 2 * (cb + 2 * kb + sb) + qob + rob + yb;
+        static char * buf = nullptr;
+        static size_t have = 0;
+        if (need > have) { buf = (char *) api.rt_malloc(need); have = buf ? need : 0; }
+        if (!buf) { LLAMA_LOG_WARN("IKF_QKV_PREP_CHECK fail point 1\n"); return false; }
+        char * p = buf;
+        auto take = [&](size_t n) { char * r = p; p += n; return r; };
+        char * c0 = take(cb), * k0 = take(kb), * v0 = take(kb), * s0 = take(sb);
+        char * c1 = take(cb), * k1 = take(kb), * v1 = take(kb), * s1 = take(sb), * q1 = take(qob), * r1 = take(rob);
+        char * yd = take(yb);
+        float * cs_base = pa.cs ? steps_all : nullptr;
+        auto cp = [&](void * d, const void * src, size_t n) { return n == 0 || api.memcpy(d, src, n, 2, st) == 0; };
+        // (1) default route
+        if (!cp(c0, conv_all, cb) || !cp(k0, lkc, kb) || !cp(v0, lvc, kb) || !cp(s0, cs_base, sb)) { LLAMA_LOG_WARN("IKF_QKV_PREP_CHECK fail point 2\n"); return false; }
+        if (!dense(const_cast<ikf_seg *>(segs), ns, T)) { LLAMA_LOG_WARN("IKF_QKV_PREP_CHECK fail point 3\n"); return false; }
+        {
+            size_t o = 0;
+            for (int i = 0; i < ns; ++i) { const size_t n = (size_t) T * segs[i].y_ld * sizeof(float); if (!cp(yd + o, segs[i].y, n)) { LLAMA_LOG_WARN("IKF_QKV_PREP_CHECK fail point 4\n"); return false; } o += n; }
+        }
+        // (2) single WMMA launch + prep (the reference of the fold)
+        if (!api.gemv_wmma(qs, nq, T, st) || !api.attn_prep(&pa, T, st)) { LLAMA_LOG_WARN("IKF_QKV_PREP_CHECK fail point 5\n"); return false; }
+        if (!cp(c1, conv_all, cb) || !cp(k1, lkc, kb) || !cp(v1, lvc, kb) || !cp(s1, cs_base, sb) || !cp(q1, pa.q_out, qob) ||
+            !cp(r1, pa.r_out, rob)) { LLAMA_LOG_WARN("IKF_QKV_PREP_CHECK fail point 6\n"); return false; }
+        api.stream_sync(st);
+        const bool log = n_chk++ < 48;
+        auto host = [&](const void * d, size_t n) { std::vector<char> h(n); if (n) api.memcpy(h.data(), d, n, 1, st); return h; };
+        if (log) {
+            std::string msg;
+            size_t o = 0;
+            static const char * nm[8] = { "q", "rel", "sink", "gate", "k", "v", "kd", "vd" };
+            for (int i = 0; i < ns; ++i) {
+                const size_t n = (size_t) T * segs[i].y_ld;
+                const std::vector<char> a = host(yd + o, n * 4), b = host(segs[i].y, n * 4);
+                o += n * 4;
+                float mx = 0.0f, ref = 0.0f;
+                for (size_t j = 0; j < n; ++j) {
+                    const float x = ((const float *) a.data())[j], y = ((const float *) b.data())[j];
+                    mx = std::max(mx, std::fabs(x - y)); ref = std::max(ref, std::fabs(x));
+                }
+                char t[96];
+                snprintf(t, sizeof t, " %s %.2g/%.2g", nm[i], mx, ref);
+                msg += t;
+            }
+            LLAMA_LOG_WARN("IKF_QKV_PREP_CHECK route T %d swa %d (maxdiff/maxabs):%s\n", T, swa ? 1 : 0, msg.c_str());
+        }
+        // (3) the fold on the restored state
+        if (!cp(conv_all, c0, cb) || !cp(lkc, k0, kb) || !cp(lvc, v0, kb) || !cp(cs_base, s0, sb)) { LLAMA_LOG_WARN("IKF_QKV_PREP_CHECK fail point 7\n"); return false; }
+        const int r = api.qkv_prep(qs, nq, qb, qr, T, &pa, st);
+        if (r == 0) { LLAMA_LOG_WARN("IKF_QKV_PREP_CHECK fail point 8\n"); return false; }
+        if (r < 0) {
+            if (log) LLAMA_LOG_WARN("IKF_QKV_PREP_CHECK: fold not supported (T %d swa %d)\n", T, swa ? 1 : 0);
+            return cp(conv_all, c1, cb) && cp(lkc, k1, kb) && cp(lvc, v1, kb) && cp(cs_base, s1, sb) && cp(pa.q_out, q1, qob) &&
+                   cp(pa.r_out, r1, rob);
+        }
+        api.stream_sync(st);
+        if (log) {
+            auto ndiff = [&](const void * d_ref, const void * d_now, size_t n) {
+                const std::vector<char> a = host(d_ref, n), b = host(d_now, n);
+                size_t c = 0;
+                for (size_t j = 0; j < n; ++j) c += a[j] != b[j];
+                return c;
+            };
+            {
+                const size_t n = qob / 4;
+                const std::vector<char> a = host(q1, qob), b = host(pa.q_out, qob);
+                float mx = 0.0f, rel = 0.0f;
+                for (size_t j = 0; j < n; ++j) {
+                    const float x = ((const float *) a.data())[j], y = ((const float *) b.data())[j];
+                    mx = std::max(mx, std::fabs(x - y));
+                    if (x != 0.0f) rel = std::max(rel, std::fabs(x - y) / std::fabs(x));
+                }
+                LLAMA_LOG_WARN("IKF_QKV_PREP_CHECK qo maxabs %.3g maxrel %.3g\n", mx, rel);
+            }
+            LLAMA_LOG_WARN("IKF_QKV_PREP_CHECK fold T %d swa %d: differing bytes qo %zu ro %zu conv %zu kc %zu vc %zu cs %zu\n", T,
+                           swa ? 1 : 0, ndiff(q1, pa.q_out, qob), ndiff(r1, pa.r_out, rob), ndiff(c1, conv_all, cb),
+                           ndiff(k1, lkc, kb), ndiff(v1, lvc, kb), sb ? ndiff(s1, cs_base, sb) : (size_t) 0);
+        }
+        return true;
+    }
+
     bool dense(ikf_seg * segs, int n, int T) {
         if (T <= 16) {
             return api.gemv_multi(segs, n, T, st);
@@ -1133,17 +1230,7 @@ struct llama_inkling_fast::impl {
             segs[ns++] = seg(l.attn_k_conv_proj, nconv * nkv, D, in[1], D, KD, nconv * nkv);
             segs[ns++] = seg(l.attn_v_conv_proj, nconv * nkv, D, in[2], D, VD, nconv * nkv);
         }
-        if (!dense(segs, ns, T)) IKF_FAIL_NULL;
         const bool fold_kv = rec_steps && conv_kv;   // IKF_CSFOLD: the prep below writes the K / V steps
-        if (rec_steps && !fold_kv) {
-            if (conv2_on) {
-                if (!rec_conv2(slot, Kr, Vr, nkv * hd, lconv, T)) IKF_FAIL_NULL;
-            } else if (!rec_conv(slot, Kr, nkv * hd, nkv * hd, 0, lconv, T) ||
-                       !rec_conv(slot, Vr, nkv * hd, nkv * hd, nkv * hd, lconv, T)) {
-                IKF_FAIL_NULL;
-            }
-        }
-
         ikf_attn_prep_args pa {};
         pa.q = Qr; pa.k = Kr; pa.v = Vr; pa.r = Rr;
         pa.kdyn = swa ? nullptr : KD; pa.vdyn = swa ? nullptr : VD;
@@ -1166,7 +1253,54 @@ struct llama_inkling_fast::impl {
         pa.kv_sc = kv_sc;
         // IKF_ATT_PREPFOLD: ikf_attn runs the prep (folded into its seg kernel, or as its own launch)
         static const bool pf_env = [] { const char * e = std::getenv("IKF_ATT_PREPFOLD"); return e && std::atoi(e) != 0; }();
-        if (!pf_env && !api.attn_prep(&pa, T, st)) IKF_FAIL_NULL;
+
+        // IKF_QKV_PREP=1: the qkv segments in ONE WMMA launch, ordered [KD, VD, rel, k, v, q, sink, gate] (the prep inputs
+        // first), with the attention prep folded in (ikf_qkv_prep: the block completing a head runs its prep). The small
+        // segments (rel, sink, KD, VD) move from the scalar launch to the WMMA kernel (reordered sums, ~1e-6).
+        // IKF_QKV_ALLWMMA=1: the same single launch without the fold, then the prep as usual (numerics reference of the
+        // fold). IKF_QKV_PREP_CHECK=1 (debug, eager: IKF_GRAPH_MULTI=0): default route, ALLWMMA + prep, then the fold on the
+        // restored state; logs the route diff of the GEMV outputs and the bitwise diff of the fold's outputs.
+        static const int qkv_mode = [] {
+            const char * c = std::getenv("IKF_QKV_PREP_CHECK"), * p = std::getenv("IKF_QKV_PREP"), * w = std::getenv("IKF_QKV_ALLWMMA");
+            return (c && std::atoi(c) == 1) ? 3 : (p && std::atoi(p) == 1) ? 2 : (w && std::atoi(w) == 1) ? 1 : 0;
+        }();
+        static const bool route_old_q = [] { const char * e = std::getenv("IKF_VERIFY_ROUTE_OLD"); return e && std::atoi(e) == 1; }();
+        bool qkv_done = false;
+        if (qkv_mode > 0 && T > 16 && T <= 32 && dchunk && !route_old_q && use_ms && !(rec_steps && !fold_kv) && !pf_env &&
+                api.gemv_wmma && api.qkv_prep && slot != dump_slot()) {
+            ikf_seg qs[8];
+            int qb[8], qr[8], nq = 0;
+            auto add = [&](const ikf_seg & g, int b, int r) { qs[nq] = g; qb[nq] = b; qr[nq] = r; nq++; };
+            if (!swa) { add(segs[6], nh, nconv); add(segs[7], nh, nconv); }
+            add(segs[1], 0, nr);  add(segs[4], nh, hd);  add(segs[5], nh, hd);
+            add(segs[0], 0, hd);  add(segs[2], 0, 0);    add(segs[3], 0, 0);
+            if (qkv_mode == 1) {
+                if (!api.gemv_wmma(qs, nq, T, st)) IKF_FAIL_NULL;
+                if (!api.attn_prep(&pa, T, st)) IKF_FAIL_NULL;
+                qkv_done = true;
+            } else if (qkv_mode == 2) {
+                const int r = api.qkv_prep(qs, nq, qb, qr, T, &pa, st);
+                if (r == 0) IKF_FAIL_NULL;
+                qkv_done = r > 0;
+                static bool said = false;
+                if (!said) { said = true; LLAMA_LOG_INFO("%s: IKF_QKV_PREP %s (T %d)\n", __func__, qkv_done ? "active" : "not supported", T); }
+            } else {
+                qkv_done = qkv_check(segs, ns, qs, nq, qb, qr, pa, l, lconv, lkc, lvc, swa, T);
+                if (!qkv_done) IKF_FAIL_NULL;
+            }
+        }
+        if (!qkv_done) {
+            if (!dense(segs, ns, T)) IKF_FAIL_NULL;
+            if (rec_steps && !fold_kv) {
+                if (conv2_on) {
+                    if (!rec_conv2(slot, Kr, Vr, nkv * hd, lconv, T)) IKF_FAIL_NULL;
+                } else if (!rec_conv(slot, Kr, nkv * hd, nkv * hd, 0, lconv, T) ||
+                           !rec_conv(slot, Vr, nkv * hd, nkv * hd, nkv * hd, lconv, T)) {
+                    IKF_FAIL_NULL;
+                }
+            }
+            if (!pf_env && !api.attn_prep(&pa, T, st)) IKF_FAIL_NULL;
+        }
         kv_dump(slot, T, nkv * hd);
         if (slot == dump_slot()) { dump("N0", 0, slot, N0, T); dump("N1", 0, slot, N1, T); dump("N2", 0, slot, N2, T); dump("Qo", 0, 0, Qo, T, nh * hd); dump("Ro", 0, 0, Ro, T, nh * nr); dump("SK", 0, 0, SK, T, nh); if (kv_fmt == IKF_KV_BF16) { dump_bf16("Kc", slot, (const uint16_t *) l.kc, T, nkv * hd); dump_bf16("Vc", slot, (const uint16_t *) l.vc, T, nkv * hd); } }
 
@@ -1466,7 +1600,7 @@ struct llama_inkling_fast::impl {
 
     // Prefill MoE (T > 16): radiance grouped GEMMs, SITU with the route weight, top-k combine.
     bool moe_prefill(const Layer & l, int k, int F, int T) {
-        const bool nv = l.etype == 0;
+        const bool nv = l.etype != 1;   // NVFP4 (C1 or W16 order: the radiance kernels read RDNA4_NVFP4_W16 themselves)
         const int mt  = mt_pick(T);
         const size_t ws_gu = nv ? api.radiance_ws(n_expert, k, T, 2 * F, D, mt) : api.ml8_ws(n_expert, k, T, 2 * F, D, mt);
         const size_t ws_dn = nv ? api.radiance_ws(n_expert, k, T, D, F, mt) : api.ml8_ws(n_expert, k, T, D, F, mt);
@@ -2551,6 +2685,8 @@ std::unique_ptr<llama_inkling_fast> llama_inkling_fast::create(const llama_model
     if (void * fp = get("ikf_light_launch")) s.api.light_launch = sym<bool (*)(const void *, void *)>(fp);
     if (void * fp = get("ikf_seg_pre")) s.api.seg_pre = sym<bool (*)(void *)>(fp);
     if (void * fp = get("ikf_seg_post")) s.api.seg_post = sym<void (*)(void *)>(fp);
+    if (void * fp = get("ikf_qkv_prep")) s.api.qkv_prep = sym<int (*)(const ikf_seg *, int, const int *, const int *, int, const ikf_attn_prep_args *, void *)>(fp);
+    if (void * fp = get("rfp_gemv_wmma")) s.api.gemv_wmma = sym<bool (*)(const ikf_seg *, int, int, void *)>(fp);
     if (void * fp = get("ikf_moe_dedup")) s.api.moe_dedup = sym<bool (*)(int, const uint8_t * const *, const uint8_t * const *, const float *, const float *, int, int, int, float, float, float *, float *, int, int, void *)>(fp);
     if (void * fp = get("ikf_moe_wmma")) s.api.moe_wmma = sym<bool (*)(int, const uint8_t * const *, const uint8_t * const *, const float *, const float *, int, int, int, float, float, float *, int, int, void *)>(fp);
     if (void * fp = get("ikf_ml8_repack")) s.api.ml8_repack = sym<bool (*)(void *, int, int, void *, void *)>(fp);
@@ -2757,7 +2893,9 @@ std::unique_ptr<llama_inkling_fast> llama_inkling_fast::create(const llama_model
         if (!nv && !ml) {
             return fail("experts must be loaded in the radiance packed layouts (RDNA4_NVFP4_RADIANCE=1 or RDNA4_ML8FP8_MOE=1)");
         }
-        l.etype = nv ? 0 : 1;
+        // RDNA4_NVFP4_W16=1: the repack wrote the NVFP4 experts in the 16-byte lane order (etype 2, IKF_E_NVFP4W)
+        static const bool nv_w16 = [] { const char * e = std::getenv("RDNA4_NVFP4_W16"); return e && e[0] == '1'; }();
+        l.etype = nv ? (nv_w16 ? 2 : 0) : 1;
         l.gu = gu;
         l.dn = dn;
 

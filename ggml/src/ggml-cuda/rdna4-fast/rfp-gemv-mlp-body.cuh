@@ -41,7 +41,7 @@ struct ik_mlp_xbuf {
 // halves it per weight byte. Every row's operands, WMMA order, K split (ks is computed for 32-row tiles by the host
 // either way) and reduction order are those of RT = 2: same bits.
 template <bool ML8, int NT, int C, int RT = IK_WM_RT>
-__device__ __forceinline__ void ik_wm_tile_mlp(const rfp_seg & sg, int bt, int T_, int tid, float * s_red, int kk, int ks,
+__device__ __forceinline__ bool ik_wm_tile_mlp(const rfp_seg & sg, int bt, int T_, int tid, float * s_red, int kk, int ks,
                                                int part0, int ctr_id, int & s_last) {
     constexpr int TOKW = 16 * NT;                      // tokens of the block
     constexpr int SR   = 16 + 1;                       // s_red row stride (one 16-token tile, padded)
@@ -249,7 +249,7 @@ __device__ __forceinline__ void ik_wm_tile_mlp(const rfp_seg & sg, int bt, int T
             s_last = prev + 1u == (unsigned int) ks;
         }
         __syncthreads();
-        if (!s_last) return;
+        if (!s_last) return false;
         __threadfence();
         for (int o = tid; o < NO; o += RFP_GEMV_THREADS) {
             const int orow = o / TOKW, tok = o % TOKW;
@@ -263,13 +263,16 @@ __device__ __forceinline__ void ik_wm_tile_mlp(const rfp_seg & sg, int bt, int T
         }
         if (tid == 0) ik_wm_ctr[ctr_id] = 0u;
     }
+    return true;   // this block wrote the final outputs of the tile
 }
 
 // block -> (segment, row tile, K range), as rfp_gemv_wmma_body_nt MODE 0; one tile body (no MODE dispatch)
+// returns true in the block that wrote the final outputs of its tile (seg_o, bt_o: segment, 32-row tile)
 template <int NT, int C, bool R4, class L>
-__device__ __forceinline__ void rfp_gemv_wmma_mlp_body(const RfpWmmaArgs a, int T, const rfp_vb & vb, L & s) {
+__device__ __forceinline__ bool rfp_gemv_wmma_mlp_body(const RfpWmmaArgs a, int T, const rfp_vb & vb, L & s,
+                                                       int * seg_o = nullptr, int * bt_o = nullptr) {
     const int blk = vb.x;
-    if (blk >= a.n_tiles) return;
+    if (blk >= a.n_tiles) return false;
     int seg_i = 0;
     #pragma unroll
     for (int i = 1; i < RFP_MAX_SEG; ++i)
@@ -281,11 +284,12 @@ __device__ __forceinline__ void rfp_gemv_wmma_mlp_body(const RfpWmmaArgs a, int 
         if (i == seg_i) { sg = a.seg[i]; b0 = a.tile_start[i]; ks = a.ks[i]; part0 = a.part0[i]; ctr0 = a.ctr0[i]; }
     const int local = blk - b0, bt = local / ks, kk = local % ks;
     const int pb = part0 + bt * ks, cb = ctr0 + bt;   // RT = IK_WM_RT: one slot per K range
+    if (seg_o) { *seg_o = seg_i; *bt_o = bt; }
     if (sg.wtype == RFP_W_ML8) {
-        if constexpr (R4) ik_wm_tile_mlp<true, NT, C, 4>(sg, bt, T, threadIdx.x, s.s_red, kk, ks, part0 + bt * ks * (4 / IK_WM_RT), cb, s.s_last);
-        else              ik_wm_tile_mlp<true, NT, C>(sg, bt, T, threadIdx.x, s.s_red, kk, ks, pb, cb, s.s_last);
+        if constexpr (R4) return ik_wm_tile_mlp<true, NT, C, 4>(sg, bt, T, threadIdx.x, s.s_red, kk, ks, part0 + bt * ks * (4 / IK_WM_RT), cb, s.s_last);
+        else              return ik_wm_tile_mlp<true, NT, C>(sg, bt, T, threadIdx.x, s.s_red, kk, ks, pb, cb, s.s_last);
     }
-    else                       ik_wm_tile_mlp<false, NT, C>(sg, bt, T, threadIdx.x, s.s_red, kk, ks, pb, cb, s.s_last);
+    return ik_wm_tile_mlp<false, NT, C>(sg, bt, T, threadIdx.x, s.s_red, kk, ks, pb, cb, s.s_last);
 }
 
 template <int NT, int C, bool R4 = false>

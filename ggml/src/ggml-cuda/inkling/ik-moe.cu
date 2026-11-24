@@ -664,6 +664,10 @@ bool ikf_moe_gate_up(int etype, const uint8_t * const * gu_ptr, const float * x,
             hipLaunchKernelGGL((ikf_moe_gu_kernel<IKF_E_NVFP4R, IK_D, IK_F>), grid, block, 0, st,
                                ga);
             break;
+        case IKF_E_NVFP4W:
+            hipLaunchKernelGGL((ikf_moe_gu_kernel<IKF_E_NVFP4W, IK_D, IK_F>), grid, block, 0, st,
+                               ga);
+            break;
         case IKF_E_ML8FP8:
             hipLaunchKernelGGL((ikf_moe_gu_kernel<IKF_E_ML8FP8, IK_D, IK_F>), grid, block, 0, st,
                                ga);
@@ -696,6 +700,10 @@ bool ikf_moe_down(int etype, const uint8_t * const * dn_ptr, const float * h, in
     switch (etype) {
         case IKF_E_NVFP4R:
             hipLaunchKernelGGL((ikf_moe_dn_kernel<IKF_E_NVFP4R, IK_D, IK_F>), grid, block, 0, st,
+                               da);
+            break;
+        case IKF_E_NVFP4W:
+            hipLaunchKernelGGL((ikf_moe_dn_kernel<IKF_E_NVFP4W, IK_D, IK_F>), grid, block, 0, st,
                                da);
             break;
         case IKF_E_ML8FP8:
@@ -767,7 +775,7 @@ bool ikf_moe_wmma(int etype, const uint8_t * const * gu_ptr, const uint8_t * con
                   const float * w, int k, int D, int F, float beta, float lb, float * y, int accumulate, int T,
                   hipStream_t st) {
     rfp_moe_desc d = {};
-    d.etype = etype == IKF_E_NVFP4R ? RFP_E_NVFP4R : RFP_E_ML8FP8;
+    d.etype = etype == IKF_E_NVFP4R ? RFP_E_NVFP4R : etype == IKF_E_NVFP4W ? RFP_E_NVFP4W : RFP_E_ML8FP8;
     d.act = RFP_ACT_SITU; d.act_a = beta; d.act_b = lb;
     d.D = D; d.F = F; d.k = k; d.T = T;
     d.gate_ptr = gu_ptr; d.up_ptr = nullptr; d.down_ptr = dn_ptr;

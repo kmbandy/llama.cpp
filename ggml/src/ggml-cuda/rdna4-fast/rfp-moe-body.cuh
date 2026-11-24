@@ -24,6 +24,7 @@ constexpr int RW_MAXXG = RFP_MOE_MAX_D / 16;
 typedef short rw_s8 __attribute__((ext_vector_type(8)));
 typedef float rw_f8 __attribute__((ext_vector_type(8)));
 typedef float rw_f2 __attribute__((ext_vector_type(2)));
+typedef unsigned int rw_u4 __attribute__((ext_vector_type(4)));
 
 __device__ int   rw_grp_n;
 __device__ int   rw_grp_cnt[RW_MAXP];
@@ -447,8 +448,24 @@ __device__ __forceinline__ void rw_load2(const uint8_t * const (&blob)[NT], cons
     const int h = lane >> 4;
 #pragma unroll
     for (int j = 0; j < NT; j++) {
+        if constexpr (ET == RFP_E_NVFP4W) {
+            // 16-byte lane layout: one uint4 of W words and one u32 of scale bytes per (tile, quad of groups)
+            static_assert(C % 4 == 0, "W16 needs whole quads of 16-K groups per chunk");
+            const int NQ = K / 64;
 #pragma unroll
-        for (int c = 0; c < C; c++) rw_load_a<ET>(blob[j], N[j], K, tile[j], g0 + c, lane, b.q[j][c], b.sc[j][c]);
+            for (int c4 = 0; c4 < C; c4 += 4) {
+                const size_t tq = (size_t) tile[j] * NQ + (size_t) ((g0 + c4) >> 2);
+                const rw_u4 w = ((const __attribute__((address_space(1))) rw_u4 *) blob[j])[tq * 32 + lane];
+                const uint32_t s4 = ((rw_g32) (blob[j] + nvfp4r_off_s(N[j], K)))[tq * 16 + (lane & 15)];
+                b.q[j][c4 + 0] = make_uint2(w.x, 0u);  b.sc[j][c4 + 0] = s4;
+                b.q[j][c4 + 1] = make_uint2(w.y, 0u);  b.sc[j][c4 + 1] = s4 >> 8;
+                b.q[j][c4 + 2] = make_uint2(w.z, 0u);  b.sc[j][c4 + 2] = s4 >> 16;
+                b.q[j][c4 + 3] = make_uint2(w.w, 0u);  b.sc[j][c4 + 3] = s4 >> 24;
+            }
+        } else {
+#pragma unroll
+            for (int c = 0; c < C; c++) rw_load_a<ET>(blob[j], N[j], K, tile[j], g0 + c, lane, b.q[j][c], b.sc[j][c]);
+        }
         if constexpr (ET == RFP_E_ML8FP8) {
 #pragma unroll
             for (int c = 0; c < C / 2; c++)
@@ -474,7 +491,7 @@ __device__ __forceinline__ void rw_comp2(const rw2_buf<NT, C> & b, int lane, rw_
             for (int cc = 0; cc < 2; cc++) {
                 uint4 a;
                 if constexpr (L) a = rw_frag_a_lut(b.q[j][c + cc], b.sc[j][c + cc]);
-                else             a = rw_frag_a<ET>(b.q[j][c + cc], b.sc[j][c + cc]);
+                else             a = rw_frag_a<ET == RFP_E_NVFP4W ? RFP_E_NVFP4R : ET>(b.q[j][c + cc], b.sc[j][c + cc]);
                 dst = rw_mma(a, b.bh[c + cc], dst);
                 dst = rw_mma(a, b.bl[c + cc], dst);
             }
@@ -533,7 +550,7 @@ __device__ __forceinline__ void rw_gu_tile2(const rfp_moe_desc & d, int grp, int
             for (int i = 0; i < 8; i++) {
                 const int row = rt * 16 + 8 * h + i;
                 float G = acc[0][i], U = acc[1][i];
-                if constexpr (ET == RFP_E_NVFP4R) {
+                if constexpr (ET != RFP_E_ML8FP8) {
                     G *= reinterpret_cast<const float *>(gb + nvfp4r_off_g(Nn[0], D))[row];
                     U *= reinterpret_cast<const float *>(ub + nvfp4r_off_g(Nn[1], D))[fused ? F + row : row];
                 }
@@ -586,7 +603,7 @@ __device__ __forceinline__ void rw_gu_tile2x2(const rfp_moe_desc & d, int grp, i
                 for (int i = 0; i < 8; i++) {
                     const int row = rt * 16 + 8 * h + i;
                     float G = acc[q][i], U = acc[2 + q][i];
-                    if constexpr (ET == RFP_E_NVFP4R) {
+                    if constexpr (ET != RFP_E_ML8FP8) {
                         G *= reinterpret_cast<const float *>(gb + nvfp4r_off_g(Nn[0], D))[row];
                         U *= reinterpret_cast<const float *>(ub + nvfp4r_off_g(Nn[2], D))[fused ? F + row : row];
                     }
@@ -623,7 +640,7 @@ __device__ __forceinline__ void rw_dn_tile2(const rfp_moe_desc & d, int grp, int
             for (int i = 0; i < 8; i++) {
                 const int row = nt * 16 + 8 * h + i;
                 float v = acc[0][i];
-                if constexpr (ET == RFP_E_NVFP4R) v *= reinterpret_cast<const float *>(db[0] + nvfp4r_off_g(D, F))[row];
+                if constexpr (ET != RFP_E_ML8FP8) v *= reinterpret_cast<const float *>(db[0] + nvfp4r_off_g(D, F))[row];
                 rw_dn[(size_t) p_r * D + row] = v;
             }
         }

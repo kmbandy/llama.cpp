@@ -97,4 +97,27 @@ constexpr size_t nvfp4r_s_index(int N, int g, int n) { return (size_t)g * N + n;
 // Index (in fp32 elements) into the G region for row n.
 constexpr size_t nvfp4r_g_index(int n) { return (size_t)n; }
 
+// ---- 16-byte lane layout (W16) ----
+// Same blob regions, sizes and fp32 G region as above; only the W and S byte orders inside their regions change.
+// Group g = 4*q + c (q = quad of 16-K groups, c in [0,4); K % 64 == 0 so K/16 is a multiple of 4), tile t = n/16,
+// row r = n%16, lane = (kk/8)*16 + r:
+//   W word   ((t*(K/64) + q)*32 + lane)*4 + c       (the 4 words of one lane and quad are one 16-byte load)
+//   S byte   ((t*(K/64) + q)*16 + r)*4 + c          (the 4 scales of one row and quad are one u32 load)
+// The nibble order inside a word is unchanged (nvfp4r_w_shift).
+constexpr size_t nvfp4r_w16_word(int K, int n, int g, int kk) {
+    return (((size_t)(n / 16) * (size_t)(K / 64) + (size_t)(g / 4)) * 32 + (size_t)((kk / 8) * 16 + (n % 16))) * 4 +
+           (size_t)(g % 4);
+}
+constexpr size_t nvfp4r_w16_s_index(int K, int g, int n) {
+    return (((size_t)(n / 16) * (size_t)(K / 64) + (size_t)(g / 4)) * 16 + (size_t)(n % 16)) * 4 + (size_t)(g % 4);
+}
+
+// Host: RDNA4_NVFP4_W16=1 selects the W16 order for every repack of this process (and every consumer must then read
+// it: rfp V2 MoE as RFP_E_NVFP4W, ik-moe as IKF_E_NVFP4W, the radiance decode/prefill kernels via this function).
+#include <cstdlib>
+inline bool nvfp4r_w16_env() {
+    static const bool on = [] { const char* e = std::getenv("RDNA4_NVFP4_W16"); return e && e[0] == '1'; }();
+    return on;
+}
+
 #endif  // NVFP4_RADIANCE_LAYOUT_H

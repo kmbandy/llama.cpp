@@ -180,6 +180,198 @@ __global__ void __launch_bounds__(RFP_GEMV_THREADS) rfp_gemv_wmma_pm_kernel(cons
     ikf_wo_pm_epi(pm, (int) vb.x / a.ks[0], T, threadIdx.x);
 }
 
+// ---- IKF_QKV_PREP: the attention prep (ikf_attn_prep_fq, kv_rot 0) folded into the qkv GEMV ---------------------
+// A role is a q/r head (role < n_head) or a kv head. Each segment of the launch feeds the roles base + row / rpr (rpr = 0:
+// none). The block that writes the final outputs of a 32-row tile counts the tile for each role it covers; the block that
+// completes a role runs that role's prep for all T tokens, one wave per token. Same arithmetic and sum order as
+// ikf_attn_prep_impl<true>: lane l holds channel l + 32 i, the butterfly over group i is ikf_bsum's reduction of wave i,
+// and the group partials are added in i order (the block's 8 partials, the upper 4 zero) -> the same bits.
+#define RFP_QP_MAXR 64
+struct rfp_qp_args {
+    ikf_attn_prep_args p;
+    int base[RFP_MAX_SEG], rpr[RFP_MAX_SEG];
+    int need[RFP_QP_MAXR];
+};
+__device__ unsigned int rfp_qp_ctr[RFP_QP_MAXR];
+
+// one (role, token) of the prep, hd = 128 (4 channels per lane), n_rel <= 32, L <= IKS_MAXL, ml8_4 kv_sc 2 or bf16
+__device__ __forceinline__ void rfp_qp_wave(const ikf_attn_prep_args & a, int role, int t, int T, int lane) {
+    constexpr int HPL = 4;
+    const int hd = a.hd, H = a.n_head_kv, C = H * hd, L = a.L, Lm1 = L - 1, NH = a.n_head, NR = a.n_rel;
+    const bool full = !a.is_swa;
+    const int p = a.pos[t];
+    const ikf_seg_of sg = ikf_seg_at(a.ms, t, T);
+    const float tau = full ? 1.0f + a.log_scale_alpha *
+                                  logf(fmaxf(1.0f, (float) (p + 1) * (1.0f / (float) a.log_scale_floor))) : 1.0f;
+    if (role < NH) {
+        const int h = role;
+        const float * qw = a.q_clip_w + h * hd;
+        const float * qin = a.q + (size_t) t * NH * hd + h * hd;
+        float x[HPL];
+        float s = 0.0f;
+        #pragma unroll
+        for (int i = 0; i < HPL; ++i) {
+            x[i] = qin[lane + 32 * i] * qw[lane + 32 * i];
+            s += ikf_wsum(x[i] * x[i]);
+        }
+        const float fq = fminf(1.0f, fmaxf(0.0f, a.qk_clip / (sqrtf(s) + 1e-6f))) * tau;
+        #pragma unroll
+        for (int i = 0; i < HPL; ++i) a.q_out[(size_t) t * NH * hd + h * hd + lane + 32 * i] = x[i] * fq;
+        const float * rw = a.rel_clip_w + h * NR;
+        const float * rin = a.r + (size_t) t * NH * NR + h * NR;
+        const float y = lane < NR ? rin[lane] * rw[lane] : 0.0f;
+        const float sr = 0.0f + ikf_wsum(y * y);
+        const float fr = fminf(1.0f, fmaxf(0.0f, a.rel_clip / (sqrtf(sr) + 1e-6f))) * tau;
+        if (lane < NR) a.r_out[(size_t) t * NH * NR + h * NR + lane] = y * fr;
+        return;
+    }
+    const int h = role - NH;
+    float * const cst = a.conv_state + (size_t) sg.seq * a.conv_seq;
+    const float cscale = rsqrtf((float) ((full ? 2 : 1) * L + 1));
+    const float * dyk = full ? a.kdyn + (size_t) t * H * L + h * L : nullptr;
+    const float * dyv = full ? a.vdyn + (size_t) t * H * L + h * L : nullptr;
+    float sk[HPL], sv[HPL];
+    #pragma unroll
+    for (int q = 0; q < 2 * HPL; ++q) {
+        const bool isv = q >= HPL;
+        const int  j   = lane + 32 * (q % HPL);
+        const int  cc  = h * hd + j;
+        const float * xr = isv ? a.v : a.k;
+        const float * wt = (isv ? a.v_conv_w : a.k_conv_w) + (size_t) cc * L;
+        const float * dy = isv ? dyv : dyk;
+        const float * hist = cst + (size_t) ((isv ? C : 0) + cc) * Lm1;
+        float acc  = xr[(size_t) t * C + cc];
+        float dacc = 0.0f;
+        for (int l = 0; l < L; ++l) {
+            const int   ti = t - l;
+            const float v  = ti >= sg.g0 ? xr[(size_t) ti * C + cc] : hist[ti - sg.g0 + Lm1];
+            acc += wt[L - 1 - l] * v;
+            if (dy) dacc += dy[l] * v;
+        }
+        (isv ? sv : sk)[q % HPL] = (acc + dacc) * cscale;
+        if (a.cs) {
+            float * dst = a.cs + (size_t) sg.seq * a.cs_seq + (size_t) (t - sg.g0) * a.cs_step + (size_t) ((isv ? C : 0) + cc) * Lm1;
+            for (int k = 0; k < Lm1; ++k) {
+                const int m = t - sg.g0 + 1 + k;
+                dst[k] = m < Lm1 ? hist[m] : xr[(size_t) (sg.g0 + m - Lm1) * C + cc];
+            }
+        }
+    }
+    float s0 = 0.0f, s1 = 0.0f;
+    #pragma unroll
+    for (int i = 0; i < HPL; ++i) { s0 += ikf_wsum(sk[i] * sk[i]); s1 += ikf_wsum(sv[i] * sv[i]); }
+    const float fk = fminf(1.0f, fmaxf(0.0f, a.qk_clip / (sqrtf(s0) + 1e-6f)));
+    const float rv = rsqrtf(s1 / (float) hd + a.eps_rms);
+    #pragma unroll
+    for (int i = 0; i < HPL; ++i) { sk[i] *= fk; sv[i] *= rv; }
+    const size_t slot = (size_t) sg.seq * a.cap + (a.is_swa ? (size_t) (p % a.cap) : (size_t) p);
+    if (a.kv_fmt != IKF_KV_ML8_4) {
+        #pragma unroll
+        for (int i = 0; i < HPL; ++i) {
+            ((uint16_t *) a.k_cache)[slot * C + h * hd + lane + 32 * i] = ikf_f2bf(sk[i]);
+            ((uint16_t *) a.v_cache)[slot * C + h * hd + lane + 32 * i] = ikf_f2bf(sv[i]);
+        }
+        return;
+    }
+    // fused ml8_4 quantize, as ikf_fq_group128: this head = group h & 1 of block h / 2 of the K and V rows
+    using LY = ikf_ml8_layout<2>;
+    const size_t off = (slot * (size_t) (C / 256) + (size_t) (h >> 1)) * (size_t) LY::BLK;
+    const int gr = h & 1;
+    #pragma unroll
+    for (int kv = 0; kv < 2; ++kv) {
+        const float * v = kv ? sv : sk;
+        const uint8_t * lut_bytes = kv ? a.v_lut : a.k_lut;
+        uint8_t * blk = (uint8_t *) (kv ? a.v_cache : a.k_cache) + off;
+        float lut[16];
+        #pragma unroll
+        for (int k = 0; k < 16; ++k) lut[k] = ikf_e4m3_f32(lut_bytes[k]);
+        float mx = 0.0f;
+        #pragma unroll
+        for (int i = 0; i < HPL; ++i) mx = fmaxf(mx, fabsf(v[i]));
+        #pragma unroll
+        for (int o = 16; o > 0; o >>= 1) mx = fmaxf(mx, __shfl_xor(mx, o, 32));
+        const __half sh = __float2half(mx);
+        const float scale_eff = __half2float(sh);
+        const float inv = scale_eff > 0.0f ? 1.0f / scale_eff : 0.0f;
+        #pragma unroll
+        for (int i = 0; i < HPL; ++i) {
+            const float mag = fabsf(v[i]) * inv;
+            int best = 0;
+            float berr = fabsf(mag - lut[0]);
+            for (int k = 1; k < 16; ++k) {
+                const float e = fabsf(mag - lut[k]);
+                if (e < berr) { best = k; berr = e; }
+            }
+            const int nb = __shfl_down(best, 1, 32);   // channel 32 i + lane + 1
+            if ((lane & 1) == 0) blk[LY::IDX + 64 * gr + 16 * i + (lane >> 1)] = (uint8_t) (best | (nb << 4));
+            const unsigned long long m = __ballot(v[i] < 0.0f);
+            if (lane < 4) blk[LY::SGN + 16 * gr + 4 * i + lane] = (uint8_t) ((m >> (8 * lane)) & 0xFFu);
+        }
+        if (lane == 0) {
+            uint16_t hb;
+            __builtin_memcpy(&hb, &sh, sizeof(uint16_t));
+            blk[2 * gr]     = (uint8_t) (hb & 0xFF);
+            blk[2 * gr + 1] = (uint8_t) (hb >> 8);
+        }
+    }
+}
+
+// conv history of kv head h for the next step (one thread per K / V channel, 2 hd <= block): every segment's last token
+// rewrites its sequence's history as [old history | segment inputs] tail, in place (reads precede the writes per index)
+__device__ __forceinline__ void rfp_qp_hist(const ikf_attn_prep_args & a, int h, int T, int tid) {
+    const int hd = a.hd, C = a.n_head_kv * hd, Lm1 = a.L - 1;
+    if (tid >= 2 * hd) return;
+    const bool isv = tid >= hd;
+    const int cc = h * hd + (isv ? tid - hd : tid);
+    const float * src = isv ? a.v : a.k;
+    for (int t = 0; t < T; ++t) {
+        const ikf_seg_of sg = ikf_seg_at(a.ms, t, T);
+        if (t - sg.g0 != sg.gn - 1) continue;
+        float * hb = a.conv_state + (size_t) sg.seq * a.conv_seq + (size_t) ((isv ? C : 0) + cc) * Lm1;
+        for (int k = 0; k < Lm1; ++k) {
+            const int jj = sg.gn + k;
+            hb[k] = jj < Lm1 ? hb[jj] : src[(size_t) (sg.g0 + jj - Lm1) * C + cc];
+        }
+    }
+}
+
+template <int NT>
+__global__ void __launch_bounds__(RFP_GEMV_THREADS) rfp_gemv_wmma_qp_kernel(const RfpWmmaArgs a, int T, const rfp_qp_args q) {
+    __shared__ rfp_gemv_wmma_lds_nt<NT> s;
+    __shared__ int s_role[16];
+    __shared__ int s_nr;
+    int si = 0, bt = 0;
+    const bool done = rfp_gemv_wmma_mlp_body<NT, 1, false>(a, T, rfp_vb_hw(), s, &si, &bt);
+    if (!done) return;                                  // block-uniform
+    const int rpr = q.rpr[si];
+    if (rpr == 0) return;
+    const int tid = threadIdx.x, wave = tid >> 5, lane = tid & 31;
+    __threadfence();                                    // this tile's y stores before the role counts
+    __syncthreads();
+    if (tid == 0) {
+        const int r0 = bt * 32, r1 = min(a.seg[si].rows, r0 + 32) - 1;
+        int n = 0;
+        for (int r = q.base[si] + r0 / rpr; r <= q.base[si] + r1 / rpr; ++r) {
+            const unsigned int prev = atomicAdd(&rfp_qp_ctr[r], 1u);
+            if (prev + 1u == (unsigned int) q.need[r] && n < 16) s_role[n++] = r;
+        }
+        s_nr = n;
+    }
+    __syncthreads();
+    const int nr = s_nr;
+    if (nr == 0) return;
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");  // the other tiles' y of the completed roles
+    for (int i = 0; i < nr; ++i) {
+        const int role = s_role[i];
+        for (int t = wave; t < T; t += RFP_GEMV_WAVES) rfp_qp_wave(q.p, role, t, T, lane);
+        if (role >= q.p.n_head) {
+            __syncthreads();                            // every token's read of the old history is done
+            rfp_qp_hist(q.p, role - q.p.n_head, T, tid);
+        }
+        if (tid == 0) rfp_qp_ctr[role] = 0u;
+    }
+}
+
 } // namespace
 
 // Block tile height: 16 * rt rows, rt in {4, 2, 1}. Picks the rt that minimizes ceil(tiles / slots) * rt (time model
@@ -242,11 +434,12 @@ extern "C" bool rfp_gemv_v3(const struct rfp_seg * segs, int n_seg, int T, hipSt
 // impl of rfp_gemv_wmma. pm == null: 1 done, 0 failed (nothing launched on failure before the first launch). pm: the
 // IKF_WO_PMA launch (rfp_gemv_wmma_pm): returns -1 before any launch when the shape is not supported (the caller then runs
 // the plain path), else 1 / 0 (done / failed). pm is an ikf_pm_p (ik-small-body.cuh).
-static int rfp_gemv_wmma_impl(const struct rfp_seg * segs, int n_seg, int T, hipStream_t st, const void * pm) {
-    const int nope = pm ? -1 : 0;
+static int rfp_gemv_wmma_impl(const struct rfp_seg * segs, int n_seg, int T, hipStream_t st, const void * pm,
+                              const rfp_qp_args * qp = nullptr) {
+    const int nope = (pm || qp) ? -1 : 0;
     if (n_seg <= 0 || n_seg > RFP_MAX_SEG || T < 2 || T > 32 || !segs) return nope;
-    if (pm && rfp_rec_active()) return -1;
-    if (!pm) rfp_rec_seg_heavy(st);
+    if ((pm || qp) && rfp_rec_active()) return -1;
+    if (!pm && !qp) rfp_rec_seg_heavy(st);
     {
         bool ok = true;
         for (int i = 0; i < n_seg && ok; ++i) {
@@ -337,6 +530,13 @@ static int rfp_gemv_wmma_impl(const struct rfp_seg * segs, int n_seg, int T, hip
                 else         hipLaunchKernelGGL((rfp_gemv_wmma_pm_kernel<1>), dim3(grid), dim3(RFP_GEMV_THREADS), 0, st, w, T, p);
                 return hipGetLastError() == hipSuccess ? 1 : 0;
             }
+            if (qp) {
+                // IKF_QKV_PREP: the MLP kernel (mode 0, T 17..32) only
+                static const bool mlp_q = [] { const char * e = getenv("IKF_GEMV_MLP"); return e && atoi(e) == 1; }();
+                if (!mlp_q || kmode != 0 || nt != 2 || rt4 || v5_on) return -1;
+                hipLaunchKernelGGL((rfp_gemv_wmma_qp_kernel<2>), dim3(grid), dim3(RFP_GEMV_THREADS), 0, st, w, T, *qp);
+                return hipGetLastError() == hipSuccess ? 1 : 0;
+            }
             if (rfp_rec_active() && !rfp_rec_segmented()) {
                 const rfp_gemv_wmma_args ra = { w, T };
                 rfp_rw rw;
@@ -393,6 +593,33 @@ extern "C" bool rfp_gemv_wmma(const struct rfp_seg * segs, int n_seg, int T, hip
 // Returns -1 (nothing launched) if not supported, 1 done, 0 failed.
 extern "C" int rfp_gemv_wmma_pm(const struct rfp_seg * segs, int n_seg, int T, hipStream_t st, const void * pm) {
     return rfp_gemv_wmma_impl(segs, n_seg, T, st, pm);
+}
+
+// IKF_QKV_PREP: the multi-segment GEMV with the attention prep folded in (see rfp_gemv_wmma_qp_kernel). pa is an
+// ikf_attn_prep_args; base / rpr map each segment's rows to prep roles. Returns -1 (nothing launched) when not supported.
+extern "C" int rfp_gemv_wmma_qkvprep(const struct rfp_seg * segs, int n_seg, int T, const void * pa, const int * base,
+                                     const int * rpr, hipStream_t st) {
+    if (!pa || !base || !rpr || n_seg <= 0 || n_seg > RFP_MAX_SEG || T < 17 || T > 32) return -1;
+    rfp_qp_args q{};
+    q.p = *static_cast<const ikf_attn_prep_args *>(pa);
+    const int nroles = q.p.n_head + q.p.n_head_kv;
+    if (nroles > RFP_QP_MAXR) return -1;
+    for (int i = 0; i < n_seg; ++i) {
+        q.base[i] = base[i];
+        q.rpr[i] = rpr[i];
+        if (rpr[i] <= 0) continue;
+        for (int r0 = 0; r0 < segs[i].rows; r0 += 32) {
+            const int r1 = std::min(segs[i].rows, r0 + 32) - 1;
+            for (int r = base[i] + r0 / rpr[i]; r <= base[i] + r1 / rpr[i]; ++r) {
+                if (r < 0 || r >= nroles) return -1;
+                q.need[r]++;
+            }
+        }
+    }
+    // a role must be fed by at least one tile, and no tile may complete more than 16 roles
+    for (int r = 0; r < nroles; ++r) if (q.need[r] == 0) return -1;
+    for (int i = 0; i < n_seg; ++i) if (rpr[i] > 0 && 32 / rpr[i] + 1 > 16) return -1;
+    return rfp_gemv_wmma_impl(segs, n_seg, T, st, nullptr, &q);
 }
 
 extern "C" bool rfp_ml8_repack(void * W, int rows, int K, void * tmp, hipStream_t st) {

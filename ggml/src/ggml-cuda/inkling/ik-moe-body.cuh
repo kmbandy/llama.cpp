@@ -77,6 +77,18 @@ __device__ __forceinline__ float ik_e4m3_scale(uint32_t byte) {
     return __builtin_amdgcn_cvt_f32_fp8((int)byte, 0);
 }
 
+// NVFP4 W word (u32 index) and scale byte index of (16-row tile, row n, group g, lane): C1 order, or W16 (W = true)
+template <bool W>
+__device__ __forceinline__ size_t ik_nv_wi(int NG, int tile, int g, int lane) {
+    if constexpr (W) return (((size_t)tile * (NG / 4) + (g >> 2)) * 32 + lane) * 4 + (g & 3);
+    else             return ((size_t)tile * NG + g) * 32 + lane;
+}
+template <bool W>
+__device__ __forceinline__ size_t ik_nv_si(int N, int NG, int g, int n) {
+    if constexpr (W) return (((size_t)(n >> 4) * (NG / 4) + (g >> 2)) * 16 + (n & 15)) * 4 + (g & 3);
+    else             return (size_t)g * N + n;
+}
+
 // Scratch of the grouped path: per-pair down outputs [P][D]. Shared by ik_moe_dn_grp (legacy, ik-moe.cu) and the
 // combine body below; declared here so both see the same object within this translation unit.
 __device__ float ik_dn_out[(size_t)IK_MAXP * IK_D];         // per-pair down outputs [P][D]
@@ -126,7 +138,7 @@ __device__ __forceinline__ void ikf_moe_gu_body(const ikf_moe_gu_args& a, const 
 
     float ag = 0.f, au = 0.f;   // partial sums over this wave's groups, K half hh, row r
 
-    if constexpr (ET == IKF_E_NVFP4R) {
+    if constexpr (ET != IKF_E_ML8FP8) {
         const uint32_t* __restrict__ Wp = reinterpret_cast<const uint32_t*>(blob);
         const uint8_t* __restrict__ Ws = blob + nvfp4r_off_s(N, D);
         uint32_t wg[GPW], wu[GPW];
@@ -134,10 +146,10 @@ __device__ __forceinline__ void ikf_moe_gu_body(const ikf_moe_gu_args& a, const 
 #pragma unroll
         for (int i = 0; i < GPW; i++) {
             const int g = g0 + i;
-            wg[i] = Wp[((size_t)tile_g * NG + g) * 32 + lane];
-            wu[i] = Wp[((size_t)tile_u * NG + g) * 32 + lane];
-            sg[i] = Ws[(size_t)g * N + ng];
-            su[i] = Ws[(size_t)g * N + nu];
+            wg[i] = Wp[ik_nv_wi<ET == IKF_E_NVFP4W>(NG, tile_g, g, lane)];
+            wu[i] = Wp[ik_nv_wi<ET == IKF_E_NVFP4W>(NG, tile_u, g, lane)];
+            sg[i] = Ws[ik_nv_si<ET == IKF_E_NVFP4W>(N, NG, g, ng)];
+            su[i] = Ws[ik_nv_si<ET == IKF_E_NVFP4W>(N, NG, g, nu)];
         }
 #pragma unroll
         for (int i = 0; i < GPW; i++) {
@@ -201,7 +213,7 @@ __device__ __forceinline__ void ikf_moe_gu_body(const ikf_moe_gu_args& a, const 
             G += s.s_g[i][tid];
             U += s.s_u[i][tid];
         }
-        if constexpr (ET == IKF_E_NVFP4R) {
+        if constexpr (ET != IKF_E_ML8FP8) {
             // per-row global multiplier G[n] = scale2 of this expert
             const float* __restrict__ Gs = reinterpret_cast<const float*>(blob + nvfp4r_off_g(N, D));
             G *= Gs[ng];
@@ -269,7 +281,7 @@ __device__ __forceinline__ void ikf_moe_dn_body(const ikf_moe_dn_args& a, const 
         const float* __restrict__ hr = &s.s_h[wave][8 * hh];
         float a_slot = 0.f;
 
-        if constexpr (ET == IKF_E_NVFP4R) {
+        if constexpr (ET != IKF_E_ML8FP8) {
             const uint32_t* __restrict__ Wp = reinterpret_cast<const uint32_t*>(blob);
             const uint8_t* __restrict__ Ws = blob + nvfp4r_off_s(N, F);
 #pragma unroll 1   // chunks stay rolled: unrolled, the compiler hoists all loads (256 VGPR, spills)
@@ -278,8 +290,8 @@ __device__ __forceinline__ void ikf_moe_dn_body(const ikf_moe_dn_args& a, const 
 #pragma unroll
                 for (int i = 0; i < IK_DN_CHUNK; i++) {
                     const int g = c * IK_DN_CHUNK + i;
-                    wq[i] = Wp[((size_t)rt * NG + g) * 32 + lane];
-                    sc[i] = Ws[(size_t)g * N + n];
+                    wq[i] = Wp[ik_nv_wi<ET == IKF_E_NVFP4W>(NG, rt, g, lane)];
+                    sc[i] = Ws[ik_nv_si<ET == IKF_E_NVFP4W>(N, NG, g, n)];
                 }
 #pragma unroll
                 for (int i = 0; i < IK_DN_CHUNK; i++) {

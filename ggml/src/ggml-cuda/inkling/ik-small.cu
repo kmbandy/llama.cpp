@@ -744,6 +744,30 @@ extern "C" float * ikf_pm_wo_part_addr() {
 // epilogue). Same arguments as ikf_post_mix_cs, plus the WO segment. Returns -1 with nothing launched when the shape is not
 // on the WMMA route of ikf_gemv_multi (the caller runs the plain GEMV + post mix), 1 done, 0 failed.
 extern "C" int rfp_gemv_wmma_pm(const void * segs, int n_seg, int T, hipStream_t st, const void * pm);
+extern "C" int rfp_gemv_wmma_qkvprep(const void * segs, int n_seg, int T, const void * pa, const int * base, const int * rpr,
+                                     hipStream_t st);
+
+// IKF_QKV_PREP: the qkv multi-segment GEMV (all segments in the WMMA launch) with the attention prep folded in. Same prep
+// arithmetic as ikf_attn_prep_fq_k / ikf_attn_prep_k (bf16 KV). Returns -1 with nothing launched when not supported (the
+// caller then runs ikf_gemv_multi + ikf_attn_prep).
+extern "C" int ikf_qkv_prep(const ikf_seg * segs, int n_seg, const int * base, const int * rpr, int T,
+                            const struct ikf_attn_prep_args * a, hipStream_t st) {
+    if (IK_REC || !segs || !a || T < 17 || T > 32 || T > IKF_MS_T || !a->ms) return -1;
+    if (!a->q || !a->k || !a->v || !a->r || !a->k_conv_w || !a->v_conv_w || !a->q_clip_w || !a->rel_clip_w ||
+        !a->conv_state || !a->k_cache || !a->v_cache || !a->pos || !a->q_out || !a->r_out) return -1;
+    if (!a->is_swa && (!a->kdyn || !a->vdyn)) return -1;
+    if (a->hd != 128 || a->n_rel < 1 || a->n_rel > 32 || a->L < 2 || a->L > IKS_MAXL || a->kv_rot != 0 ||
+        a->n_head_kv <= 0 || a->n_head <= 0 || a->cap <= 0 || a->log_scale_floor <= 0) return -1;
+    const int C = a->n_head_kv * a->hd;
+    if (a->kv_fmt == IKF_KV_ML8_4) {
+        if (a->kv_sc != 2 || !a->k_lut || !a->v_lut || C % 256 != 0 || !ikf_kvq_fuse_on()) return -1;
+    } else if (a->kv_fmt != IKF_KV_BF16) {
+        return -1;
+    }
+    for (int i = 0; i < n_seg; ++i)
+        if (segs[i].wtype != IKF_W_BF16 && segs[i].wtype != IKF_W_ML8) return -1;
+    return rfp_gemv_wmma_qkvprep(segs, n_seg, T, a, base, rpr, st);
+}
 extern "C" int ikf_wo_post_mix(const ikf_seg * segs, int n_seg, const float * x, const float * conv_w, float * conv_state,
                                int ch_offset, int n_ch_state, int L, const float * res, float * z, float * copy,
                                const float * const * states, int n_states, const float * query, int n_q, const float * msg,
