@@ -137,6 +137,48 @@ __global__ void __launch_bounds__(DF_BLK) df_embed_k(const int32_t * anchors, co
 
 // per (row, head): RMS norm over hd, NEOX rope on the pair (d, d + hd/2). Writes q (roped), k (roped, f16 block cache),
 // v (f16 block cache, no norm). One block of hd threads per row.
+// one workgroup per (row, head): the per-head body of df_qkv_prep_k (heads 0..nq-1 = q, nq.. = kv), same math, no
+// serial loop over the 32 heads of a row
+__global__ void __launch_bounds__(DF_HD) df_qkv_prep2_k(const float * q, const float * k, const float * v,
+        const float * qn, const float * kn, const int32_t * pos, int nq, int nkv, float eps, float base,
+        float * qr, __half * kblk, __half * vblk) {
+    __shared__ float sh[DF_HD];
+    __shared__ float red[DF_HD];
+    const int r = blockIdx.x, hh = blockIdx.y, d = threadIdx.x;
+    const float p = (float) pos[r];
+    const float th_scale = powf(base, -2.0f * (float) (d & 63) / (float) DF_HD);
+    if (hh < nq) {
+        const int h = hh;
+        const size_t off = (size_t) r * nq * DF_HD + h * DF_HD;
+        const float val = q[off + d];
+        const float ss  = df_block_sum<DF_HD>(val * val, red);
+        sh[d] = val * rsqrtf(ss / (float) DF_HD + eps) * qn[d];
+        __syncthreads();
+        if (d < 64) {
+            const float th = p * th_scale;
+            const float c = cosf(th), s = sinf(th);
+            const float x0 = sh[d], x1 = sh[d + 64];
+            qr[off + d]      = x0 * c - x1 * s;
+            qr[off + d + 64] = x0 * s + x1 * c;
+        }
+    } else {
+        const int h = hh - nq;
+        const size_t off = (size_t) r * nkv * DF_HD + h * DF_HD;
+        const float val = k[off + d];
+        const float ss  = df_block_sum<DF_HD>(val * val, red);
+        sh[d] = val * rsqrtf(ss / (float) DF_HD + eps) * kn[d];
+        __syncthreads();
+        if (d < 64) {
+            const float th = p * th_scale;
+            const float c = cosf(th), s = sinf(th);
+            const float x0 = sh[d], x1 = sh[d + 64];
+            kblk[off + d]      = __float2half(x0 * c - x1 * s);
+            kblk[off + d + 64] = __float2half(x0 * s + x1 * c);
+        }
+        vblk[off + d] = __float2half(v[off + d]);
+    }
+}
+
 __global__ void __launch_bounds__(DF_HD) df_qkv_prep_k(const float * q, const float * k, const float * v,
         const float * qn, const float * kn, const int32_t * pos, int nq, int nkv, float eps, float base,
         float * qr, __half * kblk, __half * vblk) {
@@ -777,7 +819,7 @@ extern "C" int dspark_fast_run(const dspark_fast_args * a) {
             df_seg(L.wv, nkv * a->hd, E, s.xn, E, s.vb, nkv * a->hd, 0, df_ml8_on(), st),
         };
         if (!df_gemv(qkv, 3, T)) { return -5; }
-        df_qkv_prep_k<<<T, DF_HD, 0, st>>>(s.qb, s.kb, s.vb, (const float *) L.q_norm, (const float *) L.k_norm,
+        df_qkv_prep2_k<<<dim3(T, nh + nkv), DF_HD, 0, st>>>(s.qb, s.kb, s.vb, (const float *) L.q_norm, (const float *) L.k_norm,
                 s.d_pos, nh, nkv, a->eps, base, s.qr, s.kblk, s.vblk);
         static const bool attn_old = [] { const char * e = getenv("DSPARK_FAST_ATTN_OLD"); return e && atoi(e) != 0; }();
         if (!attn_old && W * (nh / nkv) <= DF_AMAXR && nh % nkv == 0) {

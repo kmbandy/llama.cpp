@@ -101,6 +101,69 @@ __global__ void __launch_bounds__(256) ikf_argmax_k(const ikf_argmax_args a) {
     }
 }
 
+// IKF_ARGMAX_SPLIT=1: each row split over IKF_AMX_S blocks (float4 loads), partial (max, first index) per block, the
+// last block of a row combines the IKF_AMX_S partials. Same rule as ikf_argmax_k (larger value wins, ties to the lower
+// index, NaN never wins), so the same index. One block per row kept only 20 of 64 CUs busy on 20 x 201024 logits.
+#define IKF_AMX_S 32
+__device__ float        ikf_amx_v[IKF_MAX_CHUNK * IKF_AMX_S];
+__device__ int          ikf_amx_i[IKF_MAX_CHUNK * IKF_AMX_S];
+__device__ unsigned int ikf_amx_ctr[IKF_MAX_CHUNK];
+__device__ __forceinline__ void ikf_amx_take(float & bv, int & bi, float v, int i) {
+    if (v > bv || (v == bv && i < bi)) { bv = v; bi = i; }
+}
+__global__ void __launch_bounds__(256) ikf_argmax_split_k(const ikf_argmax_args a) {
+    __shared__ float sv[256];
+    __shared__ int   si[256];
+    __shared__ int   s_last;
+    const int c = blockIdx.x, row = blockIdx.y, t = threadIdx.x;
+    const float * x = a.x + (size_t) row * (size_t) a.V;
+    const int V4 = a.V / 4;
+    const int per = (V4 + IKF_AMX_S - 1) / IKF_AMX_S;
+    const int q0 = c * per, q1 = min(V4, q0 + per);
+    float best = -__builtin_inff();
+    int   bi   = 0x7fffffff;
+    const float4 * x4 = reinterpret_cast<const float4 *>(x);
+    for (int q = q0 + t; q < q1; q += 256) {
+        const float4 v = x4[q];
+        const int i0 = 4 * q;
+        if (v.x > best) { best = v.x; bi = i0; }
+        if (v.y > best) { best = v.y; bi = i0 + 1; }
+        if (v.z > best) { best = v.z; bi = i0 + 2; }
+        if (v.w > best) { best = v.w; bi = i0 + 3; }
+    }
+    if (c == IKF_AMX_S - 1) {   // tail elements past the last float4
+        for (int i = 4 * V4 + t; i < a.V; i += 256) {
+            const float v = x[i];
+            if (v > best) { best = v; bi = i; }
+        }
+    }
+    sv[t] = best;
+    si[t] = bi;
+    __syncthreads();
+    for (int s2 = 128; s2 > 0; s2 >>= 1) {
+        if (t < s2) ikf_amx_take(sv[t], si[t], sv[t + s2], si[t + s2]);
+        __syncthreads();
+    }
+    if (t == 0) {
+        ikf_amx_v[row * IKF_AMX_S + c] = sv[0];
+        ikf_amx_i[row * IKF_AMX_S + c] = si[0];
+        __threadfence();
+        const unsigned int prev = __hip_atomic_fetch_add(&ikf_amx_ctr[row], 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
+        s_last = prev + 1u == (unsigned int) IKF_AMX_S;
+    }
+    __syncthreads();
+    if (!s_last || t != 0) return;
+    __threadfence();
+    float bv = -__builtin_inff();
+    int   bj = 0x7fffffff;
+    for (int k = 0; k < IKF_AMX_S; ++k)
+        ikf_amx_take(bv, bj, ((const volatile float *) ikf_amx_v)[row * IKF_AMX_S + k], ((const volatile int *) ikf_amx_i)[row * IKF_AMX_S + k]);
+    const int r = bj == 0x7fffffff ? 0 : bj;
+    a.out[row] = r;
+    if (a.tok && row == 0) a.tok[0] = r;
+    __hip_atomic_store(&ikf_amx_ctr[row], 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+}
+
 } // namespace
 
 extern "C" {
@@ -113,6 +176,11 @@ bool ikf_argmax_rows(const float * x, int n, int V, int32_t * out, int32_t * tok
         return false;
     }
     const ikf_argmax_args a{x, out, tok, V};
+    static const bool split = [] { const char * e = getenv("IKF_ARGMAX_SPLIT"); return e && atoi(e) == 1; }();
+    if (split && n <= IKF_MAX_CHUNK && V >= 4 * IKF_AMX_S * 256 && ((uintptr_t) x & 15) == 0 && (V % 4) == 0) {
+        hipLaunchKernelGGL(ikf_argmax_split_k, dim3(IKF_AMX_S, n), dim3(256), 0, st, a);
+        return hipGetLastError() == hipSuccess;
+    }
     hipLaunchKernelGGL(ikf_argmax_k, dim3(n), dim3(256), 0, st, a);
     return hipGetLastError() == hipSuccess;
 }
