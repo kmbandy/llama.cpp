@@ -1,0 +1,25 @@
+Attribution: r9700-stack
+
+Project:   r9700-stack
+URL:       https://github.com/bkvargyas/r9700-stack
+Commit:    23c3665
+Copyright: Copyright 2026 Brian Vargyas
+License:   Apache-2.0 (full text in LICENSE-r9700-stack-Apache-2.0 in this directory)
+
+Files in this repository derived from r9700-stack (each marked "Ported from" at the top):
+  ggml/src/ggml-cuda/aiter-integration/rdna4_fp8_gemm/gemm_nvfp4_radiance.hip
+      from kernels/r9k_moe_mxfp4a8.hip
+  ggml/src/ggml-cuda/aiter-integration/rdna4_fp8_gemm/nvfp4_radiance_align.hip
+      from kernels/r9k_moe_route.hip
+  ggml/src/ggml-cuda/aiter-integration/rdna4_fp8_gemm/nvfp4_radiance_repack.hip
+      from r9700_vllm/kernels/moe.py and r9700_vllm/quant/nvfp4.py
+  ggml/src/ggml-cuda/aiter-integration/rdna4_fp8_gemm/nvfp4_radiance_layout.h
+      from r9700_vllm/kernels/moe.py
+  ggml/src/ggml-cuda/aiter-integration/rdna4_fp8_gemm/gemm_nvfp4_radiance_moe.hip
+      from kernels/r9k_moe_mxfp4a8.hip (moe_launch) and r9700_vllm/kernels/moe.py
+
+Upstream NOTICE item 2 (applies to the ported MoE GEMM sources): kernels/r9k_moe_mxfp4a8.hip and
+r9700_vllm/kernels/moe.py were earlier described as derived from libr4d by StillDeadcode
+(https://codeberg.org/StillDeadcode/libr4d). A 2026-09-22 audit found no authored content taken from
+libr4d, and these files are Apache-2.0. This project ports only the NVFP4 decode/prefill path and does not
+use libr4d's folded-exponent method.

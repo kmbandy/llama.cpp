@@ -861,6 +861,33 @@ int main(int argc, char ** argv) {
         return 0;
     }
 
+    if (argc > 1 && std::string(argv[1]) == "--inkling") {
+        // Inkling-2-Mini MoE shapes (n_as=128, n_used=8). Only run with --inkling: device allocations of a few
+        // hundred MB per case and an fp64 reference per sampled row make these too slow for the default run.
+        // gate;up pair: N=1152 per half, K=2304, one shared activation row (src1_ne1=1), as in the FFN gate/up.
+        // down: N=2304, K=1152, per-expert activation (src1_ne1=n_used).
+        const int64_t ink_ntok[] = { 1, 2, 8, 64, 512, 4096 };
+        std::vector<row_result> ink;
+        printf("\nINKLING rel RMS vs fp64 reference (flagged radiance | stock MXFP4), bound %.4f\n", kBound);
+        printf("| %-74s | %12s | %12s | result\n", "case", "radiance", "stock");
+        for (int64_t nt : ink_ntok) {
+            ink.push_back(pair_case(1152, 2304, 128, 8, nt, true, true));
+            print_row(ink.back());
+            fflush(stdout);
+        }
+        for (int64_t nt : ink_ntok) {
+            ink.push_back(mul_mat_id_case(2304, 1152, 128, 8, nt, false));
+            print_row(ink.back());
+            fflush(stdout);
+        }
+        int n_pass = 0, n_fail = 0, n_skip = 0;
+        for (const auto & r : ink) {
+            if (r.skip) n_skip++; else if (r.pass) n_pass++; else n_fail++;
+        }
+        printf("\n%d PASS, %d FAIL, %d SKIP (of %zu inkling cases)\n", n_pass, n_fail, n_skip, ink.size());
+        return n_fail == 0 ? 0 : 1;
+    }
+
     std::vector<row_result> rows;
     printf("\nrel RMS vs fp64 reference (flagged radiance | stock MXFP4; ROUNDTRIP rows: differing bytes), bound %.4f\n", kBound);
     printf("| %-74s | %12s | %12s | result\n", "case", "radiance", "stock");

@@ -12,6 +12,8 @@
 #include "ggml-cuda/acc.cuh"
 #include "ggml-cuda/add-id.cuh"
 #include "ggml-cuda/mxfp4-radiance.cuh"
+#include "ggml-cuda/nvfp4-radiance.cuh"
+#include "ggml-cuda/ml8fp8-moe.cuh"
 #include "ggml-cuda/arange.cuh"
 #include "ggml-cuda/argmax.cuh"
 #include "ggml-cuda/argsort.cuh"
@@ -47,6 +49,16 @@
 #include "ggml-cuda/wp-ml8-phased.cuh"     // WP_LOCAL_PHASED (definitions; included only here)
 #endif
 #include "ggml-ml8.h"  // FP8_B128 phase 2: GGML_FP8_QUANT_ROT_KIND_* constants
+
+// ML8_FP8 weights flagged GGML_TENSOR_FLAG_ML8_FP8_MOE hold the radiance MoE blob, not block_ml8_fp8: only the
+// ml8fp8-moe.cu path may read them. Inplace/repack ML8 paths below must skip them (they are 3-D, so the in-place
+// registry would decline anyway; the guard makes that explicit).
+static inline bool ggml_cuda_is_ml8_fp8_moe(const ggml_tensor * t) {
+    return t != nullptr && t->type == GGML_TYPE_ML8_FP8 && (t->flags & GGML_TENSOR_FLAG_ML8_FP8_MOE);
+}
+static inline bool ggml_cuda_ml8_inplace_ok(const ggml_tensor * t) {
+    return !ggml_cuda_is_ml8_fp8_moe(t) && ggml_cuda_ml8_inplace_eligible(t);
+}
 #if defined(GGML_HIP_R4D_MOE)
 #include "ggml-cuda/r4d-moe/ggml-r4d-moe.h"
 
@@ -2864,7 +2876,7 @@ static void ggml_backend_cuda_buffer_set_tensor(ggml_backend_buffer_t buffer, gg
     const bool stage_fits = g_cuda_input_stage_cur != nullptr && stage_aligned <= k_stage_max_tensor &&
                             g_cuda_input_stage_cur->off + stage_aligned <= k_stage_max_half;
     const bool input_scope = g_cuda_input_stream != nullptr && g_cuda_input_device == ctx->device &&
-                             !ggml_cuda_ml8_inplace_eligible(tensor);
+                             !ggml_cuda_ml8_inplace_ok(tensor);
     if (input_scope && stage_fits) {
         ggml_cuda_input_stage * st = g_cuda_input_stage_cur;
         st->want = std::max(st->want, st->off + stage_aligned);
@@ -2898,7 +2910,7 @@ static void ggml_backend_cuda_buffer_set_tensor(ggml_backend_buffer_t buffer, gg
     // to the caller. Cost is not negligible for large transfers (e.g. 12.2 MB
     // expert pages) — that was true only for the KB-sized activations this
     // comment originally described.
-    if (ggml_cuda_ml8_inplace_eligible(tensor)) {
+    if (ggml_cuda_ml8_inplace_ok(tensor)) {
         ggml_cuda_ml8_inplace_set(cudaStreamPerThread, tensor, data, offset, size, 1, size, size);
         return;
     }
@@ -2916,7 +2928,7 @@ static void ggml_backend_cuda_buffer_get_tensor(ggml_backend_buffer_t buffer, co
                 ctx->device, tensor->name, ggml_op_name(tensor->op), size, offset,
                 (long long) tensor->ne[0], (long long) tensor->ne[1], (long long) tensor->ne[2], (long long) tensor->ne[3]);
     }
-    if (ggml_cuda_ml8_inplace_eligible(tensor)) {
+    if (ggml_cuda_ml8_inplace_ok(tensor)) {
         ggml_cuda_ml8_inplace_get(cudaStreamPerThread, tensor, data, offset, size);
         return;
     }
@@ -2929,7 +2941,7 @@ static void ggml_backend_cuda_buffer_set_tensor_2d(ggml_backend_buffer_t buffer,
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *) buffer->context;
 
     ggml_cuda_set_device(ctx->device);
-    if (ggml_cuda_ml8_inplace_eligible(tensor)) {
+    if (ggml_cuda_ml8_inplace_ok(tensor)) {
         ggml_cuda_ml8_inplace_set(cudaStreamPerThread, tensor, data, offset, size, n_copies, stride_tensor, stride_data);
         return;
     }
@@ -2944,7 +2956,7 @@ static void ggml_backend_cuda_buffer_get_tensor_2d(ggml_backend_buffer_t buffer,
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *)buffer->context;
 
     ggml_cuda_set_device(ctx->device);
-    if (ggml_cuda_ml8_inplace_eligible(tensor)) {
+    if (ggml_cuda_ml8_inplace_ok(tensor)) {
         // Strided read of an in-place tensor: unpack per row (load-time / test only).
         for (size_t i = 0; i < n_copies; i++) {
             ggml_cuda_ml8_inplace_get(cudaStreamPerThread, tensor, (char *) data + i * stride_data, offset + i * stride_tensor, size);
@@ -3019,7 +3031,7 @@ static bool ggml_backend_cuda_buffer_cpy_tensor(ggml_backend_buffer_t buffer, co
         const int src_physical = ggml_cuda_get_physical_device(src_ctx->device);
         const int dst_physical = ggml_cuda_get_physical_device(dst_ctx->device);
         if (src_physical == dst_physical) {
-            if (ggml_cuda_ml8_inplace_is_packed(src->data) && ggml_cuda_ml8_inplace_eligible(dst)) {
+            if (ggml_cuda_ml8_inplace_is_packed(src->data) && ggml_cuda_ml8_inplace_ok(dst)) {
                 CUDA_CHECK(cudaMemcpyAsync(dst->data, src->data, ggml_cuda_ml8_inplace_alloc_size(src), cudaMemcpyDeviceToDevice, cudaStreamPerThread));
                 ggml_cuda_ml8_inplace_alias(src->data, dst->data);
                 return true;
@@ -3282,6 +3294,11 @@ static size_t ggml_backend_cuda_buffer_type_get_alignment(ggml_backend_buffer_ty
     GGML_UNUSED(buft);
 }
 
+// NVFP4 weights flagged GGML_TENSOR_FLAG_NVFP4_RADIANCE hold the radiance blob, not block_nvfp4: no stock NVFP4 path may read them.
+static inline bool ggml_cuda_is_nvfp4_radiance(const ggml_tensor * t) {
+    return t != nullptr && t->type == GGML_TYPE_NVFP4 && (t->flags & GGML_TENSOR_FLAG_NVFP4_RADIANCE);
+}
+
 static size_t ggml_backend_cuda_buffer_type_get_alloc_size(ggml_backend_buffer_type_t buft, const ggml_tensor * tensor) {
     ggml_backend_cuda_buffer_type_context * buft_ctx = (ggml_backend_cuda_buffer_type_context *) buft->context;
 
@@ -3293,8 +3310,15 @@ static size_t ggml_backend_cuda_buffer_type_get_alloc_size(ggml_backend_buffer_t
     // In-place ML8_FP8: allocate the FP8-WMMA kernel layout (e4m3 [K,N] +
     // fp32 scales) instead of the on-disk block layout. No mmvq row padding
     // is needed: these weights never touch the generic quantized kernels.
-    if (ggml_cuda_ml8_inplace_eligible(tensor)) {
+    if (ggml_cuda_ml8_inplace_ok(tensor)) {
         return std::max(size, ggml_cuda_ml8_inplace_alloc_size(tensor));
+    }
+
+    // MXFP4 / NVFP4 radiance (opt-in, gfx1201): experts are packed at the per-expert stride nb[2] (the packed footprint, which
+    // is larger than the stock row layout ggml_nbytes() assumes). Reserve through the expert axis: nb[3] = n_expert*nb[2].
+    // Falls through so the quantized row padding below still applies.
+    if (tensor->flags & (GGML_TENSOR_FLAG_MXFP4_RADIANCE | GGML_TENSOR_FLAG_NVFP4_RADIANCE | GGML_TENSOR_FLAG_ML8_FP8_MOE)) {
+        size = std::max(size, (size_t) tensor->ne[3] * tensor->nb[3]);
     }
 
     // per-row FP8_QUANT_ROT may be written in the TILED layout, which pads M to 16 rows
@@ -5267,6 +5291,12 @@ static bool ggml_cuda_should_fuse_mul_mat(const ggml_tensor * ffn_up,
 
     GGML_ASSERT(ffn_up && ffn_gate && glu);
 
+    // radiance NVFP4 weights (flagged) are only run by their own MUL_MAT_ID path: never fuse them with stock kernels.
+    if (ggml_cuda_is_nvfp4_radiance(ffn_up->src[0]) || ggml_cuda_is_nvfp4_radiance(ffn_gate->src[0]) ||
+        ggml_cuda_is_ml8_fp8_moe(ffn_up->src[0]) || ggml_cuda_is_ml8_fp8_moe(ffn_gate->src[0])) {
+        return false;
+    }
+
     if (!is_mul_mat && !is_mul_mat_id) {
         return false;
     }
@@ -5468,6 +5498,10 @@ static bool ggml_cuda_should_fuse_mul_mat_vec_f(const ggml_tensor * tensor, cons
     ggml_tensor *       src1 = tensor->src[1];
     const ggml_tensor * dst  = tensor;
 
+    if (ggml_cuda_is_nvfp4_radiance(src0) || ggml_cuda_is_ml8_fp8_moe(src0)) {
+        return false;
+    }
+
     const bool is_mul_mat_id = tensor->op == GGML_OP_MUL_MAT_ID;
 
     if (tensor->op == GGML_OP_MUL_MAT && ggml_get_op_params_i32(tensor, 1) == GGML_HINT_MUL_MAT_PIN) {
@@ -5507,6 +5541,10 @@ static bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor) {
     ggml_tensor *       src0 = tensor->src[0];
     ggml_tensor *       src1 = tensor->src[1];
     const ggml_tensor * dst  = tensor;
+
+    if (ggml_cuda_is_nvfp4_radiance(src0) || ggml_cuda_is_ml8_fp8_moe(src0)) {
+        return false;
+    }
 
     const bool bad_padding_clear = ggml_backend_buffer_get_usage(src0->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE &&
                                    ggml_nbytes(src0) != ggml_backend_buffer_get_alloc_size(src0->buffer, src0) &&
@@ -5613,6 +5651,10 @@ static const ggml_tensor * ggml_cuda_get_mul_mat_scale(const ggml_tensor * scale
     if (!scale_lhs_mm && !scale_rhs_mm) {
         return nullptr;
     }
+    // the radiance NVFP4 scale2 is folded into the blob; no per-expert scale MUL is fused for flagged weights.
+    if (ggml_cuda_is_nvfp4_radiance(mm_node->src[0]) || ggml_cuda_is_ml8_fp8_moe(mm_node->src[0])) {
+        return nullptr;
+    }
 
     const ggml_tensor * scale = scale_lhs_mm ? scale_node->src[1] : scale_node->src[0];
     if ((mm_node->src[0]->type != GGML_TYPE_NVFP4 && mm_node->src[0]->type != GGML_TYPE_F8_E4M3) || scale_node->type != GGML_TYPE_F32 ||
@@ -5634,6 +5676,15 @@ static const ggml_tensor * ggml_cuda_get_mul_mat_id_scale(const ggml_tensor * re
             (scale_node->src[0] == getrows && scale_node->src[1] == mm_node))) {
         return nullptr;
     }
+    if (ggml_cuda_is_nvfp4_radiance(mm_node->src[0]) || ggml_cuda_is_ml8_fp8_moe(mm_node->src[0])) {
+        return nullptr;
+    }
+    {   // TEMP diagnostic (Inkling NVFP4 garbage bisect): disable only the per-expert scale fusion
+        static const bool off = getenv("GGML_CUDA_DISABLE_MMID_SCALE_FUSION") != nullptr;
+        if (off) {
+            return nullptr;
+        }
+    }
 
     const ggml_tensor * scale = reshape->src[0];
     if ((mm_node->src[0]->type != GGML_TYPE_NVFP4 && mm_node->src[0]->type != GGML_TYPE_F8_E4M3) || scale_node->type != GGML_TYPE_F32 ||
@@ -5651,6 +5702,11 @@ static bool ggml_cuda_mul_mat_q_fusion_matches(const ggml_tensor * up, const ggm
         const ggml_tensor * up_scale = nullptr, const ggml_tensor * gate_scale = nullptr) {
     const ggml_tensor * x_up = up->src[0];
     const ggml_tensor * y    = up->src[1];
+
+    if (ggml_cuda_is_nvfp4_radiance(x_up) || ggml_cuda_is_nvfp4_radiance(gate->src[0]) ||
+        ggml_cuda_is_ml8_fp8_moe(x_up) || ggml_cuda_is_ml8_fp8_moe(gate->src[0])) {
+        return false;
+    }
 
     if ((up->op != GGML_OP_MUL_MAT && up->op != GGML_OP_MUL_MAT_ID) || !ggml_cuda_mmq_fusion_supported(x_up->type) || y->type != GGML_TYPE_F32) {
         return false;
@@ -5735,6 +5791,10 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
         ggml_cuda_mul_mat_mxfp4_radiance(ctx, src0, src1, dst);
         return;
     }
+
+    // radiance NVFP4 weights are MUL_MAT_ID only (ggml_cuda_mul_mat_id_nvfp4_radiance); there is no dense path.
+    GGML_ASSERT(!ggml_cuda_is_nvfp4_radiance(src0) && "NVFP4 radiance weights require MUL_MAT_ID");
+    GGML_ASSERT(!ggml_cuda_is_ml8_fp8_moe(src0) && "ML8_FP8 MoE radiance weights require MUL_MAT_ID");
 
     if (ggml_cuda_op_mul_mat_use_fwht(dst) && ggml_cuda_op_fwht(ctx, src1, dst)) {
         return;
@@ -5969,6 +6029,10 @@ static bool ggml_cuda_mul_mat_id_needs_sync(const ggml_tensor * dst, const int c
     if (src0->type == GGML_TYPE_MXFP4 && (src0->flags & GGML_TENSOR_FLAG_MXFP4_RADIANCE)) {
         return false;
     }
+    // radiance NVFP4 MUL_MAT_ID is device-side as well (nvfp4-radiance.cu).
+    if (ggml_cuda_is_nvfp4_radiance(src0) || ggml_cuda_is_ml8_fp8_moe(src0)) {
+        return false;
+    }
     const bool force_mm = ggml_cuda_mul_mat_id_force_mm(src1->ne[2]) || ggml_cuda_mul_mat_id_hint_pinned(dst);
     const int warp_size = ggml_cuda_info().devices[ggml_cuda_get_device()].warp_size;
 
@@ -6018,6 +6082,19 @@ static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
     // rdna4 radiance-packed MXFP4 weights: see the note in ggml_cuda_mul_mat.
     if (src0->type == GGML_TYPE_MXFP4 && (src0->flags & GGML_TENSOR_FLAG_MXFP4_RADIANCE)) {
         ggml_cuda_mul_mat_id_mxfp4_radiance(ctx, dst);
+        return;
+    }
+
+    // rdna4 radiance-packed NVFP4 weights (GGML_TENSOR_FLAG_NVFP4_RADIANCE): see the note in ggml_cuda_mul_mat.
+    if (ggml_cuda_is_nvfp4_radiance(src0)) {
+        ggml_cuda_mul_mat_id_nvfp4_radiance(ctx, dst);
+        return;
+    }
+
+    // rdna4 radiance-packed ML8_FP8 MoE weights (GGML_TENSOR_FLAG_ML8_FP8_MOE): see the note in ggml_cuda_mul_mat.
+    // The stock per-expert slice fallback below never sees a flagged weight.
+    if (ggml_cuda_is_ml8_fp8_moe(src0)) {
+        ggml_cuda_mul_mat_id_ml8fp8_moe(ctx, dst);
         return;
     }
 
@@ -6909,7 +6986,7 @@ static void ggml_backend_cuda_set_tensor_async(ggml_backend_t backend, ggml_tens
     GGML_ASSERT(buf->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) && "unsupported buffer type");
 
     ggml_cuda_set_device(cuda_ctx->device);
-    if (ggml_cuda_ml8_inplace_eligible(tensor)) {
+    if (ggml_cuda_ml8_inplace_ok(tensor)) {
         ggml_cuda_ml8_inplace_set(cuda_ctx->stream(), tensor, data, offset, size, 1, size, size);
         return;
     }
@@ -17543,6 +17620,13 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
         }
     }
 
+    // ML8_FP8 MoE radiance blobs (flagged) are read only by ML8FP8 MUL_MAT_ID (ml8fp8-moe.cu): decline every other op.
+    for (int i = 0; i < GGML_MAX_SRC; ++i) {
+        if (op->src[i] != nullptr && ggml_cuda_is_ml8_fp8_moe(op->src[i]) && op->op != GGML_OP_MUL_MAT_ID) {
+            return false;
+        }
+    }
+
     switch (op->op) {
         case GGML_OP_UNARY:
             switch (ggml_get_unary_op(op)) {
@@ -17609,6 +17693,12 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                 struct ggml_tensor * b = op->src[1];
                 if (a->type == GGML_TYPE_MXFP4 && (a->flags & GGML_TENSOR_FLAG_MXFP4_RADIANCE)) {
                     return ggml_cuda_mxfp4_radiance_supports_op(op, ggml_cuda_info().devices[dev_ctx->device].cc);
+                }
+                if (ggml_cuda_is_nvfp4_radiance(a)) {
+                    return ggml_cuda_nvfp4_radiance_supports_op(op, ggml_cuda_info().devices[dev_ctx->device].cc);
+                }
+                if (ggml_cuda_is_ml8_fp8_moe(a)) {
+                    return ggml_cuda_ml8fp8_moe_supports_op(op, ggml_cuda_info().devices[dev_ctx->device].cc);
                 }
                 if (a->nb[0] != ggml_element_size(a) || b->nb[0] != ggml_element_size(b)) {
                     return false; // TODO this could in principle be implemented though currently there is no use case.
@@ -18721,8 +18811,25 @@ static void ggml_backend_cuda_set_input_backend(ggml_backend_t backend) {
     ggml_cuda_input_stage_begin(*g_cuda_input_stage_cur);
 }
 
+#ifdef GGML_HIP_INKLING
+extern "C" void * ikf_proc_address(const char * name);
+extern "C" void * rfp_proc_address(const char * name);
+extern "C" void * dspark_fast_proc_address(const char * name);
+#endif
+
 static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     GGML_UNUSED(reg);
+#ifdef GGML_HIP_INKLING
+    if (void * p = ikf_proc_address(name)) {
+        return p;
+    }
+    if (void * p = rfp_proc_address(name)) {
+        return p;
+    }
+    if (void * p = dspark_fast_proc_address(name)) {
+        return p;
+    }
+#endif
 #ifdef USE_CUDA_GRAPH
     if (strcmp(name, "ggml_backend_cuda_wp_split_will_replay") == 0) {
         return (void *)ggml_backend_cuda_wp_split_will_replay;
@@ -18739,6 +18846,24 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_cuda_mxfp4_radiance_unpack") == 0) {
         return (void *)ggml_backend_cuda_mxfp4_radiance_unpack;
+    }
+    if (strcmp(name, "ggml_backend_cuda_nvfp4_radiance_available") == 0) {
+        return (void *)ggml_backend_cuda_nvfp4_radiance_available;
+    }
+    if (strcmp(name, "ggml_backend_cuda_nvfp4_radiance_repack") == 0) {
+        return (void *)ggml_backend_cuda_nvfp4_radiance_repack;
+    }
+    if (strcmp(name, "ggml_backend_cuda_nvfp4_radiance_packed_bytes") == 0) {
+        return (void *)ggml_backend_cuda_nvfp4_radiance_packed_bytes;
+    }
+    if (strcmp(name, "ggml_backend_cuda_ml8fp8_moe_available") == 0) {
+        return (void *)ggml_backend_cuda_ml8fp8_moe_available;
+    }
+    if (strcmp(name, "ggml_backend_cuda_ml8fp8_moe_repack") == 0) {
+        return (void *)ggml_backend_cuda_ml8fp8_moe_repack;
+    }
+    if (strcmp(name, "ggml_backend_cuda_ml8fp8_moe_packed_bytes") == 0) {
+        return (void *)ggml_backend_cuda_ml8fp8_moe_packed_bytes;
     }
     if (strcmp(name, "ggml_backend_cuda_wp_mxfp4_radiance_stage_reader") == 0) {
         return (void *)ggml_backend_cuda_wp_mxfp4_radiance_stage_reader;

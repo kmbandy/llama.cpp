@@ -722,6 +722,18 @@ extern "C" {
         // ...GGML_TYPE_ML8_FP8 bytes already in radiance fp8a8 layout (wq, then ws; see ml8-radiance-convert).
         //    Uploaded raw (no trfeed pack) and registered as converted by ggml-cuda; needs MT_ML8_FP8_RADIANCE=1.
         GGML_TENSOR_FLAG_ML8_RADIANCE_PRE = 256,
+        // ...GGML_TYPE_NVFP4 bytes are the rdna4 radiance packed layout (nvfp4_radiance_layout.h, contract C1), not
+        //    block_nvfp4. Type stays GGML_TYPE_NVFP4 with ne = [K, N, E]. For 3D (MUL_MAT_ID) weights, expert e's blob
+        //    starts at data + e*nb[2], and nb[2] = packed bytes per expert (nb[3] = E*nb[2]). The per-expert scale2 is
+        //    folded into the blob, so the graph must not multiply by it. Only MUL_MAT_ID is supported, and only
+        //    ggml-cuda on gfx1201 reads it; other backends and the stock NVFP4 paths must not see this flag.
+        GGML_TENSOR_FLAG_NVFP4_RADIANCE = 512,
+        // ...GGML_TYPE_ML8_FP8 bytes are the rdna4 radiance MoE layout (ml8fp8_moe_layout.h, contract M1), not block_ml8_fp8.
+        //    Type stays GGML_TYPE_ML8_FP8 with ne = [K, N, E]. For 3D (MUL_MAT_ID) weights, expert e's blob starts at
+        //    data + e*nb[2] (nb[2] = packed bytes per expert, nb[3] = E*nb[2]). No per-expert scale multiplier exists, so
+        //    the graph must not apply any extra scale. Only MUL_MAT_ID is supported, and only ggml-cuda on gfx1201 reads it;
+        //    other backends and the stock ML8_FP8 paths must not see this flag.
+        GGML_TENSOR_FLAG_ML8_FP8_MOE = 1024,
     };
 
     enum ggml_tri_type {

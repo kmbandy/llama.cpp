@@ -422,6 +422,9 @@ void llama_model_inkling2::graph::build_output(ggml_tensor * cur, const std::vec
     cur = ggml_reshape_2d(ctx0, mix(blocks, cur, model.output_res_query), n_embd, n_tokens);
     cur = build_norm(cur, model.output_norm, nullptr, LLM_NORM_RMS, -1);
 
+    // DSpark tap id n_layer(): final normed hidden, all rows of the batch
+    res->t_layer_inp[hparams.n_layer()] = cur;
+
     if (inp_out_ids) {
         cur = ggml_get_rows(ctx0, cur, inp_out_ids);
     }

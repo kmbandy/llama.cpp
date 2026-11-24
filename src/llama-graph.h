@@ -1320,6 +1320,7 @@ public:
     ggml_tensor * get_inp_tokens()  const { return t_inp_tokens; }
     ggml_tensor * get_logits()      const { return t_logits; }
     ggml_tensor * get_argmax()      const { return t_argmax; }
+    ggml_tensor * get_dspark_conf() const { return t_dspark_conf; } // DSPARK_PROXY_CONF: F32 [n_outputs], prob of t_argmax
     ggml_tensor * get_topk_ids()    const { return t_topk_ids; }  // LLAMA_GPU_TOPK: I32 [Kc, n_outputs]
     ggml_tensor * get_topk_vals()   const { return t_topk_vals; } // LLAMA_GPU_TOPK: F32 [Kc, n_outputs], logits at get_topk_ids
     ggml_tensor * get_embd()        const { return t_embd; }
@@ -1390,6 +1391,7 @@ public:
     bool layer_inp_skipped = false;
 
     ggml_tensor * t_argmax = nullptr; // LLAMA_GPU_ARGMAX: I32 [n_outputs]
+    ggml_tensor * t_dspark_conf = nullptr; // DSPARK_PROXY_CONF: F32 [n_outputs], softmax prob of each t_argmax id
     ggml_tensor * t_topk_ids  = nullptr; // LLAMA_GPU_TOPK: I32 [Kc, n_outputs] top-Kc ids of the logits
     ggml_tensor * t_topk_vals = nullptr; // LLAMA_GPU_TOPK: F32 [Kc, n_outputs] logits at t_topk_ids (bit-exact)
 

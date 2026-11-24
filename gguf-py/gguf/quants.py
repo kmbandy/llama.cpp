@@ -835,6 +835,14 @@ class F8_E4M3(__Quant, qtype=GGMLQuantizationType.F8_E4M3):
         return values.astype(np.float32, copy=False)
 
 
+class ML8_FP8(__Quant, qtype=GGMLQuantizationType.ML8_FP8):
+    # block_ml8_fp8: fp16 scale (little-endian), then 32 e4m3 bytes
+    @classmethod
+    def dequantize_blocks(cls, blocks: np.ndarray) -> np.ndarray:
+        scale = np.ascontiguousarray(blocks[:, :2]).view(np.float16).astype(np.float32)
+        return F8_E4M3.dequantize_blocks(blocks[:, 2:]) * scale
+
+
 class IQ2_XXS(__Quant, qtype=GGMLQuantizationType.IQ2_XXS):
     ksigns: bytes = (
         b"\x00\x81\x82\x03\x84\x05\x06\x87\x88\x09\x0a\x8b\x0c\x8d\x8e\x0f"

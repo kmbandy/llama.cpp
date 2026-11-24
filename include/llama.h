@@ -1472,6 +1472,12 @@ extern "C" {
     // first index on ties). LLAMA_TOKEN_NULL when not available for this output.
     LLAMA_API llama_token llama_get_argmax_ith(struct llama_context * ctx, int32_t i);
 
+    // DSPARK_PROXY_CONF=<p>: softmax probability of output i's argmax id (same graph, same row). -1 when not produced
+    LLAMA_API float llama_get_dspark_conf_ith(struct llama_context * ctx, int32_t i);
+
+    // DSPARK_PROXY_CONF: out[i] = llama_get_dspark_conf_ith(ctx, i) for i in [0, n), one synchronize for all rows
+    LLAMA_API void llama_get_dspark_conf(struct llama_context * ctx, float * out, int32_t n);
+
     // LLAMA_GPU_TOPK: the graph's top-Kc candidates of output i, as ids and their exact logits (unordered).
     // Writes min(n, Kc) entries when ids and vals are non-null. Returns Kc, or 0 when not available for this
     // output (llama_get_logits_ith is always valid). Pass ids = vals = NULL to query Kc. Does not materialize

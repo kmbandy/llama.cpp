@@ -1807,7 +1807,13 @@ bool ggml_cuda_ml8_inplace_eligible(const ggml_tensor * t) {
     }
     static const bool disabled = [] {
         const char * e = getenv("WP_ML8_INPLACE");
-        return e != nullptr && atoi(e) == 0;
+        if (e != nullptr && atoi(e) == 0) {
+            return true;
+        }
+        // RDNA4_INKLING_FAST=1: the Inkling fast path reads 2-D ML8_FP8 weights in their on-disk block layout and
+        // repacks them itself (llama-inkling-fast.cpp, ikf_ml8_repack); the in-place FP8-WMMA layout would corrupt that
+        const char * f = getenv("RDNA4_INKLING_FAST");
+        return f != nullptr && strcmp(f, "1") == 0;
     }();
     if (disabled || t == nullptr || t->view_src != nullptr) {
         return false;

@@ -182,6 +182,9 @@ class Keys:
         TARGET_HIDDEN_SIZE                = "{arch}.target_hidden_size"
         BLOCK_SIZE                        = "{arch}.block_size"
         DFLASH_HC_MULT                    = "{arch}.hc_mult"
+        MARKOV_RANK                       = "{arch}.markov_rank"
+        MARKOV_HEAD_TYPE                  = "{arch}.markov_head_type"
+        TARGET_LAYER_IDS_RAW              = "{arch}.target_layer_ids_raw"  # untransformed mtp_config ids (no +1 shift)
         CONV_KERNEL_SIZE                  = "{arch}.conv_kernel_size"
         CONV_GROUP_SIZE                   = "{arch}.conv_group_size"
         SELECTOR_RANK                     = "{arch}.selector_rank"
@@ -1568,6 +1571,13 @@ class MODEL_TENSOR(IntEnum):
     DFLASH_SELECTOR_PREV   = auto()
     DFLASH_SELECTOR_NEXT   = auto()
     DFLASH_SELECTOR_HIDDEN = auto()
+    DFLASH_DFLARE_NORM     = auto()  # per-layer RMSNorm of alpha-mixed target taps (ctx path)
+    DFLASH_K_PROJ_CTX      = auto()  # ctx K projection (target taps -> draft KV cache)
+    DFLASH_V_PROJ_CTX      = auto()  # ctx V projection
+    DFLASH_K_NORM_CTX      = auto()  # per-head RMSNorm on ctx K (before RoPE)
+    DFLASH_FUSE_WEIGHT     = auto()  # [n_layers+1, n_taps] softmax logits mixing target taps
+    DFLASH_HIDDEN_OUT      = auto()  # rnn markov head: R -> H projection (weight + bias)
+    DFLASH_MARKOV_DFLARE_NORM = auto()  # RMSNorm on the rnn-feature tap mix (markov head)
     LILICORR_TOKEN_PROJ           = auto()
     LILICORR_PASS_HIDDEN_PROJ     = auto()
     LILICORR_SLOT_EMBD            = auto()
@@ -2629,6 +2639,13 @@ TENSOR_NAMES: dict[MODEL_TENSOR, str] = {
     MODEL_TENSOR.DFLASH_SELECTOR_PREV:      "selector_predecessor",
     MODEL_TENSOR.DFLASH_SELECTOR_NEXT:      "selector_successor",
     MODEL_TENSOR.DFLASH_SELECTOR_HIDDEN:    "selector_hidden",
+    MODEL_TENSOR.DFLASH_DFLARE_NORM:        "blk.{bid}.dflare_norm",
+    MODEL_TENSOR.DFLASH_K_PROJ_CTX:         "blk.{bid}.attn_k_ctx",
+    MODEL_TENSOR.DFLASH_V_PROJ_CTX:         "blk.{bid}.attn_v_ctx",
+    MODEL_TENSOR.DFLASH_K_NORM_CTX:         "blk.{bid}.attn_k_norm_ctx",
+    MODEL_TENSOR.DFLASH_FUSE_WEIGHT:        "fuse_weight",
+    MODEL_TENSOR.DFLASH_HIDDEN_OUT:         "markov_hidden_out",
+    MODEL_TENSOR.DFLASH_MARKOV_DFLARE_NORM: "markov_dflare_norm",
     MODEL_TENSOR.LILICORR_TOKEN_PROJ:                   "lilicorr.token_proj",
     MODEL_TENSOR.LILICORR_PASS_HIDDEN_PROJ:             "lilicorr.pass_hidden_proj",
     MODEL_TENSOR.LILICORR_SLOT_EMBD:                    "lilicorr.slot_embedding",
@@ -6580,6 +6597,13 @@ MODEL_TENSORS: dict[MODEL_ARCH, list[MODEL_TENSOR]] = {
         MODEL_TENSOR.DFLASH_SELECTOR_PREV,
         MODEL_TENSOR.DFLASH_SELECTOR_NEXT,
         MODEL_TENSOR.DFLASH_SELECTOR_HIDDEN,
+        MODEL_TENSOR.DFLASH_DFLARE_NORM,
+        MODEL_TENSOR.DFLASH_K_PROJ_CTX,
+        MODEL_TENSOR.DFLASH_V_PROJ_CTX,
+        MODEL_TENSOR.DFLASH_K_NORM_CTX,
+        MODEL_TENSOR.DFLASH_FUSE_WEIGHT,
+        MODEL_TENSOR.DFLASH_HIDDEN_OUT,
+        MODEL_TENSOR.DFLASH_MARKOV_DFLARE_NORM,
         MODEL_TENSOR.LILICORR_TOKEN_PROJ,
         MODEL_TENSOR.LILICORR_PASS_HIDDEN_PROJ,
         MODEL_TENSOR.LILICORR_SLOT_EMBD,

@@ -2,17 +2,37 @@
 #include "common.h"
 #include "sampling.h"
 #include "speculative.h"
+#include "spec-adapt.h"
 #include "log.h"
 #include "llama.h"
 
 #include <algorithm>
+#include <chrono>
 #include <clocale>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <cinttypes>
 #include <string>
 #include <vector>
 #include <utility>
+
+// DSPARK_STEP_TIMING=1: target-side host phases of the speculative loop, same line format as the library hooks
+// ("DSPARK_STEP_TIMING t=<ms> dt=<ms> tgt spec <phase>"). Off = one cached bool check.
+static bool dspark_spec_timing() {
+    static const bool on = [] { const char * e = std::getenv("DSPARK_STEP_TIMING"); return e != nullptr && std::atoi(e) != 0; }();
+    return on;
+}
+static void dspark_spec_phase(const char * what, std::chrono::steady_clock::time_point & t_last) {
+    if (!dspark_spec_timing()) {
+        return;
+    }
+    const auto t = std::chrono::steady_clock::now();
+    const double ms = std::chrono::duration<double, std::milli>(t.time_since_epoch()).count();
+    const double dt = std::chrono::duration<double, std::milli>(t - t_last).count();
+    fprintf(stderr, "DSPARK_STEP_TIMING t=%.3f dt=%.3f tgt spec %s\n", ms, dt, what);
+    t_last = t;
+}
 
 int main(int argc, char ** argv) {
     std::setlocale(LC_NUMERIC, "C");
@@ -135,7 +155,11 @@ int main(int argc, char ** argv) {
             batch_prompt.add(inp[i], i, seq_id, false);
         }
 
-        llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch_prompt.get());
+        // a failed target decode leaves its tap / embedding rows unwritten (zeros): never feed them to the drafter
+        if (llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch_prompt.get()) != 0) {
+            LOG_ERR("%s", "target decode of the prompt failed\n");
+            return 1;
+        }
 
         if (!common_speculative_process(spec, batch_prompt)) {
             LOG_ERR("%s", "failed to process speculative prompt\n");
@@ -145,6 +169,17 @@ int main(int argc, char ** argv) {
 
     // note: keep the last token separate!
     llama_token id_last = inp.back();
+
+    // DSPARK_TOKENS=1: one stderr line per step (prompt ids, then drafted / committed ids) for offline replay
+    const bool dspark_tokens = [](){ const char * e = std::getenv("DSPARK_TOKENS"); return e && e[0] == '1'; }();
+    int64_t dspark_tok_step = 0;
+    const bool adapt_check = [](){ const char * e = std::getenv("DSPARK_ADAPT_CHECK"); return e && e[0] == '1'; }();
+    int64_t adapt_check_step = 0;
+    if (dspark_tokens) {
+        fprintf(stderr, "DSPARK_TOKENS prompt n=%d ids=", (int) inp.size());
+        for (size_t i = 0; i < inp.size(); ++i) { fprintf(stderr, "%s%d", i ? "," : "", (int) inp[i]); }
+        fprintf(stderr, "\n");
+    }
 
     // all tokens currently in the target context
     llama_tokens prompt_tgt(inp.begin(), inp.end() - 1);
@@ -163,6 +198,12 @@ int main(int argc, char ** argv) {
     const auto t_enc_end = ggml_time_us();
 
     const auto t_dec_start = ggml_time_us();
+
+    // DSPARK_ADAPT_PROFILE=1 is a no-op: dummy target steps (decode + seq_rm) are not side-effect free on the
+    // fast engine (the next real decode rewinds / re-prefills), so the cost(T) table is seeded from real steps.
+    if (common_spec_adapt_get().on && common_spec_adapt_get().profile) {
+        LOG_WRN("%s: DSPARK_ADAPT_PROFILE is a no-op (dummy steps are not side-effect free); cost(T) is seeded online\n", __func__);
+    }
 
     while (true) {
         // generate or reuse draft tokens
@@ -189,22 +230,37 @@ int main(int argc, char ** argv) {
             }
             n_draft_max = std::max(n_draft_max, 0);
 
-            // generate a new draft
-            common_speculative_get_draft_params(spec, seq_id) = {
-                /* .drafting   = */ true,
-                /* .n_max      = */ n_draft_max,
-                /* .pos0       = */ n_past,
-                /* .id_last    = */ id_last,
-                /* .prompt     = */ &prompt_tgt,
-                /* .result     = */ &draft, // output
-            };
-            common_speculative_draft(spec);
+            // generate a new draft (DSPARK_ADAPT: a sequence parked at k=0 skips the drafter, probing now and then)
+            auto & adapt = common_spec_adapt_get();
+            if (!adapt.on || adapt.allow_draft(seq_id)) {
+                common_speculative_get_draft_params(spec, seq_id) = {
+                    /* .drafting   = */ true,
+                    /* .n_max      = */ n_draft_max,
+                    /* .pos0       = */ n_past,
+                    /* .id_last    = */ id_last,
+                    /* .prompt     = */ &prompt_tgt,
+                    /* .result     = */ &draft, // output
+                };
+                const auto t_dr0 = std::chrono::steady_clock::now();
+                common_speculative_draft(spec);
+                if (adapt.on) {
+                    adapt.observe_draft(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_dr0).count(), 1);
+                    if (!draft.empty()) {
+                        std::vector<int> ks;
+                        adapt.plan({ { (int) seq_id, (int) draft.size() } }, 1, 1, ks);
+                        // k = 0 -> plain decode; truncation only shrinks the draft, the target sampler decides every token
+                        draft.resize(std::min(draft.size(), (size_t) std::max(ks[0], 0)));
+                    }
+                }
+            }
 
             // save a checkpoint of the target context before evaluating the draft
             // this allows us to restore the state if partial draft acceptance occurs
             if (!draft.empty()) {
                 if (use_ckpt_tgt) {
+                    auto t_ck = std::chrono::steady_clock::now();
                     ckpt.update_tgt(ctx_tgt, seq_id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+                    dspark_spec_phase("ckpt.update_tgt (state save)", t_ck);
                 }
             }
 
@@ -223,9 +279,13 @@ int main(int argc, char ** argv) {
             }
         }
 
+        const auto t_step0 = std::chrono::steady_clock::now();
+        auto t_spec = t_step0;   // DSPARK_STEP_TIMING phase clock (target-side host phases)
+
         // always have a token to evaluate from before - id_last
         batch_tgt.clear();
         batch_tgt.add(id_last, n_past++, seq_id, true);
+        dspark_spec_phase("batch_build", t_spec);
 
         // evaluate the target model on [id_last, draft0, draft1, ..., draftN-1]
         {
@@ -234,13 +294,23 @@ int main(int argc, char ** argv) {
             }
 
 
-            llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch_tgt.get());
+            if (llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch_tgt.get()) != 0) {
+                LOG_ERR("%s", "target decode of the verify batch failed\n");
+                break;
+            }
         }
+        dspark_spec_phase("llama_process(verify) returned", t_spec);
 
         // feed the batch to the speculative implementation(s) - this drives the draft model, MTP, Eagle3, etc.
         if (!common_speculative_process(spec, batch_tgt)) {
             LOG_ERR("%s", "failed to process speculative batch\n");
             break;
+        }
+        dspark_spec_phase("common_speculative_process (drafter feed)", t_spec);
+
+        if (common_spec_adapt_get().on) { // target step wall time (verify + injection) for the cost(T) table
+            common_spec_adapt_get().observe_step((int) batch_tgt.size(),
+                    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_step0).count());
         }
 
         // only save the sampler sampler state if we use checkpoints
@@ -260,6 +330,7 @@ int main(int argc, char ** argv) {
         // disagrees with the draft
         //
         auto ids = common_sampler_sample_and_accept_n(smpl.get(), ctx_tgt, draft);
+        dspark_spec_phase("sample_and_accept_n (sync + logits D2H + sampler)", t_spec);
 
         //LOG_DBG("ids: %s\n", string_from(ctx_tgt, ids).c_str());
 
@@ -291,6 +362,28 @@ int main(int argc, char ** argv) {
             n_past = (int) prompt_tgt.size();
 
             continue;
+        }
+
+        // DSPARK_ADAPT_CHECK=1: one line per verify step with the committed token ids (same format for adaptive and
+        // plain runs, so the stderr lines of two runs can be diffed; the concatenation is the full output)
+        if (adapt_check) {
+            fprintf(stderr, "DSPARK_ADAPT_CHECK step=%lld committed=", (long long) ++adapt_check_step);
+            for (size_t i = 0; i < ids.size(); ++i) { fprintf(stderr, "%s%d", i ? "," : "", (int) ids[i]); }
+            fprintf(stderr, "\n");
+        }
+
+        if (dspark_tokens) {
+            // anchor_pos = position of id_last (n_past was already advanced past the anchor above)
+            fprintf(stderr, "DSPARK_TOKENS step=%lld anchor_pos=%d id_last=%d n_drafted=%d n_accepted=%d drafted=",
+                    (long long) ++dspark_tok_step, (int) n_past - 1, (int) id_last, (int) n_draft, (int) ids.size() - 1);
+            for (size_t i = 0; i < draft.size(); ++i) { fprintf(stderr, "%s%d", i ? "," : "", (int) draft[i]); }
+            fprintf(stderr, " committed=");
+            for (size_t i = 0; i < ids.size(); ++i) { fprintf(stderr, "%s%d", i ? "," : "", (int) ids[i]); }
+            fprintf(stderr, "\n");
+        }
+
+        if (common_spec_adapt_get().on && n_draft > 0) {
+            common_spec_adapt_get().observe_verify((int) seq_id, (int) n_draft, (int) ids.size() - 1);
         }
 
         common_speculative_accept(spec, seq_id, ids.size() - 1);
@@ -334,6 +427,7 @@ int main(int argc, char ** argv) {
             LOG_DBG("clear kv cache from any extra tokens, n_past = %d\n", n_past);
 
             llama_memory_seq_rm(llama_get_memory(ctx_tgt), seq_id, n_past, -1);
+            dspark_spec_phase("tgt seq_rm (accept trim)", t_spec);
 
             if (ctx_dft) {
                 llama_memory_seq_rm(llama_get_memory(ctx_dft), seq_id, n_past, -1);

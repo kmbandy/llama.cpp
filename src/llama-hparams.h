@@ -313,6 +313,9 @@ struct llama_hparams {
     uint32_t dflash_conv_group_size  = 0;
     uint32_t dflash_selector_rank    = 0;
     uint32_t dflash_selector_top_k   = 0;
+    // Inkling-2 DSpark drafter (markov_head_type == "rnn_hidden"): rank of the rnn state, 0 = not this variant
+    uint32_t dflash_markov_rank      = 0;
+    bool     dflash_rnn_hidden       = false;
     uint32_t lilicorr_hidden_size    = 0;
     uint32_t lilicorr_candidate_topk = 0;
     uint32_t lilicorr_num_heads      = 0;

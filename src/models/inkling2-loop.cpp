@@ -78,9 +78,11 @@ llama_model_inkling2_loop::graph::graph(const llm_graph_params & params) : llama
     const int start = m.core_start;
     const int end   = m.core_end;
 
+    // the taps are indexed by visit, the execution order: prelude, 3 core passes, coda
     auto * cur = build_inputs();
     std::vector<ggml_tensor *> blocks;
     for (int il = 0; il < start; ++il) {
+        res->t_layer_inp[il] = cur;
         cur = build_layer(il, il, cur, blocks);
     }
 
@@ -98,7 +100,9 @@ llama_model_inkling2_loop::graph::graph(const llm_graph_params & params) : llama
             blocks = prelude_blocks;
         }
         for (int ip = start; ip < end; ++ip) {
-            const int il = pass == 0 ? ip : m.n_phys + (pass - 1)*(end - start) + (ip - start);
+            const int il    = pass == 0 ? ip : m.n_phys + (pass - 1)*(end - start) + (ip - start);
+            const int visit = start + (int) pass*(end - start) + (ip - start);
+            res->t_layer_inp[visit] = cur;
             if (pass == 0) {
                 cur = build_layer(il, ip, cur, blocks);
                 continue;
@@ -109,6 +113,7 @@ llama_model_inkling2_loop::graph::graph(const llm_graph_params & params) : llama
     }
 
     for (int il = end; il < m.n_phys; ++il) {
+        res->t_layer_inp[start + (int) m.n_passes*(end - start) + (il - end)] = cur;
         cur = build_layer(il, il, cur, blocks);
     }
     build_output(cur, blocks);

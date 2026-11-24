@@ -191,6 +191,12 @@ public:
 
     std::vector<uint32_t> get_layer_ids() const;
     ggml_tensor * get_k_storage(int32_t il) const;
+    ggml_tensor * get_v_storage(int32_t il) const;
+
+    // DSpark fast path (src/llama-dspark-fast.cpp): committed cells of seq_id with pos < pos_lt, as (cell, pos) pairs.
+    // Returns the count, or -1 when there are more than cap cells. Single stream only (the caller checks).
+    int32_t dspark_fast_cells(llama_seq_id seq_id, llama_pos pos_lt, int32_t cap, int32_t * cells, int32_t * pos) const;
+    uint32_t dspark_fast_cell_count() const;
 
     const llama_kv_cells & get_cells(llama_seq_id seq_id) const;
 

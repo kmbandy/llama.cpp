@@ -79,6 +79,11 @@ set(LLAMA_CORE_SOURCES
     llama-model-loader.cpp
     llama-model-saver.cpp
     llama-model.cpp
+    llama-ml8fp8-moe.cpp
+    llama-mxfp4-radiance.cpp
+    llama-nvfp4-radiance.cpp
+    llama-inkling-fast.cpp
+    llama-dspark-fast.cpp
     llama-pipeline.cpp
     llama-pipeline-gguf.cpp
     llama-weight-pager.cpp

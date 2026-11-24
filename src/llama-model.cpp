@@ -9,6 +9,7 @@
 #include "llama-mmap.h"
 #include "llama-cparams.h"
 #include "llama-model-loader.h"
+#include "llama-nvfp4-radiance.h"
 #include "llama-pipeline.h"
 
 #include "llama-kv-cache.h"
@@ -3454,6 +3455,11 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
                 continue;
             }
             ggml_tensor * w = it->second;
+            if (llama_nvfp4_radiance_claimed(w)) {
+                // scale2 is folded into the packed radiance multiplier at load; the graph must not scale again.
+                // The ".scale" tensor itself is still created and loaded (it is read by the loader hook).
+                continue;
+            }
             const bool ok = w->ne[3] == 1 && ggml_nelements(s) == w->ne[2] && s->ne[0] == w->ne[2];
             if (ok) {
                 w_scales.emplace(w, s);

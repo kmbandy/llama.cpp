@@ -144,6 +144,18 @@ LLAMA_API void llama_set_dspark_sampling(struct llama_context * ctx, bool value)
 // per-block 1/T (1.0 and all-zero noise for blocks that must stay greedy). seq_ids[b] names
 // the sequence block b belongs to, so the graph input can follow whatever order the ubatch
 // ends up in. noise == nullptr reverts to the plain greedy chain.
+// Inkling-2 rnn_hidden DSpark: the raw row-3 tap mix (f_rnn input) of each drafting sequence's last committed token,
+// rows [n_blocks][n_embd] F32 host memory (copied), block b belongs to seq_ids[b]; read by the next block decode.
+LLAMA_API void llama_dspark_set_frnn(struct llama_context * ctx, const float * rows, const llama_seq_id * seq_ids,
+                                     int64_t n_embd, int64_t n_blocks);
+// DSPARK_DEV_PATH f_rnn ring (Inkling rnn_hidden DSpark): a device buffer [n_embd, cap] owned by the context, allocated
+// once (false if it cannot be; a repeat call with the same shape is true). Slot cap-2 is never written (zero row),
+// slot cap-1 is the dump slot for injection rows that are not kept.
+LLAMA_API bool llama_dspark_frnn_ring_init(struct llama_context * ctx, int64_t n_embd, int64_t cap);
+// draft decode: ring slot of each block (I32, n entries; the graph gathers ring[idx[b]])
+LLAMA_API void llama_dspark_set_frnn_ring_idx(struct llama_context * ctx, const int32_t * idx, int64_t n);
+// injection decode: ring slot of each batch row (I64, n entries = the batch size; the graph scatters row i to idx[i])
+LLAMA_API void llama_dspark_set_frnn_inj_idx(struct llama_context * ctx, const int64_t * idx, int64_t n);
 LLAMA_API void llama_dspark_set_noise(struct llama_context * ctx, const float * noise, const float * inv_t,
                                       const llama_seq_id * seq_ids,
                                       int64_t n_vocab, int64_t n_blocks, int64_t block_len);
@@ -540,3 +552,6 @@ LLAMA_API bool llama_memory_rs_pending(llama_memory_t mem, llama_seq_id seq_id);
 
 // each sequence is paired with an unconditional one at n_seq_max / 2 + seq_id, in a unified KV cache
 LLAMA_API bool llama_model_classifier_free_guidance(const struct llama_model * model);
+
+// IKF_ROUTE_DUMP: id of the latest verify batch written to the route dump (llama-inkling-fast.cpp); 0 if none
+LLAMA_API int llama_ikf_route_dump_step(void);

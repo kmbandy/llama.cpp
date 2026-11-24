@@ -4,7 +4,7 @@ import json
 import re
 from pathlib import Path
 from functools import partial
-from typing import Callable, Iterable, TYPE_CHECKING, cast
+from typing import Any, Callable, Iterable, TYPE_CHECKING, cast
 
 import numpy as np
 import torch
@@ -65,6 +65,54 @@ def _dequant_expert_chunk(weight: Callable[[], Tensor], scale: Callable[[], Tens
     return values
 
 
+def _repack_nvfp4_chunk(weight: Callable[[], Tensor], scale: Callable[[], Tensor], name: str, expert: int, rows: slice) -> np.ndarray:
+    # Lossless: the E2M1 codes and the E4M3 block scales are moved into ggml block_nvfp4 as they are.
+    packed = LazyTorchTensor.to_eager(weight().view(torch.uint8)[expert, rows]).numpy()
+    scales = LazyTorchTensor.to_eager(scale().view(torch.uint8)[expert, rows]).numpy()
+    if np.any((scales & 0x7F) == 0x7F) or np.any(scales & 0x80):
+        raise ValueError(f"Inkling2: {name}_scale expert {expert}: negative or NaN E4M3FN scale cannot be stored as UE4M3")
+    n_rows, n_blocks = scales.shape
+    if n_blocks % 4:
+        raise ValueError(f"Inkling2: {name}: NVFP4 needs a multiple of 64 values per row")
+    w = packed.reshape(n_rows, n_blocks, 8)
+    # ggml stores element i in the low and element i + 8 in the high nibble of each 16-element block
+    vals = np.stack([w & 0x0F, w >> 4], axis=-1).reshape(n_rows, n_blocks, 16)
+    qs = (vals[:, :, :8] | (vals[:, :, 8:] << 4)).astype(np.uint8)
+    n_super = n_blocks // 4
+    out = np.concatenate([scales.reshape(n_rows, n_super, 4), qs.reshape(n_rows, n_super, 32)], axis=-1)
+    return out.reshape(n_rows, n_super * 36)
+
+
+def _repack_mxfp8_chunk(weight: Callable[[], Tensor], scale: Callable[[], Tensor], name: str, expert: int, rows: slice) -> np.ndarray:
+    # Lossless: e4m3 bytes are copied as they are, each e8m0 exponent E becomes the fp16 scale 2^(E-127).
+    values = LazyTorchTensor.to_eager(weight().view(torch.uint8)[expert, rows]).numpy()
+    scales = LazyTorchTensor.to_eager(scale().view(torch.uint8)[expert, rows]).numpy()
+    if np.any((values & 0x7F) == 0x7F):
+        raise ValueError(f"Inkling2: {name} expert {expert}: E4M3FN NaN")
+    if np.any(scales == 255):
+        raise ValueError(f"Inkling2: {name}_scale expert {expert}: UE8M0 byte 255 is NaN")
+    exps = scales.astype(np.int32) - 127
+    if np.any((exps < -24) | (exps > 15)):
+        raise ValueError(f"Inkling2: {name}_scale expert {expert}: exponent outside the exact fp16 range 2^-24..2^15")
+    d = np.ldexp(np.float64(1), exps)
+    if not np.array_equal(d.astype(np.float16).astype(np.float64), d):
+        raise ValueError(f"Inkling2: {name}_scale expert {expert}: block scale is not exact in fp16")
+    n_rows, n_blocks = scales.shape
+    # block_ml8_fp8: little-endian fp16 scale, then 32 e4m3 bytes
+    out = np.empty((n_rows, n_blocks, 34), dtype=np.uint8)
+    out[:, :, :2] = d.astype("<f2").view(np.uint8).reshape(n_rows, n_blocks, 2)
+    out[:, :, 2:] = values.reshape(n_rows, n_blocks, 32)
+    return out.reshape(n_rows, n_blocks * 34)
+
+
+class _ML8PackedTensor(gguf.LazyChunkedTensor):
+    # The chunks already hold ML8_FP8 blocks, so the writer must not encode them again.
+    def quantize(self, qtype: Any) -> gguf.LazyChunkedTensor:
+        if qtype == gguf.GGMLQuantizationType.ML8_FP8:
+            return self
+        return super().quantize(qtype)
+
+
 def _is_inkling2(dir_model: Path) -> bool:
     if not (dir_model / "config.json").is_file():
         return False
@@ -87,6 +135,8 @@ class Inkling2Model(TextModel):
     def __init__(self, dir_model: Path, *args, **kwargs):
         self._expert_quant: dict[str, dict] = {}
         self._packed_experts: dict[str, gguf.LazyChunkedTensor] = {}
+        self._native_nvfp4: dict[str, np.ndarray] = {} # expert tensor -> per-expert scale2 (amax / denominator)
+        self._native_ml8_fp8: set[str] = set() # MXFP8 expert tensors kept as GGML ML8_FP8
         quant_path = dir_model / "hf_quant_config.json"
         if quant_path.is_file():
             with open(quant_path, encoding="utf-8") as f:
@@ -165,6 +215,16 @@ class Inkling2Model(TextModel):
                     t = gen()
                     if t.dtype != torch.float32 or tuple(t.shape) != expected:
                         raise ValueError(f"Inkling2: {companion}: expected F32 {expected}, got {t.dtype} {tuple(t.shape)}")
+            # --outtype auto keeps NVFP4 experts as GGML NVFP4, an explicit --outtype expands them
+            native = nvfp4 and self._preserve_fp8
+            native_ml8 = not nvfp4 and self._preserve_fp8
+            if native:
+                assert amax is not None and denominator is not None
+                a = LazyTorchTensor.to_eager(amax()).numpy().astype(np.float32)
+                d = LazyTorchTensor.to_eager(denominator()).item()
+                if not np.isfinite(a).all() or (a < 0).any() or not np.isfinite(d) or d <= 0:
+                    raise ValueError(f"Inkling2: {name}: invalid amax or outer_scale_denominator")
+                self._native_nvfp4[name] = a / np.float32(d)
             chunks: list[Callable[[], np.ndarray]] = []
             for expert in range(experts):
                 for half in range(2 if w13 else 1):
@@ -172,8 +232,19 @@ class Inkling2Model(TextModel):
                         stop = min(start + _EXPERT_CHUNK_ROWS, rows // 2 if w13 else rows)
                         # The same packed row slice selects the weight and its scale groups.
                         row_slice = slice(2 * start + half, 2 * stop + half, 2) if w13 else slice(start, stop)
-                        chunks.append(partial(_dequant_expert_chunk, weight, scale, amax, denominator, name, expert, row_slice))
-            self._packed_experts[name] = gguf.LazyChunkedTensor(chunks, shape, np.float32)
+                        if native:
+                            chunks.append(partial(_repack_nvfp4_chunk, weight, scale, name, expert, row_slice))
+                        elif native_ml8:
+                            chunks.append(partial(_repack_mxfp8_chunk, weight, scale, name, expert, row_slice))
+                        else:
+                            chunks.append(partial(_dequant_expert_chunk, weight, scale, amax, denominator, name, expert, row_slice))
+            if native:
+                self._packed_experts[name] = gguf.LazyChunkedTensor(chunks, (experts, rows, cols // 64 * 36), np.uint8)
+            elif native_ml8:
+                self._packed_experts[name] = _ML8PackedTensor(chunks, (experts, rows, cols // 32 * 34), np.uint8)
+                self._native_ml8_fp8.add(name)
+            else:
+                self._packed_experts[name] = gguf.LazyChunkedTensor(chunks, shape, np.float32)
             self.model_tensors[name] = lambda shape=shape: torch.empty(shape, dtype=torch.float32, device="meta")
             for companion in required:
                 del self.model_tensors[companion]
@@ -245,12 +316,20 @@ class Inkling2Model(TextModel):
     def tensor_force_quant(self, name: str, new_name: str, bid: int | None, n_dims: int) -> gguf.GGMLQuantizationType | bool:
         if new_name.endswith(("_conv.weight", "_clip.weight", "_res_query.weight", "attn_rel_bias.weight")):
             return gguf.GGMLQuantizationType.F32
+        if name in self._native_nvfp4:
+            return gguf.GGMLQuantizationType.NVFP4
+        if name in self._native_ml8_fp8:
+            return gguf.GGMLQuantizationType.ML8_FP8
         return super().tensor_force_quant(name, new_name, bid, n_dims)
 
     def modify_tensors(self, data_torch: Tensor, name: str, bid: int | None) -> Iterable[tuple[str, Tensor]]:
         if name in self._packed_experts:
             target = name.replace(".w13_weight", ".gate_up_proj").replace(".w2_weight", ".down_proj")
-            yield self.map_tensor_name(target, try_suffixes=()) + ".weight", cast("Tensor", self._packed_experts[name])
+            new_name = self.map_tensor_name(target, try_suffixes=())
+            yield new_name + ".weight", cast("Tensor", self._packed_experts[name])
+            if name in self._native_nvfp4:
+                # per-expert scale2, applied at inference time (loaded by the generic scale pass)
+                yield new_name + ".scale", torch.from_numpy(self._native_nvfp4[name])
             return
         if name.endswith(".w13_weight"):
             shape = data_torch.shape
@@ -307,9 +386,12 @@ class Inkling2LoopModel(Inkling2Model):
         self.gguf_writer.add_loop_varying(self.loop["is_varloop"])
 
     def tensor_force_quant(self, name: str, new_name: str, bid: int | None, n_dims: int) -> gguf.GGMLQuantizationType | bool:
-        # the reference does not quantize the loop tensors
-        if new_name.endswith(("loop_msg_query.weight", "_ctrl_down.weight", "_ctrl_gain.weight", "_ctrl_forget.weight")):
+        # the reference does not quantize the loop tensors: the controllers are BF16 in the checkpoint and keep that type,
+        # the message queries are stacked from F32 checkpoint tensors and stay F32
+        if new_name.endswith("loop_msg_query.weight"):
             return gguf.GGMLQuantizationType.F32
+        if new_name.endswith(("_ctrl_down.weight", "_ctrl_gain.weight", "_ctrl_forget.weight")):
+            return gguf.GGMLQuantizationType.BF16
         return super().tensor_force_quant(name, new_name, bid, n_dims)
 
     def modify_tensors(self, data_torch: Tensor, name: str, bid: int | None) -> Iterable[tuple[str, Tensor]]:

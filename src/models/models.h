@@ -1821,6 +1821,12 @@ struct llama_model_dflash : public llama_model_base {
         graph_mistral_large4(const llm_graph_params & params);
     };
 
+    // Inkling-2 DSpark drafter (markov_head_type == "rnn_hidden"): fuse_weight tap mix, ctx K/V injection,
+    // non-causal SWA block attention, gated rnn head with lm_head borrowed from the target (dflash.cpp)
+    struct graph_inkling_dspark : public llm_graph_context {
+        graph_inkling_dspark(const llm_graph_params & params);
+    };
+
     // SYNC-TODO(D1): upstream defines this in dflash.cpp (split files); ours keeps the monolithic dflash.cpp.
     // Same node budget as the old graph_max_nodes() rule: hc models 32, selector models 12, else 8.
     uint32_t graph_nodes_per_tensor() const override {

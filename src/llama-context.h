@@ -4,6 +4,7 @@
 #include "llama-ext.h"
 #include "llama-cparams.h"
 #include "llama-graph.h"
+#include "llama-inkling-fast.h"
 #include "llama-adapter.h"
 #include "llama-impl.h"
 #include "llama-memory.h"
@@ -235,6 +236,15 @@ struct llama_context {
     void set_dspark_noise(const float * noise, const float * inv_t, const llama_seq_id * seq_ids,
                           int64_t n_vocab, int64_t n_blocks, int64_t block_len);
     bool get_dspark_noise_applied() const { return dspark_state.applied; }
+    // DSpark fast path (src/llama-dspark-fast.cpp): f_rnn ring tensor and the rope parameters the graphs use
+    ggml_tensor * get_dspark_frnn_ring() const { return dspark_state.frnn_ring; }
+    float get_rope_freq_base()  const { return cparams.rope_freq_base; }
+    float get_rope_freq_scale() const { return cparams.rope_freq_scale; }
+    void set_dspark_frnn(const float * rows, const llama_seq_id * seq_ids, int64_t n_embd, int64_t n_blocks);
+    // DSPARK_DEV_PATH: device f_rnn ring (see llama_dspark_sample_state), allocated once per context
+    bool set_dspark_frnn_ring_init(int64_t n_embd, int64_t cap);
+    void set_dspark_frnn_ring_idx(const int32_t * idx, int64_t n);
+    void set_dspark_frnn_inj_idx(const int64_t * idx, int64_t n);
     void set_no_output_head(bool value);
     void set_embeddings_layer_inp(uint32_t lid, bool enable);
 
@@ -450,6 +460,9 @@ private:
     // logits readback of a single-ubatch decode deferred until something reads the logits
     std::vector<int32_t> wp_argmax;
     bool                 wp_argmax_valid = false;
+    // DSPARK_PROXY_CONF: per-row softmax probability of wp_argmax (same row layout), valid with wp_argmax_valid
+    std::vector<float>   wp_dspark_conf;
+    bool                 wp_dspark_conf_valid = false;
     // LLAMA_GPU_TOPK: per-row top-Kc ids and their exact logits (row stride wp_topk_kc)
     std::vector<int32_t> wp_topk_ids;
     std::vector<float>   wp_topk_vals;
@@ -482,6 +495,7 @@ private:
 
 public:
     llama_token get_argmax_ith(int32_t i);
+    float       get_dspark_conf_ith(int32_t i); // DSPARK_PROXY_CONF: -1 when not produced
     int32_t     get_topk_ith(int32_t i, llama_token * ids, float * vals, int32_t n);
 
 private:
@@ -648,6 +662,9 @@ private:
 
     llama_memory_ptr memory;
     llama_moe_cache_ptr moe_cache;
+
+    // RDNA4_INKLING_FAST: dedicated inkling2 path (src/llama-inkling-fast.h); null when off
+    std::unique_ptr<llama_inkling_fast> inkling_fast;
 
     // MAD-LAB: the target context owns the dispatcher; speculative contexts borrow it.
     std::unique_ptr<pipe_expert_dispatcher::graph_dispatcher> expert_dispatch_owned;
@@ -1056,6 +1073,10 @@ private:
     ggml_tensor *           layer_inp_dev = nullptr;
     ggml_backend_dev_t      layer_inp_dev_dev = nullptr;
     ggml_backend_t          layer_inp_backend = nullptr;
+
+    // DSPARK_DEV_PATH f_rnn ring: device buffer [n_embd, cap] F32, owned here, referenced by dspark_state.frnn_ring
+    ggml_context_ptr        ctx_frnn_ring;
+    ggml_backend_buffer_ptr buf_frnn_ring;
 
     // ordering with the reader context (no host sync):
     //   written - recorded by this context after the batch, waited on by the reader

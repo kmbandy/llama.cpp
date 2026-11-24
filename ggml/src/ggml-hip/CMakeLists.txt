@@ -86,6 +86,20 @@ file(GLOB   GGML_SOURCES_ROCM "../ggml-cuda/*.cu")
 # hc-fuse/: GGML_OP_HC_READ_DOWN / _MIX (self-contained kernels + adapter, shared with the CUDA build).
 file(GLOB   GGML_SOURCES_ROCM_HC_FUSE "../ggml-cuda/hc-fuse/*.cu")
 list(APPEND GGML_SOURCES_ROCM ${GGML_SOURCES_ROCM_HC_FUSE})
+# inkling/: Inkling-2 fast path kernels (ik-*.cu) and the engine's kernel/runtime proc table (ik-engine-misc.cu).
+# Exposed to libllama through ggml_backend_reg_get_proc_address (see ik_proc_address in ggml-cuda.cu).
+file(GLOB   GGML_SOURCES_ROCM_INKLING "../ggml-cuda/inkling/*.cu")
+list(APPEND GGML_SOURCES_ROCM ${GGML_SOURCES_ROCM_INKLING})
+# rdna4-fast/: model-independent RDNA4 fast-path kernel library (rfp_*: WMMA GEMV, ML8 repack, grouped WMMA MoE),
+# shared by the dedicated model engines; exposed through rfp_proc_address (ggml-cuda.cu).
+file(GLOB   GGML_SOURCES_ROCM_RFP "../ggml-cuda/rdna4-fast/*.cu")
+list(APPEND GGML_SOURCES_ROCM ${GGML_SOURCES_ROCM_RFP})
+
+# dspark-fast/: DSpark drafter draft step on the inkling/rdna4 engine kernels (DSPARK_FAST=1). Exposed through
+# dspark_fast_proc_address (ggml-cuda.cu). Needs a cmake reconfigure: the file(GLOB) above only runs at configure time.
+file(GLOB   GGML_SOURCES_ROCM_DSPARK_FAST "../ggml-cuda/dspark-fast/*.cu")
+list(APPEND GGML_SOURCES_ROCM ${GGML_SOURCES_ROCM_DSPARK_FAST})
+add_compile_definitions(GGML_HIP_INKLING=1)
 # ml8-4 fused MoE op kernels (GGML_OP_ML8_MOE_FFN, ggml-cuda/ml8-moe/). HIP-only (hip_runtime.h), so
 # they are added here and not to ggml-cuda/CMakeLists.txt, whose CUDA build would not compile them.
 # The kernels use gfx12 WMMA and fp8-conversion builtins, so they are built only when EVERY
@@ -162,7 +176,14 @@ list(APPEND GGML_SOURCES_ROCM
 list(APPEND GGML_SOURCES_ROCM
     ../ggml-cuda/aiter-integration/rdna4_fp8_gemm/gemm_ml84_radiance.hip
         ../ggml-cuda/aiter-integration/rdna4_fp8_gemm/radiance_quant.hip
-        ../ggml-cuda/aiter-integration/rdna4_fp8_gemm/gemm_mxfp4_radiance.hip)
+        ../ggml-cuda/aiter-integration/rdna4_fp8_gemm/gemm_mxfp4_radiance.hip
+        ../ggml-cuda/aiter-integration/rdna4_fp8_gemm/gemm_nvfp4_radiance.hip
+        ../ggml-cuda/aiter-integration/rdna4_fp8_gemm/gemm_nvfp4_radiance_moe.hip
+        ../ggml-cuda/aiter-integration/rdna4_fp8_gemm/gemm_nvfp4_radiance_prefill.hip
+        ../ggml-cuda/aiter-integration/rdna4_fp8_gemm/nvfp4_radiance_repack.hip
+        ../ggml-cuda/aiter-integration/rdna4_fp8_gemm/nvfp4_radiance_align.hip
+        ../ggml-cuda/aiter-integration/rdna4_fp8_gemm/gemm_ml8fp8_moe.hip
+        ../ggml-cuda/aiter-integration/rdna4_fp8_gemm/ml8fp8_moe_repack.hip)
 
 # ML8_3 (3-bit weight) decode-band and radiance GEMMs (gemm_ml83_decode.h/.hip,
 # gemm_ml83_radiance.h/.hip). Same gfx1201-only / other-arch-stub guard convention and
@@ -258,6 +279,13 @@ if (GGML_HIP_R4D)
         ../ggml-cuda/aiter-integration/rdna4_fp8_gemm/gemm_ml84_radiance.hip
         ../ggml-cuda/aiter-integration/rdna4_fp8_gemm/radiance_quant.hip
         ../ggml-cuda/aiter-integration/rdna4_fp8_gemm/gemm_mxfp4_radiance.hip
+        ../ggml-cuda/aiter-integration/rdna4_fp8_gemm/gemm_nvfp4_radiance.hip
+        ../ggml-cuda/aiter-integration/rdna4_fp8_gemm/gemm_nvfp4_radiance_moe.hip
+        ../ggml-cuda/aiter-integration/rdna4_fp8_gemm/gemm_nvfp4_radiance_prefill.hip
+        ../ggml-cuda/aiter-integration/rdna4_fp8_gemm/nvfp4_radiance_repack.hip
+        ../ggml-cuda/aiter-integration/rdna4_fp8_gemm/nvfp4_radiance_align.hip
+        ../ggml-cuda/aiter-integration/rdna4_fp8_gemm/gemm_ml8fp8_moe.hip
+        ../ggml-cuda/aiter-integration/rdna4_fp8_gemm/ml8fp8_moe_repack.hip
         ../ggml-cuda/aiter-integration/rdna4_fp8_gemm/gemm_ml84_decode_v2.hip
         ../ggml-cuda/aiter-integration/rdna4_fp8_gemm/gemm_ml84_prod.hip
         ../ggml-cuda/aiter-integration/rdna4_fp8_gemm/gemm_trfeed_prod.hip

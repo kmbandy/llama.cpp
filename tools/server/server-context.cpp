@@ -32,6 +32,7 @@
 #include "sampling.h"
 #include "reasoning-budget.h"
 #include "speculative.h"
+#include "spec-adapt.h"
 #include "wp-spec-timers.h"
 #include "mtmd.h"
 #include "mtmd-helper.h"
@@ -569,6 +570,19 @@ static std::vector<llama_token> server_accept_replay(
     return result;
 }
 
+// MAD-LAB IKF_ROUTE_DUMP: one line "step seq n_accepted" per slot per verify step (<path>.acc). step matches the
+// route dump's batch id (llama_ikf_route_dump_step() at the verify decode); n_accepted = accepted draft tokens.
+static void server_route_dump_acc(int seq, size_t n_accepted) {
+    static FILE * f = [] {
+        const char * p = std::getenv("IKF_ROUTE_DUMP");
+        return p && *p ? std::fopen((std::string(p) + ".acc").c_str(), "w") : nullptr;
+    }();
+    if (f) {
+        fprintf(f, "%d %d %zu\n", llama_ikf_route_dump_step(), seq, n_accepted);
+        fflush(f);
+    }
+}
+
 // synthetic draft verification for benchmarking - accept draft tokens at random instead of by match with the target
 // on replay the draft was already accepted before a context checkpoint restore, so repeat the same decisions
 static std::vector<llama_token> server_sample_and_accept_synth(
@@ -612,6 +626,43 @@ static std::vector<llama_token> server_sample_and_accept_synth(
 
     return result;
 }
+
+// DSPARK_STEP_TIMING=1: host wall time of server loop phases, one stderr line per phase
+// ("DSPARK_STEP_TIMING t=<ms> dt=<ms> srv <phase> [slot=<id>]"). Off = one cached bool check.
+// t origin is per process file (first server event), so compare dt values across the two files.
+static bool srv_step_timing_on() {
+    static const bool on = [] { const char * e = std::getenv("DSPARK_STEP_TIMING"); return e != nullptr && std::atoi(e) != 0; }();
+    return on;
+}
+static double srv_step_now_ms() {
+    return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+static double srv_step_origin_ms() {
+    static const double t0 = srv_step_now_ms();
+    return t0;
+}
+struct srv_step_scope {
+    const char * what;
+    int          slot;
+    double       t0 = 0.0;
+    srv_step_scope(const char * what, int slot = -1) : what(what), slot(slot) {
+        if (srv_step_timing_on()) {
+            srv_step_origin_ms();
+            t0 = srv_step_now_ms();
+        }
+    }
+    ~srv_step_scope() {
+        if (!srv_step_timing_on()) {
+            return;
+        }
+        const double t1 = srv_step_now_ms();
+        if (slot >= 0) {
+            fprintf(stderr, "DSPARK_STEP_TIMING t=%.3f dt=%.3f srv %s slot=%d\n", t1 - srv_step_origin_ms(), t1 - t0, what, slot);
+        } else {
+            fprintf(stderr, "DSPARK_STEP_TIMING t=%.3f dt=%.3f srv %s\n", t1 - srv_step_origin_ms(), t1 - t0, what);
+        }
+    }
+};
 
 // state diagram: https://github.com/ggml-org/llama.cpp/pull/9283
 enum slot_state {
@@ -2148,6 +2199,31 @@ private:
     int slots_debug = 0;  // env: LLAMA_SERVER_SLOTS_DEBUG
     int slots_n_diff = 0; // env: LLAMA_SERVER_SLOTS_N_DIFF
 
+    // DSPARK_DEV_PATH=1 (item 4): the responses built in post_decode() (accept, process_token) are queued after the NEXT
+    // verify decode is enqueued, not before the next draft. Only the hand-off to queue_results moves: each response is
+    // built from the slot when it is produced. Single stream only (the list is not shared with the stream B thread).
+    bool                                defer_sends_enabled = false; // set in init
+    bool                                defer_sends_window  = false; // true only around post_decode()
+    std::vector<server_task_result_ptr> deferred_sends;
+
+    void send_result(server_task_result_ptr && res) {
+        if (defer_sends_window) {
+            deferred_sends.push_back(std::move(res));
+        } else {
+            queue_results.send(std::move(res));
+        }
+    }
+
+    void flush_deferred_sends() {
+        if (!defer_sends_enabled || deferred_sends.empty()) {
+            return;
+        }
+        for (auto & res : deferred_sends) {
+            queue_results.send(std::move(res));
+        }
+        deferred_sends.clear();
+    }
+
     // MAD-LAB DS4-Flash pipeline-streams (stage 1): stream A's bundle --
     // replaces the standalone n_empty_consecutive member and the
     // function-local `static uint64_t paged_admit_rotor` that used to live
@@ -3190,6 +3266,11 @@ private:
         // initialize slots
         for (int i = 0; i < params_base.n_parallel; i++) {
             slots.emplace_back();
+        }
+
+        {
+            const char * e = std::getenv("DSPARK_DEV_PATH");
+            defer_sends_enabled = e != nullptr && std::atoi(e) == 1 && params_base.n_pipeline_streams < 2;
         }
 
         // try speculative decoding
@@ -5043,7 +5124,7 @@ private:
         res->n_prompt_tokens = n_prompt_tokens;
         res->n_ctx           = n_ctx;
 
-        queue_results.send(std::move(res));
+        send_result(std::move(res));
     }
 
     void send_partial_response(server_slot & slot, const completion_token_output & tkn, bool is_progress, bool is_begin = false) {
@@ -5086,7 +5167,7 @@ private:
             res->stats = slot.stats;
         }
 
-        queue_results.send(std::move(res));
+        send_result(std::move(res));
     }
 
     void send_tts_result(server_slot & slot, int32_t sample_rate, const char * data, size_t data_len, bool final) {
@@ -5098,7 +5179,7 @@ private:
         res->audio.assign(data, data_len);
         res->final       = final;
 
-        queue_results.send(std::move(res));
+        send_result(std::move(res));
     }
 
     void send_final_response(server_slot & slot) {
@@ -5161,7 +5242,7 @@ private:
 
         res->generation_params = slot.task->params; // copy the parameters
 
-        queue_results.send(std::move(res));
+        send_result(std::move(res));
     }
 
     void send_embedding(const server_slot & slot, const llama_batch & batch) {
@@ -5206,7 +5287,7 @@ private:
 
         SLT_DBG(slot, "%s", "sending embeddings\n");
 
-        queue_results.send(std::move(res));
+        send_result(std::move(res));
     }
 
     void send_decision(const server_slot & slot, const llama_batch & batch, int32_t i_batch) {
@@ -5295,7 +5376,7 @@ private:
 
         SLT_DBG(slot, "%s", "sending decision result\n");
 
-        queue_results.send(std::move(res));
+        send_result(std::move(res));
     }
 
     void send_rerank(const server_slot & slot, const llama_batch & batch) {
@@ -5326,7 +5407,7 @@ private:
 
         SLT_DBG(slot, "sending rerank result, res.score = %f\n", res->score);
 
-        queue_results.send(std::move(res));
+        send_result(std::move(res));
     }
 
     //
@@ -5995,7 +6076,7 @@ private:
                                 (int) task.params.control_action, task.params.control_cmpl_id.c_str());
                         res->success = false;
                         res->message = "no active completion for this id";
-                        queue_results.send(std::move(res));
+                        send_result(std::move(res));
                         break;
                     }
 
@@ -6004,7 +6085,7 @@ private:
                         if (!slot->task->params.sampling.reasoning_control) {
                             res->success = false;
                             res->message = "reasoning control not enabled for this completion";
-                            queue_results.send(std::move(res));
+                            send_result(std::move(res));
                             break;
                         }
                         // act on the live slot mid generation, never defer
@@ -6049,7 +6130,7 @@ private:
                         res->message = "unknown control action";
                     }
 
-                    queue_results.send(std::move(res));
+                    send_result(std::move(res));
                 } break;
             case SERVER_TASK_TYPE_NEXT_RESPONSE:
                 {
@@ -6179,7 +6260,7 @@ private:
                     if (task.metrics_reset_bucket) {
                         metrics.reset_bucket();
                     }
-                    queue_results.send(std::move(res));
+                    send_result(std::move(res));
                 } break;
             case SERVER_TASK_TYPE_SLOT_GET:
                 {
@@ -6201,7 +6282,7 @@ private:
                     res->slots_data   = std::move(slots_data);
                     res->n_idle_slots = n_idle_slots;
 
-                    queue_results.send(std::move(res));
+                    send_result(std::move(res));
                 } break;
             case SERVER_TASK_TYPE_SLOT_SAVE:
                 {
@@ -6263,7 +6344,7 @@ private:
                     res->n_tokens = slot->prompt.tokens.size();
                     res->n_bytes  = nwrite + nwrite_ckpt + nwrite_dft;
                     res->t_ms     = t_save_ms;
-                    queue_results.send(std::move(res));
+                    send_result(std::move(res));
                 } break;
             case SERVER_TASK_TYPE_SLOT_RESTORE:
                 {
@@ -6332,7 +6413,7 @@ private:
                     res->n_tokens = slot->prompt.tokens.size();
                     res->n_bytes  = nread + nread_ckpt + nread_dft;
                     res->t_ms     = t_restore_ms;
-                    queue_results.send(std::move(res));
+                    send_result(std::move(res));
                 } break;
             case SERVER_TASK_TYPE_SLOT_ERASE:
                 {
@@ -6358,7 +6439,7 @@ private:
                     res->id       = task.id;
                     res->id_slot  = id_slot;
                     res->n_erased = n_erased;
-                    queue_results.send(std::move(res));
+                    send_result(std::move(res));
                 } break;
             case SERVER_TASK_TYPE_GET_LORA:
                 {
@@ -6384,7 +6465,7 @@ private:
                             alora_invocation_tokens,
                         });
                     }
-                    queue_results.send(std::move(res));
+                    send_result(std::move(res));
                 } break;
             case SERVER_TASK_TYPE_SET_LORA:
                 {
@@ -6397,7 +6478,7 @@ private:
                     params_base.lora_adapters = new_loras;
                     auto res = std::make_unique<server_task_result_apply_lora>();
                     res->id = task.id;
-                    queue_results.send(std::move(res));
+                    send_result(std::move(res));
                 } break;
         }
 
@@ -6544,7 +6625,7 @@ private:
             res->oaicompat_model      = slot.task->params.oaicompat_model;
             res->oaicompat_cmpl_id    = slot.task->params.oaicompat_cmpl_id;
             res->audio_commit_drained = true;
-            queue_results.send(std::move(res));
+            send_result(std::move(res));
         }
 
         if (n > 0) {
@@ -6591,6 +6672,12 @@ private:
     // queue_tasks.yield_to_queue (A only; B runs inline via yield_or_run), wp_step_stats (diagnostic
     // only, unsynchronized -- do not enable WP_STEP_STATS together with dual-stream).
     void update_slots() {
+        // flushes the responses deferred by the last post_decode() on every exit of this call (an idle tick has no decode)
+        struct deferred_send_flush {
+            server_context_impl & ctx;
+            ~deferred_send_flush() { ctx.flush_deferred_sends(); }
+        } deferred_send_flush_guard { *this };
+
 #ifdef DEBUG_TIMINGS
         static int64_t t_prev = 0;
         int64_t t_start = ggml_time_us();
@@ -6900,6 +6987,8 @@ private:
                 batch_view = sbatch.get_view(off, n_tokens);
                 const auto wp_step_t0 = wp_step_stats_enabled() ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point();
                 bool ok = decode(stream, n_batch, off, batch_view);
+                // the verify decode of this step is enqueued: now hand the previous step's responses to the queue
+                flush_deferred_sends();
                 if (wp_step_stats_enabled()) {
                     auto & st = wp_step_stats();
                     st.tick_trunk_ns += (uint64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -6953,7 +7042,17 @@ private:
             try {
                 scoped_timer t(t_post_decode, n_post_decode);
                 const auto wp_step_t0 = wp_step_stats_enabled() ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point();
-                post_decode(stream, n_tokens, off, batch_view);
+                {
+                    srv_step_scope t_pd("post_decode");
+                    defer_sends_window = defer_sends_enabled;
+                    try {
+                        post_decode(stream, n_tokens, off, batch_view);
+                    } catch (...) {
+                        defer_sends_window = false;
+                        throw;
+                    }
+                    defer_sends_window = false;
+                }
                 if (wp_step_stats_enabled()) {
                     wp_step_stats().tick_accept_ns += (uint64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(
                         std::chrono::steady_clock::now() - wp_step_t0).count();
@@ -7300,7 +7399,11 @@ private:
 
                 const int n_draft_max = slot.get_n_draft_max();
 
-                if (n_draft_max > 0) {
+                // DSPARK_ADAPT: a slot parked at k=0 skips the drafter (probing now and then); no fresh draft then
+                const bool adapt_skip = common_spec_adapt_get().on && slot.spec_draft.empty() &&
+                        !common_spec_adapt_get().allow_draft(slot.stream_slot_idx);
+
+                if (n_draft_max > 0 && !adapt_skip) {
                     GGML_ASSERT(slot.can_speculate());
 
                     // stale candidates: a replay never reads them, a new draft refills them
@@ -7362,9 +7465,35 @@ private:
         if (!drafting.empty()) {
             const int64_t t0 = spec_phase ? ggml_time_us() : 0;
             const auto wp_step_t0 = wp_step_stats_enabled() ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point();
-            yield_or_run([&]() {
-                common_speculative_draft(spec); // MAD-LAB: spec is now a raw ptr
-            });
+            const auto adapt_t_dr0 = std::chrono::steady_clock::now();
+            {
+                srv_step_scope t_draft("draft_call");
+                yield_or_run([&]() {
+                    common_speculative_draft(spec); // MAD-LAB: spec is now a raw ptr
+                });
+            }
+            if (common_spec_adapt_get().on) {
+                srv_step_scope t_adapt("adapt_plan");
+                // DSPARK_ADAPT: global (all slots) draft-length selection, after the batched draft call
+                auto & adapt = common_spec_adapt_get();
+                adapt.observe_draft(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - adapt_t_dr0).count(),
+                        (int) drafting.size());
+                std::vector<common_spec_adapt::entry> es;
+                std::vector<server_slot *> es_slot;
+                for (auto * s : drafting) {
+                    if (!s->spec_draft.empty()) {
+                        es.push_back({ (int) s->stream_slot_idx, (int) s->spec_draft.size() });
+                        es_slot.push_back(s);
+                    }
+                }
+                if (!es.empty()) {
+                    std::vector<int> ks;
+                    adapt.plan(es, (int) generating.size(), (int) drafting.size(), ks);
+                    for (size_t i = 0; i < es_slot.size(); ++i) {
+                        es_slot[i]->spec_dynw_truncate((size_t) ks[i]); // 0 -> plain decode for that slot
+                    }
+                }
+            }
             wp_spec_timers::step_done();
             if (server_spec_dynw_enabled() && generating.size() >= (size_t) server_spec_dynw_min_batch()) {
                 // WP_SPEC_DYNW_COMMON=1: one width per step (max over the drafting slots) bounds the verify shapes
@@ -7501,8 +7630,11 @@ private:
         std::sort(admitted_gen.begin(), admitted_gen.end(), [](const server_slot * a, const server_slot * b) {
             return a->stream_slot_idx < b->stream_slot_idx;
         });
-        for (server_slot * slot : admitted_gen) {
-            slot->handle_last_sampled_token(batch);
+        {
+            srv_step_scope t_bgen("batch_build_gen");
+            for (server_slot * slot : admitted_gen) {
+                slot->handle_last_sampled_token(batch);
+            }
         }
         if (wp_step_stats_enabled()) {
             wp_step_stats().tick_sub.admit_ns += (uint64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -8656,6 +8788,7 @@ private:
         // note: the sync is done here too, so that the wait is also covered by the yield
         int ret = 0;
         uint64_t wp_pp_d2_ns = 0;
+        const auto adapt_t_step0 = std::chrono::steady_clock::now();
         yield_or_run([&]() {
             {
                 wp_ss_timer t_ld(&wp_step_stats().tick_sub.llama_decode_ns);
@@ -8681,6 +8814,13 @@ private:
                 }
             }
         });
+
+        if (ret == 0 && has_output && common_spec_adapt_get().on && off == 0 && batch_view.n_tokens <= 64 &&
+                (size_t) batch_view.n_tokens == (size_t) batch.size()) {
+            // DSPARK_ADAPT: decode-sized step (no prompt chunk) -> cost(T) table
+            common_spec_adapt_get().observe_step(batch_view.n_tokens,
+                    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - adapt_t_step0).count());
+        }
 
         if (wp_pp && ret == 0) {
             auto & st = stream.wp_pp_stats;
@@ -8771,6 +8911,7 @@ private:
             return false; // retry with the updated n_batch
         } else {
             // success, apply batch metrics
+            srv_step_scope t_met("metrics_post_decode");
             metrics_post_decode(stream, off, batch_view.n_tokens, has_output);
         }
 
@@ -9100,6 +9241,7 @@ private:
                 return;
             }
             slot.snap_ckpt_deferred = false;
+            srv_step_scope t_ck("ckpt_snapshot", slot.stream_slot_idx);
             create_snapshot_checkpoint(slot, stream.ctx_dft_seq_rm_type);
         };
 
@@ -9245,6 +9387,7 @@ private:
             llama_token id;
             {
                 scoped_timer timer(t_sampl, n_sampl);
+                srv_step_scope t_smp("sample_nonspec", slot.stream_slot_idx);
                 id = common_sampler_sample(slot.smpl.get(), slot.ctx_tgt, tok_idx);
             }
 
@@ -9275,7 +9418,11 @@ private:
             }
 
             // MAD-LAB: the first token is out before the deferred DFlash prompt catch-up runs
-            const bool keep_going = process_token(result, slot);
+            bool keep_going = true;
+            {
+                srv_step_scope t_emit("emit_token_nonspec", slot.stream_slot_idx);
+                keep_going = process_token(result, slot);
+            }
             run_deferred_snapshot(slot);
             run_deferred_spec_prompt(slot);
 
@@ -9317,6 +9464,7 @@ private:
                 common_sampler_ptr smpl_save;
                 {
                     wp_spec_timers::scope tm_clone(wp_spec_timers::PH_VERIFY_CLONE);
+                    srv_step_scope t_clone("verify_clone", slot.stream_slot_idx);
                     smpl_save.reset(server_spec_full_clone()
                         ? common_sampler_clone(slot.smpl.get())
                         : common_sampler_clone_state(slot.smpl.get()));
@@ -9341,6 +9489,7 @@ private:
                 std::vector<llama_token> accepted;
                 {
                 wp_spec_timers::scope tm_vs(wp_spec_timers::PH_VERIFY_SAMPLE);
+                srv_step_scope t_vs("verify_sample_accept", slot.stream_slot_idx);
                 if (!synth_probs.empty()) {
                     // synthetic acceptance replaces verification entirely, so it comes first
                     accepted = server_sample_and_accept_synth(
@@ -9378,10 +9527,14 @@ private:
                 }
 
                 GGML_ASSERT(accepted.size() >= 1);
+                server_route_dump_acc(slot.stream_slot_idx, accepted.size() - 1);
 
                 // WP_SPEC_DYNW: a replay round re-runs an already judged prefix, so observe only real rounds
                 if (server_spec_dynw_enabled() && !slot.spec_is_replay) {
                     slot.spec_dynw_observe(accepted.size() - 1, n_draft);
+                }
+                if (common_spec_adapt_get().on && !slot.spec_is_replay) {
+                    common_spec_adapt_get().observe_verify(slot.stream_slot_idx, (int) n_draft, (int) accepted.size() - 1);
                 }
 
                 // WP_HINT_TRACE type 7 ACCEPT record (no-op unless tracing is on). flags bit2 = replay round.
@@ -9503,6 +9656,7 @@ private:
                 }
                 {
                     wp_spec_timers::scope tm_acc(wp_spec_timers::PH_SPEC_ACCEPT);
+                    srv_step_scope t_sacc("spec_accept", slot.stream_slot_idx);
                     common_speculative_accept(spec, slot.stream_slot_idx, accepted.size() - 1); // MAD-LAB: spec is a raw ptr
                 }
 
@@ -9556,8 +9710,12 @@ private:
                             gen_pos_next, slot.prompt.n_tokens(), cache_pos_max);
                 }
             }
-            slot.mem.seq_rm(slot.stream_slot_idx, slot.prompt.tokens.pos_next(), -1);
+            {
+                srv_step_scope t_kvr("accept_kv_trim", slot.stream_slot_idx);
+                slot.mem.seq_rm(slot.stream_slot_idx, slot.prompt.tokens.pos_next(), -1);
+            }
 
+            srv_step_scope t_emit("emit_tokens_spec", slot.stream_slot_idx);
             for (size_t i = 0; i < ids.size(); ++i) {
                 completion_token_output result;
 

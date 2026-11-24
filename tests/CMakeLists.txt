@@ -451,7 +451,20 @@ if (GGML_HIP)
     # rdna4 radiance MXFP4 MUL_MAT / MUL_MAT_ID on the R9700 (gfx1201). Needs the GPU, so it is built but
     # not registered with ctest: run it by hand with HIP_VISIBLE_DEVICES selecting the R9700.
     llama_build(test-mxfp4-radiance.cpp LINK ggml)
+    llama_build(test-nvfp4-radiance.cpp LINK ggml)
+    llama_build(test-ml8fp8-moe.cpp LINK ggml)
 endif()
+if (GGML_HIP)
+    # rfp WMMA GEMV micro-benchmark (old kernel vs IKF_GEMV_V5) on the Inkling-2 segment shapes. Needs the GPU:
+    # built but not registered with ctest. Run by hand (see the source header).
+    llama_build(test-rfp-gemv-bench.cpp LINK ggml ggml-hip)
+    find_package(hip REQUIRED)
+    target_link_libraries(test-rfp-gemv-bench PRIVATE hip::host)
+endif()
+# LLM_FFN_SITU activation chain (llama-graph.cpp) on the CPU backend vs a scalar fp64 reference.
+llama_build_and_test(test-situ.cpp LINK ggml)
+llama_build_and_test(test-nvfp4-radiance-layout.cpp LINK ggml)
+llama_build_and_test(test-ml8fp8-moe-layout.cpp LINK ggml)
 llama_build_and_test(test-wp-mul-mat-pin.cpp)
 llama_build_and_test(test-paged-attn-vk.cpp)
 
@@ -1120,6 +1133,14 @@ if (GGML_HIP AND GGML_HIP_ML8_MOE)
     set_source_files_properties(test-ml8-pf.cpp PROPERTIES LANGUAGE HIP)
     target_include_directories(test-ml8-pf PRIVATE ${ML8_MOE_DIR} ${CMAKE_SOURCE_DIR}/ggml/src)
     set_target_properties(test-ml8-pf PROPERTIES HIP_ARCHITECTURES "${AMDGPU_TARGETS}")
+endif()
+
+# NVFP4 grouped MoE (rfp_moe_wmma_v, rdna4-fast/rfp-moe.cu) at the DSpark verify shape: us/call and GB/s over the
+# union experts for variants fused / fused-v2 / split. NOT a ctest test: run by hand (see the header of the .cpp).
+if (GGML_HIP)
+    llama_build(test-rw-moe-bench.cpp LINK ggml ggml-hip)
+    set_source_files_properties(test-rw-moe-bench.cpp PROPERTIES LANGUAGE HIP)
+    set_target_properties(test-rw-moe-bench PROPERTIES HIP_ARCHITECTURES "${AMDGPU_TARGETS}")
 endif()
 
 # MAD-137: mt:: tier primitive unit tests

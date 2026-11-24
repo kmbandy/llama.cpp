@@ -1704,6 +1704,38 @@ ggml_tensor * llama_kv_cache::get_k_storage(int32_t il) const {
     return layers[ikv].k;
 }
 
+ggml_tensor * llama_kv_cache::get_v_storage(int32_t il) const {
+    const int32_t ikv = map_layer_ids.at(il);
+
+    return layers[ikv].v;
+}
+
+int32_t llama_kv_cache::dspark_fast_cells(llama_seq_id seq_id, llama_pos pos_lt, int32_t cap, int32_t * cells, int32_t * pos) const {
+    const auto & vc = get_cells(seq_id);
+
+    int32_t n = 0;
+    for (uint32_t i = 0; i < vc.size(); ++i) {
+        if (vc.is_empty(i) || !vc.seq_has(i, seq_id)) {
+            continue;
+        }
+        const llama_pos p = vc.pos_get(i);
+        if (p >= pos_lt) {
+            continue;
+        }
+        if (n >= cap) {
+            return -1;
+        }
+        cells[n] = (int32_t) i;
+        pos[n]   = (int32_t) p;
+        ++n;
+    }
+    return n;
+}
+
+uint32_t llama_kv_cache::dspark_fast_cell_count() const {
+    return v_cells.empty() ? 0 : v_cells[0].size();
+}
+
 const llama_kv_cells & llama_kv_cache::get_cells(llama_seq_id seq_id) const {
     GGML_ASSERT(seq_id >= 0 && (size_t) seq_id < seq_to_stream.size());
 

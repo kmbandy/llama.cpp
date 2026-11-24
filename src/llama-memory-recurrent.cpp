@@ -237,7 +237,7 @@ bool llama_memory_recurrent::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos
                     return false;
                 }
                 // the filter kept no layer (e.g. an MTP draft context), so only the position moves back
-                if (is_empty()) {
+                if (is_empty() || no_storage_rollback) {
                     cell.pos = p0 - 1;
                     return true;
                 }

@@ -1,5 +1,6 @@
 #include "llama-context.h"
 
+
 #include "pipeline/pipe-tp-comm.h"
 #include "pipeline/pipe-tp-msg.h"
 
@@ -13,6 +14,7 @@
 #include "llama-io.h"
 #include "llama-memory.h"
 #include "llama-memory-hybrid.h"
+#include "llama-memory-hybrid-iswa.h"
 #include "llama-memory-recurrent.h"
 #include "llama-kv-cache-paged.h"
 #include "memory-tier/mt-tiered.h"
@@ -1570,6 +1572,20 @@ static const llm_fused_op_probe llm_fused_op_top_k_mask_probe = {
     /*.n_tokens_per_seq =*/ 1,
 };
 
+// RDNA4_INKLING_FAST: memories whose state the engine owns, keyed by the memory object. A partial llama_memory_seq_rm
+// on such a memory cannot use the ggml cells (the recurrent half of the hybrid cache rejects a partial removal, and
+// the engine has no ggml storage to roll back), so the cell metadata is rebuilt to the requested length from the
+// engine's token history (llama_inkling_fast::sync_memory_len). The engine rewinds itself exactly on its next decode
+// at that position, or when its state is saved.
+struct inkling_mem_reg {
+    llama_inkling_fast * eng;
+    const llama_vocab  * vocab;
+    uint32_t n_batch, n_ubatch, n_ppe;
+    bool cheap_rm;   // recurrent half truncates in place (no-storage rollback): a partial seq_rm is metadata-only
+};
+static std::mutex g_inkling_mem_mutex;
+static std::unordered_map<const llama_memory_i *, inkling_mem_reg> g_inkling_mem_regs;
+
 llama_context::llama_context(
         const llama_model & model,
               llama_context_params params) :
@@ -2211,6 +2227,16 @@ llama_context::llama_context(
 
     // init the memory module
     if (!hparams.vocab_only) {
+        // RDNA4_INKLING_FAST: the engine owns the KV and conv state. Decided before the memory is created:
+        // the ggml memory then keeps only its bookkeeping (no_alloc), see below.
+        if (!model.no_alloc() && !cparams.embeddings) {  // not in the no-alloc fit probe
+            // positions per sequence: the per-stream size, or an even share of a unified cache (the engine keeps each
+            // sequence's KV separately, so a unified pool cannot be over-committed by one sequence)
+            const uint32_t n_seq = std::max<uint32_t>(1, cparams.n_seq_max);
+            const uint32_t n_ctx_seq = cparams.kv_unified ? cparams.n_ctx / n_seq : cparams.n_ctx_seq;
+            inkling_fast = llama_inkling_fast::create(model, n_ctx_seq, cparams.n_batch, n_seq);
+        }
+
         llama_memory_params params_mem = {
             /*.type_k                      =*/ params.type_k,
             /*.type_v                      =*/ params.type_v,
@@ -2240,10 +2266,35 @@ llama_context::llama_context(
             /*.kv_tier_instance_id         =*/ params.kv_tier_instance_id,
             /*.kv_tier_cold_budget_mb      =*/ params.kv_tier_cold_budget_mb,
             /*.mem_other =*/ llama_get_memory(cparams.ctx_other),
-            /*.no_alloc  =*/ model.no_alloc(),
+            /*.no_alloc  =*/ model.no_alloc() || inkling_fast != nullptr,
         };
 
         memory.reset(model.create_memory(params_mem, cparams));
+        if (!memory) {
+            inkling_fast.reset();
+        }
+        if (inkling_fast) {
+            size_t sim_bytes = 0;
+            for (const auto & [buft, size] : memory->memory_breakdown()) {
+                sim_bytes += size;
+            }
+            LLAMA_LOG_INFO("%s: RDNA4_INKLING_FAST: ggml KV/recurrent memory has no storage (would allocate %.2f MiB)\n",
+                           __func__, sim_bytes / 1024.0 / 1024.0);
+        }
+
+        if (inkling_fast && memory) {
+            // the recurrent half of the hybrid cache may move its tail back without storage (FP-D2a)
+            bool cheap_rm = false;
+            if (auto * hy = dynamic_cast<llama_memory_hybrid_iswa *>(memory.get())) {
+                if (auto * rc = hy->get_mem_recr()) {
+                    rc->set_no_storage_rollback(true);
+                    cheap_rm = true;
+                }
+            }
+            std::lock_guard<std::mutex> lock(g_inkling_mem_mutex);
+            g_inkling_mem_regs[memory.get()] = { inkling_fast.get(), &model.vocab, cparams.n_batch, cparams.n_ubatch,
+                                                 (uint32_t) model.hparams.n_pos_per_embd(), cheap_rm };
+        }
 
         // Serialization-only knob: no effect on the live state, so it is set
         // after construction rather than threaded through every memory ctor.
@@ -2409,6 +2460,11 @@ llama_context::llama_context(
 llama_context::~llama_context() {
     // wait for any pending asynchronous copies into the output buffers before they are freed
     synchronize();
+
+    {
+        std::lock_guard<std::mutex> lock(g_inkling_mem_mutex);
+        g_inkling_mem_regs.erase(memory.get());
+    }
 
     // MAD-LAB (WP_CKPT_ASYNC): finish + detach every still-outstanding async
     // checkpoint capture before the pinned pool (ckpt_pinned_tgt/dft) and the
@@ -2687,6 +2743,12 @@ void llama_context::sched_reserve() {
         /*.op_offload =*/ cparams.op_offload,
     });
 
+    // RDNA4_INKLING_FAST: the ggml graph never runs (decode() hands the batch to the engine), skip the reserve
+    if (inkling_fast) {
+        LLAMA_LOG_INFO("%s: RDNA4_INKLING_FAST: ggml graph reserve skipped\n", __func__);
+        return;
+    }
+
     llama_memory_context_ptr mctx;
     if (memory) {
         LLAMA_LOG_DEBUG("%s: reserving full memory module\n", __func__);
@@ -2867,6 +2929,10 @@ void llama_context::sched_reserve() {
 }
 
 void llama_context::synchronize() {
+    // RDNA4_INKLING_FAST: wait for the greedy ids of the last committed batch (not for a pipelined lookahead step)
+    if (inkling_fast) {
+        inkling_fast->sync();
+    }
     if (!sched) {
         return;
     }
@@ -3031,6 +3097,9 @@ enum llama_pooling_type llama_context::pooling_type() const {
 }
 
 float * llama_context::get_logits() {
+    if (inkling_fast) {
+        inkling_fast->materialize_logits();   // IKF_GPU_ARGMAX: rows held on device are copied now
+    }
     wp_materialize_logits();
     output_reorder();
 
@@ -3587,7 +3656,42 @@ void llama_context::wp_materialize_logits() {
     ggml_backend_synchronize(backend);
 }
 
+// DSPARK_PROXY_CONF: softmax probability of output i's argmax id, or -1 when the graph did not produce it
+float llama_context::get_dspark_conf_ith(int32_t i) {
+    if (!wp_argmax_valid || !wp_dspark_conf_valid) {
+        return -1.0f;
+    }
+    output_reorder();
+    try {
+        const int64_t j = output_resolve_row(i);
+        const int64_t n_vocab = model.vocab.n_tokens();
+        const int64_t n_logit_rows = n_vocab > 0 ? (int64_t) (logits.size / (size_t) n_vocab) : 0;
+        const int64_t first_logit = std::max<int64_t>(0, (int64_t) n_outputs - n_logit_rows);
+        const int64_t r = j - first_logit;
+        if (r < 0 || r >= (int64_t) wp_dspark_conf.size()) {
+            return -1.0f;
+        }
+        return wp_dspark_conf[r];
+    } catch (const std::exception &) {
+        return -1.0f;
+    }
+}
+
 llama_token llama_context::get_argmax_ith(int32_t i) {
+    // RDNA4_INKLING_FAST (IKF_GPU_ARGMAX): the engine's greedy id of this output row. NULL (not produced) sends the caller
+    // to the logits, which the engine copies on request.
+    if (inkling_fast && inkling_fast->gpu_argmax()) {
+        try {
+            output_reorder();
+            const int64_t j = output_resolve_row(i);
+            int32_t id = 0;
+            if (inkling_fast->argmax_row(j, &id)) {
+                return (llama_token) id;
+            }
+        } catch (const std::exception &) {
+        }
+        return LLAMA_TOKEN_NULL;
+    }
     if (!wp_argmax_valid) {
         return LLAMA_TOKEN_NULL;
     }
@@ -3638,6 +3742,9 @@ int32_t llama_context::get_topk_ith(int32_t i, llama_token * ids, float * vals, 
 }
 
 float * llama_context::get_logits_ith(int32_t i) {
+    if (inkling_fast) {
+        inkling_fast->materialize_logits();   // IKF_GPU_ARGMAX: rows held on device are copied now
+    }
     wp_materialize_logits();
     output_reorder();
 
@@ -4216,6 +4323,59 @@ void llama_context::set_dspark_noise(const float * noise, const float * inv_t, c
     const bool have = noise && inv_t && seq_ids;
     dspark_state.inv_t.assign(inv_t, inv_t + (have ? n_blocks : 0));
     dspark_state.seq_ids.assign(seq_ids, seq_ids + (have ? n_blocks : 0));
+}
+
+void llama_context::set_dspark_frnn(const float * rows, const llama_seq_id * seq_ids, int64_t n_embd, int64_t n_blocks) {
+    const bool have = rows && seq_ids && n_embd > 0 && n_blocks > 0;
+    dspark_state.frnn_n_embd = have ? n_embd : 0;
+    dspark_state.frnn.assign(rows, rows + (have ? n_embd*n_blocks : 0));
+    dspark_state.frnn_seq_ids.assign(seq_ids, seq_ids + (have ? n_blocks : 0));
+}
+
+bool llama_context::set_dspark_frnn_ring_init(int64_t n_embd, int64_t cap) {
+    if (dspark_state.frnn_ring) {
+        return dspark_state.frnn_n_embd == n_embd && dspark_state.frnn_ring->ne[0] == n_embd && dspark_state.frnn_ring->ne[1] == cap;
+    }
+    if (n_embd <= 0 || cap <= 0) {
+        return false;
+    }
+
+    ggml_init_params params = {
+        /*.mem_size   =*/ ggml_tensor_overhead(),
+        /*.mem_buffer =*/ nullptr,
+        /*.no_alloc   =*/ true,
+    };
+    ctx_frnn_ring.reset(ggml_init(params));
+    if (!ctx_frnn_ring) {
+        return false;
+    }
+
+    ggml_tensor * ring = ggml_new_tensor_2d(ctx_frnn_ring.get(), GGML_TYPE_F32, n_embd, cap);
+    ggml_set_name(ring, "dspark_frnn_ring");
+
+    // the draft graph gathers from the ring and the injection graph scatters into it: keep it on the first layer's device
+    ggml_backend_dev_t dev = model.dev_layer(0);
+    ggml_backend_buffer_type_t buft = dev ? ggml_backend_dev_buffer_type(dev) : ggml_backend_cpu_buffer_type();
+    buf_frnn_ring.reset(ggml_backend_alloc_ctx_tensors_from_buft(ctx_frnn_ring.get(), buft));
+    if (!buf_frnn_ring) {
+        LLAMA_LOG_ERROR("%s: failed to allocate the f_rnn ring (%lld x %lld)\n", __func__, (long long) n_embd, (long long) cap);
+        ctx_frnn_ring.reset();
+        return false;
+    }
+    ggml_backend_buffer_clear(buf_frnn_ring.get(), 0);
+
+    dspark_state.frnn_ring      = ring;
+    dspark_state.frnn_n_embd    = n_embd;
+    sched_need_reserve = true;
+    return true;
+}
+
+void llama_context::set_dspark_frnn_ring_idx(const int32_t * idx, int64_t n) {
+    dspark_state.frnn_ring_idx.assign(idx, idx + (idx && n > 0 ? n : 0));
+}
+
+void llama_context::set_dspark_frnn_inj_idx(const int64_t * idx, int64_t n) {
+    dspark_state.frnn_inj_idx.assign(idx, idx + (idx && n > 0 ? n : 0));
 }
 
 void llama_context::set_no_output_head(bool value) {
@@ -4866,7 +5026,17 @@ size_t llama_context::wp_graph_result_slots() const {
     };
     static const long long n_all   = parse("WP_GRAPH_RESULT_SLOTS");
     static const long long n_draft = parse("WP_GRAPH_RESULT_SLOTS_DRAFT");
-    const long long v = (cparams.ctx_other != nullptr && n_draft > 0) ? n_draft : n_all;
+    // DSPARK_GRAPH_REUSE=1 (draft contexts only, unless WP_GRAPH_RESULT_SLOTS_DRAFT is set): one graph slot per
+    // (gtype, n_tokens, embd) so the injection graph (embd) and the draft graph (tokens) stop evicting each other.
+    // 3 slots: the draft block (fixed shape), the injection (its n_tokens varies per step) and one spare.
+    static const bool dspark_graph_reuse = [] {
+        const char * e = getenv("DSPARK_GRAPH_REUSE");
+        return e != nullptr && atoi(e) == 1;
+    }();
+    long long v = (cparams.ctx_other != nullptr && n_draft > 0) ? n_draft : n_all;
+    if (cparams.ctx_other != nullptr && n_draft <= 0 && dspark_graph_reuse && v < 3) {
+        v = 3;
+    }
     if (v < 1) {
         return 1;
     }
@@ -4934,6 +5104,46 @@ void llama_context::wp_reset_graph_results() {
             ggml_backend_sched_reset(slot_sched.get());
         }
     }
+}
+
+// DSPARK_STEP_TIMING=1: host-side wall timeline of the speculative step, one stderr line per event
+// ("DSPARK_STEP_TIMING t=<ms since first event> dt=<ms> <ctx> <what> ..."). Off = one cached bool check.
+// ctx is "drft" for a context that borrows from a target (cparams.ctx_other), else "tgt".
+static bool dspark_step_timing() {
+    static const bool on = [] { const char * e = getenv("DSPARK_STEP_TIMING"); return e != nullptr && atoi(e) != 0; }();
+    return on;
+}
+static double dspark_now_ms() {
+    return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+static double dspark_rel_ms(double t) {
+    static const double t0 = dspark_now_ms();
+    return t - t0;
+}
+struct dspark_api_scope {
+    const char * what;
+    llama_context * ctx;
+    int32_t n;
+    double t0;
+    dspark_api_scope(const char * what, llama_context * ctx, int32_t n = -1)
+        : what(what), ctx(ctx), n(n), t0(dspark_step_timing() ? dspark_now_ms() : 0.0) {}
+    ~dspark_api_scope() {
+        if (!dspark_step_timing()) {
+            return;
+        }
+        const double t1 = dspark_now_ms();
+        fprintf(stderr, "DSPARK_STEP_TIMING t=%.3f dt=%.3f %s %s n=%d\n", dspark_rel_ms(t1), t1 - t0,
+                llama_get_ctx_other(ctx) != nullptr ? "drft" : "tgt", what, (int) n);
+    }
+};
+// phase marker inside a call: prints the time since the previous marker (t_last is advanced)
+static void dspark_phase(const char * what, double & t_last) {
+    if (!dspark_step_timing()) {
+        return;
+    }
+    const double t = dspark_now_ms();
+    fprintf(stderr, "DSPARK_STEP_TIMING t=%.3f dt=%.3f tgt %s\n", dspark_rel_ms(t), t - t_last, what);
+    t_last = t;
 }
 
 // While a context sets its graph inputs, route host->device tensor sets onto that context's own
@@ -5067,6 +5277,8 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 
     const ggml_host_phase_scope host_phase_ubatch(GGML_HOST_PHASE_UBATCH);
     const int32_t wp_ih_n_reused0 = n_reused;
+    const double dst_t0 = dspark_step_timing() ? dspark_now_ms() : 0.0;
+    double dst_t_reuse = dst_t0, dst_t_built = dst_t0, dst_t_pre_inputs = dst_t0, dst_t_inputs = dst_t0;
     if (!sched_override && layer_cut_eligible(ubatch, gtype)) {
         return process_ubatch_staged(ubatch, gtype, mctx, ret);
     }
@@ -5142,6 +5354,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         }
     }
 
+    if (dspark_step_timing()) { dst_t_reuse = dspark_now_ms(); }
     if (graph_reusable) {
         //LLAMA_LOG_DEBUG("%s: reusing previous graph\n", __func__);
 
@@ -5198,6 +5411,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             return nullptr;
         }
 
+        if (dspark_step_timing()) { dst_t_built = dspark_now_ms(); }
         if (!ggml_backend_sched_alloc_graph(sched_active, gf)) {
             LLAMA_LOG_ERROR("%s: ggml_backend_sched_alloc_graph returned false\n", __func__);
             ret = GGML_STATUS_ALLOC_FAILED;
@@ -5259,9 +5473,11 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         // FIXME this call causes a crash if any model inputs were not used in the graph and were therefore not allocated
         const ggml_host_phase_scope host_phase_inputs(GGML_HOST_PHASE_SET_INPUTS);
         const wp_input_async_scope input_async(backends, input_async_eligible());
+        if (dspark_step_timing()) { dst_t_pre_inputs = dspark_now_ms(); }
         res->set_inputs(&ubatch);
 
         wp_input_hash_trace(this, res->get_gf(), ubatch, n_reused != wp_ih_n_reused0);
+        if (dspark_step_timing()) { dst_t_inputs = dspark_now_ms(); }
 
         //LLAMA_LOG_INFO("graph set inputs time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);
     }
@@ -5365,7 +5581,18 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     if (wp_ring_on) {
         wp_local_ring_provider->ring_commit(res, wp_ring_granted);   // this graph is about to run: queue its ring copies
     }
+    const double dst_t_gc0 = dspark_step_timing() ? dspark_now_ms() : 0.0;
     const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1, sched_active);
+    if (dspark_step_timing()) {
+        const double t1 = dspark_now_ms();
+        const double t_b = graph_reusable ? dst_t_reuse : dst_t_built;
+        const double t_p = graph_reusable ? dst_t_reuse : dst_t_pre_inputs;
+        fprintf(stderr, "DSPARK_STEP_TIMING t=%.3f dt=%.3f %s ubatch n=%u embd=%d reused=%d | reuse_check=%.3f build=%.3f alloc=%.3f set_inputs=%.3f graph_compute_call=%.3f\n",
+                dspark_rel_ms(t1), t1 - dst_t0, cparams.ctx_other != nullptr ? "drft" : "tgt", ubatch.n_tokens,
+                (int) (ubatch.embd != nullptr), (int) graph_reusable,
+                dst_t_reuse - dst_t0, graph_reusable ? 0.0 : t_b - dst_t_reuse, graph_reusable ? 0.0 : t_p - t_b,
+                dst_t_inputs - dst_t_pre_inputs, t1 - dst_t_gc0);
+    }
     if (wp_spine_layer_profile) {
         expert_dispatch->spine_layer_profile_end(std::chrono::steady_clock::now());
         ggml_backend_sched_set_split_callback(sched_active, nullptr, nullptr);
@@ -6239,6 +6466,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         }
     } embd_state_dev(embd_state_dev_src, embd_state_dev_shift);
     embd_state_dev_src = nullptr;
+    double dst_tl = dspark_step_timing() ? dspark_now_ms() : 0.0;   // DSPARK_STEP_TIMING phase clock
 
     if (!memory) {
         LLAMA_LOG_DEBUG("%s: cannot decode batches with this context (calling encode() instead)\n", __func__);
@@ -6325,10 +6553,12 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         }
     }
 
+    dspark_phase("decode.entry+samplers-check", dst_tl);
     if (!balloc->init(batch_inp, vocab, output_all)) {
         LLAMA_LOG_ERROR("%s: failed to initialize batch\n", __func__);
         return -1;
     }
+    dspark_phase("decode.balloc_init", dst_tl);
 
     const uint32_t n_tokens_all  = balloc->get_n_tokens();
     const uint32_t n_outputs_all = balloc->get_n_outputs();
@@ -6352,6 +6582,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         synchronize();
     }
     embd_seq.clear();
+    dspark_phase("decode.embd_seq_sync", dst_tl);
 
     if (t_compute_start_us == 0) {
         t_compute_start_us = ggml_time_us();
@@ -6444,11 +6675,13 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     // way (see llama-context.h). Forcing a re-reserve here cost a full
     // sched teardown/rebuild twice per served request.
     sched_reserve();
+    dspark_phase("decode.overlap_plan+sched_reserve", dst_tl);
 
     bool did_optimize = false;
 
     // handle any pending shifts/copies
     memory_update(false);
+    dspark_phase("decode.memory_update(pending shifts/copies/seq_rm)", dst_tl);
 
     llama_memory_context_ptr mctx;
 
@@ -6517,12 +6750,123 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
         break;
     }
+    dspark_phase("decode.memory init_batch (ubatch split + kv slot find)", dst_tl);
+
+    // RDNA4_INKLING_FAST (IKF_GPU_ARGMAX): the engine's ids and held logits of the previous call stop being readable
+    if (inkling_fast) {
+        inkling_fast->begin_decode();
+    }
 
     // reserve output buffer
     if (output_reserve(n_outputs_all) < n_outputs_all) {
         LLAMA_LOG_ERROR("%s: could not reserve space for batch with %d outputs\n", __func__, n_outputs_all);
         return -2;
     };
+    dspark_phase("decode.output_reserve", dst_tl);
+
+    // RDNA4_INKLING_FAST: the dedicated engine replaces the ggml graph (single sequence, token input).
+    // The ggml memory was initialized above (init_batch + apply per ubatch) so positions stay tracked.
+    if (inkling_fast) {
+        const auto & out_ids = balloc->get_out_ids();
+        for (int64_t i = 0; i < (int64_t) n_outputs_all; ++i) {
+            output_ids[out_ids[i]] = i;
+        }
+        dspark_phase("inkling.output_ids", dst_tl);
+
+        // layer-input taps (DSpark): the same buffers and row layout as extract_layer_inputs() / set_layer_inp_dev
+        // (host: embd_layer_inp[lid] rows in batch order; device: layer_inp_dev, column block per enabled id).
+        llama_inkling_taps taps;
+        const bool dev_taps = cparams.embeddings_layer_inp_dev;
+        for (uint32_t lid = 0; lid < cparams.embeddings_layer_inp.size(); ++lid) {
+            if (!cparams.embeddings_layer_inp[lid]) {
+                continue;
+            }
+            taps.ids.push_back(lid);
+            if (!dev_taps) {
+                if (!embd_layer_inp[lid].has_data()) {
+                    LLAMA_LOG_ERROR("%s: layer input buffer %u not allocated\n", __func__, lid);
+                    return -2;
+                }
+                taps.host.push_back(embd_layer_inp[lid].data);
+            }
+        }
+        if (dev_taps && !taps.ids.empty()) {
+            if (!layer_inp_dev) {
+                LLAMA_LOG_ERROR("%s: layer input device buffer not allocated\n", __func__);
+                return -2;
+            }
+            taps.dev = (float *) layer_inp_dev->data;
+            // do not overwrite rows the reader (drafter) has not consumed yet: the engine writes from the host
+            if (ev_layer_inp_read && ev_layer_inp_read_recorded) {
+                ggml_backend_event_synchronize(ev_layer_inp_read.get());
+            }
+        }
+        const bool use_taps = !taps.ids.empty();
+        dspark_phase("inkling.taps_setup (ev wait on drafter read)", dst_tl);
+
+        int64_t out_prev = 0;
+        int64_t tok_prev = 0;   // batch offset of the ubatch (host rows); device rows use batch_idxs as the graph does
+        llama_memory_context_i * m = mctx.get();
+        do {
+            const llama_ubatch ub = m->get_ubatch();
+            if (ub.embd != nullptr || ub.token == nullptr) {
+                LLAMA_LOG_ERROR("%s: RDNA4_INKLING_FAST supports token batches only\n", __func__);
+                return -1;
+            }
+
+            std::vector<uint32_t> out_tok;
+            for (uint32_t i = 0; i < ub.n_tokens; ++i) {
+                if (n_outputs_all == n_tokens_all || ub.output[i]) {
+                    out_tok.push_back(i);
+                }
+            }
+
+            if (use_taps) {
+                taps.rows.resize(ub.n_tokens);
+                for (uint32_t i = 0; i < ub.n_tokens; ++i) {
+                    taps.rows[i] = dev_taps && ub.data && ub.data->batch_idxs.size() == ub.n_tokens
+                        ? (int64_t) ub.data->batch_idxs[i]
+                        : tok_prev + (int64_t) i;
+                }
+            }
+            dspark_phase("inkling.ub_prep (out_tok, tap rows)", dst_tl);
+
+            if (!m->apply()) {
+                LLAMA_LOG_ERROR("%s: failed to apply memory context\n", __func__);
+                return -2;
+            }
+            dspark_phase("inkling.mem_apply (memory ctx apply)", dst_tl);
+            if (!inkling_fast->decode(ub, out_tok, logits.data, vocab.n_tokens(), out_prev, use_taps ? &taps : nullptr)) {
+                return -2;
+            }
+            dspark_phase("inkling_fast->decode (engine call, incl. pre-chunk work)", dst_tl);
+            // IKF_TAP_TRACE=1: L2 norm of the first and last tap row the engine just wrote (host taps), per ubatch
+            if (use_taps && !dev_taps && std::getenv("IKF_TAP_TRACE")) {
+                for (size_t j = 0; j < taps.ids.size(); ++j) {
+                    double n0 = 0.0, n1 = 0.0;
+                    const int64_t r0 = taps.rows[0], r1 = taps.rows[ub.n_tokens - 1];
+                    for (int64_t k = 0; k < model.hparams.n_embd; ++k) {
+                        n0 += (double) taps.host[j][r0 * model.hparams.n_embd + k] * taps.host[j][r0 * model.hparams.n_embd + k];
+                        n1 += (double) taps.host[j][r1 * model.hparams.n_embd + k] * taps.host[j][r1 * model.hparams.n_embd + k];
+                    }
+                    fprintf(stderr, "IKF_TAP_TRACE n_tokens=%u lid=%u row0=%lld norm=%.4g row_last=%lld norm=%.4g ptr=%p\n",
+                            ub.n_tokens, taps.ids[j], (long long) r0, std::sqrt(n0), (long long) r1, std::sqrt(n1), (void *) taps.host[j]);
+                }
+            }
+            out_prev += (int64_t) out_tok.size();
+            tok_prev += (int64_t) ub.n_tokens;
+            dspark_phase("inkling.ub_post (IKF_TAP_TRACE/accounting)", dst_tl);
+        } while (m->next());
+        dspark_phase("inkling.m->next", dst_tl);
+
+        if (use_taps && dev_taps && layer_inp_dev && ev_layer_inp_written) {
+            ggml_backend_event_record(ev_layer_inp_written.get(), layer_inp_backend);
+        }
+
+        n_outputs = (int32_t) out_prev;
+        dspark_phase("inkling.end (event record)", dst_tl);
+        return 0;
+    }
 
     // start a new sampling transaction for this logical batch
     for (const auto & entry : sampling.samplers) {
@@ -6804,6 +7148,34 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         const bool tp_argmax = wp_tp_argmax_enabled() && llama_gpu_argmax_enabled() && cparams.tensor_split && cparams.ctx_other == nullptr &&
                 sampling.samplers.empty() && t_logits != nullptr && t_logits->type == GGML_TYPE_F32 && ggml_is_matrix(t_logits);
 
+        // DSPARK_GPU_ARGMAX: a graph without a logits tensor (t_logits == nullptr) returns its per-row ids as
+        // res->t_argmax (I32, one per output row, all outputs in this ubatch). Read them back; no logits are copied.
+        if (t_logits == nullptr) {
+            wp_argmax_valid = false;
+            wp_dspark_conf_valid = false;
+            ggml_tensor * t_ids = res->get_argmax();
+            ggml_backend_t backend_ids = t_ids ? ggml_backend_sched_get_tensor_backend(sched_active, t_ids) : nullptr;
+            if (t_ids && backend_ids && !tp_skip_output_readback && t_ids->type == GGML_TYPE_I32 &&
+                    n_outputs_ubatch > 0 && n_outputs_ubatch == n_outputs_all && t_ids->ne[0] == n_outputs_ubatch) {
+                if ((int64_t) wp_argmax.size() < output_prev + n_outputs_ubatch) {
+                    wp_argmax.resize(std::max<int64_t>(output_prev + n_outputs_ubatch, n_outputs_all));
+                }
+                ggml_backend_tensor_get_async(backend_ids, t_ids, wp_argmax.data() + output_prev, 0, n_outputs_ubatch*sizeof(int32_t));
+                wp_argmax_valid = true;
+
+                // DSPARK_PROXY_CONF: the probability of each of those ids, same row layout
+                ggml_tensor * t_conf = res->get_dspark_conf();
+                if (t_conf && t_conf->type == GGML_TYPE_F32 && t_conf->ne[0] == n_outputs_ubatch) {
+                    ggml_backend_t backend_conf = ggml_backend_sched_get_tensor_backend(sched_active, t_conf);
+                    if ((int64_t) wp_dspark_conf.size() < output_prev + n_outputs_ubatch) {
+                        wp_dspark_conf.resize(std::max<int64_t>(output_prev + n_outputs_ubatch, n_outputs_all));
+                    }
+                    ggml_backend_tensor_get_async(backend_conf, t_conf, wp_dspark_conf.data() + output_prev, 0, n_outputs_ubatch*sizeof(float));
+                    wp_dspark_conf_valid = true;
+                }
+            }
+        }
+
         // extract logits
         if (logits.data && t_logits && n_outputs_ubatch > 0 && !tp_skip_output_readback &&
                 needs_raw_logits(ubatch, sampling.samplers)) {
@@ -6834,6 +7206,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                     ggml_backend_tensor_get_async(backend_res, t_logits, logits_out, 0, n_copy*n_vocab*sizeof(float));
                 }
             }
+            wp_dspark_conf_valid = false; // a logits ubatch carries no conf: only the ids path below sets it
             if (ggml_tensor * t_argmax = res->get_argmax(); t_argmax != nullptr && n_copy > 0) {
                 if ((int64_t) wp_argmax.size() < dst_row + n_copy) {
                     wp_argmax.resize(std::max<int64_t>(dst_row + n_copy, n_outputs_all));
@@ -9927,6 +10300,11 @@ size_t llama_context::state_seq_save_file(llama_seq_id seq_id, const char * file
     return res;
 }
 
+static void inkling_fast_sync_length(llama_inkling_fast & eng, llama_memory_i * mem, llama_seq_id seq);
+static void inkling_fast_read_state(llama_inkling_fast & eng, llama_memory_i * mem, const llama_vocab & vocab,
+                                    uint32_t n_batch, uint32_t n_ubatch, uint32_t n_pos_per_embd, llama_io_read_i & io,
+                                    llama_seq_id seq);
+
 size_t llama_context::state_write_data(llama_io_write_i & io) {
     LLAMA_LOG_DEBUG("%s: writing state\n", __func__);
     wp_materialize_logits();
@@ -9940,12 +10318,45 @@ size_t llama_context::state_write_data(llama_io_write_i & io) {
         // TODO: add more model-specific info which should prevent loading the session file if not identical
     }
 
-    if (memory != nullptr) {
+    if (inkling_fast) {
+        // RDNA4_INKLING_FAST: the engine owns the state (the ggml KV has no storage)
+        LLAMA_LOG_DEBUG("%s: - writing inkling fast state\n", __func__);
+        // one blob per sequence (a single-sequence context writes exactly the single-sequence format)
+        for (int sq = 0; sq < inkling_fast->n_seq(); ++sq) {
+            inkling_fast_sync_length(*inkling_fast, memory.get(), sq);
+            if (!inkling_fast->state_write(io, dynamic_cast<llama_io_write_dummy *>(&io) != nullptr, sq)) {
+                throw std::runtime_error("inkling fast: state save failed");
+            }
+        }
+    } else if (memory != nullptr) {
         LLAMA_LOG_DEBUG("%s: - writing memory module\n", __func__);
         memory->state_write(io);
     }
 
     return io.n_bytes();
+}
+
+// RDNA4_INKLING_FAST: the logical length is the memory cells' (seq_rm lowers it without touching the engine);
+// the engine rewinds to it exactly before any state is written. A memory longer than the engine is an error.
+static void inkling_fast_sync_length(llama_inkling_fast & eng, llama_memory_i * mem, llama_seq_id seq) {
+    const llama_pos len = mem ? std::max<llama_pos>(0, mem->seq_pos_max(seq) + 1) : 0;
+    if (!eng.sync_to(seq, len)) {
+        throw std::runtime_error(format("inkling fast: cannot take state of sequence %d at length %d (engine at %d)",
+                                        (int) seq, (int) len, (int) eng.n_past(seq)));
+    }
+}
+
+// RDNA4_INKLING_FAST: restore the engine from a blob, then make the memory cells match its length.
+static void inkling_fast_read_state(llama_inkling_fast & eng, llama_memory_i * mem, const llama_vocab & vocab,
+                                    uint32_t n_batch, uint32_t n_ubatch, uint32_t n_pos_per_embd, llama_io_read_i & io,
+                                    llama_seq_id seq) {
+    llama_pos n = 0;
+    if (!eng.state_read(io, seq, &n)) {
+        throw std::runtime_error("inkling fast: state restore rejected");
+    }
+    if (!eng.sync_memory(mem, vocab, n_batch, n_ubatch, n_pos_per_embd, seq)) {
+        throw std::runtime_error("inkling fast: memory could not take the restored length");
+    }
 }
 
 size_t llama_context::state_read_data(llama_io_read_i & io) {
@@ -9965,7 +10376,13 @@ size_t llama_context::state_read_data(llama_io_read_i & io) {
         // TODO: add more info which needs to be identical but which is not verified otherwise
     }
 
-    if (memory) {
+    if (inkling_fast) {
+        LLAMA_LOG_DEBUG("%s: - reading inkling fast state\n", __func__);
+        for (int sq = 0; sq < inkling_fast->n_seq(); ++sq) {
+            inkling_fast_read_state(*inkling_fast, memory.get(), model.vocab, cparams.n_batch, cparams.n_ubatch,
+                                    model.hparams.n_pos_per_embd(), io, sq);
+        }
+    } else if (memory) {
         LLAMA_LOG_DEBUG("%s: - reading memory module\n", __func__);
 
         memory->state_read(io);
@@ -9975,6 +10392,18 @@ size_t llama_context::state_read_data(llama_io_read_i & io) {
 }
 
 size_t llama_context::state_seq_write_data(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {
+    if (inkling_fast) {
+        // the engine state is the full sequence; SWA_ONLY / PARTIAL flags are a subset of it and are ignored
+        if (seq_id < 0 || seq_id >= inkling_fast->n_seq()) {
+            throw std::runtime_error("inkling fast: sequence out of range");
+        }
+        inkling_fast_sync_length(*inkling_fast, memory.get(), seq_id);
+        if (!inkling_fast->state_write(io, dynamic_cast<llama_io_write_dummy *>(&io) != nullptr, seq_id)) {
+            throw std::runtime_error("inkling fast: state save failed");
+        }
+        return io.n_bytes();
+    }
+
     if (memory) {
         memory->state_write(io, seq_id, flags);
     }
@@ -9983,6 +10412,15 @@ size_t llama_context::state_seq_write_data(llama_io_write_i & io, llama_seq_id s
 }
 
 size_t llama_context::state_seq_read_data(llama_io_read_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {
+    if (inkling_fast) {
+        if (seq_id < 0 || seq_id >= inkling_fast->n_seq()) {
+            throw std::runtime_error("inkling fast: sequence out of range");
+        }
+        inkling_fast_read_state(*inkling_fast, memory.get(), model.vocab, cparams.n_batch, cparams.n_ubatch,
+                                model.hparams.n_pos_per_embd(), io, seq_id);
+        return io.n_bytes();
+    }
+
     if (memory) {
         memory->state_read(io, seq_id, flags);
     }
@@ -10640,6 +11078,7 @@ bool llama_get_causal_attn(const llama_context * ctx) {
 }
 
 void llama_synchronize(llama_context * ctx) {
+    const dspark_api_scope dst_scope("llama_synchronize", ctx);
     ctx->synchronize();
 }
 
@@ -10650,6 +11089,7 @@ float * llama_get_logits(llama_context * ctx) {
 }
 
 float * llama_get_logits_ith(llama_context * ctx, int32_t i) {
+    const dspark_api_scope dst_scope("llama_get_logits_ith(sync)", ctx, i);
     ctx->synchronize();
 
     float * res = nullptr;
@@ -10693,6 +11133,23 @@ void llama_dspark_set_noise(llama_context * ctx, const float * noise, const floa
                             const llama_seq_id * seq_ids,
                             int64_t n_vocab, int64_t n_blocks, int64_t block_len) {
     ctx->set_dspark_noise(noise, inv_t, seq_ids, n_vocab, n_blocks, block_len);
+}
+
+void llama_dspark_set_frnn(llama_context * ctx, const float * rows, const llama_seq_id * seq_ids, int64_t n_embd,
+                           int64_t n_blocks) {
+    ctx->set_dspark_frnn(rows, seq_ids, n_embd, n_blocks);
+}
+
+bool llama_dspark_frnn_ring_init(llama_context * ctx, int64_t n_embd, int64_t cap) {
+    return ctx->set_dspark_frnn_ring_init(n_embd, cap);
+}
+
+void llama_dspark_set_frnn_ring_idx(llama_context * ctx, const int32_t * idx, int64_t n) {
+    ctx->set_dspark_frnn_ring_idx(idx, n);
+}
+
+void llama_dspark_set_frnn_inj_idx(llama_context * ctx, const int64_t * idx, int64_t n) {
+    ctx->set_dspark_frnn_inj_idx(idx, n);
 }
 
 bool llama_dspark_noise_applied(const llama_context * ctx) {
@@ -10782,6 +11239,7 @@ llama_memory_t llama_get_memory(const struct llama_context * ctx) {
 }
 
 float * llama_get_embeddings_nextn(llama_context * ctx) {
+    const dspark_api_scope dst_scope("llama_get_embeddings_nextn(sync)", ctx);
     ctx->synchronize();
 
     return ctx->get_embeddings_nextn();
@@ -10823,6 +11281,7 @@ float * llama_get_embeddings_layer_inp(llama_context * ctx, uint32_t lid) {
     // drain of every scheduler on every device (default, env var unset,
     // behaves identically to the old ctx->synchronize() + get_embeddings_layer_inp()
     // pair below).
+    const dspark_api_scope dst_scope("llama_get_embeddings_layer_inp", ctx, (int32_t) lid);
     return ctx->sync_embeddings_layer_inp(lid);
 }
 
@@ -10834,6 +11293,20 @@ llama_token llama_get_argmax_ith(llama_context * ctx, int32_t i) {
     ctx->synchronize();
 
     return ctx->get_argmax_ith(i);
+}
+
+float llama_get_dspark_conf_ith(llama_context * ctx, int32_t i) {
+    ctx->synchronize();
+
+    return ctx->get_dspark_conf_ith(i);
+}
+
+void llama_get_dspark_conf(llama_context * ctx, float * out, int32_t n) {
+    ctx->synchronize();
+
+    for (int32_t i = 0; i < n; ++i) {
+        out[i] = ctx->get_dspark_conf_ith(i);
+    }
 }
 
 int32_t llama_get_topk_ith(llama_context * ctx, int32_t i, llama_token * ids, float * vals, int32_t n) {
@@ -10964,6 +11437,24 @@ bool llama_memory_seq_rm(
         llama_tp_mirror_memory(mem, PIPE_TP_CTRL_SEQ_RM, seq_id, p0, p1, 0, 0);
     }
 
+    // RDNA4_INKLING_FAST: partial removal of a sequence on an engine-owned memory (see inkling_mem_reg)
+    if (seq_id >= 0 && p0 > 0 && p1 < 0) {
+        inkling_mem_reg reg {};
+        bool engine_owned = false;
+        {
+            std::lock_guard<std::mutex> lock(g_inkling_mem_mutex);
+            const auto it = g_inkling_mem_regs.find(mem);
+            if (it != g_inkling_mem_regs.end()) {
+                reg = it->second;
+                engine_owned = true;
+            }
+        }
+        // cheap_rm: the cells move back in place (O(removed)); the engine's own rewind runs on its next decode at p0
+        if (engine_owned && !reg.cheap_rm && seq_id < reg.eng->n_seq() && p0 < reg.eng->n_past(seq_id)) {
+            return reg.eng->sync_memory_len(mem, *reg.vocab, reg.n_batch, reg.n_ubatch, reg.n_ppe, seq_id, p0);
+        }
+    }
+
     const bool res = mem->seq_rm(seq_id, p0, p1);
 
     // The return value is traced because it is the ONE piece of state that differs between the
@@ -10990,6 +11481,28 @@ void llama_memory_seq_cp(
 
     if (g_llama_tp_leader) {
         llama_tp_mirror_memory(mem, PIPE_TP_CTRL_SEQ_CP, seq_id_src, seq_id_dst, p0, p1, 0);
+    }
+
+    // RDNA4_INKLING_FAST: the engine owns the KV; copy the source sequence's state at its logical length
+    {
+        llama_inkling_fast * eng = nullptr;
+        {
+            std::lock_guard<std::mutex> lock(g_inkling_mem_mutex);
+            const auto it = g_inkling_mem_regs.find(mem);
+            if (it != g_inkling_mem_regs.end()) {
+                eng = it->second.eng;
+            }
+        }
+        if (eng && seq_id_src != seq_id_dst) {
+            if ((p0 > 0) || (p1 >= 0 && p1 <= mem->seq_pos_max(seq_id_src))) {
+                LLAMA_LOG_ERROR("%s: RDNA4_INKLING_FAST copies whole sequences only (p0 %d, p1 %d)\n", __func__, p0, p1);
+            } else {
+                const llama_pos len = std::max<llama_pos>(0, mem->seq_pos_max(seq_id_src) + 1);
+                if (!eng->sync_to(seq_id_src, len) || !eng->seq_cp(seq_id_src, seq_id_dst)) {
+                    LLAMA_LOG_ERROR("%s: RDNA4_INKLING_FAST sequence copy %d -> %d failed\n", __func__, seq_id_src, seq_id_dst);
+                }
+            }
+        }
     }
 
     mem->seq_cp(seq_id_src, seq_id_dst, p0, p1);
@@ -11398,6 +11911,7 @@ int32_t llama_encode(
 int32_t llama_decode(
         llama_context * ctx,
           llama_batch   batch) {
+    const dspark_api_scope dst_scope("llama_decode", ctx, batch.n_tokens);
     const int ret = ctx->decode(batch);
     if (ret != 0 && ret != 1) {
         LLAMA_LOG_ERROR("%s: failed to decode, ret = %d\n", __func__, ret);
@@ -11473,6 +11987,7 @@ void llama_opt_epoch(
 }
 
 int32_t llama_process(llama_context * ctx, llama_process_type type, llama_batch_ext * batch) {
+    const dspark_api_scope dst_scope(type == LLAMA_PROCESS_TYPE_DECODE ? "llama_process(decode)" : "llama_process(encode)", ctx);
     switch (type) {
         case LLAMA_PROCESS_TYPE_ENCODE: return ctx->encode(*batch);
         case LLAMA_PROCESS_TYPE_DECODE: return ctx->decode(*batch);

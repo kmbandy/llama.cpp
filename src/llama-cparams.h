@@ -5,6 +5,8 @@
 #include <cstdint>
 #include <vector>
 
+struct ggml_tensor;
+
 #define LLAMA_MAX_SEQ 256
 
 // Host-side state for stochastic DSpark draft chains (speculative sampling). Owned by the
@@ -20,6 +22,17 @@ struct llama_dspark_sample_state {
     std::vector<float> zeros;      // scratch for the greedy / mismatch path
     std::vector<float> ones;
     bool          applied = false; // set by set_input(): the noise really was fed to the graph
+    // Inkling rnn_hidden DSpark: per-sequence f_rnn tap mixes for the next block decode (llama_dspark_set_frnn)
+    std::vector<float>        frnn;          // [n][frnn_n_embd]
+    std::vector<llama_seq_id> frnn_seq_ids;  // [n]
+    int64_t                   frnn_n_embd = 0;
+    // DSPARK_DEV_PATH=1: the f_rnn rows live in a device ring [frnn_n_embd, cap] owned by the llama_context
+    // (llama_dspark_frnn_ring_init). Injection graph: writes the raw mix of every batch row to ring slot
+    // frnn_inj_idx[row] (one I64 per batch row). Draft graph: gathers ring slot frnn_ring_idx[block] (one I32 per block).
+    // Slot cap-2 is never written (zeros), slot cap-1 is the dump slot for rows that are not kept.
+    struct ggml_tensor *      frnn_ring = nullptr;
+    std::vector<int64_t>      frnn_inj_idx;
+    std::vector<int32_t>      frnn_ring_idx;
 };
 
 struct llama_cparams {

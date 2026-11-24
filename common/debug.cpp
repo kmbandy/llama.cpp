@@ -1,4 +1,7 @@
 #include "debug.h"
+#include <cstring>
+#include <cstdio>
+#include <string>
 
 #include "common.h"
 #include "log.h"
@@ -184,6 +187,15 @@ bool common_debug_cb_eval(struct ggml_tensor * t, bool ask, void * user_data) {
     if (!ggml_is_quantized(t->type) && matches_filter) {
         uint8_t * data = is_host ? (uint8_t *) t->data : pimpl->data.data();
         common_debug_print_tensor(data, t->type, t->ne, t->nb, 3, pimpl->abort_on_nan);
+        // IKF_REF_DUMP_DIR (debug): write contiguous f32 tensors raw, first occurrence of each name
+        static const char * ikf_dir = getenv("IKF_REF_DUMP_DIR");
+        if (ikf_dir && t->type == GGML_TYPE_F32 && ggml_is_contiguous(t) && t->name[0] && !strchr(t->name, ' ')) {
+            std::string path = std::string(ikf_dir) + "/" + t->name + ".bin";
+            if (FILE * f = fopen(path.c_str(), "wbx")) {
+                fwrite(data, 1, ggml_nbytes(t), f);
+                fclose(f);
+            }
+        }
     }
 
     return true;

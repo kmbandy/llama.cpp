@@ -31,6 +31,10 @@ public:
 
     void set_state_type(ggml_type type) override { type_state = type; }
 
+    // RDNA4_INKLING_FAST: the state of this memory is owned by the engine (metadata only, no storage). A partial
+    // removal then only moves the tail cell back (the engine rewinds its own state on the next decode).
+    void set_no_storage_rollback(bool on) { no_storage_rollback = on; }
+
     // Encoding actually used for a serialized S row. Only f32 state is
     // re-encodable, and an encoding without a dequantizer is refused rather
     // than silently ignored, so a saved state is never unreadable.
@@ -103,6 +107,7 @@ public:
     // A rollback by r tokens re-applies the first (logged - r) logged tokens to the base inside the
     // next graph's GATED_DELTA_NET (see ggml_cuda_gdn_replay). The conv state keeps its snapshots.
     bool gdn_replay = false;
+    bool no_storage_rollback = false;  // see set_no_storage_rollback()
     uint32_t gdn_log_row = 0;          // floats per logged token: k + v + g + beta
     std::vector<ggml_tensor *> l_l;    // per layer [gdn_log_row, size * (1 + n_rs_seq)]
     std::vector<uint32_t> gdn_n_logged; // per seq: tokens its last ubatch logged (<= 1 + n_rs_seq)

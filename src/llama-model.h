@@ -453,6 +453,12 @@ struct llama_layer {
     struct ggml_tensor * dflash_ffn_conv_base  = nullptr;
     struct ggml_tensor * dflash_ffn_conv_proj  = nullptr;
 
+    // Inkling-2 DSpark drafter: target-tap context K/V path
+    struct ggml_tensor * dflash_dflare_norm = nullptr; // RMSNorm of the alpha-mixed taps
+    struct ggml_tensor * dflash_wk_ctx      = nullptr; // ctx K projection
+    struct ggml_tensor * dflash_wv_ctx      = nullptr; // ctx V projection
+    struct ggml_tensor * dflash_k_norm_ctx  = nullptr; // per-head RMSNorm of the ctx K
+
     struct ggml_tensor * lilicorr_attn_norm       = nullptr;
     struct ggml_tensor * lilicorr_mlp_norm        = nullptr;
     struct ggml_tensor * lilicorr_attn_in_proj    = nullptr;
@@ -1066,6 +1072,15 @@ struct llama_model {
     struct ggml_tensor * dspark_joint_proj   = nullptr; // rnn markov head
     struct ggml_tensor * dspark_joint_proj_b = nullptr;
     struct ggml_tensor * dspark_mask_embd    = nullptr; // per-slot mask embeddings
+
+    // Inkling-2 DSpark drafter (markov_head_type == "rnn_hidden")
+    struct ggml_tensor * dflash_fuse_weight        = nullptr; // [n_taps, n_layer + 1] softmax logits mixing the target taps
+    struct ggml_tensor * dflash_hidden_out         = nullptr; // rnn head R -> n_embd
+    struct ggml_tensor * dflash_hidden_out_b       = nullptr;
+    struct ggml_tensor * dflash_markov_dflare_norm = nullptr; // RMSNorm of the tap mix feeding the rnn head
+    // FOLD (DRAFTER_SPEC 4.4, optional): lm_head @ hidden_out and lm_head @ hidden_out.b, precomputed by the converter
+    struct ggml_tensor * dflash_markov_fold_w      = nullptr; // [markov_rank, n_vocab_padded]
+    struct ggml_tensor * dflash_markov_fold_b      = nullptr; // [n_vocab_padded]
 
     // zaya1
     struct ggml_tensor * res_scale_in   = nullptr;

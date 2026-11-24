@@ -11,6 +11,9 @@
 #endif
 #include "llama-hparams.h"
 #include "llama-ml8-registry.h"
+#include "llama-mxfp4-radiance.h"
+#include "llama-nvfp4-radiance.h"
+#include "llama-ml8fp8-moe.h"
 #include "llama.h"
 
 #include <algorithm>
@@ -1754,6 +1757,9 @@ struct ggml_tensor * llama_model_loader::create_tensor(
 
     struct ggml_tensor * tensor = ggml_dup_tensor(ctx, &t_meta);
     ggml_set_name(tensor, ggml_get_name(&t_meta));
+    llama_mxfp4_radiance_prepare(tensor, buft);   // opt-in (RDNA4_MXFP4_RADIANCE=1, gfx1201): radiance layout
+    llama_nvfp4_radiance_prepare(tensor, buft);   // opt-in (RDNA4_NVFP4_RADIANCE=1, gfx1201): radiance layout
+    llama_ml8fp8_moe_prepare(tensor, buft);       // opt-in (RDNA4_ML8FP8_MOE=1, gfx1201): radiance MoE layout
     if (t_meta.type == GGML_TYPE_ML8_FP8 && ml8_radiance_pre.count(ggml_get_name(&t_meta)) != 0) {
         tensor->flags |= GGML_TENSOR_FLAG_ML8_RADIANCE_PRE;
     }
@@ -2368,7 +2374,9 @@ bool llama_model_loader::load_all_data(
             const auto * weight = get_weight(ggml_get_name(cur));
             // same skips as the main loop: no weight, concat (assembled on the host), no data yet
             // (aliased / paged), or lazily read (keeps its own mapping path)
-            if (weight == nullptr || !weight->concat.empty() || cur->data == nullptr || lazy.has(cur)) {
+            if (weight == nullptr || !weight->concat.empty() || cur->data == nullptr || lazy.has(cur) ||
+                    llama_mxfp4_radiance_claimed(cur) || llama_nvfp4_radiance_claimed(cur) ||
+                    llama_ml8fp8_moe_claimed(cur)) {
                 continue;
             }
             const size_t n_size = ggml_nbytes(cur);
@@ -2560,6 +2568,56 @@ bool llama_model_loader::load_all_data(
             if (!progress_callback((float) size_done / size_data, progress_callback_user_data)) {
                 return false;
             }
+        }
+
+        if (llama_mxfp4_radiance_claimed(cur)) {
+            // MXFP4 radiance expert tensor (opt-in): stock bytes are read per matrix and repacked on the device
+            if (!llama_mxfp4_radiance_load(cur, [&](size_t offs, size_t size, void * buf) {
+                    return load_data_range(*weight, offs, size, buf); })) {
+                throw std::runtime_error(format("failed to repack MXFP4 radiance tensor '%s'", ggml_get_name(cur)));
+            }
+            size_done += llama_mxfp4_radiance_stock_nbytes(cur);
+            continue;
+        }
+
+        if (llama_ml8fp8_moe_claimed(cur)) {
+            // ML8_FP8 radiance MoE expert tensor (opt-in): stock bytes are read per expert and repacked on the device.
+            // No scale tensor (ML8_FP8 has no per-expert scale2).
+            if (!llama_ml8fp8_moe_load(cur, [&](size_t offs, size_t size, void * buf) {
+                    return load_data_range(*weight, offs, size, buf); })) {
+                throw std::runtime_error(format("failed to repack ML8_FP8 MoE radiance tensor '%s'", ggml_get_name(cur)));
+            }
+            size_done += llama_ml8fp8_moe_stock_nbytes(cur);
+            continue;
+        }
+
+        if (llama_nvfp4_radiance_claimed(cur)) {
+            // NVFP4 radiance expert tensor (opt-in): stock bytes are read per expert and repacked on the device;
+            // per-expert scale2 comes from "<base>.scale" (F32 [n_expert]), read with the same range loader
+            const std::string wname = ggml_get_name(cur);
+            GGML_ASSERT(wname.size() > 6 && wname.compare(wname.size() - 6, 6, "weight") == 0);
+            const std::string sname = wname.substr(0, wname.size() - 6) + "scale";
+            const auto * sweight = get_weight(sname.c_str());
+            if (sweight == nullptr || sweight->tensor->type != GGML_TYPE_F32) {
+                throw std::runtime_error(format("NVFP4 radiance: scale tensor '%s' missing or not F32", sname.c_str()));
+            }
+            if (!llama_nvfp4_radiance_load(cur,
+                    [&](size_t offs, size_t size, void * buf) {
+                        return load_data_range(*weight, offs, size, buf); },
+                    [&](float * out, int64_t n) {
+                        const size_t nb = (size_t) n * sizeof(float);
+                        if (ggml_nbytes(sweight->tensor) != nb) {
+                            return false;
+                        }
+                        const void * p = load_data_range(*sweight, 0, nb, out);
+                        if (p != out) {
+                            std::memcpy(out, p, nb);
+                        }
+                        return true; })) {
+                throw std::runtime_error(format("failed to repack NVFP4 radiance tensor '%s'", ggml_get_name(cur)));
+            }
+            size_done += llama_nvfp4_radiance_stock_nbytes(cur);
+            continue;
         }
 
         size_t n_size = ggml_nbytes(cur);
