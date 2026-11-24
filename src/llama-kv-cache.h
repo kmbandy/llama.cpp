@@ -200,6 +200,10 @@ public:
     const std::vector<int32_t> & dspark_last_idx() const { return dsf_last_idx; }
     const std::vector<int32_t> & dspark_last_pos() const { return dsf_last_pos; }
     const std::vector<int32_t> & dspark_last_seq() const { return dsf_last_seq; }
+    // DSPARK_FAST_KV_ML8: cells written since the drafter fast path last consumed the list (its ml8_4 shadow of the f16
+    // rows is re-quantized from them). Off until enabled; enabling marks every cell dirty once.
+    void dspark_dirty_enable() { if (!dsf_dirty_on) { dsf_dirty_on = true; dsf_dirty.clear(); for (uint32_t i = 0; i < get_size(); ++i) dsf_dirty.push_back((int32_t) i); } }
+    std::vector<int32_t> & dspark_dirty() { return dsf_dirty; }
     uint32_t dspark_fast_cell_count() const;
 
     const llama_kv_cells & get_cells(llama_seq_id seq_id) const;
@@ -316,6 +320,8 @@ public:
 
 private:
     std::vector<int32_t> dsf_last_idx, dsf_last_pos, dsf_last_seq;   // DSPARK_FAST_INJ (see dspark_last_idx)
+    std::vector<int32_t> dsf_dirty;   // DSPARK_FAST_KV_ML8 (see dspark_dirty)
+    bool dsf_dirty_on = false;
 
     const llama_model & model;
     const llama_hparams & hparams;

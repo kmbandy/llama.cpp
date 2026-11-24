@@ -24,6 +24,7 @@
 #include "ik-ops.h"
 
 #include <cstdio>
+#include <cstdlib>
 #include <string>
 
 namespace {
@@ -268,8 +269,30 @@ bool ikf_moe_combine(const float * dn, float * y, int T, int k, int D, int accum
 // ---- device runtime wrappers (libllama has no HIP headers; it calls these through the proc table) ----
 
 void * ikf_rt_malloc(size_t n) {
+    static const bool mem_log = [] { const char * e = getenv("IKF_MEM_LOG"); return e && atoi(e) != 0; }();
+    static size_t mem_total = 0;
     void * p = nullptr;
-    return hipMalloc(&p, n) == hipSuccess ? p : nullptr;
+    if (hipMalloc(&p, n) != hipSuccess) {
+        return nullptr;
+    }
+    if (mem_log) {
+        mem_total += n;
+        if (n >= ((size_t) 8 << 20)) {
+            fprintf(stderr, "IKF_MEM rt_malloc %zu bytes (%.1f MiB), running total %.1f MiB\n", n,
+                    (double) n / (1024.0 * 1024.0), (double) mem_total / (1024.0 * 1024.0));
+        }
+    }
+    return p;
+}
+
+extern "C" void ikf_rt_mem_info(size_t * free_b, size_t * total_b) {
+    size_t f = 0, t = 0;
+    if (hipMemGetInfo(&f, &t) != hipSuccess) {
+        f = 0;
+        t = 0;
+    }
+    *free_b  = f;
+    *total_b = t;
 }
 
 void ikf_rt_free(void * p) {
@@ -504,6 +527,7 @@ void * ikf_proc_address(const char * name) {
     IKF_PROC(ikf_moe_combine)
     // device runtime
     IKF_PROC(ikf_rt_malloc)
+    IKF_PROC(ikf_rt_mem_info)
     IKF_PROC(ikf_rt_free)
     IKF_PROC(ikf_rt_host_malloc)
     IKF_PROC(ikf_rt_host_free)

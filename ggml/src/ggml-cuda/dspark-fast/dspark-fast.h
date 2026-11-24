@@ -33,10 +33,15 @@ struct dspark_fast_layer {
     const void * ffn_gate;                          // bf16 [ff][E]
     const void * ffn_up;                            // bf16 [ff][E]
     const void * ffn_down;                          // bf16 [E][ff]
-    void *       k_cache;                           // f16 [cells][KD] of the sub-cache this layer reads (SWA or base)
-    void *       v_cache;                           // f16 [cells][KD]
+    void *       k_cache;                           // f16 [cells][KD] of the sub-cache this layer reads (SWA or base); ml8 rows if kv_ml8
+    void *       v_cache;                           // f16 [cells][KD]; ml8 rows if kv_ml8
     int64_t      cache_row_halves;                  // elements per cell row (KD)
     int32_t      is_swa;                            // 1: SWA sub-cache and window rule
+    int64_t      n_cells;                           // cells of the sub-cache (DSPARK_FAST_KV_ML8 shadow size)
+    int32_t      kv_ml8;                            // 1: k_cache / v_cache are ml8_4_kv (GGML_TYPE_TURBO4_FP8_BS256) rows
+    const uint8_t * lut_k;                          // ml8: device, 16 E4M3 bytes (K centroid LUT of this layer)
+    const uint8_t * lut_v;                          // ml8: device, 16 E4M3 bytes (V centroid LUT of this layer)
+    int64_t      cache_row_bytes;                   // ml8: bytes per cell row (nkv / 2 blocks of 162 B)
 };
 
 struct dspark_fast_args {
@@ -87,6 +92,11 @@ struct dspark_fast_args {
     const int32_t * h_cell[2];     // [kind][n_blk*cap] committed cell index (kind 0 base, 1 SWA)
     const int32_t * h_cellpos[2];  // [kind][n_blk*cap] position of that cell
     const int32_t * h_cell_n[2];   // [kind][n_blk] number of committed cells of the block's sequence
+    // DSPARK_FAST_KV_ML8: attention reads an ml8_4 shadow of the f16 cache (kv_sc 2 blocks, canonical LUT); the cells
+    // written since the last run (h_dirty[kind], n_dirty[kind]) are re-quantized from the f16 rows first
+    int32_t kv_ml8;
+    const int32_t * h_dirty[2];
+    int32_t n_dirty[2];
     // outputs (host): row r = b*W + i. Rows with i == 0 are not written by the device; the caller fills the anchor.
     int32_t * h_out_ids;           // [n_blk*W]
     float   * h_out_margin;        // [n_blk*W] top1 - top2 softcapped logit (ties: 0)
@@ -104,6 +114,8 @@ int dspark_fast_run(const struct dspark_fast_args * a);
 //   row n_layer: m -> f_rnn ring row ring_idx[t] (f32)
 // check != 0: nothing is written; the values are compared with what the ggml injection graph wrote (run before) and
 // the max abs / max rel error per kind is returned in h_err[0..5] (K abs, K rel, V abs, V rel, ring abs, ring rel).
+// ml8 (layer kv_ml8): K / V rows are compared byte-wise per 256-value block, h_err[0] / h_err[2] hold the max |dequant diff|
+// and h_err[6] / h_err[7] the number of differing K / V blocks (h_err[1] / h_err[3] stay 0).
 #define DSPARK_INJ_MAX_T 32
 struct dspark_fast_inj_layer {
     const void  * wk;         // bf16 [nkv*hd][E]
@@ -114,6 +126,10 @@ struct dspark_fast_inj_layer {
     void        * v_cache;
     int64_t       cache_row_halves;
     int32_t       is_swa;
+    int32_t       kv_ml8;             // 1: k_cache / v_cache are ml8_4_kv rows (see dspark_fast_layer)
+    const uint8_t * lut_k;            // ml8: device, 16 E4M3 bytes
+    const uint8_t * lut_v;            // ml8: device, 16 E4M3 bytes
+    int64_t       cache_row_bytes;    // ml8: bytes per cell row
 };
 struct dspark_fast_inj_args {
     int32_t n;                // tokens (<= DSPARK_INJ_MAX_T)
@@ -128,7 +144,7 @@ struct dspark_fast_inj_args {
     const int32_t * h_cell[2];// [kind][n] cell of each token (kind 0 base, 1 SWA)
     const int64_t * h_ring_idx; // [n] ring slot of each token
     int32_t check;
-    float * h_err;            // [6] (check)
+    float * h_err;            // [8] (check): K abs, K rel, V abs, V rel, ring abs, ring rel, ml8 K blocks differing, ml8 V blocks differing
     struct dspark_fast_inj_layer layer[DSPARK_FAST_MAX_LAYERS];
 };
 int dspark_fast_inject_run(const struct dspark_fast_inj_args * a);

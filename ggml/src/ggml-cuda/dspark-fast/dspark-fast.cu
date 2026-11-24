@@ -19,6 +19,7 @@
 #include <string.h>
 
 #include "dspark-fast.h"
+#include "../aiter-integration/turbo_fp8_data/qwen35_4b_bs256_centroids.h"
 #include "../inkling/inkling-fast.h"
 
 namespace {
@@ -317,17 +318,117 @@ __global__ void __launch_bounds__(DF_BLK) df_attn_k(const float * qr, const __ha
 // an online softmax. Keys and masking are those of df_attn_k: committed cells (cells/cpos, per block) then the block's
 // own W rows (non-causal), SWA test pq - kpos < n_swa. nsplit > 1: each split writes (m, l, acc) partials and
 // df_attn2_comb_k merges them; nsplit == 1 writes out directly.
+// ---- DSPARK_FAST_KV_ML8: ml8_4 shadow of the f16 drafter cache (kv_sc 2 layout of the target engine: per 256 values =
+// 2 heads, fp16 scale per head at [2 gr], 4-bit indices at 4 + 64 gr (element 2m low nibble, 2m+1 high), sign bits at
+// 132 + 16 gr (bit i of byte b = element 8 b + i); canonical e4m3 LUT). Same quantizer arithmetic as ikf_fq_group128.
+constexpr int DF_Q_BLK = 164;
+__device__ __forceinline__ float df_e4m3(uint8_t b) { return __builtin_amdgcn_cvt_f32_fp8((int) b, 0); }
+
+// ---- ml8_4_kv cache (GGML_TYPE_TURBO4_FP8_BS256, set-rows.cu): 162 B per 256 values = 2 heads. Bytes [0,1] fp16 scale
+// (whole block), [2,130) 4-bit indices (element 2p low nibble, 2p+1 high, byte 2 + p), [130,162) sign bits (element j
+// negative = bit j % 8 of byte 130 + j / 8). Head kvh is block kvh >> 1, half gr = kvh & 1 (elements gr * 128 + d).
+constexpr int DF_ML8_BLK = 162;
+// E4M3 byte decode, same formula as fp8_e4m3_byte_to_fp32_dev in set-rows.cu
+__device__ __forceinline__ float df_fp8_e4m3_dec(uint8_t b) {
+    const int sgn = (b >> 7) & 1, e = (b >> 3) & 0xF, m = b & 0x7;
+    const float v = (e == 0) ? (1.0f / 64.0f) * (m / 8.0f) : __builtin_amdgcn_ldexp(1.0f + m / 8.0f, e - 7);
+    return sgn ? -v : v;
+}
+// elements 2 d2, 2 d2 + 1 of head kvh of an ml8_4_kv cache row (row = cell base, row bytes already added)
+__device__ __forceinline__ __half2 df_ml8_pair(const uint8_t * row, int kvh, int d2, const float * lut) {
+    const uint8_t * blk = row + (size_t) (kvh >> 1) * DF_ML8_BLK;
+    const int gr = kvh & 1;
+    const uint16_t hb = (uint16_t) blk[0] | ((uint16_t) blk[1] << 8);
+    __half sh;
+    __builtin_memcpy(&sh, &hb, sizeof(uint16_t));
+    const float sc = __half2float(sh);
+    const uint8_t ib = blk[2 + 64 * gr + d2];
+    const uint8_t sb = blk[130 + 16 * gr + (d2 >> 2)];
+    const int b0 = (2 * d2) & 7;
+    float x0 = lut[ib & 15] * sc, x1 = lut[ib >> 4] * sc;
+    if ((sb >> b0) & 1) x0 = -x0;
+    if ((sb >> (b0 + 1)) & 1) x1 = -x1;
+    return __floats2half2_rn(x0, x1);
+}
+
+// grid (n_dirty, 2 = K/V), 256 threads: wave w quantizes head h = w, w + 8, ... of the cell's row
+__global__ void __launch_bounds__(256) df_kvq_k(const __half * kc, const __half * vc, int64_t row_halves, int nkv,
+        const int32_t * dirty, uint8_t * kq, uint8_t * vq, const uint8_t * lut_bytes) {
+    const int cell = dirty[blockIdx.x];
+    const bool isv = blockIdx.y == 1;
+    const __half * src = (isv ? vc : kc) + (size_t) cell * row_halves;
+    uint8_t * dst = (isv ? vq : kq) + (size_t) cell * (size_t) (nkv / 2) * DF_Q_BLK;
+    const int wave = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    float lut[16];
+#pragma unroll
+    for (int k = 0; k < 16; ++k) lut[k] = df_e4m3(lut_bytes[k]);
+    for (int h = wave; h < nkv; h += 8) {
+        float v[4];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) v[i] = __half2float(src[h * DF_HD + lane + 32 * i]);
+        float mx = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) mx = fmaxf(mx, fabsf(v[i]));
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) mx = fmaxf(mx, __shfl_xor(mx, o, 32));
+        const __half sh = __float2half(mx);
+        const float se = __half2float(sh);
+        const float inv = se > 0.0f ? 1.0f / se : 0.0f;
+        uint8_t * blk = dst + (size_t) (h >> 1) * DF_Q_BLK;
+        const int gr = h & 1;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const float mag = fabsf(v[i]) * inv;
+            int best = 0;
+            float berr = fabsf(mag - lut[0]);
+            for (int k = 1; k < 16; ++k) { const float e = fabsf(mag - lut[k]); if (e < berr) { best = k; berr = e; } }
+            const int nb = __shfl_down(best, 1, 32);
+            if ((lane & 1) == 0) blk[4 + 64 * gr + 16 * i + (lane >> 1)] = (uint8_t) (best | (nb << 4));
+            const unsigned long long m = __ballot(v[i] < 0.0f);
+            if (lane < 4) blk[132 + 16 * gr + 4 * i + lane] = (uint8_t) ((m >> (8 * lane)) & 0xFFu);
+        }
+        if (lane == 0) {
+            uint16_t hb;
+            __builtin_memcpy(&hb, &sh, sizeof(uint16_t));
+            blk[2 * gr] = (uint8_t) (hb & 0xFF);
+            blk[2 * gr + 1] = (uint8_t) (hb >> 8);
+        }
+    }
+}
+
+// elements 2 d2, 2 d2 + 1 of head kvh of a shadow row
+__device__ __forceinline__ __half2 df_kvq_pair(const uint8_t * row, int kvh, int d2, const float * lut) {
+    const uint8_t * blk = row + (size_t) (kvh >> 1) * DF_Q_BLK;
+    const int gr = kvh & 1;
+    const uint16_t hb = (uint16_t) blk[2 * gr] | ((uint16_t) blk[2 * gr + 1] << 8);
+    __half sh;
+    __builtin_memcpy(&sh, &hb, sizeof(uint16_t));
+    const float sc = __half2float(sh);
+    const uint8_t ib = blk[4 + 64 * gr + d2];
+    const uint8_t sb = blk[132 + 16 * gr + (d2 >> 2)];
+    const int b0 = (2 * d2) & 7;
+    float x0 = lut[ib & 15] * sc, x1 = lut[ib >> 4] * sc;
+    if ((sb >> b0) & 1) x0 = -x0;
+    if ((sb >> (b0 + 1)) & 1) x1 = -x1;
+    return __floats2half2_rn(x0, x1);
+}
+
 constexpr int DF_AKT  = 64;
 constexpr int DF_AMAXR = 32;           // W * g rows per workgroup
 constexpr int DF_AKP  = DF_HD + 2;
-constexpr int DF_AMAXS = 8;            // key splits
+constexpr int DF_AMAXS = 64;           // key splits (DSPARK_FAST_ATT_SPLITS caps it, default 8)
 constexpr int DF_AOWN = DF_AMAXR * DF_HD / DF_BLK;   // outputs per thread (16)
 
 __global__ void __launch_bounds__(DF_BLK) df_attn2_k(const float * qr, const __half * kblk, const __half * vblk,
         const int32_t * pos, const __half * kc, const __half * vc, int64_t row_halves,
         const int32_t * cells, const int32_t * cpos, const int32_t * cnt, int cap, int is_swa, int n_swa,
-        int W, int nh, int nkv, float scale, int nsplit, float * out, float * pm, float * pl, float * pacc) {
+        int W, int nh, int nkv, float scale, int nsplit, float * out, float * pm, float * pl, float * pacc,
+        const uint8_t * kq = nullptr, const uint8_t * vq = nullptr, const uint8_t * lut_bytes = nullptr,
+        int ml8 = 0, const uint8_t * kc8 = nullptr, const uint8_t * vc8 = nullptr, int64_t row_bytes = 0,
+        const uint8_t * lut_k = nullptr, const uint8_t * lut_v = nullptr) {
     __shared__ float  sq[DF_AMAXR][DF_HD];
+    __shared__ float  slut[16];
+    __shared__ float  slutk8[16], slutv8[16];   // ml8 cache: K and V centroid LUTs
     __shared__ __half sk[DF_AKT][DF_AKP];
     __shared__ __half sv[DF_AKT][DF_AKP];
     __shared__ float  sp[DF_AMAXR][DF_AKT];
@@ -353,6 +454,9 @@ __global__ void __launch_bounds__(DF_BLK) df_attn2_k(const float * qr, const __h
         sm[t] = -INFINITY; sl[t] = 0.f;
         spq[t] = pos[b * W + t / g];
     }
+    if (kq && t < 16) slut[t] = df_e4m3(lut_bytes[t]);
+    if (ml8 && t < 16) { slutk8[t] = df_fp8_e4m3_dec(lut_k[t]); slutv8[t] = df_fp8_e4m3_dec(lut_v[t]); }
+    const size_t qrow = (size_t) (nkv / 2) * DF_Q_BLK;
     float acc[DF_AOWN];
 #pragma unroll
     for (int j = 0; j < DF_AOWN; ++j) acc[j] = 0.f;
@@ -366,6 +470,22 @@ __global__ void __launch_bounds__(DF_BLK) df_attn2_k(const float * qr, const __h
             __half2 kv2 = __float2half2_rn(0.f), vv2 = __float2half2_rn(0.f);
             if (idx < k_end) {
                 const __half * kp; const __half * vp;
+                if (idx < n_ctx && ml8) {
+                    const size_t c = (size_t) cells[b * cap + idx];
+                    kv2 = df_ml8_pair(kc8 + c * row_bytes, kvh, d2, slutk8);
+                    vv2 = df_ml8_pair(vc8 + c * row_bytes, kvh, d2, slutv8);
+                    reinterpret_cast<__half2 *>(&sk[j][0])[d2] = kv2;
+                    reinterpret_cast<__half2 *>(&sv[j][0])[d2] = vv2;
+                    continue;
+                }
+                if (idx < n_ctx && kq) {
+                    const size_t c = (size_t) cells[b * cap + idx];
+                    kv2 = df_kvq_pair(kq + c * qrow, kvh, d2, slut);
+                    vv2 = df_kvq_pair(vq + c * qrow, kvh, d2, slut);
+                    reinterpret_cast<__half2 *>(&sk[j][0])[d2] = kv2;
+                    reinterpret_cast<__half2 *>(&sv[j][0])[d2] = vv2;
+                    continue;
+                }
                 if (idx < n_ctx) {
                     const size_t off = (size_t) cells[b * cap + idx] * row_halves + kvh * DF_HD;
                     kp = kc + off; vp = vc + off;
@@ -470,6 +590,298 @@ __global__ void __launch_bounds__(DF_HD) df_attn2_comb_k(int nsplit, const float
         }
     }
     out[orow * DF_HD + d] = l > 0.f ? a / l : 0.f;
+}
+
+// ---- df_attn3_k: WMMA (16x16x16 f16, wave32) form of df_attn2_k for R = W * g <= 16 query rows per workgroup. Same
+// key ranges, masks, split layout and outputs as df_attn2_k. Wave w owns the 16-key blocks w, w + 8, ... of the split.
+// S^T = K . Q^T (8 k-steps over the 128 dims) gives the logits; a query's 16 keys sit in lanes q and q + 16 (online
+// softmax with a shuffle); O^T = V^T . P^T accumulates in 8 C tiles (dims db * 16 ..). Waves merge in fixed order via
+// sO (no atomics). With the ML8 shadows (kq != nullptr) committed keys are dequantized from the shadow rows instead of
+// the f16 cache (df3_deq8). LDS: sVT 32768 B + sO 8192 B + sM/sL/sF 1536 B + sMT/sLT 128 B + slut 64 B + ml8 LUTs 128 B = 42816 B.
+typedef _Float16 df3_h8 __attribute__((ext_vector_type(8)));
+typedef float    df3_f8 __attribute__((ext_vector_type(8)));
+typedef unsigned int df3_u4 __attribute__((ext_vector_type(4)));
+
+// row of key idx (committed cell or block row) for kv head kvh, as df_attn2_k addresses it
+__device__ __forceinline__ const __half * df3_row(const __half * cache, const __half * blk, int idx, int b, int W,
+        int n_ctx, int cap, int nkv, int kvh, int64_t row_halves, const int32_t * cells) {
+    if (idx < n_ctx) {
+        return cache + (size_t) cells[b * cap + idx] * row_halves + kvh * DF_HD;
+    }
+    return blk + (size_t) (b * W + (idx - n_ctx)) * nkv * DF_HD + kvh * DF_HD;
+}
+
+__device__ __forceinline__ int df3_kpos(int idx, int b, int W, int n_ctx, int cap, const int32_t * cpos, const int32_t * pos) {
+    return idx < n_ctx ? cpos[b * cap + idx] : pos[b * W + (idx - n_ctx)];
+}
+
+// elements d0 .. d0 + 7 (d0 % 8 == 0) of head kvh of an ml8_4 shadow row (layout as df_kvq_k / df_kvq_pair)
+__device__ __forceinline__ df3_h8 df3_deq8(const uint8_t * row, int kvh, int d0, const float * lut) {
+    const uint8_t * blk = row + (size_t) (kvh >> 1) * DF_Q_BLK;
+    const int gr = kvh & 1;
+    const uint16_t hb = (uint16_t) blk[2 * gr] | ((uint16_t) blk[2 * gr + 1] << 8);
+    __half sh;
+    __builtin_memcpy(&sh, &hb, sizeof(uint16_t));
+    const float sc = __half2float(sh);
+    const uint8_t * ib = blk + 4 + 64 * gr + (d0 >> 1);   // 4 index bytes: element d0 + j is nibble (j & 1) of byte j >> 1
+    const uint8_t sb = blk[132 + 16 * gr + (d0 >> 3)];     // sign bit j = element d0 + j negative
+    df3_h8 r;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const uint8_t byte = ib[j >> 1];
+        const int idx = (j & 1) ? (byte >> 4) : (byte & 15);
+        float x = lut[idx] * sc;
+        if ((sb >> j) & 1) x = -x;
+        r[j] = (_Float16) x;
+    }
+    return r;
+}
+
+// elements d0 .. d0 + 7 (d0 % 8 == 0) of head kvh of an ml8_4_kv cache row (layout: df_ml8_pair)
+__device__ __forceinline__ df3_h8 df3_deq8_ml8(const uint8_t * row, int kvh, int d0, const float * lut) {
+    const uint8_t * blk = row + (size_t) (kvh >> 1) * DF_ML8_BLK;
+    const int gr = kvh & 1;
+    const uint16_t hb = (uint16_t) blk[0] | ((uint16_t) blk[1] << 8);
+    __half sh;
+    __builtin_memcpy(&sh, &hb, sizeof(uint16_t));
+    const float sc = __half2float(sh);
+    const uint8_t * ib = blk + 2 + 64 * gr + (d0 >> 1);   // element d0 + j is nibble (j & 1) of byte j >> 1
+    const uint8_t sb = blk[130 + 16 * gr + (d0 >> 3)];     // sign bit j = element d0 + j negative
+    df3_h8 r;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const uint8_t byte = ib[j >> 1];
+        const int idx = (j & 1) ? (byte >> 4) : (byte & 15);
+        float x = lut[idx] * sc;
+        if ((sb >> j) & 1) x = -x;
+        r[j] = (_Float16) x;
+    }
+    return r;
+}
+
+__global__ void __launch_bounds__(DF_BLK) df_attn3_k(const float * qr, const __half * kblk, const __half * vblk,
+        const int32_t * pos, const __half * kc, const __half * vc, int64_t row_halves,
+        const int32_t * cells, const int32_t * cpos, const int32_t * cnt, int cap, int is_swa, int n_swa,
+        int W, int nh, int nkv, float scale, int nsplit, float * out, float * pm, float * pl, float * pacc,
+        const uint8_t * kq = nullptr, const uint8_t * vq = nullptr, const uint8_t * lut_bytes = nullptr,
+        int ml8 = 0, const uint8_t * kc8 = nullptr, const uint8_t * vc8 = nullptr, int64_t row_bytes = 0,
+        const uint8_t * lut_k = nullptr, const uint8_t * lut_v = nullptr) {
+    static_assert(DF_HD == 128, "df_attn3_k assumes head dim 128");
+    __shared__ _Float16 sVT[8][DF_HD * 16] __attribute__((aligned(16)));   // per-wave V^T slice [dim][key]
+    __shared__ float sO[16][DF_HD];
+    __shared__ float sM[8][16], sL[8][16], sF[8][16];
+    __shared__ float sMT[16], sLT[16];
+    __shared__ float slut[16];
+    __shared__ float slutk8[16], slutv8[16];   // ml8 cache: K and V centroid LUTs
+
+    const int b = blockIdx.x, kvh = blockIdx.y, sp_i = blockIdx.z;
+    const int t = threadIdx.x, w = t >> 5, lane = t & 31;
+    const int qc = lane & 15, half = lane >> 4;
+    const int g = nh / nkv;
+    const int R = W * g;                       // local row q = i * g + hh  ->  batch row b*W+i, head kvh*g+hh
+    if (R > 16) {
+        return;                                // uniform across the workgroup; host dispatches only R <= 16
+    }
+    if (kq && t < 16) slut[t] = df_e4m3(lut_bytes[t]);
+    if (ml8 && t < 16) { slutk8[t] = df_fp8_e4m3_dec(lut_k[t]); slutv8[t] = df_fp8_e4m3_dec(lut_v[t]); }
+    const size_t qrow = (size_t) (nkv / 2) * DF_Q_BLK;   // shadow row stride (bytes)
+    __syncthreads();                           // slut visible before the key loop (uniform branch on R)
+    const int n_ctx = cnt[b];
+    const int n_tot = n_ctx + W;
+    const int per   = (n_tot + nsplit - 1) / nsplit;
+    const int k_beg = sp_i * per;
+    const int k_end = min(n_tot, k_beg + per);
+
+    // Q^T as B operand: lane column = query qc, dims kk * 16 + 8 * half + j
+    const bool qv = qc < R;
+    const int qi  = qc / g, qhh = qc % g;
+    const int qpos = qv ? pos[b * W + qi] : 0;
+    df3_h8 qf[8];
+#pragma unroll
+    for (int kk = 0; kk < 8; ++kk) {
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            float v = 0.f;
+            if (qv) {
+                v = qr[(size_t) (b * W + qi) * nh * DF_HD + (kvh * g + qhh) * DF_HD + kk * 16 + 8 * half + j];
+            }
+            qf[kk][j] = (_Float16) v;
+        }
+    }
+
+    float m_run = -INFINITY, l_run = 0.f;
+    df3_f8 oacc[8];
+#pragma unroll
+    for (int db = 0; db < 8; ++db) {
+#pragma unroll
+        for (int i = 0; i < 8; ++i) oacc[db][i] = 0.f;
+    }
+
+    for (int c0 = k_beg + 16 * w; c0 < k_end; c0 += 8 * 16) {
+        // K as A operand: lane row = key c0 + qc, dims kk * 16 + 8 * half .. +7 (one 16-byte load per k-step)
+        const int ka = c0 + qc;
+        const bool va = ka < k_end;
+        // committed keys (idx < n_ctx) come from the ML8 shadows when kq / vq are given, block rows from kblk / vblk
+        const bool shk = kq != nullptr && va && ka < n_ctx;
+        const bool shv = vq != nullptr && va && ka < n_ctx;
+        // ml8_4_kv cache (ml8): committed keys and values are dequantized from the cache rows kc8 / vc8
+        const bool m8 = ml8 && va && ka < n_ctx;
+        const __half * krow = va ? df3_row(kc, kblk, ka, b, W, n_ctx, cap, nkv, kvh, row_halves, cells) : kc;
+        const uint8_t * kqrow = shk ? kq + (size_t) cells[b * cap + ka] * qrow : nullptr;
+        const uint8_t * kc8row = m8 ? kc8 + (size_t) cells[b * cap + ka] * row_bytes : nullptr;
+        df3_f8 sacc;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) sacc[i] = 0.f;
+#pragma unroll
+        for (int kk = 0; kk < 8; ++kk) {
+            df3_h8 kop;
+            if (m8) {
+                kop = df3_deq8_ml8(kc8row, kvh, kk * 16 + 8 * half, slutk8);
+            } else if (shk) {
+                kop = df3_deq8(kqrow, kvh, kk * 16 + 8 * half, slut);
+            } else {
+                df3_u4 raw = {0u, 0u, 0u, 0u};
+                if (va) {
+                    raw = *(const df3_u4 *) (krow + kk * 16 + 8 * half);
+                }
+                kop = __builtin_bit_cast(df3_h8, raw);
+            }
+            sacc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(kop, qf[kk], sacc);
+        }
+
+        // V^T staging in this wave's private slice: lane (key qc, dims half * 64 .. +63) writes sVT[dim][key]
+        {
+            const __half * vrow = va ? df3_row(vc, vblk, ka, b, W, n_ctx, cap, nkv, kvh, row_halves, cells) : vc;
+            const uint8_t * vqrow = shv ? vq + (size_t) cells[b * cap + ka] * qrow : nullptr;
+            const uint8_t * vc8row = m8 ? vc8 + (size_t) cells[b * cap + ka] * row_bytes : nullptr;
+            _Float16 * vt = &sVT[w][0];
+#pragma unroll
+            for (int u = 0; u < 8; ++u) {
+                df3_h8 hv;
+                if (m8) {
+                    hv = df3_deq8_ml8(vc8row, kvh, half * 64 + u * 8, slutv8);
+                } else if (shv) {
+                    hv = df3_deq8(vqrow, kvh, half * 64 + u * 8, slut);
+                } else {
+                    df3_u4 raw = {0u, 0u, 0u, 0u};
+                    if (va) {
+                        raw = *(const df3_u4 *) (vrow + half * 64 + u * 8);
+                    }
+                    hv = __builtin_bit_cast(df3_h8, raw);
+                }
+#pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    vt[(half * 64 + u * 8 + j) * 16 + qc] = hv[j];
+                }
+            }
+        }
+        __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup");
+        __builtin_amdgcn_wave_barrier();
+        __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup");
+
+        // logits of lane (query qc, keys c0 + 8 * half + i): scale * S, masked to -inf
+        float x[8];
+        float mloc = -INFINITY;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int idx = c0 + 8 * half + i;
+            float xv = -INFINITY;
+            if (qv && idx < k_end) {
+                const int kpos = df3_kpos(idx, b, W, n_ctx, cap, cpos, pos);
+                if (!is_swa || qpos - kpos < n_swa) {
+                    xv = scale * sacc[i];
+                }
+            }
+            x[i] = xv;
+            mloc = fmaxf(mloc, xv);
+        }
+
+        // online softmax per query; the 16 keys of query qc live in lanes qc and qc + 16
+        mloc = fmaxf(mloc, __shfl_xor(mloc, 16));
+        const float mnew = fmaxf(m_run, mloc);
+        const float corr = (m_run == -INFINITY) ? 0.f : expf(m_run - mnew);
+        float p[8];
+        float psum = 0.f;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            p[i] = (x[i] == -INFINITY || mnew == -INFINITY) ? 0.f : expf(x[i] - mnew);
+            psum += p[i];
+        }
+        psum += __shfl_xor(psum, 16);
+        l_run = l_run * corr + psum;
+        m_run = mnew;
+#pragma unroll
+        for (int db = 0; db < 8; ++db) {
+#pragma unroll
+            for (int i = 0; i < 8; ++i) oacc[db][i] *= corr;
+        }
+
+        // O^T[dim][query] += V^T[dim][key] . P^T[key][query]; P^T as B operand (keys 8 * half + i)
+        df3_h8 pb;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) pb[i] = (_Float16) p[i];
+#pragma unroll
+        for (int db = 0; db < 8; ++db) {
+            const df3_u4 av = *(const df3_u4 *) &sVT[w][(db * 16 + qc) * 16 + 8 * half];
+            oacc[db] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(__builtin_bit_cast(df3_h8, av), pb, oacc[db]);
+        }
+        __builtin_amdgcn_wave_barrier();   // next block overwrites sVT[w]: all reads of this block are done
+    }
+
+    // merge the 8 waves in fixed order: per-query max M and l (half-lanes hold identical values), factors f_w
+    if (lane < 16) {
+        sM[w][lane] = m_run;
+        sL[w][lane] = l_run;
+    }
+    __syncthreads();
+    if (t < 16) {
+        float M = -INFINITY;
+        for (int ww = 0; ww < 8; ++ww) M = fmaxf(M, sM[ww][t]);
+        float Lt = 0.f;
+        for (int ww = 0; ww < 8; ++ww) {
+            const float mw = sM[ww][t];
+            const float f  = (mw == -INFINITY) ? 0.f : expf(mw - M);
+            sF[ww][t] = f;
+            Lt += f * sL[ww][t];
+        }
+        sMT[t] = M;
+        sLT[t] = Lt;
+    }
+    __syncthreads();
+    for (int r = 0; r < 8; ++r) {
+        if (w == r) {
+            const float f = sF[r][qc];
+#pragma unroll
+            for (int db = 0; db < 8; ++db) {
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    const int d = db * 16 + 8 * half + i;
+                    if (r == 0) {
+                        sO[qc][d] = f * oacc[db][i];
+                    } else {
+                        sO[qc][d] += f * oacc[db][i];
+                    }
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    for (int o = t; o < R * DF_HD; o += DF_BLK) {
+        const int q = o / DF_HD, d = o % DF_HD;
+        const int i = q / g, hh = q % g;
+        const size_t orow = (size_t) (b * W + i) * nh + kvh * g + hh;   // global (row, head)
+        const float Lq = sLT[q];
+        if (nsplit == 1) {
+            out[orow * DF_HD + d] = Lq > 0.f ? sO[q][d] / Lq : 0.f;
+        } else {
+            pacc[(orow * nsplit + sp_i) * DF_HD + d] = sO[q][d];
+            if (d == 0) {
+                pm[orow * nsplit + sp_i] = sMT[q];
+                pl[orow * nsplit + sp_i] = Lq;
+            }
+        }
+    }
 }
 
 __global__ void __launch_bounds__(DF_BLK) df_head_k(const float * xres, const float * onorm, const float * ring,
@@ -600,6 +1012,7 @@ struct DfState {
     float * xres = nullptr, * xn = nullptr, * qb = nullptr, * kb = nullptr, * vb = nullptr, * qr = nullptr;
     float * att_pm = nullptr, * att_pl = nullptr, * att_pacc = nullptr;
     float * ao = nullptr, * yo = nullptr, * g = nullptr, * u = nullptr, * hh = nullptr;
+    float * ao3 = nullptr;   // DSPARK_FAST_ATT3_CHECK: scratch copy of the df_attn3_k output (T * QD)
     float * H = nullptr, * fpad = nullptr, * base = nullptr, * PH = nullptr, * PF = nullptr;
     float * z2 = nullptr, * J = nullptr, * lat = nullptr, * bias = nullptr, * margin = nullptr;
     __half * kblk = nullptr, * vblk = nullptr;
@@ -611,6 +1024,12 @@ struct DfState {
     // joint repack: W_sw [768][2R], W_h [768][E], W_f [768][E] (bf16), from joint_w [768][2R+2E]
     void * W_sw = nullptr, * W_h = nullptr, * W_f = nullptr;
     const void * joint_src = nullptr;
+    // DSPARK_FAST_KV_ML8 shadows (per drafter layer) and the dirty-cell upload buffers (per kind)
+    uint8_t * kq[DSPARK_FAST_MAX_LAYERS] = {}, * vq[DSPARK_FAST_MAX_LAYERS] = {};
+    int64_t   kq_cells[DSPARK_FAST_MAX_LAYERS] = {};
+    int32_t * d_dirty[2] = { nullptr, nullptr };
+    size_t    dirty_cap[2] = { 0, 0 };
+    uint8_t * d_lut = nullptr;
 };
 
 static DfState g_df;
@@ -623,9 +1042,19 @@ static bool df_check(hipError_t e, const char * what) {
     return true;
 }
 
+// IKF_MEM_LOG accounting: bytes hipMalloc'd by this file (allocation behavior unchanged)
+static size_t df_mem_total = 0;
+static void df_mem_add(size_t n) { df_mem_total += n; }
+static bool df_mem_log() { static const bool on = [] { const char * e = getenv("IKF_MEM_LOG"); return e && atoi(e) != 0; }(); return on; }
+static hipError_t df_hip_malloc(void ** p, size_t n) {
+    const hipError_t e = hipMalloc(p, n);
+    if (e == hipSuccess) df_mem_add(n);
+    return e;
+}
+
 template <class T>
 static bool df_malloc(T ** p, size_t n, const char * what) {
-    return df_check(hipMalloc((void **) p, n * sizeof(T)), what);
+    return df_check(df_hip_malloc((void **) p, n * sizeof(T)), what);
 }
 
 static bool df_alloc(const dspark_fast_args * a) {
@@ -671,9 +1100,9 @@ static bool df_alloc(const dspark_fast_args * a) {
         ok = ok && df_malloc(&s.d_pos, (size_t) T, "pos");
         ok = ok && df_malloc(&s.d_ring, (size_t) T, "ring idx");
         ok = ok && df_malloc(&s.d_out, (size_t) T, "out ids");
-        ok = ok && df_check(hipMalloc(&s.W_sw, (size_t) DF_JOUT * 2 * R * 2), "W_sw");
-        ok = ok && df_check(hipMalloc(&s.W_h, (size_t) DF_JOUT * E * 2), "W_h");
-        ok = ok && df_check(hipMalloc(&s.W_f, (size_t) DF_JOUT * E * 2), "W_f");
+        ok = ok && df_check(df_hip_malloc((void **) &s.W_sw, (size_t) DF_JOUT * 2 * R * 2), "W_sw");
+        ok = ok && df_check(df_hip_malloc((void **) &s.W_h, (size_t) DF_JOUT * E * 2), "W_h");
+        ok = ok && df_check(df_hip_malloc((void **) &s.W_f, (size_t) DF_JOUT * E * 2), "W_f");
         if (!ok) {
             return false;
         }
@@ -700,6 +1129,13 @@ static bool df_alloc(const dspark_fast_args * a) {
             }
         }
         s.cap = ncap;
+    }
+    if (df_mem_log()) {
+        static size_t last_total = 0;
+        if (df_mem_total != last_total) {
+            last_total = df_mem_total;
+            fprintf(stderr, "IKF_MEM dspark-fast total %.1f MiB (cap %d)\n", (double) df_mem_total / (1024.0 * 1024.0), s.cap);
+        }
     }
     return true;
 }
@@ -745,7 +1181,7 @@ static const void * df_ml8_of(const void * W, int rows, int K, hipStream_t st) {
     for (int i = 0; i < g_n_ml8; ++i) if (g_ml8[i].src == W) return g_ml8[i].dst;
     if (g_n_ml8 >= 64 || K % 32 != 0) return nullptr;
     void * dst = nullptr;
-    if (hipMalloc(&dst, (size_t) rows * K + (size_t) rows * (K / 32) * 2) != hipSuccess) return nullptr;
+    if (df_hip_malloc((void **) &dst, (size_t) rows * K + (size_t) rows * (K / 32) * 2) != hipSuccess) return nullptr;
     if (!ikf_ml8_quantize_bf16(W, rows, K, dst, st)) { hipFree(dst); return nullptr; }
     g_ml8[g_n_ml8++] = { W, dst };
     return dst;
@@ -800,6 +1236,52 @@ extern "C" int dspark_fast_run(const dspark_fast_args * a) {
         return -3;
     }
 
+    // an ml8_4_kv cache (per layer) is read directly: the f16 shadows are not used then (no allocation, no sync)
+    bool any_ml8 = false;
+    for (int l = 0; l < a->n_layer; ++l) {
+        any_ml8 = any_ml8 || a->layer[l].kv_ml8 != 0;
+    }
+    const bool shadow_on = a->kv_ml8 && !any_ml8;
+    // DSPARK_FAST_KV_ML8: shadows sized to the sub-cache, then the cells written since the last run re-quantized
+    if (shadow_on) {
+        if (!s.d_lut) {
+            if (!df_check(df_hip_malloc((void **) &s.d_lut, 16), "kvq lut") ||
+                !df_check(hipMemcpyAsync(s.d_lut, mt_turbo4_fp8_centroids_qwen35_4b_bs256_k_L15, 16, hipMemcpyHostToDevice, st), "kvq lut up")) {
+                return -20;
+            }
+        }
+        const size_t qrow = (size_t) (nkv / 2) * DF_Q_BLK;
+        for (int l = 0; l < a->n_layer; ++l) {
+            const int64_t nc = a->layer[l].n_cells;
+            if (s.kq_cells[l] != nc) {
+                if (s.kq[l]) { hipFree(s.kq[l]); hipFree(s.vq[l]); s.kq[l] = s.vq[l] = nullptr; }
+                if (!df_check(df_hip_malloc((void **) &s.kq[l], (size_t) nc * qrow), "kvq k") || !df_check(df_hip_malloc((void **) &s.vq[l], (size_t) nc * qrow), "kvq v")) {
+                    return -21;
+                }
+                s.kq_cells[l] = nc;   // a fresh shadow is filled by the enable-time all-cells dirty list
+            }
+        }
+        for (int k = 0; k < 2; ++k) {
+            const int n = a->n_dirty[k];
+            if (n <= 0) continue;
+            if ((size_t) n > s.dirty_cap[k]) {
+                if (s.d_dirty[k]) hipFree(s.d_dirty[k]);
+                s.dirty_cap[k] = std::max((size_t) n, 2 * s.dirty_cap[k]);
+                if (!df_malloc(&s.d_dirty[k], s.dirty_cap[k], "kvq dirty")) { return -22; }
+            }
+            if (!df_check(hipMemcpyAsync(s.d_dirty[k], a->h_dirty[k], (size_t) n * sizeof(int32_t), hipMemcpyHostToDevice, st), "kvq dirty up")) {
+                return -23;
+            }
+            for (int l = 0; l < a->n_layer; ++l) {
+                const dspark_fast_layer & L = a->layer[l];
+                if ((L.is_swa ? 1 : 0) != k) continue;
+                df_kvq_k<<<dim3((unsigned) n, 2), 256, 0, st>>>((const __half *) L.k_cache, (const __half *) L.v_cache,
+                        L.cache_row_halves, nkv, s.d_dirty[k], s.kq[l], s.vq[l], s.d_lut);
+            }
+        }
+        if (!df_check(hipGetLastError(), "kvq sync")) { return -24; }
+    }
+
     // embed (+ norm of layer 0)
     df_embed_k<<<T, DF_BLK, 0, st>>>(s.d_anchor, a->tok_embd, a->tok_embd_f32, a->h_tok_rows ? s.d_tok_rows : nullptr, a->h_tok_norm ? s.d_tok_norm : a->tok_norm, a->mask_embd,
             (const float *) a->layer[0].attn_norm, a->markov_w1, s.xres, s.xn, s.z2, W, E, R, a->eps);
@@ -809,6 +1291,14 @@ extern "C" int dspark_fast_run(const dspark_fast_args * a) {
 
     const float base = a->rope_base;
     const float scale = a->kq_scale;
+    // DSPARK_FAST_ATT3=1: df_attn3_k (matrix cores) for W * g <= 16; DSPARK_FAST_ATT3_CHECK=1: also run df_attn2_k
+    // per layer and compare (first 64 checks), the step continues with the df_attn2_k output
+    static const bool att3_on = [] { const char * e = getenv("DSPARK_FAST_ATT3"); return e && atoi(e) != 0; }();
+    static const bool att3_check = [] { const char * e = getenv("DSPARK_FAST_ATT3_CHECK"); return e && atoi(e) != 0; }();
+    static int att3_nchk = 0;
+    if (att3_on && att3_check && !s.ao3 && !df_malloc(&s.ao3, (size_t) DF_T * s.QD, "att3 check ao")) {
+        return -25;
+    }
     for (int l = 0; l < a->n_layer; ++l) {
         const dspark_fast_layer & L = a->layer[l];
         const int kind = L.is_swa ? 1 : 0;
@@ -825,17 +1315,71 @@ extern "C" int dspark_fast_run(const dspark_fast_args * a) {
         if (!attn_old && W * (nh / nkv) <= DF_AMAXR && nh % nkv == 0) {
             int nt_max = 0;
             for (int b = 0; b < n_blk; ++b) nt_max = nt_max > a->h_cell_n[kind][b] ? nt_max : a->h_cell_n[kind][b];
+            const int n_ctx_max = nt_max;
             nt_max += W;
+            // DSPARK_FAST_ATT_SPLITS: cap of the key splits (default 8, max DF_AMAXS)
+            static const int split_cap = [] { const char * e = getenv("DSPARK_FAST_ATT_SPLITS"); const int v = e ? atoi(e) : 8;
+                                              return v < 1 ? 1 : v > DF_AMAXS ? DF_AMAXS : v; }();
             int nsplit = (nt_max + 511) / 512;           // >= 512 keys per split; 1 split at short context
-            nsplit = nsplit < 1 ? 1 : nsplit > DF_AMAXS ? DF_AMAXS : nsplit;
-            df_attn2_k<<<dim3(n_blk, nkv, nsplit), DF_BLK, 0, st>>>(s.qr, s.kblk, s.vblk, s.d_pos,
-                    (const __half *) L.k_cache, (const __half *) L.v_cache, L.cache_row_halves, s.d_cell[kind],
-                    s.d_cpos[kind], s.d_cnt[kind], a->cap, L.is_swa, a->n_swa, W, nh, nkv, scale, nsplit, s.ao,
-                    s.att_pm, s.att_pl, s.att_pacc);
-            if (nsplit > 1) {
-                df_attn2_comb_k<<<T * nh, DF_HD, 0, st>>>(nsplit, s.att_pm, s.att_pl, s.att_pacc, s.ao);
+            nsplit = nsplit < 1 ? 1 : nsplit > split_cap ? split_cap : nsplit;
+            // attn3 (same grid, args and combine as attn2): matrix-core path, R = W * g <= 16; reads the ML8 shadows when kv_ml8
+            const bool use3 = att3_on && W * (nh / nkv) <= 16;
+            // ml8 layer: the cache is read through kc8 / vc8 (no f16 base); otherwise the f16 cache as before
+            const __half * kf16 = L.kv_ml8 ? nullptr : (const __half *) L.k_cache;
+            const __half * vf16 = L.kv_ml8 ? nullptr : (const __half *) L.v_cache;
+            const uint8_t * kc8 = L.kv_ml8 ? (const uint8_t *) L.k_cache : nullptr;
+            const uint8_t * vc8 = L.kv_ml8 ? (const uint8_t *) L.v_cache : nullptr;
+            auto launch_att = [&](bool three) {
+                if (three) {
+                    df_attn3_k<<<dim3(n_blk, nkv, nsplit), DF_BLK, 0, st>>>(s.qr, s.kblk, s.vblk, s.d_pos,
+                            kf16, vf16, L.cache_row_halves, s.d_cell[kind],
+                            s.d_cpos[kind], s.d_cnt[kind], a->cap, L.is_swa, a->n_swa, W, nh, nkv, scale, nsplit, s.ao,
+                            s.att_pm, s.att_pl, s.att_pacc, shadow_on ? s.kq[l] : nullptr, shadow_on ? s.vq[l] : nullptr, s.d_lut,
+                            L.kv_ml8, kc8, vc8, L.cache_row_bytes, L.lut_k, L.lut_v);
+                } else {
+                    df_attn2_k<<<dim3(n_blk, nkv, nsplit), DF_BLK, 0, st>>>(s.qr, s.kblk, s.vblk, s.d_pos,
+                            kf16, vf16, L.cache_row_halves, s.d_cell[kind],
+                            s.d_cpos[kind], s.d_cnt[kind], a->cap, L.is_swa, a->n_swa, W, nh, nkv, scale, nsplit, s.ao,
+                            s.att_pm, s.att_pl, s.att_pacc, shadow_on ? s.kq[l] : nullptr, shadow_on ? s.vq[l] : nullptr, s.d_lut,
+                            L.kv_ml8, kc8, vc8, L.cache_row_bytes, L.lut_k, L.lut_v);
+                }
+                if (nsplit > 1) {
+                    df_attn2_comb_k<<<T * nh, DF_HD, 0, st>>>(nsplit, s.att_pm, s.att_pl, s.att_pacc, s.ao);
+                }
+            };
+            launch_att(use3);
+            if (use3 && att3_check && att3_nchk < 64) {
+                ++att3_nchk;
+                const size_t n_out = (size_t) T * s.QD;
+                if (!df_check(hipMemcpyAsync(s.ao3, s.ao, sizeof(float) * n_out, hipMemcpyDeviceToDevice, st), "att3 check copy")) {
+                    return -26;
+                }
+                launch_att(false);   // df_attn2_k path overwrites s.ao (the validated output of this layer)
+                if (!df_check(hipStreamSynchronize(st), "att3 check sync")) {
+                    return -27;
+                }
+                float * h3 = (float *) malloc(sizeof(float) * n_out);
+                float * h2 = (float *) malloc(sizeof(float) * n_out);
+                if (!h3 || !h2) {
+                    free(h3); free(h2);
+                    return -28;
+                }
+                if (!df_check(hipMemcpy(h3, s.ao3, sizeof(float) * n_out, hipMemcpyDeviceToHost), "att3 check down 3") ||
+                    !df_check(hipMemcpy(h2, s.ao, sizeof(float) * n_out, hipMemcpyDeviceToHost), "att3 check down 2")) {
+                    free(h3); free(h2);
+                    return -29;
+                }
+                double md = 0.0, mr = 0.0;
+                for (size_t k = 0; k < n_out; ++k) {
+                    md = fmax(md, fabs((double) h3[k] - (double) h2[k]));
+                    mr = fmax(mr, fabs((double) h2[k]));
+                }
+                fprintf(stderr, "DSPARK_FAST_ATT3_CHECK layer %d nsplit %d n_ctx_max %d maxdiff %g maxref %g\n",
+                        l, nsplit, n_ctx_max, md, mr);
+                free(h3); free(h2);
             }
         } else {
+            if (L.kv_ml8) { return -30; }   // df_attn_k reads the f16 cache only (no ml8 path)
             df_attn_k<<<dim3(T, nh), DF_BLK, 0, st>>>(s.qr, s.kblk, s.vblk, s.d_pos, (const __half *) L.k_cache,
                     (const __half *) L.v_cache, L.cache_row_halves, s.d_cell[kind], s.d_cpos[kind], s.d_cnt[kind],
                     a->cap, L.is_swa, a->n_swa, W, nh, nkv, scale, s.ao);
@@ -999,6 +1543,143 @@ __global__ void __launch_bounds__(DF_HD) inj_kv_k(const float * kcur, const floa
     }
 }
 
+// inj err words: [0..5] float maxima, [6..7] ml8 differing blocks, [8..21] ml8 first mismatch record
+constexpr int INJ_ERR_WORDS = 24;
+
+// ml8_4_kv write of one token: grid (token, layer, block = heads 2 bi, 2 bi + 1), thread j = element gr * 128 + d.
+// K = rms(Kc) * k_norm with RoPE NEOX at pos (as inj_kv_k), V = Vc, both fp32 (as the ggml set_rows source).
+// check: the packed block is compared with the cache bytes instead of written (err[6] / err[7] count the differing
+// K / V blocks, err[0] / err[2] hold the max |dequant diff| of K / V).
+struct InjKvMl8 {
+    const float * k_norm[DSPARK_FAST_MAX_LAYERS];
+    uint8_t * kc[DSPARK_FAST_MAX_LAYERS];
+    uint8_t * vc[DSPARK_FAST_MAX_LAYERS];
+    int64_t rb[DSPARK_FAST_MAX_LAYERS];
+    int swa[DSPARK_FAST_MAX_LAYERS];
+    const uint8_t * lut_k[DSPARK_FAST_MAX_LAYERS];
+    const uint8_t * lut_v[DSPARK_FAST_MAX_LAYERS];
+};
+
+// quantize the 256 values x of one block (k_set_rows_turbo4_fp8_bs256 arithmetic) into the 162 bytes pk (LDS).
+// All 256 threads call it; qi / sg / red are LDS scratch.
+__device__ __forceinline__ void inj_ml8_pack(const float * x, const float * lutf, uint8_t * qi, uint8_t * sg, float * red, uint8_t * pk) {
+    const int j = threadIdx.x;
+    red[j] = fabsf(x[j]);
+    __syncthreads();
+    for (int s = DF_BLK / 2; s > 0; s >>= 1) {
+        if (j < s) red[j] = fmaxf(red[j], red[j + s]);
+        __syncthreads();
+    }
+    const __half sh = __float2half(red[0]);
+    const float se = __half2float(sh);
+    const float inv = se > 0.0f ? 1.0f / se : 0.0f;
+    const float v = x[j];
+    const float mag = fabsf(v) * inv;
+    int best = 0;
+    float berr = fabsf(mag - lutf[0]);
+    for (int k = 1; k < 16; ++k) {
+        const float e = fabsf(mag - lutf[k]);
+        if (e < berr) { best = k; berr = e; }
+    }
+    qi[j] = (uint8_t) best;
+    sg[j] = v < 0.0f ? 1 : 0;
+    __syncthreads();
+    if (j == 0) {
+        uint16_t hb;
+        __builtin_memcpy(&hb, &sh, sizeof(uint16_t));
+        pk[0] = (uint8_t) (hb & 0xFF);
+        pk[1] = (uint8_t) (hb >> 8);
+    }
+    if (j < 128) pk[2 + j] = (uint8_t) (qi[2 * j] | (qi[2 * j + 1] << 4));
+    if (j < 32) {
+        uint8_t b = 0;
+        for (int i = 0; i < 8; ++i) b |= (uint8_t) (sg[8 * j + i] << i);
+        pk[130 + j] = b;
+    }
+    __syncthreads();
+}
+
+__global__ void __launch_bounds__(DF_BLK) inj_kv_ml8_k(const float * kcur, const float * vcur, const int32_t * pos,
+        const int32_t * cell0, const int32_t * cell1, int nkv, float eps, float base, InjKvMl8 lm, int check,
+        unsigned int * err) {
+    __shared__ float red[DF_BLK];
+    __shared__ float xn[DF_BLK];        // K after rms and k_norm
+    __shared__ float xf[2][DF_BLK];     // [0] K after RoPE, [1] V: the fp32 values to quantize
+    __shared__ float lutf[2][16];       // decoded K and V centroid LUTs
+    __shared__ uint8_t qi[DF_BLK], sg[DF_BLK];
+    __shared__ uint8_t pk[DF_ML8_BLK];
+    __shared__ int bad[2];
+    const int t = blockIdx.x, il = blockIdx.y, bi = blockIdx.z, j = threadIdx.x;
+    const int gr = j / DF_HD, d = j % DF_HD, h = 2 * bi + gr;
+    const int KD = nkv * DF_HD;
+    const size_t off = ((size_t) il * DSPARK_INJ_MAX_T + t) * KD + h * DF_HD + d;
+    const float val = kcur[off];
+    if (j < 16) {
+        lutf[0][j] = df_fp8_e4m3_dec(lm.lut_k[il][j]);
+        lutf[1][j] = df_fp8_e4m3_dec(lm.lut_v[il][j]);
+    }
+    red[j] = val * val;
+    __syncthreads();
+    for (int s = DF_HD / 2; s > 0; s >>= 1) {
+        if (d < s) red[j] += red[j + s];
+        __syncthreads();
+    }
+    const float ssq = red[gr * DF_HD];
+    xn[j] = val * rsqrtf(ssq / (float) DF_HD + eps) * lm.k_norm[il][d];
+    xf[1][j] = vcur[off];
+    __syncthreads();
+    const int dd = d & 63;
+    const float th = (float) pos[t] * powf(base, -2.0f * (float) dd / (float) DF_HD);
+    const float cs = cosf(th), sn = sinf(th);
+    const float x0 = xn[gr * DF_HD + dd], x1 = xn[gr * DF_HD + dd + 64];
+    xf[0][j] = d < 64 ? x0 * cs - x1 * sn : x0 * sn + x1 * cs;
+    __syncthreads();
+
+    const int cell = lm.swa[il] ? cell1[t] : cell0[t];
+    const size_t cell_off = (size_t) cell * lm.rb[il] + (size_t) bi * DF_ML8_BLK;
+    for (int k = 0; k < 2; ++k) {
+        if (j == 0) bad[k] = 0;
+        inj_ml8_pack(xf[k], lutf[k], qi, sg, red, pk);
+        uint8_t * dst = (k == 0 ? lm.kc[il] : lm.vc[il]) + cell_off;
+        if (!check) {
+            if (j < DF_ML8_BLK) dst[j] = pk[j];
+        } else {
+            // pk: fast block (LDS), dst: block the ggml graph wrote; nothing is written here
+            if (j < DF_ML8_BLK && pk[j] != dst[j]) bad[k] = 1;
+            const uint16_t ehb = (uint16_t) dst[0] | ((uint16_t) dst[1] << 8);
+            __half esh;
+            __builtin_memcpy(&esh, &ehb, sizeof(uint16_t));
+            const uint8_t eb = dst[2 + (j >> 1)];
+            const int eq = (j & 1) ? (eb >> 4) : (eb & 15);
+            const int es = (dst[130 + (j >> 3)] >> (j & 7)) & 1;
+            const float ex = (es ? -1.0f : 1.0f) * lutf[k][eq] * __half2float(esh);
+            const uint16_t ohb = (uint16_t) pk[0] | ((uint16_t) pk[1] << 8);
+            __half osh;
+            __builtin_memcpy(&osh, &ohb, sizeof(uint16_t));
+            const float ou = (sg[j] ? -1.0f : 1.0f) * lutf[k][qi[j]] * __half2float(osh);
+            inj_err_max(&err[2 * k], fabsf(ou - ex));
+            __syncthreads();
+            // first mismatch of the call (err[8] flag, zeroed per call): token, kind, layer, block, cell, 16 bytes of each row
+            if (j == 0 && bad[k]) {
+                atomicAdd(&err[6 + k], 1u);
+                if (atomicCAS(&err[8], 0u, 1u) == 0u) {
+                    err[9] = (unsigned int) t;
+                    err[10] = (unsigned int) il;
+                    err[11] = (unsigned int) bi;
+                    err[12] = (unsigned int) k;
+                    err[13] = (unsigned int) cell;
+                    uint8_t * rec = (uint8_t *) (err + 14);
+                    for (int i = 0; i < 16; ++i) {
+                        rec[i] = dst[i];
+                        rec[16 + i] = pk[i];
+                    }
+                }
+            }
+        }
+        __syncthreads();
+    }
+}
+
 struct InjState {
     bool ready = false;
     hipStream_t st = nullptr;
@@ -1029,11 +1710,17 @@ extern "C" int dspark_fast_inject_run(const dspark_fast_inj_args * a) {
         ok = ok && df_malloc(&s.d_cell[0], (size_t) T, "inj cell0");
         ok = ok && df_malloc(&s.d_cell[1], (size_t) T, "inj cell1");
         ok = ok && df_malloc(&s.d_ring, (size_t) T, "inj ring");
-        ok = ok && df_malloc(&s.d_err, (size_t) 8, "inj err");
+        ok = ok && df_malloc(&s.d_err, (size_t) INJ_ERR_WORDS, "inj err");
         if (!ok) return -2;
         s.E = E; s.L = L; s.KD = KD; s.ready = true;
     }
     if (s.E != E || s.L != L || s.KD != KD) return -3;
+    // ml8_4_kv rows (all layers alike) are written by inj_kv_ml8_k; the f16 rows by inj_kv_k
+    const bool ml8 = a->layer[0].kv_ml8 != 0;
+    for (int il = 0; il < L; ++il) {
+        if ((a->layer[il].kv_ml8 != 0) != ml8) return -7;
+    }
+    if (ml8 && (a->nkv % 2) != 0) return -8;
     hipStream_t st = s.st;
     bool ok = true;
     ok = ok && df_check(hipMemcpyAsync(s.d_rows, a->h_rows, sizeof(int32_t) * n, hipMemcpyHostToDevice, st), "inj up rows");
@@ -1041,12 +1728,15 @@ extern "C" int dspark_fast_inject_run(const dspark_fast_inj_args * a) {
     ok = ok && df_check(hipMemcpyAsync(s.d_cell[0], a->h_cell[0], sizeof(int32_t) * n, hipMemcpyHostToDevice, st), "inj up cell0");
     ok = ok && df_check(hipMemcpyAsync(s.d_cell[1], a->h_cell[1], sizeof(int32_t) * n, hipMemcpyHostToDevice, st), "inj up cell1");
     ok = ok && df_check(hipMemcpyAsync(s.d_ring, a->h_ring_idx, sizeof(int64_t) * n, hipMemcpyHostToDevice, st), "inj up ring");
-    if (a->check) ok = ok && df_check(hipMemsetAsync(s.d_err, 0, sizeof(unsigned int) * 8, st), "inj err clr");
+    if (a->check) ok = ok && df_check(hipMemsetAsync(s.d_err, 0, sizeof(unsigned int) * INJ_ERR_WORDS, st), "inj err clr");
     if (!ok) return -4;
 
     InjLayerPtrs lp{};
     InjKvLayer lk{};
+    InjKvMl8 lm{};
     ikf_seg segs[2 * DSPARK_FAST_MAX_LAYERS];
+    // check compares against the bf16-weight ggml graph, so its K/V GEMMs stay bf16 (DSPARK_FAST_ML8 only in active mode)
+    const bool gemm_ml8 = df_ml8_on() && !a->check;
     for (int il = 0; il < L; ++il) {
         const dspark_fast_inj_layer & ly = a->layer[il];
         lp.dflare[il] = ly.dflare_norm;
@@ -1055,9 +1745,16 @@ extern "C" int dspark_fast_inject_run(const dspark_fast_inj_args * a) {
         lk.vc[il] = (__half *) ly.v_cache;
         lk.rh[il] = ly.cache_row_halves;
         lk.swa[il] = ly.is_swa;
+        lm.k_norm[il] = ly.k_norm;
+        lm.kc[il] = (uint8_t *) ly.k_cache;
+        lm.vc[il] = (uint8_t *) ly.v_cache;
+        lm.rb[il] = ly.cache_row_bytes;
+        lm.swa[il] = ly.is_swa;
+        lm.lut_k[il] = ly.lut_k;
+        lm.lut_v[il] = ly.lut_v;
         const float * cx = s.c + (size_t) il * T * E;
-        segs[2 * il]     = df_seg(ly.wk, KD, E, cx, E, s.kcur + (size_t) il * T * KD, KD, 0, df_ml8_on(), st);
-        segs[2 * il + 1] = df_seg(ly.wv, KD, E, cx, E, s.vcur + (size_t) il * T * KD, KD, 0, df_ml8_on(), st);
+        segs[2 * il]     = df_seg(ly.wk, KD, E, cx, E, s.kcur + (size_t) il * T * KD, KD, 0, gemm_ml8, st);
+        segs[2 * il + 1] = df_seg(ly.wv, KD, E, cx, E, s.vcur + (size_t) il * T * KD, KD, 0, gemm_ml8, st);
     }
     inj_mix_k<<<dim3(n, L + 1), DF_BLK, 0, st>>>(a->taps, a->taps_ld, s.d_rows, a->fuse_w, a->n_taps, L, E, a->eps, lp,
             s.c, a->ring, s.d_ring, a->check, s.d_err);
@@ -1066,15 +1763,24 @@ extern "C" int dspark_fast_inject_run(const dspark_fast_inj_args * a) {
         const int ns = 2 * L - s0 < IKF_MAX_SEG ? 2 * L - s0 : IKF_MAX_SEG;
         if (!ikf_gemv_multi(segs + s0, ns, n, st)) return -5;
     }
-    inj_kv_k<<<dim3(n, L), DF_HD, 0, st>>>(s.kcur, s.vcur, s.d_pos, s.d_cell[0], s.d_cell[1], a->nkv, a->eps,
-            a->rope_base, lk, a->check, s.d_err);
-    unsigned int herr[8] = {};
+    if (ml8) {
+        inj_kv_ml8_k<<<dim3(n, L, a->nkv / 2), DF_BLK, 0, st>>>(s.kcur, s.vcur, s.d_pos, s.d_cell[0], s.d_cell[1], a->nkv,
+                a->eps, a->rope_base, lm, a->check, s.d_err);
+    } else {
+        inj_kv_k<<<dim3(n, L), DF_HD, 0, st>>>(s.kcur, s.vcur, s.d_pos, s.d_cell[0], s.d_cell[1], a->nkv, a->eps,
+                a->rope_base, lk, a->check, s.d_err);
+    }
+    unsigned int herr[INJ_ERR_WORDS] = {};
     if (a->check) ok = ok && df_check(hipMemcpyAsync(herr, s.d_err, sizeof(herr), hipMemcpyDeviceToHost, st), "inj err down");
     ok = ok && df_check(hipGetLastError(), "inj launch");
     ok = ok && df_check(hipStreamSynchronize(st), "inj sync");
     if (!ok) return -6;
     if (a->check && a->h_err) {
         for (int i = 0; i < 6; ++i) { float f; memcpy(&f, &herr[i], 4); a->h_err[i] = f; }
+        a->h_err[6] = (float) herr[6];   // ml8: differing K blocks (counts, not float bits)
+        a->h_err[7] = (float) herr[7];   // ml8: differing V blocks
+        // ml8 first mismatch record, raw words: [8] flag, [9..13] token kind layer block cell, [14..21] ggml / fast bytes
+        for (int i = 8; i < INJ_ERR_WORDS; ++i) memcpy(&a->h_err[i], &herr[i], 4);
     }
     return 0;
 }

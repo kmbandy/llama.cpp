@@ -2985,6 +2985,29 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         }
         const bool fast_only = fast_ok && !llama_dspark_fast_check_enabled();
 
+        // ml8_4_kv drafter cache: the ggml draft cannot attend over it, so a step the fast path did not take gets no draft
+        const bool drafter_ml8 = params.cache_type_k == GGML_TYPE_TURBO4_FP8_BS256 || params.cache_type_v == GGML_TYPE_TURBO4_FP8_BS256;
+        if (!fast_ok && drafter_ml8) {
+            static bool warned = false;
+            if (!warned) {
+                warned = true;
+                LOG_WRN("DSpark: fast draft unavailable with an ml8_4_kv drafter cache, no draft this step\n");
+            }
+            if (noise_armed) {
+                llama_dspark_set_noise(ctx_dft, nullptr, nullptr, nullptr, 0, 0, 0);
+            }
+            batch.embd = nullptr;
+            for (auto & dp : dparams) {
+                if (dp.drafting && dp.result) {
+                    dp.result->clear();
+                }
+                if (dp.drafting && dp.result_q) {
+                    dp.result_q->clear();
+                }
+            }
+            return;
+        }
+
         int ret = 0;
         if (!fast_only) {
             wp_spec_timers::scope tm_dec(wp_spec_timers::PH_DRAFT_DECODE);

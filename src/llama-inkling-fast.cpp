@@ -63,6 +63,12 @@ static int ikf_t_fast() {
     return v;
 }
 
+// IKF_MEM_LOG=1: print VRAM allocation accounting (per call site, engine totals).
+static bool ikf_mem_log() {
+    static const bool on = [] { const char * e = std::getenv("IKF_MEM_LOG"); return e && std::atoi(e) != 0; }();
+    return on;
+}
+
 // IKF_T32_FIRST=1: verify batches up to 32 tokens are graph-replayed (default 16), fused post conv + mix (IKF_FUSE_T
 // default 32) and one router launch (IKF_ROUTER_T32 default 1). Unset = unchanged. Off under IKF_RUNNER (the runner
 // records the router only up to IKS_PF_MIN_T tokens).
@@ -215,6 +221,7 @@ struct Api {
     bool (*moe_flush)(void) = nullptr;    // rfp_moe_flush_combine (IKF_FOLD_COMBINE)
     void * (*rt_malloc)(size_t);
     void   (*rt_free)(void *);
+    void   (*mem_info)(size_t *, size_t *) = nullptr;   // ikf_rt_mem_info (optional, IKF_MEM_LOG)
     void * (*rt_host_malloc)(size_t);
     void   (*rt_host_free)(void *);
     void * (*stream_create)(void);
@@ -430,6 +437,7 @@ struct llama_inkling_fast::impl {
     void * reg = nullptr;
     void * st  = nullptr;
     std::vector<std::pair<void *, bool>> allocs;   // (ptr, pinned host)
+    std::map<int, std::pair<size_t, int>> mem_by_line;   // IKF_MEM_LOG: call line -> (bytes, allocs)
     // Captured graphs of batch bodies keyed by Tc * IKF_GRAPH_KEY_T + n_out (one graph per batch length and
     // output count; the device pointers are fixed, positions and output indices are read on device). nullptr = the
     // capture could not be instantiated: that key runs eagerly.
@@ -442,6 +450,7 @@ struct llama_inkling_fast::impl {
 
     int D = 0, V = 0, n_slot = 0, n_phys = 0, start = 0, end = 0, n_passes = 0, len = 0;
     int n_ctx = 0, block = 0, n_swa = 0, nconv = 0, nsconv = 0, n_extent_full = 0, n_expert = 0, gate_rank = 0;
+    int chunk = IKF_MAX_CHUNK;       // prefill chunk: max batch T and size of the large per-chunk buffers (IKF_CHUNK)
     int nh_max = 0, hd_max = 0, nkv_max = 0, nk_max = 0, nrel_max = 0, k_max = 0, F_max = 0;
     int log_floor = 1;
     float eps = 1e-6f, qk_clip = 0, rel_clip = 0, log_alpha = 0, situ_beta = 1, situ_lb = 0, softcap = 0, w_scale = 1;
@@ -460,7 +469,7 @@ struct llama_inkling_fast::impl {
     bool cur_multi = false;   // the current batch holds more than one sequence
     bool cur_segall = false;  // IKF_ATT_FUSE: every segment has GQA * len <= 16 (ikf_attn_args::seg_all)
     // graph / program key bits of the batch shape (the launch set of the attention depends on them)
-    int key_mode() const { return (cur_multi ? 1 : 0) + (cur_segall ? 2 : 0); }
+    int key_mode() const { return (cur_multi ? 1 : 0) + (cur_segall ? 2 : 0) + (rec_steps ? 4 : 0); }
     int32_t * MS = nullptr;   // device [3][IKF_MS_T] sequence table (see inkling-fast.h)
 
     std::vector<Layer> L;
@@ -487,6 +496,8 @@ struct llama_inkling_fast::impl {
 
     // scratch (T_max rows)
     float *A = nullptr, *B = nullptr, *Y = nullptr, *PRE = nullptr, *MSG = nullptr;
+    float *MSG1[2] = {};            // prefill (T > IKF_MS_T): messages of one core layer, double buffer [4][T][D]
+    float *BANKS = nullptr;         // prefill: bank snapshot, IKF_MAX_STATES blocks of chunk * D floats
     float *N0 = nullptr, *N1 = nullptr, *N2 = nullptr, *M0 = nullptr, *M1 = nullptr, *M2 = nullptr, *C = nullptr;
     float *Qr = nullptr, *Kr = nullptr, *Vr = nullptr, *KD = nullptr, *VD = nullptr, *Rr = nullptr, *SK = nullptr;
     float *G = nullptr, *Qo = nullptr, *Ro = nullptr, *ATT = nullptr, *WO = nullptr;
@@ -536,9 +547,10 @@ struct llama_inkling_fast::impl {
     void * ws_gemm = nullptr, * ws_att = nullptr, * ws_moe = nullptr;
     int kv_fmt = IKF_KV_ML8_4;      // IKF_KV env: ml8_4 (default) or bf16
     int kv_sc = 2;                  // ml8_4 fp16 scales per 256-value block: IKF_KV_SCALES 2 (default) or 1 (legacy)
-    float * kvtmp = nullptr;        // ml8_4: f32 K|V rows of one prep call [IKF_MAX_CHUNK][2*nk_max]
+    float * kvtmp = nullptr;        // ml8_4: f32 K|V rows of one prep call [chunk][2*nk_max]
     uint16_t * w16 = nullptr;       // ML8 dense weights: bf16 dequant scratch of one weight (prefill), w16_elems values
     void * head_ml8 = nullptr;      // IKF_HEAD_ML8: ML8 copy of output.weight (rows V), used for n <= IKF_MS_T only
+    bool head_host = false;         // output.weight is host memory: head_ml8 is the only head copy, no device head
     size_t w16_elems = 0;
     size_t ws_gemm_bytes = 0, ws_att_bytes = 0, ws_moe_bytes = 0;
 
@@ -574,7 +586,7 @@ struct llama_inkling_fast::impl {
     int ctrl_fused_mode = 0;   // IKF_CTRL_FUSED: 1 (one launch, grid barrier) or 2 (three launches, no barrier)
     // IKF_CTRL_FUSED, IKF_CONV_STEPS1, IKF_ROUTER_T32 (off under IKF_RUNNER)
     const float * cp_src = nullptr; float * cp_dst = nullptr; int64_t cp_n = 0; bool cp_done = false;   // block push folded into ikf_ctrl_fused
-    int n_tok = 0;                         // steps per sequence (ikf_t_fast())
+    int n_tok = 0;                         // steps per sequence (IKF_REWIND_STEPS, default ikf_t_fast())
     float * steps_all = nullptr;           // [n_seq][n_tok][conv_seq]
     float * chk_conv = nullptr, * chk_fast = nullptr, * chk_snap = nullptr;   // check scratch
 
@@ -588,7 +600,7 @@ struct llama_inkling_fast::impl {
     std::vector<uint8_t> host_stage;       // host staging for state I/O
 
     // ---- layer-input taps (see llama_inkling_taps) ----
-    // Device scratch [n_tap_slots][IKF_MAX_CHUNK][D] f32, slot j = tap ids[j]. The copies are graph nodes of the captured
+    // Device scratch [n_tap_slots][chunk][D] f32, slot j = tap ids[j]. The copies are graph nodes of the captured
     // T=1 graph (fixed pointers); rows are scattered to the caller's buffers after the chunk's stream sync.
     float * tapd = nullptr;
     int n_tap_slots = 0;
@@ -599,7 +611,7 @@ struct llama_inkling_fast::impl {
     int tap_hn = -1;                       // tap slot of id n_slot (final normed hidden), or -1
     std::vector<float> host_tap;           // host staging of one tap slot (host mode scatter)
 
-    float * tap_buf(int j) const { return tapd + (size_t) j * IKF_MAX_CHUNK * D; }
+    float * tap_buf(int j) const { return tapd + (size_t) j * chunk * D; }
     int tap_at(int visit) const { return visit >= 0 && visit < (int) tap_of_visit.size() ? tap_of_visit[visit] : -1; }
 
     // Sets the active tap configuration. A change of the ids or of the scratch base drops the captured graphs
@@ -615,7 +627,7 @@ struct llama_inkling_fast::impl {
         std::sort(ids.begin(), ids.end());
         const int nt = (int) ids.size();
         if (nt > n_tap_slots) {
-            float * nb = fa((int64_t) nt * IKF_MAX_CHUNK * D);
+            float * nb = fa((int64_t) nt * chunk * D);
             if (!nb) return false;
             tapd = nb;
             n_tap_slots = nt;
@@ -755,16 +767,21 @@ struct llama_inkling_fast::impl {
         }
     }
 
-    void * dalloc(size_t n) {
+    void * dalloc(size_t n, int line = __builtin_LINE()) {
         void * p = api.rt_malloc(n);
         if (p) {
             allocs.push_back({ p, false });
             api.memset(p, 0, n, st);
+            if (ikf_mem_log()) {
+                auto & m = mem_by_line[line];
+                m.first += n;
+                m.second += 1;
+            }
         }
         return p;
     }
 
-    float * fa(int64_t n) { return (float *) dalloc((size_t) n * sizeof(float)); }
+    float * fa(int64_t n, int line = __builtin_LINE()) { return (float *) dalloc((size_t) n * sizeof(float), line); }
 
     ikf_seg seg(const Wt & w, int rows, int K, const float * x, int x_ld, float * y, int y_ld, int acc = 0) const {
         ikf_seg s {};
@@ -1764,7 +1781,7 @@ struct llama_inkling_fast::impl {
         lk.have = false;
         pf_pending = false;
         // the q/k/v blocks are stacked [3][T][D] with the stride of THIS call's T (control_qkv / mix_pair index
-        // them as base + j*T*D), not the allocation's IKF_MAX_CHUNK
+        // them as base + j*T*D), not the allocation's chunk
         N1 = N0 + (size_t) T * D; N2 = N0 + (size_t) 2 * T * D;
         M1 = M0 + (size_t) T * D; M2 = M0 + (size_t) 2 * T * D;
         if (!api.embed_norm(emb_dev ? (const void *) TE : emb_host ? (const void *) EMB : model->tok_embd->data,
@@ -1787,23 +1804,45 @@ struct llama_inkling_fast::impl {
         const int np = nb;
         // output of the previous pass (A or B); read only by the next pass's loop_messages, which runs before any write
         const float * bank_out = nullptr;
+        // prefill (T > IKF_MS_T): messages per core layer from a snapshot of the bank, right before that layer
+        const bool jit_msg = T > IKF_MS_T;
         for (int pass = 0; pass < n_passes; ++pass) {
+            const float * qs[64] = {};
+            const float * snap[IKF_MAX_STATES] = {};
+            int nsnap = 0;
             if (pass > 0) {
                 // messages of this pass from the previous pass bank: its blocks after the first core block, then its output
                 const float * bank[IKF_MAX_STATES];
                 int nbk = 0;
                 for (int i = np + 1; i < nb; ++i) bank[nbk++] = BS[i];
                 bank[nbk++] = bank_out;
-                const float * qs[64];
                 for (int c = 0; c < len; ++c) qs[c] = (const float *) loops[c].msg_query->data;
                 if (!flush_pend()) IKF_FAIL_NULL;   // bank_out may be a pending post conv
-                if (!api.loop_messages(bank, nbk, qs, len, MSG, T, D, st)) IKF_FAIL_NULL;
+                if (jit_msg) {
+                    // the bank entries are overwritten by this pass: keep a device copy of each
+                    for (int i = 0; i < nbk; ++i) {
+                        float * dst = BANKS + (size_t) i * chunk * D;
+                        if (api.memcpy(dst, bank[i], (size_t) T * D * sizeof(float), 2, st) != 0) IKF_FAIL_NULL;
+                        snap[i] = dst;
+                    }
+                    nsnap = nbk;
+                } else {
+                    if (!api.loop_messages(bank, nbk, qs, len, MSG, T, D, st)) IKF_FAIL_NULL;
+                }
                 nb = np;
                 cur = PRE;
             }
             for (int ip = start; ip < end; ++ip) {
                 const int slot = pass == 0 ? ip : n_phys + (pass - 1) * len + (ip - start);
-                const float * msg = pass > 0 ? MSG + (size_t) (ip - start) * 4 * T * D : nullptr;
+                const float * msg = nullptr;
+                if (pass > 0 && jit_msg) {
+                    // one core layer; the double buffer keeps the previous layer's messages for its deferred work
+                    float * m1 = MSG1[(ip - start) & 1];
+                    if (!api.loop_messages(snap, nsnap, &qs[ip - start], 1, m1, T, D, st)) IKF_FAIL_NULL;
+                    msg = m1;
+                } else if (pass > 0) {
+                    msg = MSG + (size_t) (ip - start) * 4 * T * D;
+                }
                 cur = layer(slot, ip, cur, other(cur), T, msg, pass > 0 ? &loops[ip - start] : nullptr, tap_at(visit));
                 if (!cur) IKF_FAIL_NULL;
                 dump("l_out", visit++, slot, cur, T);
@@ -1838,6 +1877,18 @@ struct llama_inkling_fast::impl {
 
     // LM head on x rows (n) into LOG [n][V], softcapped.
     bool head_logits(const float * x, int n) {
+        if (head_host) {   // host head: only the ML8 copy, in chunks of IKF_MS_T rows
+            for (int r0 = 0; r0 < n; r0 += IKF_MS_T) {
+                const int rows = std::min(IKF_MS_T, n - r0);
+                float * y = LOG + (size_t) r0 * V;
+                ikf_seg hs = seg(wt(model->output), V, D, x + (size_t) r0 * D, D, y, V);
+                hs.W = head_ml8;
+                hs.wtype = IKF_W_ML8;
+                if (!dense(&hs, 1, rows)) return false;
+                if (softcap != 0.0f && !api.softcap(y, V, V, softcap, rows, st)) return false;
+            }
+            return true;
+        }
         ikf_seg s = seg(wt(model->output), V, D, x, D, LOG, V);
         if (head_ml8 && n <= IKF_MS_T) {   // decode / verify: the ML8 copy (prefill groups keep the bf16 head)
             s.W = head_ml8;
@@ -1894,7 +1945,7 @@ struct llama_inkling_fast::impl {
             LLAMA_LOG_ERROR("%s: IKF_RUNNER=2 needs the segmented runner entry points\n", __func__);
             return false;
         }
-        const int key = (Tc * IKF_GRAPH_KEY_T + n_out) * 4 + key_mode();
+        const int key = (Tc * IKF_GRAPH_KEY_T + n_out) * 8 + key_mode();
         if (!api.seg_pre(st)) return false;
         auto lit = seglists.find(key);
         if (lit == seglists.end()) {
@@ -1994,7 +2045,7 @@ struct llama_inkling_fast::impl {
             fprintf(stderr, "IKF_GRAPH_CHECK: buffers unavailable, batch not checked\n");
             return run_graphed(Tc, n_out);
         }
-        const int key = ((Tc * IKF_GRAPH_KEY_T + n_out) * 4 + key_mode()) * 2 + (LOG == LOG1 && LOG1 ? 1 : 0);
+        const int key = ((Tc * IKF_GRAPH_KEY_T + n_out) * 8 + key_mode()) * 2 + (LOG == LOG1 && LOG1 ? 1 : 0);
         const size_t cn = (size_t) n_seq * conv_seq;
         const size_t lg_n = (size_t) n_out * V;
         const size_t row = (size_t) Tc * D;
@@ -2066,7 +2117,7 @@ struct llama_inkling_fast::impl {
         static const int runner_mode = [] { const char * e = std::getenv("IKF_RUNNER"); return e ? std::atoi(e) : 0; }();
         if (runner_mode == 2 && !rd_on) return run_segmented(Tc, n_out);
         if (runner_mode == 1 && !rd_on && api.rec_begin && api.prog_launch) {
-            const int key = (Tc * IKF_GRAPH_KEY_T + n_out) * 4 + key_mode();
+            const int key = (Tc * IKF_GRAPH_KEY_T + n_out) * 8 + key_mode();
             auto it = progs.find(key);
             static const bool trace = std::getenv("IKF_RUNNER_TRACE") != nullptr;
             if (it == progs.end()) {
@@ -2090,7 +2141,7 @@ struct llama_inkling_fast::impl {
         }
         // the sequence mix is device data (MS), but a multi-sequence batch takes the per-token attention kernel.
         // The LOG row parity (IKF_PIPE: LOG1 for odd positions) is part of the key: the head writes LOG at capture.
-        const int key = ((Tc * IKF_GRAPH_KEY_T + n_out) * 4 + key_mode()) * 2 + (LOG == LOG1 && LOG1 ? 1 : 0);
+        const int key = ((Tc * IKF_GRAPH_KEY_T + n_out) * 8 + key_mode()) * 2 + (LOG == LOG1 && LOG1 ? 1 : 0);
         auto it = graphs.find(key);
         if (it == graphs.end()) {
             if (api.graph_begin(st) != 0) {
@@ -2126,6 +2177,11 @@ struct llama_inkling_fast::impl {
     bool run_chunk(const int32_t * tok, const int32_t * tseq, int Tc, const std::vector<int32_t> & rel, float * logits,
                    int64_t n_vocab, int64_t row0, const llama_inkling_taps * taps = nullptr, const int64_t * rows = nullptr) {
         const int n_out = (int) rel.size();
+        // the SWA ring (cap = n_swa + chunk) and the chunk buffers hold at most chunk rows per batch
+        if (Tc > chunk) {
+            LLAMA_LOG_ERROR("%s: batch of %d tokens exceeds the chunk size %d (IKF_CHUNK)\n", __func__, Tc, chunk);
+            return false;
+        }
         const auto t_chunk0 = std::chrono::steady_clock::now();   // DSPARK_STEP_TIMING
         // segments
         int seg0[IKF_MS_T + 1];
@@ -2167,7 +2223,10 @@ struct llama_inkling_fast::impl {
                 if (3 * (seg0[g + 1] - seg0[g]) > 16) cur_segall = false;
             }
         }
-        rec_steps = fast_rw && Tc >= 2 && Tc <= ikf_t_fast();
+        // longest segment (one sequence's rows in this batch): the kernels write its steps 0..len-1 (t - g0), stride n_tok
+        int max_seg = 0;
+        for (int g = 0; g < nseg; ++g) max_seg = std::max(max_seg, seg0[g + 1] - seg0[g]);
+        rec_steps = fast_rw && Tc >= 2 && Tc <= ikf_t_fast() && max_seg <= n_tok;
         // IKF_ROUTE_DUMP: verify-size batches are dumped (eager: the route reads need the host, so no graphs or runner)
         rd_on = Tc >= 2 && Tc <= 32 && route_dump_file() != nullptr;
         rd_visit = 0;
@@ -2444,10 +2503,10 @@ struct llama_inkling_fast::impl {
 
     // Conv history snapshot of sequence s at its current length. Decode-step ends go to the SN_DEC ring, prefill-chunk
     // ends to the SN_CHK ring (a 512-token chunk end is otherwise evicted by the next 16 decode steps).
-    void save_snap(int s, bool chunk) {
+    void save_snap(int s, bool is_chunk) {
         Seq & q = sq[s];
         int idx;
-        if (chunk) {
+        if (is_chunk) {
             idx = SN_DEC + q.chk_next;
             q.chk_next = (q.chk_next + 1) % SN_CHK;
         } else {
@@ -2608,7 +2667,7 @@ struct llama_inkling_fast::impl {
         int32_t start = q;
         for (int32_t e : bnd) {
             while (start < e) {
-                const int Tc = std::min<int>(IKF_MAX_CHUNK, e - start);
+                const int Tc = std::min<int>(chunk, e - start);
                 if (!run_chunk(tail.data() + (start - q), tseq.data(), Tc, {}, nullptr, 0, 0)) return false;
                 start += Tc;
             }
@@ -2645,12 +2704,23 @@ std::unique_ptr<llama_inkling_fast> llama_inkling_fast::create(const llama_model
     if (!model.output || !model.output->buffer) {
         return fail("output head is not loaded");
     }
-    // the device comes from the lm head; token_embd is allowed on the host (handled by a CPU row gather)
+    // token_embd is allowed on the host (handled by a CPU row gather); a host lm head needs its ML8 copy
     const ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(model.output->buffer);
-    if (ggml_backend_buft_is_host(buft)) {
+    const bool host_head = ggml_backend_buft_is_host(buft);
+    const char * e_h8 = std::getenv("IKF_HEAD_ML8");
+    if (host_head && (!e_h8 || std::atoi(e_h8) == 0)) {
+        return fail("output.weight on the host needs IKF_HEAD_ML8=1");
+    }
+    // the device comes from the lm head, or from output_norm (a device tensor) when the head is on the host
+    const ggml_tensor * dev_w = host_head ? model.output_norm : model.output;
+    if (!dev_w || !dev_w->buffer) {
+        return fail("no device weight to take the backend from");
+    }
+    const ggml_backend_buffer_type_t dbuft = ggml_backend_buffer_get_type(dev_w->buffer);
+    if (ggml_backend_buft_is_host(dbuft)) {
         return fail("weights are on the host");
     }
-    ggml_backend_dev_t dev = ggml_backend_buft_get_device(buft);
+    ggml_backend_dev_t dev = ggml_backend_buft_get_device(dbuft);
     ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
     if (!reg) {
         return fail("no backend registry for the weight device");
@@ -2661,6 +2731,7 @@ std::unique_ptr<llama_inkling_fast> llama_inkling_fast::create(const llama_model
     impl & s = *self->p;
     s.model = &model;
     s.reg = reg;
+    s.head_host = host_head;
 
     auto get = [&](const char * name) { return ggml_backend_reg_get_proc_address(reg, name); };
 #define IKF_BIND(field, type, name)                                  \
@@ -2753,6 +2824,7 @@ std::unique_ptr<llama_inkling_fast> llama_inkling_fast::create(const llama_model
     if (void * fp = get("rfp_moe_defer_next")) s.api.moe_defer = sym<bool (*)(int)>(fp);
     if (void * fp = get("rfp_moe_flush_combine")) s.api.moe_flush = sym<bool (*)(void)>(fp);
     IKF_BIND(rt_malloc, void * (*)(size_t), "ikf_rt_malloc");
+    if (void * fp = get("ikf_rt_mem_info")) s.api.mem_info = sym<void (*)(size_t *, size_t *)>(fp);
     IKF_BIND(rt_free, void (*)(void *), "ikf_rt_free");
     IKF_BIND(rt_host_malloc, void * (*)(size_t), "ikf_rt_host_malloc");
     IKF_BIND(rt_host_free, void (*)(void *), "ikf_rt_host_free");
@@ -2774,6 +2846,12 @@ std::unique_ptr<llama_inkling_fast> llama_inkling_fast::create(const llama_model
     if (void * fp = get("rdna4_gemm_ml8fp8_moe_prefill")) s.api.ml8_moe_pf = sym<bool (*)(const float *, int64_t, int64_t, bool, const int *, int, int, int, const void *, int64_t, const float *, float *, int, int, void *, size_t, void *)>(fp);
     IKF_BIND(ml8_ws, size_t (*)(int, int, int, int, int, int), "rdna4_ml8fp8_moe_ws_bytes");
 #undef IKF_BIND
+
+    if (ikf_mem_log()) {
+        size_t fr = 0, dt = 0;
+        if (s.api.mem_info) s.api.mem_info(&fr, &dt);
+        LLAMA_LOG_WARN("IKF_MEM engine init start: free %.1f MiB\n", (double) fr / (1024.0 * 1024.0));
+    }
 
     // ---- model checks and layer table ----
     const auto & hp = model.hparams;
@@ -2830,6 +2908,12 @@ std::unique_ptr<llama_inkling_fast> llama_inkling_fast::create(const llama_model
     }
     if (s.nconv < 2 || s.block <= 0 || s.n_swa <= 0 || s.n_ctx <= 0 || s.D <= 0) {
         return fail("unsupported model dimensions");
+    }
+
+    // IKF_CHUNK=n: prefill chunk (clamped to 64..IKF_MAX_CHUNK, rounded down to a multiple of 32). Unset = IKF_MAX_CHUNK.
+    if (const char * e_ck = std::getenv("IKF_CHUNK")) {
+        s.chunk = std::min(std::max(std::atoi(e_ck), 64), IKF_MAX_CHUNK) / 32 * 32;
+        LLAMA_LOG_INFO("%s: IKF_CHUNK=%d\n", __func__, s.chunk);
     }
 
     s.loops.assign(m.loop_layers.begin(), m.loop_layers.end());
@@ -2899,7 +2983,7 @@ std::unique_ptr<llama_inkling_fast> llama_inkling_fast::create(const llama_model
         l.gu = gu;
         l.dn = dn;
 
-        l.cap = l.swa ? s.n_swa + IKF_MAX_CHUNK : s.n_ctx;
+        l.cap = l.swa ? s.n_swa + s.chunk : s.n_ctx;
         s.nh_max  = std::max(s.nh_max, l.n_head);
         s.hd_max  = std::max(s.hd_max, l.hd);
         s.nkv_max = std::max(s.nkv_max, l.n_head_kv);
@@ -2933,13 +3017,19 @@ std::unique_ptr<llama_inkling_fast> llama_inkling_fast::create(const llama_model
     s.st = s.api.stream_create();
     if (!s.st) return fail("stream creation failed");
 
-    const int T = IKF_MAX_CHUNK, D = s.D;
+    const int T = s.chunk, D = s.D;
     const int nh = s.nh_max, hd = s.hd_max, kv = s.nk_max, rk = s.gate_rank, nexp = s.n_expert;
     const int kk = s.k_max, F = s.F_max;
 
     s.A = s.fa((int64_t) T * D); s.B = s.fa((int64_t) T * D); s.Y = s.fa((int64_t) T * D);
     s.PRE = s.fa((int64_t) T * D);
-    s.MSG = s.fa((int64_t) std::max(1, s.len) * 4 * T * D);
+    // messages: decode / verify size; prefill (T > IKF_MS_T) computes them one core layer at a time (see the pass loop)
+    s.MSG = s.fa((int64_t) std::max(1, s.len) * 4 * std::min(T, IKF_MS_T) * D);
+    if (T > IKF_MS_T) {
+        s.MSG1[0] = s.fa((int64_t) 4 * T * D);
+        s.MSG1[1] = s.fa((int64_t) 4 * T * D);
+        s.BANKS = s.fa((int64_t) IKF_MAX_STATES * T * D);
+    }
     // q/k/v blocks stacked as [3][T][D] so one row-wise launch covers all three controllers (see control_qkv)
     float * N3 = s.fa((int64_t) 3 * T * D), * MX = s.fa((int64_t) 3 * T * D);
     s.N0 = N3; s.N1 = N3 + (size_t) T * D; s.N2 = N3 + (size_t) 2 * T * D;
@@ -2961,9 +3051,9 @@ std::unique_ptr<llama_inkling_fast> llama_inkling_fast::create(const llama_model
     s.HN = s.fa((int64_t) T * D); s.HX = s.fa((int64_t) IKF_HEAD_GROUP * D);
     s.LOG = s.fa((int64_t) IKF_HEAD_GROUP * s.V);
     for (int i = 0; i < IKF_MAX_STATES; ++i) s.BS[i] = s.fa((int64_t) T * D);
-    s.MS = (int32_t *) s.dalloc((size_t) (3 * IKF_MS_T + 2 * T) * sizeof(int32_t));   // MS | TOK | POS, one upload
+    s.MS = (int32_t *) s.dalloc((size_t) (3 * IKF_MS_T + 2 * IKF_MAX_CHUNK) * sizeof(int32_t));   // MS | TOK | POS, one upload
     s.TOK = s.MS ? s.MS + 3 * IKF_MS_T : nullptr;
-    s.POS = s.TOK ? s.TOK + T : nullptr;
+    s.POS = s.TOK ? s.TOK + IKF_MAX_CHUNK : nullptr;
     s.IDX = (int32_t *) s.dalloc((size_t) T * sizeof(int32_t));
     s.IDX0 = (int32_t *) s.dalloc(sizeof(int32_t));
     s.RIDS = (int32_t *) s.dalloc((size_t) T * kk * sizeof(int32_t));
@@ -3050,10 +3140,10 @@ std::unique_ptr<llama_inkling_fast> llama_inkling_fast::create(const llama_model
         !s.C || !s.Qr || !s.Qo || !s.G || !s.ATT || !s.Kr || !s.Vr || !s.KD || !s.VD || !s.Rr || !s.Ro || !s.SK ||
         !s.WO || !s.PAIR || !s.GT || !s.GA || !s.GF || !s.RL || !s.NF || !s.MF || !s.W || !s.GUP || !s.H || !s.DN ||
         !s.MO || !s.HN || !s.HX || !s.LOG || !s.TOK || !s.POS || !s.IDX || !s.IDX0 || !s.RIDS || !s.GUP_PTR ||
-        !s.DNP_PTR) {
+        !s.DNP_PTR || (T > IKF_MS_T && (!s.MSG1[0] || !s.MSG1[1] || !s.BANKS))) {
         return fail("device allocation failed");
     }
-    int32_t * stage_all = (int32_t *) s.api.rt_host_malloc((size_t) (3 * IKF_MS_T + 3 * T) * sizeof(int32_t));
+    int32_t * stage_all = (int32_t *) s.api.rt_host_malloc((size_t) (3 * IKF_MS_T + 3 * IKF_MAX_CHUNK) * sizeof(int32_t));
     if (!stage_all) return fail("pinned host allocation failed");
     s.allocs.push_back({ stage_all, true });
     std::memset(stage_all, 0, (size_t) 3 * IKF_MS_T * sizeof(int32_t));
@@ -3082,7 +3172,7 @@ std::unique_ptr<llama_inkling_fast> llama_inkling_fast::create(const llama_model
     {
         // SWA layers pass their ring cap as n_kv_max; the decode/verify plan (T <= 16) uses many more splits per token
         // than the prefill plan, so size for the worst T, not just the chunk size
-        const int nkv = std::max(s.n_ctx, s.n_swa + IKF_MAX_CHUNK);
+        const int nkv = std::max(s.n_ctx, s.n_swa + s.chunk);
         s.ws_att_bytes = 0;
         for (int tt : { 1, 2, 4, 8, 16, 24, IKF_MS_T, T }) s.ws_att_bytes = std::max(s.ws_att_bytes, s.api.attn_ws(tt, nh, hd, nkv));
     }
@@ -3107,7 +3197,7 @@ std::unique_ptr<llama_inkling_fast> llama_inkling_fast::create(const llama_model
         if (!s.api.kv_init(s.n_slot, s.D, 128, s.nkv_max)) {
             return fail("ml8_4 KV LUT registry unavailable (IKF_KV=bf16 selects bf16 KV)");
         }
-        s.kvtmp = s.fa((int64_t) IKF_MAX_CHUNK * 2 * s.nk_max);
+        s.kvtmp = s.fa((int64_t) s.chunk * 2 * s.nk_max);
         if (!s.kvtmp) return fail("KV scratch allocation failed");
     }
 
@@ -3148,10 +3238,17 @@ std::unique_ptr<llama_inkling_fast> llama_inkling_fast::create(const llama_model
         for (int il = 0; il < s.n_slot && s.fast_rw; ++il) {
             if (2 * s.L[il].nk + 2 * s.D != s.nsconv) s.fast_rw = false;
         }
+        // IKF_REWIND_STEPS=<n>: step slots per sequence, clamped to [2, ikf_t_fast()]; unset: ikf_t_fast()
+        const char * e_rs = std::getenv("IKF_REWIND_STEPS");
+        const int rs = e_rs ? std::min(std::max(std::atoi(e_rs), 2), ikf_t_fast()) : ikf_t_fast();
         if (s.fast_rw) {
-            s.n_tok = ikf_t_fast();
+            s.n_tok = rs;
             s.steps_all = s.fa((int64_t) s.n_seq * s.n_tok * (int64_t) s.conv_seq);
             s.fast_rw = s.steps_all != nullptr;
+        }
+        if (e_rs) {
+            LLAMA_LOG_INFO("%s: IKF_REWIND_STEPS=%d (steps arena %.1f MiB)\n", __func__, rs,
+                           s.fast_rw ? (double) s.n_seq * rs * s.conv_seq * sizeof(float) / (1024.0 * 1024.0) : 0.0);
         }
         {
             const char * e_fold = std::getenv("IKF_CONV_FOLD");   // WO / MO conv steps from the post conv + mix
@@ -3230,7 +3327,7 @@ std::unique_ptr<llama_inkling_fast> llama_inkling_fast::create(const llama_model
         for (const auto & lp : s.loops) {
             for (int j = 0; j < 4; ++j) { add(lp.ctrl_down[j]); add(lp.ctrl_gain[j]); add(lp.ctrl_forget[j]); }
         }
-        add(model.output);
+        if (!s.head_host) add(model.output);   // host head: no device repack (its ML8 copy is made below)
         if (!ml8.empty()) {
             if (!s.api.ml8_repack || !s.api.ml8_to_bf16) return fail("ML8_FP8 dense weights need ikf_ml8_repack / ikf_ml8_to_bf16");
             size_t max_bytes = 0;
@@ -3241,6 +3338,9 @@ std::unique_ptr<llama_inkling_fast> llama_inkling_fast::create(const llama_model
             std::lock_guard<std::mutex> lk(mu);
             void * tmp = s.api.rt_malloc(max_bytes);
             if (!tmp) return fail("ML8 repack scratch allocation failed");
+            if (ikf_mem_log()) {
+                LLAMA_LOG_WARN("IKF_MEM repack tmp %zu bytes\n", max_bytes);
+            }
             int n_new = 0;
             for (const ggml_tensor * t : ml8) {
                 if (t->ne[0] % 32 != 0 || t->ne[2] != 1 || t->ne[3] != 1) {
@@ -3271,13 +3371,28 @@ std::unique_ptr<llama_inkling_fast> llama_inkling_fast::create(const llama_model
     if (const char * e = std::getenv("IKF_HEAD_ML8"); e && std::atoi(e) != 0) {
         const ggml_tensor * ho = model.output;
         if (ho->type != GGML_TYPE_BF16 || ho->ne[0] % 32 != 0 || ho->ne[1] < s.V || ho->ne[2] != 1 || ho->ne[3] != 1) {
+            if (s.head_host) return fail("IKF_HEAD_ML8: host output.weight must be bf16 with K % 32 == 0 and rows >= V");
             LLAMA_LOG_WARN("%s: IKF_HEAD_ML8 ignored: output.weight must be bf16 with K %% 32 == 0 and rows >= V\n", __func__);
         } else {
             const int K = (int) ho->ne[0];
             const size_t bytes = (size_t) s.V * K + (size_t) s.V * (K / 32) * sizeof(uint16_t);
             s.head_ml8 = s.dalloc(bytes);
-            if (!s.head_ml8 || !s.api.ml8_quantize || !s.api.ml8_quantize(ho->data, s.V, K, s.head_ml8, s.st) ||
-                    s.api.stream_sync(s.st) != 0) {
+            if (!s.head_ml8 || !s.api.ml8_quantize) {
+                return fail("IKF_HEAD_ML8: ML8 head copy failed");
+            }
+            if (s.head_host) {
+                // host head: stage the bf16 rows on the device, quantize from there, then free the staging copy
+                const size_t hb = ggml_nbytes(ho);
+                void * tmp = s.api.rt_malloc(hb);
+                if (!tmp) return fail("IKF_HEAD_ML8: host head staging allocation failed");
+                const bool ok = s.api.memcpy(tmp, ho->data, hb, 0, s.st) == 0 &&
+                                s.api.ml8_quantize(tmp, s.V, K, s.head_ml8, s.st);
+                const int rc = s.api.stream_sync(s.st);
+                s.api.rt_free(tmp);
+                if (!ok || rc != 0) {
+                    return fail("IKF_HEAD_ML8: ML8 head copy failed");
+                }
+            } else if (!s.api.ml8_quantize(ho->data, s.V, K, s.head_ml8, s.st) || s.api.stream_sync(s.st) != 0) {
                 return fail("IKF_HEAD_ML8: ML8 head copy failed");
             }
             LLAMA_LOG_INFO("%s: inkling fast path: LM head copy in ML8 (%zu bytes, decode/verify)\n", __func__, bytes);
@@ -3340,9 +3455,33 @@ std::unique_ptr<llama_inkling_fast> llama_inkling_fast::create(const llama_model
         }
     }
 
+    if (ikf_mem_log()) {
+        size_t fr = 0, dt = 0;
+        if (s.api.mem_info) s.api.mem_info(&fr, &dt);
+        LLAMA_LOG_WARN("IKF_MEM engine init end: free %.1f MiB\n", (double) fr / (1024.0 * 1024.0));
+        std::vector<std::pair<size_t, int>> rows;   // (bytes, line), sorted by bytes below
+        size_t tot = 0;
+        for (const auto & kv : s.mem_by_line) {
+            rows.push_back({ kv.second.first, kv.first });
+            tot += kv.second.first;
+        }
+        std::sort(rows.begin(), rows.end(), [](const auto & a, const auto & b) { return a.first > b.first; });
+        for (const auto & r : rows) {
+            const auto & e = s.mem_by_line.at(r.second);
+            LLAMA_LOG_WARN("IKF_MEM line %d: %.1f MiB in %d allocs\n", r.second, (double) e.first / (1024.0 * 1024.0), e.second);
+        }
+        LLAMA_LOG_WARN("IKF_MEM engine total %.1f MiB\n", (double) tot / (1024.0 * 1024.0));
+        if (s.api.mem_info) {
+            size_t fr2 = 0, dt2 = 0;
+            s.api.mem_info(&fr2, &dt2);
+            LLAMA_LOG_WARN("IKF_MEM device free %.1f MiB of %.1f MiB\n", (double) fr2 / (1024.0 * 1024.0),
+                           (double) dt2 / (1024.0 * 1024.0));
+        }
+    }
+
     s.ready = true;
     LLAMA_LOG_INFO("%s: inkling fast path ready: %d visits, %d passes, %d-token chunks, %d sequence(s) x n_ctx %d, kv %s\n", __func__,
-                   s.n_slot, s.n_passes, IKF_MAX_CHUNK, s.n_seq, s.n_ctx,
+                   s.n_slot, s.n_passes, s.chunk, s.n_seq, s.n_ctx,
                    s.kv_fmt == IKF_KV_ML8_4 ? (s.kv_sc == 1 ? "ml8_4 (1 scale/256, 162 B blocks)" : "ml8_4 (2 scales/256, 164 B blocks)") : "bf16");
     (void) n_batch;
     self->p->ready = true;
@@ -3550,13 +3689,13 @@ bool llama_inkling_fast::decode(const llama_ubatch & ub, const std::vector<uint3
     }
 
     // chunks in ubatch order: whole segments packed while they fit the decode cap (ikf_t_fast) tokens (one multi-sequence batch); a
-    // longer segment runs alone in chunks of up to IKF_MAX_CHUNK
+    // longer segment runs alone in chunks of up to s.chunk (IKF_CHUNK)
     std::vector<std::pair<int, int>> chunks;   // [c0, c1)
     const int tcap = ikf_t_fast();   // decode-path cap (runtime IKF_T_MAX)
     for (size_t g = 0; g + 1 < segs.size();) {
         const int i0 = segs[g], n = segs[g + 1] - i0;
         if (n > tcap) {
-            for (int c0 = i0; c0 < i0 + n; c0 += IKF_MAX_CHUNK) chunks.push_back({ c0, std::min(i0 + n, c0 + IKF_MAX_CHUNK) });
+            for (int c0 = i0; c0 < i0 + n; c0 += s.chunk) chunks.push_back({ c0, std::min(i0 + n, c0 + s.chunk) });
             ++g;
             continue;
         }

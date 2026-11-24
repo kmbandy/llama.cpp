@@ -11,10 +11,18 @@
 #include "ggml-alloc.h"
 #include "../ggml/src/ggml-cuda/dspark-fast/dspark-fast.h"
 
+#if defined(GGML_USE_HIP) || defined(GGML_USE_CUDA)
+#include "../ggml/src/ggml-cuda/mt_turbo_fp8_lut_registry.h"
+#include "ggml-cuda.h"
+#endif
+
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <string>
 #include <unordered_map>
 #include <vector>
 
@@ -63,6 +71,48 @@ const void * dev_data(const ggml_tensor * t, ggml_backend_buffer_type_t dbuft) {
     copies.emplace(t, c);                                      // ctx + buf live for the process (constant weights)
     return c->data;
 }
+
+// ml8_4_kv K / V cache (GGML_TYPE_TURBO4_FP8_BS256, one type for both): ne[0] = nkv * 128, row = nkv / 2 blocks of 162 B
+bool ml8_cache_ok(const ggml_tensor * kt, const ggml_tensor * vt, int32_t nkv) {
+    return kt != nullptr && vt != nullptr && kt->type == GGML_TYPE_TURBO4_FP8_BS256 && vt->type == kt->type &&
+           nkv > 0 && nkv % 2 == 0 && kt->ne[0] == (int64_t) nkv * 128 && vt->ne[0] == kt->ne[0] &&
+           kt->nb[0] == ggml_type_size(kt->type) && kt->nb[1] == vt->nb[1] &&
+           kt->nb[1] == (size_t) (nkv / 2) * ggml_type_size(kt->type) && on_dev(kt) && on_dev(vt);
+}
+
+#if defined(GGML_USE_HIP) || defined(GGML_USE_CUDA)
+// the HIP device that owns a KV tensor's buffer, or -1 (as llama_turbo_fp8_dev_of in llama-kv-cache.cpp)
+int ml8_dev_of(const ggml_tensor * t) {
+    while (t != nullptr && t->buffer == nullptr && t->view_src != nullptr) {
+        t = t->view_src;
+    }
+    if (t == nullptr || t->buffer == nullptr) {
+        return -1;
+    }
+    ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(t->buffer);
+    for (int i = 0; i < ggml_backend_cuda_get_device_count(); ++i) {
+        if (buft == ggml_backend_cuda_buffer_type(i)) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+// centroid LUTs of layer il, resolved on the K tensor's device (the V tensor must be on the same device)
+bool ml8_luts(int32_t il, const ggml_tensor * kt, const ggml_tensor * vt, const uint8_t ** lut_k, const uint8_t ** lut_v) {
+    const int dev = ml8_dev_of(kt);
+    if (dev < 0 || ml8_dev_of(vt) != dev) {
+        return false;
+    }
+    *lut_k = mt_turbo_fp8::get_lut_device_ptr_on(il, mt_turbo_fp8::KV_K, dev);
+    *lut_v = mt_turbo_fp8::get_lut_device_ptr_on(il, mt_turbo_fp8::KV_V, dev);
+    return *lut_k != nullptr && *lut_v != nullptr;
+}
+#else
+bool ml8_luts(int32_t, const ggml_tensor *, const ggml_tensor *, const uint8_t **, const uint8_t **) {
+    return false;
+}
+#endif
 
 } // namespace
 
@@ -289,15 +339,48 @@ static bool llama_dspark_fast_draft_impl(llama_context * ctx_dft, const llama_co
         }
         ggml_tensor * kt = kvs[k]->get_k_storage(il);
         ggml_tensor * vt = kvs[k]->get_v_storage(il);
-        if (kt == nullptr || vt == nullptr || kt->type != GGML_TYPE_F16 || vt->type != GGML_TYPE_F16 ||
-                kt->ne[0] != nkv * E_HD || vt->ne[0] != nkv * E_HD || kt->nb[0] != sizeof(uint16_t) ||
-                kt->nb[1] != vt->nb[1]) {
+        const bool f16 = kt != nullptr && vt != nullptr && kt->type == GGML_TYPE_F16 && vt->type == GGML_TYPE_F16;
+        if (f16) {
+            if (kt->ne[0] != nkv * E_HD || vt->ne[0] != nkv * E_HD || kt->nb[0] != sizeof(uint16_t) ||
+                    kt->nb[1] != vt->nb[1]) {
+                { DSF_REJECT(); }
+            }
+        } else if (!ml8_cache_ok(kt, vt, nkv) || !ml8_luts(il, kt, vt, &d.lut_k, &d.lut_v)) {
             { DSF_REJECT(); }
         }
         d.k_cache = kt->data;
         d.v_cache = vt->data;
-        d.cache_row_halves = (int64_t) (kt->nb[1] / sizeof(uint16_t));
+        d.cache_row_halves = f16 ? (int64_t) (kt->nb[1] / sizeof(uint16_t)) : 0;
+        d.kv_ml8 = f16 ? 0 : 1;
+        d.cache_row_bytes = f16 ? 0 : (int64_t) kt->nb[1];
+        if (f16) {
+            d.lut_k = nullptr;
+            d.lut_v = nullptr;
+        }
         d.is_swa = swa ? 1 : 0;
+        d.n_cells = kt->ne[1];
+    }
+
+    // DSPARK_FAST_KV_ML8: hand the cells written since the last run to the device (it re-quantizes them into the shadow)
+    static const bool kv_ml8 = [] { const char * e = std::getenv("DSPARK_FAST_KV_ML8"); return e && std::atoi(e) != 0; }();
+    // DSPARK_FAST_KV_ML8_CMP=1: fixed-trajectory comparison of the shadow (ml8_4) draft ids against the f16 ids (below)
+    static const bool kv_ml8_cmp = [] { const char * e = std::getenv("DSPARK_FAST_KV_ML8_CMP"); return e && std::atoi(e) != 0; }();
+    static std::vector<int32_t> dirty_hold[2];
+    // an ml8_4_kv cache is read directly: no f16 shadows (kv_ml8 wins over the shadow env switches)
+    bool cache_ml8 = false;
+    for (int32_t il = 0; il < L; ++il) {
+        cache_ml8 = cache_ml8 || a.layer[il].kv_ml8 != 0;
+    }
+    const bool ml8_hand = (kv_ml8 || kv_ml8_cmp) && !cache_ml8;   // the comparison keeps the shadows in sync as well
+    a.kv_ml8 = ml8_hand ? 1 : 0;
+    for (int k = 0; k < 2; ++k) {
+        a.h_dirty[k] = nullptr; a.n_dirty[k] = 0;
+        if (!ml8_hand) continue;
+        kvs[k]->dspark_dirty_enable();
+        dirty_hold[k].swap(kvs[k]->dspark_dirty());
+        kvs[k]->dspark_dirty().clear();
+        a.h_dirty[k] = dirty_hold[k].data();
+        a.n_dirty[k] = (int32_t) dirty_hold[k].size();
     }
 
     // dispatch: the backend registry of the draft weights' device exposes the device entry point
@@ -320,9 +403,59 @@ static bool llama_dspark_fast_draft_impl(llama_context * ctx_dft, const llama_co
     // the ggml inject decode on ctx_dft must be complete before the device reads the cache and the f_rnn ring
     llama_synchronize(ctx_dft);
 
-    const int rc = reinterpret_cast<run_fn>(fp)(&a);
-    if (rc != 0) {
-        { DSF_REJECT(); }
+    const run_fn run = reinterpret_cast<run_fn>(fp);
+    if (!kv_ml8_cmp || cache_ml8) {
+        const int rc = run(&a);
+        if (rc != 0) {
+            { DSF_REJECT(); }
+        }
+    } else {
+        // shadow path first (it also performs the dirty sync), its ids are kept aside
+        const int rc_q = run(&a);
+        if (rc_q != 0) {
+            { DSF_REJECT(); }
+        }
+        const size_t n_ids = (size_t) n_blk * (size_t) W;
+        std::vector<int32_t> ids_q(a.h_out_ids, a.h_out_ids + n_ids);
+        // then the f16 path on the same inputs; its results stay in st.out_ids / st.out_margin (trajectory follows f16)
+        a.n_dirty[0] = a.n_dirty[1] = 0;
+        a.kv_ml8 = 0;
+        const int rc = run(&a);
+        if (rc != 0) {
+            { DSF_REJECT(); }
+        }
+        // per block b and draft row i = 1 .. W-1 (row 0 is the anchor): count differing ids and the first divergence
+        static long long cmp_calls = 0, cmp_blocks = 0, cmp_rows = 0, cmp_differ = 0, cmp_identical = 0;
+        static long long cmp_hist[16] = {};
+        ++cmp_calls;
+        for (int32_t b = 0; b < n_blk; ++b) {
+            int first = -1;
+            for (int32_t i = 1; i < W; ++i) {
+                const size_t r = (size_t) b * W + i;
+                ++cmp_rows;
+                if (ids_q[r] != st.out_ids[r]) {
+                    ++cmp_differ;
+                    if (first < 0) {
+                        first = i;
+                    }
+                }
+            }
+            ++cmp_blocks;
+            if (first < 0) {
+                ++cmp_identical;
+            } else {
+                ++cmp_hist[first];
+            }
+        }
+        if (cmp_calls % 200 == 0) {
+            std::string hist;
+            for (int32_t i = 1; i < W; ++i) {
+                hist += " i" + std::to_string(i) + " " + std::to_string(cmp_hist[i]);
+            }
+            LLAMA_LOG_WARN("DSPARK_FAST_KV_ML8_CMP calls %lld blocks %lld draft rows %lld differ %lld (%.2f%%) first-diff hist%s ... identical blocks %lld\n",
+                    cmp_calls, cmp_blocks, cmp_rows, cmp_differ,
+                    cmp_rows > 0 ? 100.0 * (double) cmp_differ / (double) cmp_rows : 0.0, hist.c_str(), cmp_identical);
+        }
     }
     // rows with i == 0 are the anchors (the device writes rows i >= 1 only)
     for (int32_t b = 0; b < n_blk; ++b) {
@@ -453,7 +586,7 @@ bool llama_dspark_fast_inject(llama_context * ctx_dft, const llama_context * ctx
     a.h_pos = reinterpret_cast<const int32_t *>(pos);
     a.h_cell[0] = cell[0].data();
     a.h_cell[1] = cell[1].data();
-    float err[6] = {};
+    float err[24] = {};   // device INJ_ERR_WORDS: maxima, counts, ml8 first-mismatch record
     a.check = llama_dspark_fast_inj_check_enabled() ? 1 : 0;
     a.h_err = err;
     if (a.fuse_w == nullptr) return fail("fuse weight not device-resident");
@@ -468,14 +601,22 @@ bool llama_dspark_fast_inject(llama_context * ctx_dft, const llama_context * ctx
         ggml_tensor * kt = kvs[k]->get_k_storage(il);
         ggml_tensor * vt = kvs[k]->get_v_storage(il);
         if (!d.wk || !d.wv || !d.dflare_norm || !d.k_norm) return fail("weights not device-resident");
-        if (kt == nullptr || vt == nullptr || kt->type != GGML_TYPE_F16 || vt->type != GGML_TYPE_F16 ||
-                kt->ne[0] != (int64_t) a.nkv * 128 || vt->ne[0] != (int64_t) a.nkv * 128 || kt->nb[1] != vt->nb[1] ||
-                !on_dev(kt) || !on_dev(vt)) {
+        const bool f16 = kt != nullptr && vt != nullptr && kt->type == GGML_TYPE_F16 && vt->type == GGML_TYPE_F16;
+        if (f16 ? (kt->ne[0] != (int64_t) a.nkv * 128 || vt->ne[0] != (int64_t) a.nkv * 128 || kt->nb[1] != vt->nb[1] ||
+                   !on_dev(kt) || !on_dev(vt))
+                : !ml8_cache_ok(kt, vt, a.nkv)) {
             return fail("cache K/V storage");
         }
+        if (!f16 && !ml8_luts(il, kt, vt, &d.lut_k, &d.lut_v)) return fail("ml8 cache LUTs");
         d.k_cache = kt->data;
         d.v_cache = vt->data;
-        d.cache_row_halves = (int64_t) (kt->nb[1] / sizeof(uint16_t));
+        d.cache_row_halves = f16 ? (int64_t) (kt->nb[1] / sizeof(uint16_t)) : 0;
+        d.kv_ml8 = f16 ? 0 : 1;
+        d.cache_row_bytes = f16 ? 0 : (int64_t) kt->nb[1];
+        if (f16) {
+            d.lut_k = nullptr;
+            d.lut_v = nullptr;
+        }
         d.is_swa = k;
     }
 
@@ -493,15 +634,42 @@ bool llama_dspark_fast_inject(llama_context * ctx_dft, const llama_context * ctx
     static int n_ok = 0;
     if (n_ok++ == 0) LLAMA_LOG_WARN("DSPARK_FAST_INJ: injection K/V and f_rnn rows on engine kernels (%s)\n", a.check ? "check" : "active");
     if (a.check) {
-        static float worst[6] = {};
-        static int n_chk = 0;
-        for (int i = 0; i < 6; ++i) worst[i] = std::max(worst[i], err[i]);
-        if (n_chk < 5 || n_chk % 100 == 0) {
-            LLAMA_LOG_WARN("DSPARK_FAST_INJ_CHECK #%d n=%d: K abs %.3g rel %.3g | V abs %.3g rel %.3g | ring abs %.3g rel %.3g "
-                           "(worst so far K %.3g/%.3g V %.3g/%.3g ring %.3g/%.3g)\n", n_chk, n, err[0], err[1], err[2], err[3],
-                           err[4], err[5], worst[0], worst[1], worst[2], worst[3], worst[4], worst[5]);
+        if (a.layer[0].kv_ml8 != 0) {
+            // ml8: err[0] / err[2] are the max dequant diffs of K / V, err[6] / err[7] the differing blocks
+            static int n_ml8_chk = 0;
+            if (n_ml8_chk++ < 5) {
+                LLAMA_LOG_WARN("DSPARK_FAST_INJ_CHECK ml8 n=%d: differing blocks K %d V %d (of %lld each) | max dequant diff K %.3g V %.3g "
+                               "| ring abs %.3g rel %.3g\n",
+                               n, (int) err[6], (int) err[7], (long long) n * L * (a.nkv / 2), err[0], err[2], err[4], err[5]);
+            }
+            // first mismatch of the process, once: raw words 8..21 written by the device (flag, token, kind, layer, block, cell, bytes)
+            static bool logged_first = false;
+            uint32_t rec[14];
+            std::memcpy(rec, &err[8], sizeof(rec));
+            if (rec[0] != 0 && !logged_first) {
+                logged_first = true;
+                const uint8_t * b = reinterpret_cast<const uint8_t *>(&err[14]);
+                char gh[3 * 16 + 1], fh[3 * 16 + 1];
+                for (int i = 0; i < 16; ++i) {
+                    std::snprintf(gh + 3 * i, 4, " %02x", (unsigned) b[i]);
+                    std::snprintf(fh + 3 * i, 4, " %02x", (unsigned) b[16 + i]);
+                }
+                // rec: [0] flag, [1] token, [2] layer, [3] block, [4] kind (0 K, 1 V), [5] cell
+                LLAMA_LOG_WARN("DSPARK_FAST_INJ_CHECK ml8 first mismatch: %s token %u layer %u block %u cell %u\n"
+                               "  ggml row [0..15]:%s\n  fast blk [0..15]:%s\n",
+                               rec[4] == 0 ? "K" : "V", rec[1], rec[2], rec[3], rec[5], gh, fh);
+            }
+        } else {
+            static float worst[6] = {};
+            static int n_chk = 0;
+            for (int i = 0; i < 6; ++i) worst[i] = std::max(worst[i], err[i]);
+            if (n_chk < 5 || n_chk % 100 == 0) {
+                LLAMA_LOG_WARN("DSPARK_FAST_INJ_CHECK #%d n=%d: K abs %.3g rel %.3g | V abs %.3g rel %.3g | ring abs %.3g rel %.3g "
+                               "(worst so far K %.3g/%.3g V %.3g/%.3g ring %.3g/%.3g)\n", n_chk, n, err[0], err[1], err[2], err[3],
+                               err[4], err[5], worst[0], worst[1], worst[2], worst[3], worst[4], worst[5]);
+            }
+            ++n_chk;
         }
-        ++n_chk;
     }
     return true;
 }

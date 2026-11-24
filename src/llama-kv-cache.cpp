@@ -1580,6 +1580,7 @@ void llama_kv_cache::apply_ubatch(const slot_info & sinfo, const llama_ubatch & 
                 dsf_last_idx.push_back((int32_t) idx);
                 dsf_last_pos.push_back((int32_t) ubatch.pos[i]);
                 dsf_last_seq.push_back((int32_t) ubatch.seq_id[i][0]);
+                if (dsf_dirty_on) dsf_dirty.push_back((int32_t) idx);
             }
 
             if (!cells.is_empty(idx)) {

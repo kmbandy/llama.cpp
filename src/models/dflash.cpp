@@ -3078,6 +3078,21 @@ llama_model_dflash::graph_inkling_dspark::graph_inkling_dspark(const llm_graph_p
     }
     cb(inpL, "inp_noise_embd", -1);
 
+    // ml8_4_kv (GGML_TYPE_TURBO4_FP8_BS256) drafter cache: no ggml attention over it (no backend runs it for
+    // 128-dim heads). The DSpark fast path reads the cache; the injection K/V writes above are unchanged.
+    const auto * mctx_iswa = inp_attn->mctx;
+    const auto is_ml8 = [](const auto * kv) {
+        return kv != nullptr && (kv->type_k() == GGML_TYPE_TURBO4_FP8_BS256 || kv->type_v() == GGML_TYPE_TURBO4_FP8_BS256);
+    };
+    const bool kv_ml8 = is_ml8(mctx_iswa->get_base()) || is_ml8(mctx_iswa->get_swa());
+    if (kv_ml8) {
+        static bool warned = false;
+        if (!warned) {
+            warned = true;
+            LLAMA_LOG_WARN("DSpark drafter: ml8_4_kv cache -> ggml attention omitted from the drafter graph (the DSpark fast path reads the cache)\n");
+        }
+    }
+
     ggml_tensor * r = inpL;
     for (int il = 0; il < n_layer; ++il) {
         const auto & layer = model.layers[il];
@@ -3098,9 +3113,15 @@ llama_model_dflash::graph_inkling_dspark::graph_inkling_dspark(const llm_graph_p
         cb(Qcur, "Qcur", il);
         cb(Kcur, "Kcur", il);
 
-        // [D3] non-causal attention over [committed ctx K/V in the cache ; block K/V]
-        ggml_tensor * cur = build_attn(inp_attn, layer.wo, NULL, NULL, Qcur, Kcur, Vcur,
-                nullptr, nullptr, nullptr, kq_scale, il);
+        ggml_tensor * cur = nullptr;
+        if (kv_ml8) {
+            // placeholder with the attention output shape and type ([n_embd, n_tokens], F32)
+            cur = ggml_scale(ctx0, r, 0.0f);
+        } else {
+            // [D3] non-causal attention over [committed ctx K/V in the cache ; block K/V]
+            cur = build_attn(inp_attn, layer.wo, NULL, NULL, Qcur, Kcur, Vcur,
+                    nullptr, nullptr, nullptr, kq_scale, il);
+        }
         cb(cur, "attn_out", il);
 
         ggml_tensor * ffn_inp = ggml_add(ctx0, cur, r);
@@ -3129,9 +3150,9 @@ llama_model_dflash::graph_inkling_dspark::graph_inkling_dspark(const llm_graph_p
             if (ga_env == nullptr || std::atoi(ga_env) != 1 || sfa) {
                 throw std::runtime_error("DSPARK_SHORTLIST needs DSPARK_GPU_ARGMAX=1 and dflash.sample_from_anchor=false");
             }
-            if (block_ok) {
-                sl = &dspark_shortlist_get(model, output_o);
-            }
+            // taken for non-block batches too (graph reserve): otherwise the reserve graph borrows the target's
+            // full-vocab lm_head, which the scheduler stages on the drafter device (~0.7 GiB extra compute buffer)
+            sl = &dspark_shortlist_get(model, output_o);
         }
     }
 

@@ -50,6 +50,8 @@
 #include <string>
 #include <unistd.h>  // getpid (WP_ROUTER_SCORE_LOG)
 #include <unordered_map>
+#include <unordered_set>
+#include <vector>
 
 // WP ubatch-width hint into ggml-cuda's graph-capture prefill classifier
 // (defined in ggml-cuda.cu; weak so CPU/Vulkan-only builds link clean).
@@ -8802,6 +8804,59 @@ ggml_cgraph * llama_context::graph_reserve(
     this->n_input_tensors = llama_graph_n_input_tensors(gf);
     this->n_outputs = save_n_outputs;
 
+    // RESERVE_DUMP: debug dump of the largest intermediate tensors of the reserve graph.
+    // Enabled by LLAMA_RESERVE_DUMP=<nonzero int>, read once. Runs before scheduling,
+    // so intermediates have no buffer yet; weights / KV cache (buffer set) and views are skipped.
+    {
+        static const bool reserve_dump = []() {
+            const char * e = getenv("LLAMA_RESERVE_DUMP");
+            return e != nullptr && atoi(e) != 0;
+        }();
+
+        if (reserve_dump && gf) {
+            std::unordered_set<const ggml_tensor *> seen;
+            std::vector<std::pair<size_t, const ggml_tensor *>> items;
+            size_t total = 0;
+
+            auto consider = [&](const ggml_tensor * t) {
+                if (t == nullptr || t->buffer != nullptr || t->view_src != nullptr) {
+                    return;
+                }
+                if (!seen.insert(t).second) {
+                    return;
+                }
+                const size_t nb = ggml_nbytes(t);
+                items.emplace_back(nb, t);
+                total += nb;
+            };
+
+            const int n_nodes_dump = ggml_graph_n_nodes(gf);
+            for (int i = 0; i < n_nodes_dump; ++i) {
+                const ggml_tensor * node = ggml_graph_node(gf, i);
+                consider(node);
+                for (int s = 0; s < GGML_MAX_SRC; ++s) {
+                    consider(node->src[s]);
+                }
+            }
+
+            std::sort(items.begin(), items.end(), [](const auto & a, const auto & b) {
+                return a.first > b.first;
+            });
+
+            const size_t n_show = std::min<size_t>(items.size(), 20);
+            for (size_t i = 0; i < n_show; ++i) {
+                const ggml_tensor * t = items[i].second;
+                LLAMA_LOG_WARN("RESERVE_DUMP n_tokens=%u n_outputs=%u: %8.2f MiB  %-12s %-6s [%lld, %lld, %lld, %lld]  %s\n",
+                        n_tokens, n_outputs, items[i].first / (1024.0 * 1024.0),
+                        ggml_op_desc(t), ggml_type_name(t->type),
+                        (long long) t->ne[0], (long long) t->ne[1], (long long) t->ne[2], (long long) t->ne[3],
+                        ggml_get_name(t));
+            }
+            LLAMA_LOG_WARN("RESERVE_DUMP total intermediate %.2f MiB over %zu tensors\n",
+                    total / (1024.0 * 1024.0), items.size());
+        }
+    }
+
     // initialize scheduler with the specified graph
     if (split_only) {
         if (sizes) {
@@ -10918,6 +10973,17 @@ llama_context * llama_init_from_model(
                 head_k = ((head_k + 127) / 128) * 128;
             }
             if (head_k % blck_size != 0) {
+                // ml8_4_kv (BS=256) on the DSpark drafter: the whole K row is a multiple of 256
+                if (params.type_k == GGML_TYPE_TURBO4_FP8_BS256 && model->arch == LLM_ARCH_DFLASH &&
+                        (model->hparams.n_embd_head_k(il) * model->hparams.n_head_kv(il)) % 256 == 0) {
+                    static bool warned_k = false;
+                    if (!warned_k) {
+                        LLAMA_LOG_WARN("%s: ml8_4_kv on the DSpark drafter: blocks span two %u-dim heads; only the DSpark fast path reads this cache (ggml attention on it is unsupported)\n",
+                            __func__, model->hparams.n_embd_head_k(il));
+                        warned_k = true;
+                    }
+                    continue;
+                }
                 LLAMA_LOG_ERROR("%s: K cache type %s with block size %u does not divide n_embd_head_k=%u\n",
                     __func__, ggml_type_name(params.type_k), blck_size, model->hparams.n_embd_head_k(il));
                 return nullptr;
@@ -10938,6 +11004,17 @@ llama_context * llama_init_from_model(
                 head_v = ((head_v + 127) / 128) * 128;
             }
             if (head_v % blck_size != 0) {
+                // ml8_4_kv (BS=256) on the DSpark drafter: the whole V row is a multiple of 256
+                if (params.type_v == GGML_TYPE_TURBO4_FP8_BS256 && model->arch == LLM_ARCH_DFLASH &&
+                        (model->hparams.n_embd_head_v(il) * model->hparams.n_head_kv(il)) % 256 == 0) {
+                    static bool warned_v = false;
+                    if (!warned_v) {
+                        LLAMA_LOG_WARN("%s: ml8_4_kv on the DSpark drafter: blocks span two %u-dim heads; only the DSpark fast path reads this cache (ggml attention on it is unsupported)\n",
+                            __func__, model->hparams.n_embd_head_v(il));
+                        warned_v = true;
+                    }
+                    continue;
+                }
                 LLAMA_LOG_ERROR("%s: V cache type %s with block size %u does not divide n_embd_head_v=%u\n",
                     __func__, ggml_type_name(params.type_v), blck_size, model->hparams.n_embd_head_v(il));
                 return nullptr;
