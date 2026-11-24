@@ -93,16 +93,24 @@ __device__ __forceinline__ float rw_act(int act, float g, float u, float a, floa
 }
 
 // ---- A fragments -----------------------------------------------------------------------------------------------
+// Expert blobs live in device global memory, but their pointers come out of a pointer table, so the compiler cannot
+// infer the address space and emits FLAT loads (which also count against the LDS wait counter and serialize with the
+// LDS traffic of the loop). The explicit global casts below give global_load_* with the same addresses and values.
+typedef const __attribute__((address_space(1))) uint8_t  * rw_g8;
+typedef const __attribute__((address_space(1))) uint32_t * rw_g32;
+typedef const __attribute__((address_space(1))) float    * rw_gf;
 template <int ET>
 __device__ __forceinline__ void rw_load_a(const uint8_t * __restrict__ blob, int N, int K, int tile, int g, int lane,
                                           uint2 & q, uint32_t & sc) {
     const int NG = K / 16;
     if constexpr (ET == RFP_E_NVFP4R) {
-        q.x = reinterpret_cast<const uint32_t *>(blob)[((size_t) tile * NG + g) * 32 + lane];
+        q.x = ((rw_g32) blob)[((size_t) tile * NG + g) * 32 + lane];
         q.y = 0;
-        sc = blob[nvfp4r_off_s(N, K) + (size_t) g * N + tile * 16 + (lane & 15)];
+        sc = ((rw_g8) blob)[nvfp4r_off_s(N, K) + (size_t) g * N + tile * 16 + (lane & 15)];
     } else {
-        q = *reinterpret_cast<const uint2 *>(blob + ((size_t) tile * NG + g) * 256 + lane * 8);
+        const rw_g32 p = (rw_g32) (blob + ((size_t) tile * NG + g) * 256 + lane * 8);
+        q.x = p[0];
+        q.y = p[1];
         sc = 0;
     }
 }
@@ -144,7 +152,7 @@ __device__ __forceinline__ uint4 rw_frag_a_lut(uint2 q, uint32_t sc) {
     return make_uint4(a[0], a[1], a[2], a[3]);
 }
 __device__ __forceinline__ float rw_ml8_scale(const uint8_t * __restrict__ blob, int N, int K, int g2, int n) {
-    return reinterpret_cast<const float *>(blob + ml8fp8m_off_s(N, K))[(size_t) g2 * N + n];
+    return ((rw_gf) (blob + ml8fp8m_off_s(N, K)))[(size_t) g2 * N + n];
 }
 
 // One tile set over all K. NT tiles, tile j in blob[j] (rows N[j]) at tile index tile[j]; B fragments shared.
@@ -425,39 +433,39 @@ __device__ __forceinline__ void rw_moe_fused_body(const rfp_moe_desc & d) {
 //     the same 32 B per lane as the hi/lo values of V1 (bit-identical: the split is applied to the same f32 values).
 constexpr int RW_C2 = 4;                     // 16-K groups per pipelined chunk; NG (= K/16) is a multiple of 2 * RW_C2
 
-template <int NT>
+template <int NT, int C = RW_C2>
 struct rw2_buf {
-    uint2 q[NT][RW_C2];
-    uint32_t sc[NT][RW_C2];
-    float ms[NT][RW_C2 / 2];
-    uint4 bh[RW_C2], bl[RW_C2];
+    uint2 q[NT][C];
+    uint32_t sc[NT][C];
+    float ms[NT][C / 2];
+    uint4 bh[C], bl[C];
 };
 
-template <int ET, int NT, typename BF>
+template <int ET, int NT, typename BF, int C = RW_C2>
 __device__ __forceinline__ void rw_load2(const uint8_t * const (&blob)[NT], const int (&N)[NT], int K,
-                                         const int (&tile)[NT], int lane, int g0, BF bfrag, rw2_buf<NT> & b) {
+                                         const int (&tile)[NT], int lane, int g0, BF bfrag, rw2_buf<NT, C> & b) {
     const int h = lane >> 4;
 #pragma unroll
     for (int j = 0; j < NT; j++) {
 #pragma unroll
-        for (int c = 0; c < RW_C2; c++) rw_load_a<ET>(blob[j], N[j], K, tile[j], g0 + c, lane, b.q[j][c], b.sc[j][c]);
+        for (int c = 0; c < C; c++) rw_load_a<ET>(blob[j], N[j], K, tile[j], g0 + c, lane, b.q[j][c], b.sc[j][c]);
         if constexpr (ET == RFP_E_ML8FP8) {
 #pragma unroll
-            for (int c = 0; c < RW_C2 / 2; c++)
+            for (int c = 0; c < C / 2; c++)
                 b.ms[j][c] = rw_ml8_scale(blob[j], N[j], K, (g0 + 2 * c) / 2, tile[j] * 16 + (lane & 15));
         }
     }
 #pragma unroll
-    for (int c = 0; c < RW_C2; c++) bfrag(g0 + c, h, b.bh[c], b.bl[c]);
+    for (int c = 0; c < C; c++) bfrag(g0 + c, h, b.bh[c], b.bl[c]);
 }
 
-template <int ET, bool L, int NT>
-__device__ __forceinline__ void rw_comp2(const rw2_buf<NT> & b, int lane, rw_f8 (&acc)[NT]) {
+template <int ET, bool L, int NT, int C = RW_C2>
+__device__ __forceinline__ void rw_comp2(const rw2_buf<NT, C> & b, int lane, rw_f8 (&acc)[NT]) {
     const int h = lane >> 4;
 #pragma unroll
     for (int j = 0; j < NT; j++) {
 #pragma unroll
-        for (int c = 0; c < RW_C2; c += 2) {
+        for (int c = 0; c < C; c += 2) {
             rw_f8 t;
 #pragma unroll
             for (int i = 0; i < 8; i++) t[i] = 0.f;
@@ -478,18 +486,18 @@ __device__ __forceinline__ void rw_comp2(const rw2_buf<NT> & b, int lane, rw_f8 
     }
 }
 
-// Same tile set as rw_tiles, software pipelined. NG must be a multiple of 2 * RW_C2 (K multiple of 128).
-template <int ET, bool L, int NT, typename BF>
+// Same tile set as rw_tiles, software pipelined. NG must be a multiple of 2 * C (K multiple of 128).
+template <int ET, bool L, int NT, typename BF, int C = RW_C2>
 __device__ __forceinline__ void rw_tiles2(const uint8_t * const (&blob)[NT], const int (&N)[NT], int K,
                                           const int (&tile)[NT], int lane, BF bfrag, rw_f8 (&acc)[NT]) {
     const int NG = K / 16;
-    rw2_buf<NT> A, B;
-    rw_load2<ET, NT>(blob, N, K, tile, lane, 0, bfrag, A);
-    for (int g0 = 0; g0 < NG; g0 += 2 * RW_C2) {
-        rw_load2<ET, NT>(blob, N, K, tile, lane, g0 + RW_C2, bfrag, B);
-        rw_comp2<ET, L, NT>(A, lane, acc);
-        if (g0 + 2 * RW_C2 < NG) rw_load2<ET, NT>(blob, N, K, tile, lane, g0 + 2 * RW_C2, bfrag, A);
-        rw_comp2<ET, L, NT>(B, lane, acc);
+    rw2_buf<NT, C> A, B;
+    rw_load2<ET, NT, BF, C>(blob, N, K, tile, lane, 0, bfrag, A);
+    for (int g0 = 0; g0 < NG; g0 += 2 * C) {
+        rw_load2<ET, NT, BF, C>(blob, N, K, tile, lane, g0 + C, bfrag, B);
+        rw_comp2<ET, L, NT, C>(A, lane, acc);
+        if (g0 + 2 * C < NG) rw_load2<ET, NT, BF, C>(blob, N, K, tile, lane, g0 + 2 * C, bfrag, A);
+        rw_comp2<ET, L, NT, C>(B, lane, acc);
     }
 }
 
@@ -538,6 +546,59 @@ __device__ __forceinline__ void rw_gu_tile2(const rfp_moe_desc & d, int grp, int
     }
 }
 
+// IKF_MOE_GU2=1: one wave item covers TWO adjacent F row tiles (gate rt, rt+1 and up rt, rt+1: 4 tiles sharing one
+// B fragment stream), halving the activation (rw_xf) traffic per weight byte. Each tile's WMMA sequence and epilogue
+// are those of rw_gu_tile2, so the outputs are bit-identical. ntp (= F / 16) must be even.
+template <int ET, bool L>
+__device__ __forceinline__ void rw_gu_tile2x2(const rfp_moe_desc & d, int grp, int rt0, int lane) {
+    const int F = d.F, D = d.D, ntp = F / 16;
+    const bool fused = d.up_ptr == nullptr;
+    const int r = lane & 15, h = lane >> 4;
+    const int cnt = rw_grp_cnt[grp];
+    const int p0 = rw_grp_mem[grp][0];
+    const uint8_t * gb = d.gate_ptr[p0];
+    const uint8_t * ub = fused ? gb : d.up_ptr[p0];
+    const uint8_t * const bl4[4] = { gb, gb, ub, ub };
+    const int NN = fused ? 2 * F : F;
+    const int Nn[4] = { NN, NN, NN, NN };
+    const int uo = fused ? ntp : 0;
+    const int tl[4] = { rt0, rt0 + 1, uo + rt0, uo + rt0 + 1 };
+    for (int m0 = 0; m0 < cnt; m0 += 16) {
+        const int p_r = r + m0 < cnt ? rw_grp_mem[grp][m0 + r] : -1;
+        const int t_r = p_r >= 0 ? p_r / d.k : 0;
+        auto bfrag = [&](int g, int hh, uint4 & bh, uint4 & bl) {
+            if (p_r >= 0) { bh = rw_xf[t_r][g][hh][0]; bl = rw_xf[t_r][g][hh][1]; }
+            else          { bh = make_uint4(0u, 0u, 0u, 0u); bl = bh; }
+        };
+        rw_f8 acc[4];
+#pragma unroll
+        for (int j = 0; j < 4; j++)
+#pragma unroll
+            for (int i = 0; i < 8; i++) acc[j][i] = 0.f;
+        rw_tiles2<ET, L, 4, decltype(bfrag), 2>(bl4, Nn, D, tl, lane, bfrag, acc);   // C = 2: 4 tiles fit the VGPRs
+        if (p_r >= 0) {
+            const float wr = d.w[p_r];
+#pragma unroll
+            for (int q = 0; q < 2; q++) {
+                const int rt = rt0 + q;
+                float hv[8];
+#pragma unroll
+                for (int i = 0; i < 8; i++) {
+                    const int row = rt * 16 + 8 * h + i;
+                    float G = acc[q][i], U = acc[2 + q][i];
+                    if constexpr (ET == RFP_E_NVFP4R) {
+                        G *= reinterpret_cast<const float *>(gb + nvfp4r_off_g(Nn[0], D))[row];
+                        U *= reinterpret_cast<const float *>(ub + nvfp4r_off_g(Nn[2], D))[fused ? F + row : row];
+                    }
+                    hv[i] = rw_act(d.act, G, U, d.act_a, d.act_b) * wr;
+                    asm volatile("" : "+v"(hv[i]));
+                }
+                rw_split8(hv, rw_hf[p_r][rt][h][0], rw_hf[p_r][rt][h][1]);
+            }
+        }
+    }
+}
+
 // V2 down wave tile: as rw_dn_tile, B operand read as pre-split fragments (rw_hf) instead of splitting rw_h.
 template <int ET, bool L>
 __device__ __forceinline__ void rw_dn_tile2(const rfp_moe_desc & d, int grp, int nt, int lane) {
@@ -570,11 +631,12 @@ __device__ __forceinline__ void rw_dn_tile2(const rfp_moe_desc & d, int grp, int
 }
 
 // V2 fused queue: rw_moe_fused_body with the V2 tiles (same queue order, handshake and wait).
-template <int ET, bool L>
+template <int ET, bool L, bool P2 = false>
 __device__ __forceinline__ void rw_moe2_fused_body(const rfp_moe_desc & d) {
     const int ntp = d.F / 16, ntl = d.D / 16;
     const int lane = threadIdx.x % RW_WAVE;
-    const int n_gu = rw_grp_n * ntp, n_all = rw_grp_n * (ntp + ntl);
+    const int ngi = P2 ? ntp / 2 : ntp;                 // gate/up items per group (P2: tile pairs)
+    const int n_gu = rw_grp_n * ngi, n_all = n_gu + rw_grp_n * ntl;
     unsigned int idx = 0u;
     if (lane == 0) idx = atomicAdd(&rw_q, 1u);
     idx = __shfl(idx, 0, RW_WAVE);
@@ -582,11 +644,12 @@ __device__ __forceinline__ void rw_moe2_fused_body(const rfp_moe_desc & d) {
         unsigned int nxt = 0u;
         if (lane == 0) nxt = atomicAdd(&rw_q, 1u);
         if ((int) idx < n_gu) {
-            const int grp = (int) idx / ntp;
-            rw_gu_tile2<ET, L>(d, grp, (int) idx % ntp, lane);
+            const int grp = (int) idx / ngi;
+            if constexpr (P2) rw_gu_tile2x2<ET, L>(d, grp, 2 * ((int) idx % ngi), lane);
+            else              rw_gu_tile2<ET, L>(d, grp, (int) idx % ngi, lane);
             __threadfence();                                   // this wave's rw_hf stores before the count
             if (lane == 0)
-                __hip_atomic_fetch_add(&rw_gu_done[grp], 1u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+                __hip_atomic_fetch_add(&rw_gu_done[grp], P2 ? 2u : 1u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
         } else {
             const int j = (int) idx - n_gu, grp = j / ntl;
             while (__hip_atomic_load(&rw_gu_done[grp], __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT) < (unsigned int) ntp)

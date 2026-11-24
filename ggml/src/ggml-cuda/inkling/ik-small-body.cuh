@@ -1362,6 +1362,10 @@ __device__ __forceinline__ void ikf_post_mix_a_body(const ikf_pm_p & a, const rf
 struct ikf_post_mix_b_lds {
     float tot[IKS_PM_NV];
 };
+// VOL: the partials are read through volatile loads (needed only when they were written by blocks of the SAME launch:
+// the spin / last-arriving variants). Across a kernel boundary (ikf_post_mix_sb_k) plain loads are coherent and can be
+// pipelined; the summation order is the same either way (same bits).
+template <bool VOL = true>
 __device__ __forceinline__ void ikf_post_mix_b_body(const ikf_pm_p & a, const rfp_vb & vb, ikf_post_mix_b_lds & s) {
     float * tot = s.tot;
     const int t = vb.y, T = vb.gy;
@@ -1406,7 +1410,12 @@ __device__ __forceinline__ void ikf_post_mix_b_body(const ikf_pm_p & a, const rf
     const float * pp = a.part ? a.part : ikf_pm_part;
     if (tid < IKS_PM_NV) {
         float g = 0.0f;
-        for (int b = 0; b < npart; ++b) g += ((const volatile float *) pp)[((size_t) t * npart + b) * IKS_PM_NV + tid];
+        if constexpr (VOL) {
+            for (int b = 0; b < npart; ++b) g += ((const volatile float *) pp)[((size_t) t * npart + b) * IKS_PM_NV + tid];
+        } else {
+            const float * __restrict__ pr = pp + (size_t) t * npart * IKS_PM_NV + tid;
+            for (int b = 0; b < npart; ++b) g += __builtin_nontemporal_load(pr + (size_t) b * IKS_PM_NV);
+        }
         tot[tid] = g;
     }
     // conv history of the segment: written by its last token, after every block read the old history (barrier)

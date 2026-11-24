@@ -52,7 +52,12 @@ __global__ void __launch_bounds__(RW_THREADS) rw_moe_k(const rfp_moe_desc d) {
 // V2 fused path (IKF_MOE_V2=1): pipelined tiles, pre-split gate/up output (rfp-moe-body.cuh). L: NVFP4 LUT decode.
 template <int ET, bool L = false>
 __global__ void __launch_bounds__(RW_THREADS) rw_moe2_k(const rfp_moe_desc d) {
-    rw_moe2_fused_body<ET, L>(d);
+    rw_moe2_fused_body<ET, L, false>(d);
+}
+// IKF_MOE_GU2=1: gate/up items of two row tiles (rw_gu_tile2x2). Same bits.
+template <int ET, bool L>
+__global__ void __launch_bounds__(RW_THREADS) rw_moe2p_k(const rfp_moe_desc d) {
+    rw_moe2_fused_body<ET, L, true>(d);
 }
 
 // ---- K4: fixed-order slot sum --------------------------------------------------------------------------------------
@@ -195,6 +200,15 @@ extern "C" bool rfp_moe_wmma_v(const struct rfp_moe_desc * d, hipStream_t st, in
         const dim3 fgrid(rw_fused_grid());
         if (variant == 1 || variant == 3) {
             // variant 3 = V2 with the NVFP4 LUT decode; ML8 has no LUT path and runs plain V2
+            static const bool gu2 = [] { const char * e = getenv("IKF_MOE_GU2"); return e && atoi(e) == 1; }();
+            // NVFP4 only, and only for verify-size routing (T * k >= 40: expert unions of ~26..65 in practice):
+            // two-tile items halve the activation traffic per weight byte (+6..10% on the bench) but halve the item
+            // count, which loses for small unions (T = 1, pools of 8..16) and for ML8 (twice the weight bytes per item)
+            if (gu2 && nv && d->T * d->k >= 40 && (d->F / 16) % 2 == 0) {
+                if (nv && variant == 3) hipLaunchKernelGGL((rw_moe2p_k<RFP_E_NVFP4R, true>), fgrid, blk, 0, st, *d);
+                else if (nv)            hipLaunchKernelGGL((rw_moe2p_k<RFP_E_NVFP4R, false>), fgrid, blk, 0, st, *d);
+                else                    hipLaunchKernelGGL((rw_moe2p_k<RFP_E_ML8FP8, false>), fgrid, blk, 0, st, *d);
+            } else
             if (nv && variant == 3) hipLaunchKernelGGL((rw_moe2_k<RFP_E_NVFP4R, true>), fgrid, blk, 0, st, *d);
             else if (nv)            hipLaunchKernelGGL((rw_moe2_k<RFP_E_NVFP4R, false>), fgrid, blk, 0, st, *d);
             else                    hipLaunchKernelGGL((rw_moe2_k<RFP_E_ML8FP8, false>), fgrid, blk, 0, st, *d);

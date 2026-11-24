@@ -219,9 +219,18 @@ __global__ void __launch_bounds__(IKS_NT) ikf_post_mix_sa_k(const ikf_pm_p a) {
     ikf_post_mix_a_body(a, rfp_vb_hw(), sa);
 }
 
+// IKF_PM_SB_PLAIN=1: body B with plain (pipelined) partial loads; the kernel boundary makes them coherent. Same bits.
 __global__ void __launch_bounds__(IKS_NT) ikf_post_mix_sb_k(const ikf_pm_p a) {
     __shared__ ikf_post_mix_b_lds sb;
-    ikf_post_mix_b_body(a, rfp_vb_hw(), sb);
+    ikf_post_mix_b_body<true>(a, rfp_vb_hw(), sb);
+}
+__global__ void __launch_bounds__(IKS_NT) ikf_post_mix_sbp_k(const ikf_pm_p a) {
+    __shared__ ikf_post_mix_b_lds sb;
+    ikf_post_mix_b_body<false>(a, rfp_vb_hw(), sb);
+}
+static bool ikf_pm_sb_plain() {
+    static const bool v = [] { const char * e = getenv("IKF_PM_SB_PLAIN"); return e && atoi(e) == 1; }();
+    return v;
 }
 
 // IKF_PM_LB=1: post conv + mix in ONE launch without a grid barrier. Every (slice, token) block runs body A; the last
@@ -682,7 +691,7 @@ static bool ikf_post_mix_impl(const float * x, const float * conv_w, float * con
             return hipGetLastError() == hipSuccess;
         }
         ikf_post_mix_sa_k<<<dim3(ikf_nslice(D), T), IKS_NT, 0, st>>>(p);
-        ikf_post_mix_sb_k<<<dim3(ikf_nslice(D), T), IKS_NT, 0, st>>>(p);
+        if (ikf_pm_sb_plain()) ikf_post_mix_sbp_k<<<dim3(ikf_nslice(D), T), IKS_NT, 0, st>>>(p); else ikf_post_mix_sb_k<<<dim3(ikf_nslice(D), T), IKS_NT, 0, st>>>(p);
         return hipGetLastError() == hipSuccess;
     }
     if (ikf_fuse_small_on(T)) {   // IKF_FUSE, T <= 4: one 1024-thread workgroup, no grid barrier (D <= IKS_MIX_MAXD)
@@ -707,7 +716,7 @@ static bool ikf_post_mix_impl(const float * x, const float * conv_w, float * con
             return hipGetLastError() == hipSuccess;
         }
         ikf_post_mix_sa_k<<<dim3(ikf_nslice(D), T), IKS_NT, 0, st>>>(p);
-        ikf_post_mix_sb_k<<<dim3(ikf_nslice(D), T), IKS_NT, 0, st>>>(p);
+        if (ikf_pm_sb_plain()) ikf_post_mix_sbp_k<<<dim3(ikf_nslice(D), T), IKS_NT, 0, st>>>(p); else ikf_post_mix_sb_k<<<dim3(ikf_nslice(D), T), IKS_NT, 0, st>>>(p);
         return hipGetLastError() == hipSuccess;
     }
     if (!ikf_pm_coresident((unsigned int) (ikf_nslice(D) * T))) return false;
@@ -788,7 +797,7 @@ extern "C" int ikf_wo_post_mix(const ikf_seg * segs, int n_seg, const float * x,
     p.skip_hist = 1;
     const int r = rfp_gemv_wmma_pm(segs, 1, T, st, &p);
     if (r <= 0) return r;
-    ikf_post_mix_sb_k<<<dim3(ikf_nslice(D), T), IKS_NT, 0, st>>>(p);
+    if (ikf_pm_sb_plain()) ikf_post_mix_sbp_k<<<dim3(ikf_nslice(D), T), IKS_NT, 0, st>>>(p); else ikf_post_mix_sb_k<<<dim3(ikf_nslice(D), T), IKS_NT, 0, st>>>(p);
     return hipGetLastError() == hipSuccess ? 1 : 0;
 }
 
