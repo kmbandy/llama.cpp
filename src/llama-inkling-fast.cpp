@@ -9357,12 +9357,14 @@ bool llama_inkling_fast::decode(const llama_ubatch & ub, const std::vector<uint3
 namespace {
 
 constexpr uint32_t IKF_STATE_MAGIC   = 0x53464b49u;   // 'IKFS'
-constexpr uint32_t IKF_STATE_VERSION = 1;
+constexpr uint32_t IKF_STATE_VERSION = 3;
 
 struct ikf_state_hdr {
     uint32_t magic, version, kv_fmt, n_slot, n_ctx, D, nsconv, nconv, n_swa, n_ends;
     int32_t  n_past;
     uint32_t reserved;
+    uint32_t tp2, spill_c1;
+    uint32_t partial;
 };
 
 struct ikf_state_slot {
@@ -9371,12 +9373,17 @@ struct ikf_state_slot {
 
 } // namespace
 
-bool llama_inkling_fast::state_write(llama_io_write_i & io, bool dry, llama_seq_id seq) {
+// v3 blob: the device-0 parts as in v1, then under IKF_TP=2 the device-1 slot table, device-1 KV, spill rows and conv.
+// partial (checkpoints): the K/V rows of non-SWA layers and the spill rows are omitted; SWA rings and conv are kept.
+bool llama_inkling_fast::state_write(llama_io_write_i & io, bool dry, llama_seq_id seq, bool partial) {
     impl & s = *p;
-    if (s.tp2) { LLAMA_LOG_WARN("%s: IKF_TP=2: sequence state I/O is not supported (device 1 KV shards)\n", __func__); return false; }
     impl::batch_scope bscope(s);   // two or more engines: the whole call is one enqueue block (IKF_TOK_TRACE)
     impl::DevScope dscope{ &s };
     s.pipe_undo();
+    if (s.tp2 && s.view != 0 && !s.set_view(0)) {
+        LLAMA_LOG_ERROR("%s: device 0 view switch failed\n", __func__);
+        return false;
+    }
     const bool ml8 = s.kv_fmt == IKF_KV_ML8_4;
     if (seq < 0 || seq >= s.n_seq) {
         LLAMA_LOG_ERROR("%s: sequence %d out of range\n", __func__, seq);
@@ -9394,6 +9401,8 @@ bool llama_inkling_fast::state_write(llama_io_write_i & io, bool dry, llama_seq_
     h.nsconv = (uint32_t) s.nsconv; h.nconv = (uint32_t) s.nconv; h.n_swa = (uint32_t) s.n_swa;
     h.n_ends = (uint32_t) q.ends.size(); h.n_past = q.n_past;
     h.reserved = ml8 ? (uint32_t) s.kv_sc : 0u;   // ml8_4 scales per block (rejects a blob from the other layout)
+    h.tp2 = s.tp2 ? 1u : 0u; h.spill_c1 = (uint32_t) s.spill_c1;
+    h.partial = partial ? 1u : 0u;
     io.write(&h, sizeof(h));
 
     std::vector<ikf_state_slot> sl(s.n_slot);
@@ -9406,6 +9415,15 @@ bool llama_inkling_fast::state_write(llama_io_write_i & io, bool dry, llama_seq_
         sl[il] = { (uint32_t) l.cap, l.swa ? 1u : 0u, rowbytes, nrows };
     }
     io.write(sl.data(), sl.size() * sizeof(ikf_state_slot));
+    std::vector<ikf_state_slot> sl1(s.tp2 ? s.n_slot : 0);   // IKF_TP=2: device 1 layer table (wdev1.L)
+    for (int il = 0; il < (int) sl1.size(); ++il) {
+        const impl::Layer & l = s.wdev1.L[il];
+        const uint32_t rowbytes = (uint32_t) s.kv_row_bytes(l);
+        // IKF_KV_SPILL: device 1 holds cap = spill_c1 rows of a full layer (the rest is on device 0)
+        const uint32_t nrows = (l.swa || s.spill_c1 > 0) ? (uint32_t) std::min<int64_t>(q.n_past, l.cap) : (uint32_t) q.n_past;
+        sl1[il] = { (uint32_t) l.cap, l.swa ? 1u : 0u, rowbytes, nrows };
+    }
+    if (!sl1.empty()) io.write(sl1.data(), sl1.size() * sizeof(ikf_state_slot));
     if (q.n_past > 0) io.write(q.hist.data(), (size_t) q.n_past * sizeof(int32_t));
     if (!q.ends.empty()) io.write(q.ends.data(), q.ends.size() * sizeof(int32_t));
 
@@ -9422,7 +9440,8 @@ bool llama_inkling_fast::state_write(llama_io_write_i & io, bool dry, llama_seq_
     };
     for (int il = 0; il < s.n_slot; ++il) {
         const impl::Layer & l = s.L[il];
-        const size_t nb = (size_t) sl[il].nrows * sl[il].rowbytes;
+        const bool skip_kv = partial && !l.swa;   // partial: full-attention rows are not checkpointed
+        const size_t nb = skip_kv ? 0 : (size_t) sl[il].nrows * sl[il].rowbytes;
         const size_t ko = (size_t) seq * l.cap * sl[il].rowbytes;
         if (!put(s.owner_dev[il], (const char *) l.kc + ko, nb) || !put(s.owner_dev[il], (const char *) l.vc + ko, nb) ||
             !put(s.owner_dev[il], l.conv + (size_t) seq * s.cseq_of(il), s.conv_elems * sizeof(float))) {
@@ -9430,15 +9449,35 @@ bool llama_inkling_fast::state_write(llama_io_write_i & io, bool dry, llama_seq_
             return false;
         }
     }
+    for (int il = 0; il < (int) sl1.size(); ++il) {
+        const impl::Layer & l = s.wdev1.L[il];
+        const size_t rb = sl1[il].rowbytes;
+        const bool skip_kv = partial && !l.swa;   // partial: full-attention rows are not checkpointed
+        const size_t nb = skip_kv ? 0 : (size_t) sl1[il].nrows * rb;
+        const size_t ko = (size_t) seq * l.cap * rb;
+        const bool spill = s.spill_c1 > 0 && !l.swa && q.n_past > s.spill_c1;
+        const bool spill_w = spill && !partial;   // spill rows belong to non-SWA layers, skipped in partial blobs
+        const size_t hn = spill ? (size_t) (q.n_past - s.spill_c1) * rb : 0;
+        const size_t hs = (size_t) seq * l.cap_hi * rb + (size_t) s.spill_c1 * rb;   // biased pointer (device 0)
+        if (!put(1, (const char *) l.kc + ko, nb) || !put(1, (const char *) l.vc + ko, nb) ||
+            (spill_w && (!put(0, (const char *) l.kc_hi + hs, hn) || !put(0, (const char *) l.vc_hi + hs, hn))) ||
+            !put(1, l.conv + (size_t) seq * s.arenas[1].conv_seq, s.conv_elems * sizeof(float))) {
+            LLAMA_LOG_ERROR("%s: device-to-host copy failed while writing state\n", __func__);
+            return false;
+        }
+    }
     return true;
 }
 
-bool llama_inkling_fast::state_read(llama_io_read_i & io, llama_seq_id seq, llama_pos * n_out) {
+bool llama_inkling_fast::state_read(llama_io_read_i & io, llama_seq_id seq, llama_pos * n_out, bool partial) {
     impl & s = *p;
-    if (s.tp2) { LLAMA_LOG_WARN("%s: IKF_TP=2: sequence state I/O is not supported (device 1 KV shards)\n", __func__); return false; }
     impl::batch_scope bscope(s);   // two or more engines: the whole call is one enqueue block (IKF_TOK_TRACE)
     impl::DevScope dscope{ &s };
     s.pipe_undo();
+    if (s.tp2 && s.view != 0 && !s.set_view(0)) {
+        LLAMA_LOG_ERROR("%s: device 0 view switch failed\n", __func__);
+        return false;
+    }
     if (seq < 0 || seq >= s.n_seq) {
         LLAMA_LOG_ERROR("%s: sequence %d out of range\n", __func__, seq);
         return false;
@@ -9459,6 +9498,8 @@ bool llama_inkling_fast::state_read(llama_io_read_i & io, llama_seq_id seq, llam
         return bad("engine shape differs (model, context size or KV format)");
     }
     if (h.reserved != (ml8 ? (uint32_t) s.kv_sc : 0u)) return bad("ml8_4 scales per block differ (IKF_KV_SCALES)");
+    if (h.tp2 != (s.tp2 ? 1u : 0u) || h.spill_c1 != (uint32_t) s.spill_c1) return bad("TP=2 layout differs");
+    if (h.partial != (partial ? 1u : 0u)) return bad("partial flag differs");
     if (h.n_past < 0 || h.n_past > s.n_ctx || h.n_ends > (uint32_t) h.n_past) return bad("length");
 
     std::vector<ikf_state_slot> sl(s.n_slot);
@@ -9471,6 +9512,17 @@ bool llama_inkling_fast::state_read(llama_io_read_i & io, llama_seq_id seq, llam
         if (sl[il].cap != (uint32_t) l.cap || sl[il].is_swa != (l.swa ? 1u : 0u) || sl[il].rowbytes != rowbytes ||
             sl[il].nrows != nrows) {
             return bad("visit slot layout differs");
+        }
+    }
+    std::vector<ikf_state_slot> sl1(s.tp2 ? s.n_slot : 0);
+    if (!sl1.empty()) io.read(sl1.data(), sl1.size() * sizeof(ikf_state_slot));
+    for (int il = 0; il < (int) sl1.size(); ++il) {
+        const impl::Layer & l = s.wdev1.L[il];
+        const uint32_t rowbytes = (uint32_t) s.kv_row_bytes(l);
+        const uint32_t nrows = (l.swa || s.spill_c1 > 0) ? (uint32_t) std::min<int64_t>(h.n_past, l.cap) : (uint32_t) h.n_past;
+        if (sl1[il].cap != (uint32_t) l.cap || sl1[il].is_swa != (l.swa ? 1u : 0u) || sl1[il].rowbytes != rowbytes ||
+            sl1[il].nrows != nrows) {
+            return bad("device-1 slot layout differs");
         }
     }
 
@@ -9486,12 +9538,23 @@ bool llama_inkling_fast::state_read(llama_io_read_i & io, llama_seq_id seq, llam
     }
     if (!ends.empty() && ends.back() != h.n_past) return bad("batch list does not end at the length");
 
+    if (partial) {
+        // a partial blob is the state at h.n_past of a sequence whose history starts with hist; the rest of the
+        // current sequence (full-attention rows) is kept, so it must actually be a continuation of that history
+        const impl::Seq & cur = s.sq[seq];
+        if (cur.n_past < h.n_past || (int64_t) cur.hist.size() < h.n_past ||
+            !std::equal(hist.begin(), hist.end(), cur.hist.begin())) {
+            return bad("partial state is not a prefix of the current sequence");
+        }
+    }
+
     // from here on the device state is overwritten; any failure leaves the engine empty
     try {
-        s.reset_seq(seq);
+        if (!partial) s.reset_seq(seq);   // a partial restore keeps n_past and the full-attention rows
         for (int il = 0; il < s.n_slot; ++il) {
             const impl::Layer & l = s.L[il];
-            const size_t nb = (size_t) sl[il].nrows * sl[il].rowbytes;
+            const bool skip_kv = partial && !l.swa;   // partial: full-attention rows are not in the blob
+            const size_t nb = skip_kv ? 0 : (size_t) sl[il].nrows * sl[il].rowbytes;
             const size_t nc = s.conv_elems * sizeof(float);
             for (int which = 0; which < 3; ++which) {
                 const size_t n = which < 2 ? nb : nc;
@@ -9507,6 +9570,38 @@ bool llama_inkling_fast::state_read(llama_io_read_i & io, llama_seq_id seq, llam
                     throw std::runtime_error("host-to-device copy failed");
                 }
             }
+        }
+        if (s.tp2) {   // device-1 parts in the write order (see state_write)
+            auto h2d = [&](int dv, void * dev, size_t n) {
+                if (n == 0) return;
+                s.host_stage.resize(n);
+                io.read(s.host_stage.data(), n);
+                if (!s.dev_enter(dv) || s.api.memcpy(dev, s.host_stage.data(), n, 0, s.arenas[dv].st) != 0 ||
+                    s.api.stream_sync(s.arenas[dv].st) != 0) {
+                    throw std::runtime_error("host-to-device copy failed");
+                }
+            };
+            for (int il = 0; il < (int) sl1.size(); ++il) {
+                const impl::Layer & l = s.wdev1.L[il];
+                const size_t rb = sl1[il].rowbytes;
+                const bool skip_kv = partial && !l.swa;
+                const size_t nb = skip_kv ? 0 : (size_t) sl1[il].nrows * rb;
+                const size_t ko = (size_t) seq * l.cap * rb;
+                const bool spill = s.spill_c1 > 0 && !l.swa && h.n_past > s.spill_c1 && !partial;
+                const size_t hn = spill ? (size_t) (h.n_past - s.spill_c1) * rb : 0;
+                const size_t hs = (size_t) seq * l.cap_hi * rb + (size_t) s.spill_c1 * rb;   // biased pointer (device 0)
+                h2d(1, (char *) l.kc + ko, nb);
+                h2d(1, (char *) l.vc + ko, nb);
+                if (spill) {
+                    h2d(0, (char *) l.kc_hi + hs, hn);
+                    h2d(0, (char *) l.vc_hi + hs, hn);
+                }
+                h2d(1, l.conv + (size_t) seq * s.arenas[1].conv_seq, s.conv_elems * sizeof(float));
+            }
+        }
+        if (partial) {   // as reset_seq does: snapshots taken beyond the restored point are no longer valid
+            impl::Seq & q = s.sq[seq];
+            for (int i = 0; i < s.sn_tot(); ++i) q.snap_pos[i] = -1;
         }
     } catch (...) {
         s.reset_seq(seq);

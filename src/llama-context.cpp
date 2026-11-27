@@ -10360,7 +10360,7 @@ size_t llama_context::state_seq_save_file(llama_seq_id seq_id, const char * file
 static void inkling_fast_sync_length(llama_inkling_fast & eng, llama_memory_i * mem, llama_seq_id seq);
 static void inkling_fast_read_state(llama_inkling_fast & eng, llama_memory_i * mem, const llama_vocab & vocab,
                                     uint32_t n_batch, uint32_t n_ubatch, uint32_t n_pos_per_embd, llama_io_read_i & io,
-                                    llama_seq_id seq);
+                                    llama_seq_id seq, bool partial);
 
 size_t llama_context::state_write_data(llama_io_write_i & io) {
     LLAMA_LOG_DEBUG("%s: writing state\n", __func__);
@@ -10406,9 +10406,9 @@ static void inkling_fast_sync_length(llama_inkling_fast & eng, llama_memory_i * 
 // RDNA4_INKLING_FAST: restore the engine from a blob, then make the memory cells match its length.
 static void inkling_fast_read_state(llama_inkling_fast & eng, llama_memory_i * mem, const llama_vocab & vocab,
                                     uint32_t n_batch, uint32_t n_ubatch, uint32_t n_pos_per_embd, llama_io_read_i & io,
-                                    llama_seq_id seq) {
+                                    llama_seq_id seq, bool partial) {
     llama_pos n = 0;
-    if (!eng.state_read(io, seq, &n)) {
+    if (!eng.state_read(io, seq, &n, partial)) {
         throw std::runtime_error("inkling fast: state restore rejected");
     }
     if (!eng.sync_memory(mem, vocab, n_batch, n_ubatch, n_pos_per_embd, seq)) {
@@ -10437,7 +10437,7 @@ size_t llama_context::state_read_data(llama_io_read_i & io) {
         LLAMA_LOG_DEBUG("%s: - reading inkling fast state\n", __func__);
         for (int sq = 0; sq < inkling_fast->n_seq(); ++sq) {
             inkling_fast_read_state(*inkling_fast, memory.get(), model.vocab, cparams.n_batch, cparams.n_ubatch,
-                                    model.hparams.n_pos_per_embd(), io, sq);
+                                    model.hparams.n_pos_per_embd(), io, sq, false);
         }
     } else if (memory) {
         LLAMA_LOG_DEBUG("%s: - reading memory module\n", __func__);
@@ -10450,12 +10450,14 @@ size_t llama_context::state_read_data(llama_io_read_i & io) {
 
 size_t llama_context::state_seq_write_data(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {
     if (inkling_fast) {
-        // the engine state is the full sequence; SWA_ONLY / PARTIAL flags are a subset of it and are ignored
+        // PARTIAL_ONLY is honoured (conv + SWA rings only, see llama_inkling_fast::state_write); SWA_ONLY is still
+        // treated as the full sequence state
         if (seq_id < 0 || seq_id >= inkling_fast->n_seq()) {
             throw std::runtime_error("inkling fast: sequence out of range");
         }
         inkling_fast_sync_length(*inkling_fast, memory.get(), seq_id);
-        if (!inkling_fast->state_write(io, dynamic_cast<llama_io_write_dummy *>(&io) != nullptr, seq_id)) {
+        const bool partial = (flags & LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) != 0;
+        if (!inkling_fast->state_write(io, dynamic_cast<llama_io_write_dummy *>(&io) != nullptr, seq_id, partial)) {
             throw std::runtime_error("inkling fast: state save failed");
         }
         return io.n_bytes();
@@ -10474,7 +10476,8 @@ size_t llama_context::state_seq_read_data(llama_io_read_i & io, llama_seq_id seq
             throw std::runtime_error("inkling fast: sequence out of range");
         }
         inkling_fast_read_state(*inkling_fast, memory.get(), model.vocab, cparams.n_batch, cparams.n_ubatch,
-                                model.hparams.n_pos_per_embd(), io, seq_id);
+                                model.hparams.n_pos_per_embd(), io, seq_id,
+                                (flags & LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) != 0);
         return io.n_bytes();
     }
 

@@ -69,11 +69,14 @@ public:
     // State blob of one sequence: header, token history, batch ends, then per visit slot the used KV rows and the
     // conv history. The caller must have synced the length first (sync_to). dry: size only, the io receives no device
     // data (llama_io_write_dummy). A blob restores into any sequence of an engine of the same shape.
-    bool state_write(llama_io_write_i & io, bool dry, llama_seq_id seq);
+    // partial: conv + SWA ring rows only (no full-attention KV rows); such a blob restores only onto a sequence whose
+    // current token history starts with the blob's history.
+    bool state_write(llama_io_write_i & io, bool dry, llama_seq_id seq, bool partial = false);
 
     // Reads a blob written by state_write() into seq. Validates the whole header before touching device state. On
-    // success *n_out is the restored length; on failure the sequence is reset and false returned.
-    bool state_read(llama_io_read_i & io, llama_seq_id seq, llama_pos * n_out);
+    // success *n_out is the restored length; on failure the sequence is reset and false returned. partial must match
+    // the blob's partial flag; a partial restore keeps the sequence's full-attention KV rows and n_past >= the blob's.
+    bool state_read(llama_io_read_i & io, llama_seq_id seq, llama_pos * n_out, bool partial = false);
 
     // Sets the ggml memory cells of seq (metadata only; the memory is no_alloc with the engine) to exactly positions
     // [0, n_past(seq)), so seq_pos_max / batch position checks agree with the engine.
