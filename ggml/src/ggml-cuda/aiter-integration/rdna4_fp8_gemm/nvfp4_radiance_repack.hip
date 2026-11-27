@@ -31,7 +31,7 @@ __device__ unsigned int g_nvfp4r_bad_scale;
 // qs[s*8+kk] and kk>=8 the HIGH nibble of qs[s*8+kk-8] (ggml-quants.c:605-611), so h=0 takes the low nibbles
 // and h=1 the high nibbles of the same 8 bytes. The word is assembled in registers and stored once.
 __global__ __launch_bounds__(128) void nvfp4r_repack_kernel(const uint8_t* __restrict__ src, int N, int K,
-                                                            float scale2, uint8_t* __restrict__ dst, int w16) {
+                                                            float scale2, uint8_t* __restrict__ dst, int w16, int gs) {
     const int n = blockIdx.x, tid = threadIdx.x;
     const int nb = K / 64, ng = K / 16;
     const uint8_t* row = src + (size_t)n * nb * kNvfp4BlockBytes;
@@ -60,15 +60,15 @@ __global__ __launch_bounds__(128) void nvfp4r_repack_kernel(const uint8_t* __res
         *reinterpret_cast<uint32_t*>(dst + 4 * (w16 ? nvfp4r_w16_word(K, n, g, 8 * h) : nvfp4r_w_word(K, n, g, 8 * h))) = word;
     }
 
-    // Global multiplier: G[n] = scale2 for every row (plan 2.2).
-    if (tid == 0) reinterpret_cast<float*>(G)[nvfp4r_g_index(n)] = scale2;
+    // Global multiplier: G[n] = scale2 for every row (plan 2.2). gs: one scalar per matrix, written by row 0 only.
+    if (tid == 0 && (!gs || n == 0)) reinterpret_cast<float*>(G)[nvfp4r_g_index(n, gs)] = scale2;
 
     // Alignment gaps (after S, and after G up to the per-expert stride) are zero, as in repack_ref.
     if (n == 0) {
         const size_t s_end = nvfp4r_off_s(N, K) + (size_t)ng * N;
         const size_t g_begin = nvfp4r_off_g(N, K);
-        const size_t g_end = g_begin + 4 * (size_t)N;
-        const size_t P = nvfp4r_packed_bytes(N, K);
+        const size_t g_end = g_begin + 4 * nvfp4r_g_count(N, gs);
+        const size_t P = nvfp4r_packed_bytes(N, K, gs);
         for (size_t i = s_end + tid; i < g_begin; i += 128) dst[i] = 0;
         for (size_t i = g_end + tid; i < P; i += 128) dst[i] = 0;
     }
@@ -111,7 +111,7 @@ bool rdna4_nvfp4_radiance_repack(const void* src_blocks, int N, int K, float sca
 
     hipLaunchKernelGGL(nvfp4r_repack_kernel, dim3(N), dim3(128), 0, stream,
                        static_cast<const uint8_t*>(src_blocks), N, K, scale2,
-                       static_cast<uint8_t*>(dst_packed), nvfp4r_w16_env() ? 1 : 0);
+                       static_cast<uint8_t*>(dst_packed), nvfp4r_w16_env() ? 1 : 0, nvfp4r_gs_env() ? 1 : 0);
 
     unsigned int bad = 0;
     if (hipMemcpyAsync(&bad, flag, sizeof bad, hipMemcpyDeviceToHost, stream) != hipSuccess) return false;

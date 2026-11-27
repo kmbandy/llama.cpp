@@ -154,6 +154,10 @@ GGML_BACKEND_API bool ggml_backend_is_cuda(ggml_backend_t backend);
 
 // device buffer
 GGML_BACKEND_API ggml_backend_buffer_type_t ggml_backend_cuda_buffer_type(int device);
+// IKF_TP=2 expert alias of device's default buffer type ("<name>_EXPS", same device and iface); nullptr if device is invalid
+GGML_BACKEND_API ggml_backend_buffer_type_t ggml_backend_cuda_buffer_type_exps_alias(int device);
+// IKF_VR_DENSEBUF: "<device>_DENSE" alias of the default buffer type (same device and iface as the _EXPS alias)
+GGML_BACKEND_API ggml_backend_buffer_type_t ggml_backend_cuda_buffer_type_dense_alias(int device);
 // device buffer of `buft` whose one contiguous VA range is backed by physical chunks of `chunk` bytes
 // (HIP only; nullptr on failure or other builds). Lets TTM evict one chunk instead of the whole buffer.
 GGML_BACKEND_API ggml_backend_buffer_t ggml_backend_cuda_alloc_chunked_buffer(ggml_backend_buffer_type_t buft, size_t size, size_t chunk);

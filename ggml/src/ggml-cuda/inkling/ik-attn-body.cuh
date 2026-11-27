@@ -13,6 +13,7 @@
 #include <hip/hip_fp16.h>
 #include <math.h>
 #include <stdint.h>
+#include <type_traits>
 
 #define IKF_HD      128
 #define IKF_NREL    16
@@ -42,6 +43,50 @@
 #define IKF_PF_RBMAX   160     // max rel_bias window staged in LDS per tile (else read from global)
 #define IKF_PF_SPLIT   4096    // keys per split for prefill (1024 -> 4096 2026-11-23: T=2048 chunks give enough blocks; fewer partials)
 #define IKF_CMBP_WAVES 4
+// Head addressing of an ml8 row. HPB = kv heads per block. HPB = 2: the block layout of inkling-fast.h (block = 2 heads).
+// HPB = 1: one block per kv head, 88 B = [0..63] index nibbles | [64..79] sign bytes | [80..81] fp16 scale | [82..87] pad.
+// 88 is a multiple of 8: every row (NKV * 88) and every head block starts on an 8-byte boundary, so the raw-row loads
+// use 8-byte words (WB = 8) and NU = 11 for NKV 3 / 5, as NKV 8 (84 B blocks forced 4-byte words, NU = 21).
+// Only SC = 2 has HPB = 1. base / idx / sgn / scl give byte offsets from the start of the row (base) or of the block.
+template <int SC, int HPB>
+struct ikf_ml8_hd {
+    static_assert(HPB == 1 || HPB == 2, "ml8: HPB must be 1 or 2");
+    static_assert(HPB == 2 || SC == 2, "ml8: HPB = 1 needs SC = 2");
+    static constexpr int BLK = (HPB == 2) ? ikf_ml8_layout<SC>::BLK : 88;
+    static __device__ __forceinline__ int base(int g) { return (HPB == 2) ? (g >> 1) * BLK : g * BLK; }
+    static __device__ __forceinline__ int idx(int g) { return (HPB == 2) ? ikf_ml8_layout<SC>::IDX + (g & 1) * 64 : 0; }
+    static __device__ __forceinline__ int sgn(int g) { return (HPB == 2) ? ikf_ml8_layout<SC>::SGN + (g & 1) * 16 : 64; }
+    static __device__ __forceinline__ int scl(int g) { return (HPB == 2) ? 2 * ((g & 1) & (SC - 1)) : 80; }
+};
+// NKV-dependent geometry of the ml8 decode bodies (ikf_attn_dec_ml8_body, ikf_attn_wmma_seg_body). NKV = kv heads of the
+// call (default 8 = the full layout, every value below is then the former constant). A row is NKV / HPB blocks of
+// ikf_ml8_hd<SC, HPB>::BLK bytes. WB = word size of the raw-row loads: 8 bytes when the row size allows it, else 4 or 2
+// (NKV = 2 / 6 rows of 164 B are 4-byte aligned only). Loads and LDS stores move whole words of WB bytes.
+template <int NKV, int SC, int HPB = 2>
+struct ikf_ml8_row {
+    static_assert(NKV >= 2 && NKV <= 8 && NKV % HPB == 0, "ml8 decode: NKV must be a multiple of HPB, 2..8");
+    static constexpr int ROW   = (NKV / HPB) * ikf_ml8_hd<SC, HPB>::BLK;   // bytes per position per K (or V)
+    static constexpr int WB    = (ROW % 8 == 0) ? 8 : ((ROW % 4 == 0) ? 4 : 2);
+    static constexpr int UNITS = 16 * (ROW / WB);                       // word units of one 16-slot tile of K (or V) rows
+};
+template <int WB> struct ikf_wordT;
+template <> struct ikf_wordT<8> { typedef uint2 t; };
+template <> struct ikf_wordT<4> { typedef uint32_t t; };
+template <> struct ikf_wordT<2> { typedef uint16_t t; };
+// block geometry of a body: NT waves-of-kv-heads groups (W10: NT = 1). NTHR = 32 lanes x NKV heads x NT.
+// validity mask of the prefetched units: one bit per unit (uint32 up to 32 units, uint64 up to 64)
+template <int NU>
+struct ikf_pfmT { typedef typename std::conditional<(NU <= 32), uint32_t, uint64_t>::type t; };
+template <int NKV, int SC, int NT, int HPB = 2>
+struct ikf_ml8_geo {
+    using Row = ikf_ml8_row<NKV, SC, HPB>;
+    using W   = typename ikf_wordT<Row::WB>::t;
+    static constexpr int NTHR = 32 * NKV * NT;
+    static constexpr int NU   = (2 * Row::UNITS + NTHR - 1) / NTHR;   // word units per thread per tile (K and V)
+    static constexpr int RPN  = (IKF_DEC_RELW * IKF_NREL + NTHR - 1) / NTHR;
+    using PFM = typename ikf_pfmT<NU>::t;
+};
+
 static __device__ __forceinline__ float ikf_bf16_lo(uint32_t w) { return __uint_as_float(w << 16); }
 static __device__ __forceinline__ float ikf_bf16_hi(uint32_t w) { return __uint_as_float(w & 0xffff0000u); }
 
@@ -60,11 +105,14 @@ static __device__ __forceinline__ uint16_t ikf_to_bf16(float f) {
 }
 // fp16 scale number si of an ml8 block (si = 0 for SC = 1; for SC = 2 si = hh gives the scale of kv head 2b + hh).
 // Caller passes si = hh & (SC - 1), which is 0 for SC = 1 and hh for SC = 2 (constant-folded per instantiation).
-static __device__ __forceinline__ float ikf_ml8_scale_at(const uint8_t * blk, int si) {
-    const uint16_t sb = (uint16_t) (blk[2 * si] | (blk[2 * si + 1] << 8));
+static __device__ __forceinline__ float ikf_ml8_scale_b(const uint8_t * p) {
+    const uint16_t sb = (uint16_t) (p[0] | (p[1] << 8));
     __half hs;
     __builtin_memcpy(&hs, &sb, sizeof(uint16_t));
     return __half2float(hs);
+}
+static __device__ __forceinline__ float ikf_ml8_scale_at(const uint8_t * blk, int si) {
+    return ikf_ml8_scale_b(blk + 2 * si);
 }
 // Dequant elements c*8 .. c*8+7 of kv head g from one position's ml8 row (row = its start; ROW = 4*BLK bytes).
 // Head g lives in block g/2 at element offset hh*128 (hh = g&1). Element e of the chunk: j = hh*128 + 8c + e,
@@ -160,7 +208,8 @@ __device__ __forceinline__ void ikf_attn_split_body(const ikf_attn_split_args & 
     const int nt    = min(TT, T - t0);
     const int nq    = IKF_GQA * nt;
     if (ms) {   // sequence of the tile (multi-sequence batches launch TT = 1)
-        const size_t row = ml8 ? (size_t) L::ROW : (size_t) n_kv_head * IKF_HD * sizeof(uint16_t);
+        // ml8 row of n_kv_head heads (2 heads per BLK): L::ROW for 8 heads, half for an IKF_TP=2 4-head shard
+        const size_t row = ml8 ? (size_t) ((n_kv_head >> 1) * L::BLK) : (size_t) n_kv_head * IKF_HD * sizeof(uint16_t);
         const size_t off = (size_t) ms[t0] * cap * row;
         kc = (const uint8_t *) kc + off;
         vc = (const uint8_t *) vc + off;
@@ -204,7 +253,7 @@ __device__ __forceinline__ void ikf_attn_split_body(const ikf_attn_split_args & 
 #pragma unroll
                 for (int e = 0; e < 8; ++e) { kf[e] = 0.0f; vf[e] = 0.0f; }
                 if (p < kend) {
-                    const size_t roff = (size_t)(p % cap) * L::ROW;
+                    const size_t roff = (size_t)(p % cap) * (size_t) ((n_kv_head >> 1) * L::BLK);   // n_kv_head-head row
                     ikf_ml8_chunk8<SC>((const uint8_t *)kc + roff, g, c, lds.sLut[0], kf);
                     ikf_ml8_chunk8<SC>((const uint8_t *)vc + roff, g, c, lds.sLut[1], vf);
                 }
@@ -332,54 +381,74 @@ __device__ __forceinline__ void ikf_attn_split_body(const ikf_attn_split_args & 
 static __device__ __forceinline__ float ikf_xsign(float v, uint32_t neg) {
     return __uint_as_float(__float_as_uint(v) ^ (neg << 31));
 }
-// load raw ml8 rows of the tile starting at slot-position p0 (zero beyond kend), unit u -> (row, 8-byte word)
-template <int SC>
+// load raw ml8 rows of the tile starting at slot-position p0 (zero beyond kend), unit u -> (row, word of G::W)
+template <class G>
 static __device__ __forceinline__ void ikf_dec_issue(const uint8_t * kc, const uint8_t * vc, int cap, int p0, int kend,
-                                                     int tid, uint2 (&pf)[IKF_DEC_NU]) {
-    using L = ikf_ml8_layout<SC>;
-    static_assert(2 * L::UNITS <= IKF_DEC_NU * IKF_DEC_THREADS, "ml8 tile units per thread");
+                                                     int tid, typename G::W (&pf)[G::NU]) {
+    using R = typename G::Row;
+    using W = typename G::W;
+    static_assert(2 * R::UNITS <= G::NU * G::NTHR, "ml8 tile units per thread");
 #pragma unroll
-    for (int i = 0; i < IKF_DEC_NU; ++i) {
-        const int u = tid + i * IKF_DEC_THREADS;
-        pf[i] = make_uint2(0u, 0u);
-        if (u < 2 * L::UNITS) {
-            const int which = u >= L::UNITS;
-            const int uu    = which ? u - L::UNITS : u;
-            const int row   = uu / (L::ROW / 8);
-            const int w     = uu - row * (L::ROW / 8);
+    for (int i = 0; i < G::NU; ++i) {
+        const int u = tid + i * G::NTHR;
+        pf[i] = W{};
+        if (u < 2 * R::UNITS) {
+            const int which = u >= R::UNITS;
+            const int uu    = which ? u - R::UNITS : u;
+            const int row   = uu / (R::ROW / R::WB);
+            const int w     = uu - row * (R::ROW / R::WB);
             const int p     = p0 + row;
             if (p < kend) {
                 const uint8_t * base = which ? vc : kc;
-                pf[i] = *(const uint2 *)(base + (size_t)(p % cap) * L::ROW + (size_t)w * 8);
+                pf[i] = *(const W *)(base + (size_t)(cap > 0 ? p % cap : p) * R::ROW + (size_t)w * R::WB);
             }
         }
     }
 }
-template <int SC>
-static __device__ __forceinline__ void ikf_dec_store(uint8_t * sKr, uint8_t * sVr, const uint2 (&pf)[IKF_DEC_NU], int tid) {
-    using L = ikf_ml8_layout<SC>;
+template <class G>
+static __device__ __forceinline__ void ikf_dec_store(uint8_t * sKr, uint8_t * sVr, const typename G::W (&pf)[G::NU], int tid) {
+    using R = typename G::Row;
 #pragma unroll
-    for (int i = 0; i < IKF_DEC_NU; ++i) {
-        const int u = tid + i * IKF_DEC_THREADS;
-        if (u < 2 * L::UNITS) {
-            const int which = u >= L::UNITS;
-            const int uu    = which ? u - L::UNITS : u;
-            *(uint2 *)((which ? sVr : sKr) + (size_t)uu * 8) = pf[i];
+    for (int i = 0; i < G::NU; ++i) {
+        const int u = tid + i * G::NTHR;
+        if (u < 2 * R::UNITS) {
+            const int which = u >= R::UNITS;
+            const int uu    = which ? u - R::UNITS : u;
+            *(typename G::W *)((which ? sVr : sKr) + (size_t)uu * R::WB) = pf[i];
         }
     }
 }
 // bias window of the tile at p0: dd in [wlo, wlo + wn) covers every valid (row, key) of the tile
+// IKF_ATT_LIVEPLAN (ik-attn.cu ikf_attn): kps < 0 = plan the split length from the live key count of the segment
+// (n keys, 0 .. n-1) with the grid as the split count (ns = gridDim.x). Same rule as the host plan (ikf_attn_plan,
+// dec): per = ceil(n / ns), at least IKF_KTILE, multiple of IKF_KTILE. Empty splits (s * kps >= n) take the existing
+// kstart >= kend path and write their zero partial as before.
+static __device__ __forceinline__ int ikf_live_kps(int n) {
+    int per = (n + (int) gridDim.x - 1) / (int) gridDim.x;
+    if (per < IKF_KTILE) per = IKF_KTILE;
+    return (per + IKF_KTILE - 1) / IKF_KTILE * IKF_KTILE;
+}
+// kps argument decode: kps >= 0 is the host split length (unchanged path). kps < 0 encodes -host_kps: the live split
+// length is used only when it at least halves the host length (2 * live <= host), else host_kps. n = keys of the segment.
+static __device__ __forceinline__ int ikf_kps_resolve(int kps_arg, int n) {
+    if (kps_arg >= 0) return kps_arg;
+    const int hk = -kps_arg;
+    const int lk = ikf_live_kps(n);
+    return 2 * lk <= hk ? lk : hk;
+}
 static __device__ __forceinline__ void ikf_dec_win(int p0, int ptmin, int ptmax, int extent, int & wlo, int & wn) {
     wlo = max(0, ptmin - (p0 + IKF_DEC_KT - 1));
     wn  = min(extent - 1, ptmax - p0) - wlo + 1;
 }
 static __device__ __forceinline__ bool ikf_dec_staged(int wn) { return wn > 0 && wn <= IKF_DEC_RELW; }
-static __device__ __forceinline__ void ikf_dec_relload(const float * rel, int wlo, int wn, int tid, float (&rp)[2]) {
-    rp[0] = 0.0f; rp[1] = 0.0f;
+template <class G>
+static __device__ __forceinline__ void ikf_dec_relload(const float * rel, int wlo, int wn, int tid, float (&rp)[G::RPN]) {
+#pragma unroll
+    for (int k = 0; k < G::RPN; ++k) rp[k] = 0.0f;
     if (ikf_dec_staged(wn)) {
 #pragma unroll
-        for (int k = 0; k < 2; ++k) {
-            const int i = tid + k * IKF_DEC_THREADS;
+        for (int k = 0; k < G::RPN; ++k) {
+            const int i = tid + k * G::NTHR;
             if (i < wn * IKF_NREL) rp[k] = rel[(size_t)(wlo + i / IKF_NREL) * IKF_NREL + i % IKF_NREL];
         }
     }
@@ -407,25 +476,27 @@ struct ikf_attn_dec_ml8_args {
     int kps;
     float scale;
     const int32_t * __restrict__ ms;
+    int k_lo;     // KV spill (full layers): first key considered; 0 = today
+    int k_hi;     // KV spill (full layers): one past last key; <= 0 = unbounded
 };
 
 // LDS of one virtual block of ikf_attn_dec_ml8_kernel (the former __shared__ arrays)
-template <int TT, int SC>
+template <int TT, int SC, int NKV = 8, int HPB = 2>
 struct ikf_attn_dec_ml8_lds {
-    __align__(16) float sQ[(8 * 3 * TT)][IKF_DEC_QLD];
-    float sR[(8 * 3 * TT)][IKF_NREL];
-    __align__(16) uint8_t sKr[IKF_DEC_KT * ikf_ml8_layout<SC>::ROW];
-    __align__(16) uint8_t sVr[IKF_DEC_KT * ikf_ml8_layout<SC>::ROW];
-    float sS[(8 * 3 * TT)][IKF_DEC_KT];
-    float sC[(8 * 3 * TT)];
+    __align__(16) float sQ[(NKV * 3 * TT)][IKF_DEC_QLD];
+    float sR[(NKV * 3 * TT)][IKF_NREL];
+    __align__(16) uint8_t sKr[IKF_DEC_KT * ikf_ml8_row<NKV, SC, HPB>::ROW];
+    __align__(16) uint8_t sVr[IKF_DEC_KT * ikf_ml8_row<NKV, SC, HPB>::ROW];
+    float sS[(NKV * 3 * TT)][IKF_DEC_KT];
+    float sC[(NKV * 3 * TT)];
     float sRel[IKF_DEC_RELW][IKF_NREL];
     float sLut[2][16];
 };
 
-// body of ikf_attn_dec_ml8_kernel<TT, SC> (native block: 256 threads, IKF_DEC_THREADS = RFP_NT)
+// body of ikf_attn_dec_ml8_kernel<TT, SC> (native block: 32 * NKV threads = NKV waves; 256 for NKV = 8)
 // SKIPFIT (TT = 1, multi-sequence table): tokens of a segment with GQA * len <= 16 are left to ikf_attn_seg_wmma_kernel
-template <int TT, int SC, bool SKIPFIT = false>
-__device__ __forceinline__ void ikf_attn_dec_ml8_body(const ikf_attn_dec_ml8_args & ar, const rfp_vb & vb, ikf_attn_dec_ml8_lds<TT, SC> & lds) {
+template <int TT, int SC, bool SKIPFIT = false, int NKV = 8, int HPB = 2>
+__device__ __forceinline__ void ikf_attn_dec_ml8_body(const ikf_attn_dec_ml8_args & ar, const rfp_vb & vb, ikf_attn_dec_ml8_lds<TT, SC, NKV, HPB> & lds) {
     const float * __restrict__ q = ar.q;
     const float * __restrict__ r = ar.r;
     const float * __restrict__ rel_bias = ar.rel_bias;
@@ -445,10 +516,15 @@ __device__ __forceinline__ void ikf_attn_dec_ml8_body(const ikf_attn_dec_ml8_arg
     int kps = ar.kps;
     float scale = ar.scale;
     const int32_t * __restrict__ ms = ar.ms;
+    using G  = ikf_ml8_geo<NKV, SC, 1, HPB>;
+    using W  = typename G::W;
+    constexpr int NTHR = G::NTHR;              // 32 * NKV: one wave per kv head
+    constexpr int ROWN = ikf_ml8_row<NKV, SC, HPB>::ROW;
     constexpr int NR = 3 * TT;                 // query rows per kv head
-    constexpr int R  = 8 * NR;                 // query rows per block (8 kv heads x NR)
+    constexpr int R  = NKV * NR;               // query rows per block (NKV kv heads x NR)
     constexpr int KT = IKF_DEC_KT;
-    using L  = ikf_ml8_layout<SC>;
+    static_assert(KT * 2 * NKV == NTHR, "QK phase: one (key, kv head, dim half) item per thread");
+    using L  = ikf_ml8_hd<SC, HPB>;
 
     const int s    = vb.x;               // key split
     const int t0   = vb.y * TT;          // first token of this tile
@@ -456,7 +532,7 @@ __device__ __forceinline__ void ikf_attn_dec_ml8_body(const ikf_attn_dec_ml8_arg
     const int lane = tid & 31, wv = tid >> 5;  // wv = kv head g in the PV phase
     if (SKIPFIT && ms && ms[2 * IKF_MS_T + t0] * IKF_GQA <= 16) return;   // whole block-uniform: no barrier yet
     if (ms) {   // sequence of the tile (multi-sequence batches launch TT = 1)
-        const size_t off = (size_t) ms[t0] * cap * L::ROW;
+        const size_t off = (size_t) ms[t0] * cap * ROWN;
         kc += off;
         vc += off;
     }
@@ -477,15 +553,18 @@ __device__ __forceinline__ void ikf_attn_dec_ml8_body(const ikf_attn_dec_ml8_arg
             ptmax  = max(ptmax, p);
         }
     }
-    const int kstart = lo_all + s * kps;
-    const int kend   = min(hi_all + 1, kstart + kps);
+    kps = ikf_kps_resolve(kps, hi_all + 1);   // IKF_ATT_LIVEPLAN: host kps, or the live plan when it halves it
+    // KV spill: full layers keep keys k_lo .. k_hi - 1 (k_lo = 0, k_hi <= 0: unchanged)
+    const int kbeg   = !is_swa && ar.k_lo > 0 ? max(lo_all, ar.k_lo) : lo_all;
+    const int kstart = kbeg + s * kps;
+    const int kend   = min(min(hi_all + 1, !is_swa && ar.k_hi > 0 ? ar.k_hi : 0x7fffffff), kstart + kps);
 
-    for (int i = tid; i < R * IKF_HD; i += IKF_DEC_THREADS) {
+    for (int i = tid; i < R * IKF_HD; i += NTHR) {
         const int row = i / IKF_HD, d = i % IKF_HD;
         const int gg = row / NR, j = row % NR, t = t0 + j / 3, h = gg * IKF_GQA + j % 3;
         lds.sQ[row][d] = t < T ? q[((size_t)t * n_head + h) * IKF_HD + d] : 0.0f;
     }
-    for (int i = tid; i < R * IKF_NREL; i += IKF_DEC_THREADS) {
+    for (int i = tid; i < R * IKF_NREL; i += NTHR) {
         const int row = i / IKF_NREL, rr = i % IKF_NREL;
         const int gg = row / NR, j = row % NR, t = t0 + j / 3, h = gg * IKF_GQA + j % 3;
         lds.sR[row][rr] = t < T ? r[((size_t)t * n_head + h) * IKF_NREL + rr] : 0.0f;
@@ -499,25 +578,25 @@ __device__ __forceinline__ void ikf_attn_dec_ml8_body(const ikf_attn_dec_ml8_arg
 #pragma unroll
         for (int i = 0; i < 4; ++i) acc[j][i] = 0.0f;
 
-    uint2 pf[IKF_DEC_NU];
-    float relpf[2];
+    W pf[G::NU];
+    float relpf[G::RPN];
     int wlo_pf = 0, wn_pf = 0;
     if (kstart < kend) {
-        ikf_dec_issue<SC>(kc, vc, cap, kstart, kend, tid, pf);
+        ikf_dec_issue<G>(kc, vc, is_swa ? cap : 0, kstart, kend, tid, pf);
         ikf_dec_win(kstart, ptmin, ptmax, extent, wlo_pf, wn_pf);
-        ikf_dec_relload(rel_bias, wlo_pf, wn_pf, tid, relpf);
+        ikf_dec_relload<G>(rel_bias, wlo_pf, wn_pf, tid, relpf);
     }
     __syncthreads();   // sQ, sR, sLut
 
     for (int p0 = kstart; p0 < kend; p0 += KT) {
         // (a) current tile -> LDS (raw rows, bias window)
-        ikf_dec_store<SC>(lds.sKr, lds.sVr, pf, tid);
+        ikf_dec_store<G>(lds.sKr, lds.sVr, pf, tid);
         const int wlo_s = wlo_pf, wn_s = wn_pf;
         const bool staged = ikf_dec_staged(wn_s);
         if (staged) {
 #pragma unroll
-            for (int k = 0; k < 2; ++k) {
-                const int i = tid + k * IKF_DEC_THREADS;
+            for (int k = 0; k < G::RPN; ++k) {
+                const int i = tid + k * NTHR;
                 if (i < wn_s * IKF_NREL) lds.sRel[i / IKF_NREL][i % IKF_NREL] = relpf[k];
             }
         }
@@ -526,19 +605,18 @@ __device__ __forceinline__ void ikf_attn_dec_ml8_body(const ikf_attn_dec_ml8_arg
         // (b) prefetch the next tile into registers (in flight during (c)-(e))
         const int p1 = p0 + KT;
         if (p1 < kend) {
-            ikf_dec_issue<SC>(kc, vc, cap, p1, kend, tid, pf);
+            ikf_dec_issue<G>(kc, vc, is_swa ? cap : 0, p1, kend, tid, pf);
             ikf_dec_win(p1, ptmin, ptmax, extent, wlo_pf, wn_pf);
-            ikf_dec_relload(rel_bias, wlo_pf, wn_pf, tid, relpf);
+            ikf_dec_relload<G>(rel_bias, wlo_pf, wn_pf, tid, relpf);
         }
 
-        // (c) QK: thread = (key k, kv head gg, dim half)
+        // (c) QK: thread = (key k, kv head gg, dim half); 2 * NKV threads per key
         {
-            const int k = tid >> 4, gg = (tid >> 1) & 7, half = tid & 1;
-            const uint8_t * blk = lds.sKr + k * L::ROW + (gg >> 1) * L::BLK;
-            const int hh = gg & 1;
-            const float fK = ikf_ml8_scale_at(blk, hh & (SC - 1));
-            const uint8_t * qs = blk + L::IDX + hh * 64;
-            const uint8_t * sg = blk + L::SGN + hh * 16;
+            const int k = tid / (2 * NKV), gg = (tid >> 1) % NKV, half = tid & 1;
+            const uint8_t * blk = lds.sKr + k * ROWN + L::base(gg);
+            const float fK = ikf_ml8_scale_b(blk + L::scl(gg));
+            const uint8_t * qs = blk + L::idx(gg);
+            const uint8_t * sg = blk + L::sgn(gg);
             float part[NR];
 #pragma unroll
             for (int j = 0; j < NR; ++j) part[j] = 0.0f;
@@ -624,7 +702,7 @@ __device__ __forceinline__ void ikf_attn_dec_ml8_body(const ikf_attn_dec_ml8_arg
 
         // (e) PV: wave = kv head g, lane = dims 4*lane .. 4*lane+3
         {
-            const int gg = wv, hh = gg & 1;
+            const int gg = wv;
 #pragma unroll
             for (int j = 0; j < NR; ++j) {
                 const float c = lds.sC[gg * NR + j];
@@ -633,11 +711,11 @@ __device__ __forceinline__ void ikf_attn_dec_ml8_body(const ikf_attn_dec_ml8_arg
             }
 #pragma unroll 4
             for (int k = 0; k < KT; ++k) {
-                const uint8_t * blk = lds.sVr + k * L::ROW + (gg >> 1) * L::BLK;
-                const float fV = ikf_ml8_scale_at(blk, hh & (SC - 1));
-                const uint8_t * qb = blk + L::IDX + hh * 64 + 2 * lane;   // dims 4*lane .. +3: bytes 2*lane, 2*lane+1
+                const uint8_t * blk = lds.sVr + k * ROWN + L::base(gg);
+                const float fV = ikf_ml8_scale_b(blk + L::scl(gg));
+                const uint8_t * qb = blk + L::idx(gg) + 2 * lane;   // dims 4*lane .. +3: bytes 2*lane, 2*lane+1
                 const uint32_t b0 = qb[0], b1 = qb[1];
-                const uint32_t sb = (uint32_t)blk[L::SGN + hh * 16 + (lane >> 1)] >> ((lane & 1) * 4);
+                const uint32_t sb = (uint32_t)blk[L::sgn(gg) + (lane >> 1)] >> ((lane & 1) * 4);
                 const float v0 = ikf_xsign(lds.sLut[1][b0 & 0xF], (sb >> 0) & 1u);
                 const float v1 = ikf_xsign(lds.sLut[1][b0 >> 4],  (sb >> 1) & 1u);
                 const float v2 = ikf_xsign(lds.sLut[1][b1 & 0xF], (sb >> 2) & 1u);
@@ -983,6 +1061,8 @@ struct ikf_attn_combine_args {
     int n_head;
     int ns;
     int skipz = 0;   // 1: splits with zero weight (m = -inf) skip their acc load (IKF_ATT_FUSE)
+    const float * __restrict__ x_acc = nullptr;   // KV spill: extra partial, one more split after the ns local ones
+    const float * __restrict__ x_ml = nullptr;
 };
 
 // LDS of one virtual block of ikf_attn_combine_kernel (the former __shared__ arrays)
@@ -1003,6 +1083,10 @@ __device__ __forceinline__ void ikf_attn_combine_body(const ikf_attn_combine_arg
     int n_head = ar.n_head;
     int ns = ar.ns;
     const int skipz = ar.skipz;
+    const float * __restrict__ x_acc = ar.x_acc;
+    const float * __restrict__ x_ml = ar.x_ml;
+    const int hx  = x_acc != nullptr ? 1 : 0;   // KV spill: the extra partial is split index ns
+    const int nse = ns + hx;
     const int b    = vb.x;
     const int t    = b / n_head, h = b % n_head;
     const int tid  = threadIdx.x, lane = tid & 31, wv = tid >> 5;
@@ -1013,6 +1097,9 @@ __device__ __forceinline__ void ikf_attn_combine_body(const ikf_attn_combine_arg
         const size_t idx = ((size_t)tid * T + t) * n_head + h;
         m = ws_ml[idx * 2];
         l = ws_ml[idx * 2 + 1];
+    } else if (hx && tid == ns) {
+        m = x_ml[((size_t)t * n_head + h) * 2];
+        l = x_ml[((size_t)t * n_head + h) * 2 + 1];
     }
     float mx = fmaxf(m, c);
     for (int off = 16; off > 0; off >>= 1) mx = fmaxf(mx, __shfl_xor(mx, off));
@@ -1022,7 +1109,7 @@ __device__ __forceinline__ void ikf_attn_combine_body(const ikf_attn_combine_arg
     for (int w = 0; w < IKF_CMB_THREADS / 32; ++w) M = fmaxf(M, lds.sRed[w]);
 
     float wt = 0.0f;
-    if (tid < ns) {
+    if (tid < nse) {
         wt = (m == -INFINITY) ? 0.0f : expf(m - M);
         lds.sW[tid] = wt;
     }
@@ -1038,11 +1125,12 @@ __device__ __forceinline__ void ikf_attn_combine_body(const ikf_attn_combine_arg
     const int d4 = tid & 31, grp = tid >> 5;
     float4 num = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
 #pragma unroll 8
-    for (int s = grp; s < ns; s += 16) {
+    for (int s = grp; s < nse; s += 16) {
         const float w = lds.sW[s];
         if (skipz && w == 0.0f) continue;   // empty split: acc is 0, the term is 0
-        const size_t idx = ((size_t)s * T + t) * n_head + h;
-        const float4 a = *(const float4 *)(ws_acc + idx * IKF_HD + d4 * 4);
+        const float4 a = s < ns
+            ? *(const float4 *)(ws_acc + (((size_t)s * T + t) * n_head + h) * IKF_HD + d4 * 4)
+            : *(const float4 *)(x_acc + ((size_t)t * n_head + h) * IKF_HD + d4 * 4);
         num.x += w * a.x; num.y += w * a.y; num.z += w * a.z; num.w += w * a.w;
     }
     *(float4 *)&lds.sNum[grp][d4 * 4] = num;
@@ -1163,6 +1251,8 @@ struct ikf_attn_combine_pf_args {
     int T;
     int n_head;
     int ns;
+    const float * __restrict__ x_acc = nullptr;   // KV spill: extra partial (see ikf_attn_combine_args)
+    const float * __restrict__ x_ml = nullptr;
 };
 
 struct ikf_attn_combine_pf_lds {};   // no LDS: wave-per-item kernel, no barriers
@@ -1185,6 +1275,10 @@ __device__ __forceinline__ void ikf_attn_combine_pf_body(const ikf_attn_combine_
     const float c = sink[(size_t) t * n_head + h];
     const size_t stride_s = (size_t) T * n_head;                 // split stride in (t,h) units
     const size_t base_th = (size_t) t * n_head + h;
+    // KV spill: the extra partial (x_acc, x_ml) is a wave-uniform term added after the local splits
+    const bool hx = ar.x_acc != nullptr;
+    const float xm = hx ? ar.x_ml[base_th * 2] : -INFINITY;
+    const float xl = hx ? ar.x_ml[base_th * 2 + 1] : 0.0f;
 
     // pass 1: M = max(c, m_s)
     float mx = c;
@@ -1193,6 +1287,7 @@ __device__ __forceinline__ void ikf_attn_combine_pf_body(const ikf_attn_combine_
     }
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) mx = fmaxf(mx, __shfl_xor(mx, o, 32));
+    if (hx) mx = fmaxf(mx, xm);
     const float M = mx;
 
     // pass 2: den = exp(c - M) + sum_s l_s w_s, w_s = exp(m_s - M) (0 if m_s = -inf)
@@ -1205,6 +1300,7 @@ __device__ __forceinline__ void ikf_attn_combine_pf_body(const ikf_attn_combine_
     }
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) dl += __shfl_xor(dl, o, 32);
+    if (hx) dl += xl * ((xm == -INFINITY) ? 0.0f : expf(xm - M));
     const float den = expf(c - M) + dl;
 
     // pass 3: num[d] = sum_s w_s acc_s[d], 4 splits in flight
@@ -1237,6 +1333,14 @@ __device__ __forceinline__ void ikf_attn_combine_pf_body(const ikf_attn_combine_
         acc.y += wt * v.y;
         acc.z += wt * v.z;
         acc.w += wt * v.w;
+    }
+    if (hx) {
+        const float wx = (xm == -INFINITY) ? 0.0f : expf(xm - M);
+        const float4 v = *reinterpret_cast<const float4 *>(ar.x_acc + base_th * IKF_HD + d0);
+        acc.x += wx * v.x;
+        acc.y += wx * v.y;
+        acc.z += wx * v.z;
+        acc.w += wx * v.w;
     }
 
     const size_t o4 = base_th * IKF_HD + d0;
@@ -1297,6 +1401,8 @@ struct ikf_attn_prefill_args {
     int n_head;
     int kps;
     float scale;
+    int k_lo;     // KV spill (full layers): first key considered; 0 = today
+    int k_hi;     // KV spill (full layers): one past last key; <= 0 = unbounded
 };
 
 // LDS of one virtual block of ikf_attn_prefill_kernel (the former __shared__ arrays)
@@ -1346,8 +1452,10 @@ __device__ __forceinline__ void ikf_attn_prefill_body(const ikf_attn_prefill_arg
         ptmax = max(ptmax, p);
         lo_all = min(lo_all, lo);
     }
-    const int kstart = lo_all + s * kps;
-    const int kend   = min(ptmax + 1, kstart + kps);
+    // KV spill: full layers keep keys k_lo .. k_hi - 1 (k_lo = 0, k_hi <= 0: unchanged)
+    const int kbeg   = !is_swa && ar.k_lo > 0 ? max(lo_all, ar.k_lo) : lo_all;
+    const int kstart = kbeg + s * kps;
+    const int kend   = min(min(ptmax + 1, !is_swa && ar.k_hi > 0 ? ar.k_hi : 0x7fffffff), kstart + kps);
 
     const int lane = tid & 31, wv = tid >> 5;
     const int qc   = lane & 15, half = lane >> 4;
@@ -1395,7 +1503,7 @@ __device__ __forceinline__ void ikf_attn_prefill_body(const ikf_attn_prefill_arg
 #pragma unroll
                 for (int e = 0; e < 8; ++e) { kf[e] = 0.0f; vf[e] = 0.0f; }
                 if (p < kend) {
-                    const size_t roff = (size_t)(p % cap) * L::ROW;
+                    const size_t roff = (size_t)(is_swa ? p % cap : p) * (size_t) ((n_kv_head >> 1) * L::BLK);   // n_kv_head-head row
                     ikf_ml8_chunk8<SC>((const uint8_t *)kc + roff, g, c, lds.sLut[0], kf);
                     ikf_ml8_chunk8<SC>((const uint8_t *)vc + roff, g, c, lds.sLut[1], vf);
                 }
@@ -1403,7 +1511,7 @@ __device__ __forceinline__ void ikf_attn_prefill_body(const ikf_attn_prefill_arg
 #pragma unroll
                 for (int e = 0; e < 8; ++e) { ks[e] = ikf_to_bf16(kf[e]); vs[e] = ikf_to_bf16(vf[e]); }
             } else if (p < kend) {
-                const size_t off = ((size_t)(p % cap) * n_kv_head + g) * IKF_HD + c * 8;
+                const size_t off = ((size_t)(is_swa ? p % cap : p) * n_kv_head + g) * IKF_HD + c * 8;
                 kv = *(const uint4 *)((const uint16_t *)kc + off);
                 vv = *(const uint4 *)((const uint16_t *)vc + off);
             }
@@ -1613,22 +1721,22 @@ static __device__ __forceinline__ uint32_t ikf_sgn4(uint32_t Sw, int e) {
     if (e == 4) return Sw & 0x10101010u;
     return (Sw >> (e - 4)) & 0x10101010u;
 }
-// 4-byte read of an ml8 index run (SC = 2: 4-byte aligned; SC = 1: block base is only 2-byte aligned)
-template <int SC>
+// 4-byte read of an ml8 index run (SC = 2: 4-byte aligned; SC = 1: block base is only 2-byte aligned; HPB = 1: 88 B blocks
+// are 8-byte aligned)
+template <int SC, int HPB = 2>
 static __device__ __forceinline__ uint32_t ikf_ld_idx4(const uint8_t * p) {
-    if (SC == 2) return *(const uint32_t *)p;
+    if (SC == 2 || HPB == 1) return *(const uint32_t *)p;
     return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
 }
 // K A-fragment for lane row = one key (row points at its raw ml8 row), chunk c = dims 8c .. 8c+7 of kv head g.
 // Word q = [f16 of element 2q (low nibble of index byte q), f16 of element 2q+1 (high nibble)], sign bits OR-ed at 15 / 31.
-template <int SC>
+template <int SC, int HPB = 2>
 static __device__ __forceinline__ ikf_h8 ikf_w_kfrag(const uint8_t * row, int g, int c, const ikf_rtab & t) {
-    using L = ikf_ml8_layout<SC>;
-    const uint8_t * blk = row + (g >> 1) * L::BLK;
-    const int hh = g & 1;
-    const uint8_t * qs = blk + L::IDX + hh * 64 + c * 4;
-    const uint32_t sg = blk[L::SGN + hh * 16 + c];
-    const uint32_t B  = ikf_ld_idx4<SC>(qs);                      // byte q = index byte q
+    using L = ikf_ml8_hd<SC, HPB>;
+    const uint8_t * blk = row + L::base(g);
+    const uint8_t * qs = blk + L::idx(g) + c * 4;
+    const uint32_t sg = blk[L::sgn(g) + c];
+    const uint32_t B  = ikf_ld_idx4<SC, HPB>(qs);                 // byte q = index byte q
     uint32_t le, he, lo_, ho;
     ikf_rlut4(B & 0x0F0F0F0Fu, t, le, he);                        // even elements (low nibbles), bytes q
     ikf_rlut4((B >> 4) & 0x0F0F0F0Fu, t, lo_, ho);                // odd elements (high nibbles), bytes q
@@ -1663,17 +1771,18 @@ static __device__ __forceinline__ ikf_h8 ikf_w_vfrag_codes(uint2 cw, const ikf_r
     return __builtin_bit_cast(ikf_h8, w);
 }
 // V A-fragment without the transposed buffer (NT > 1): gathers the 8 codes of dim d from the raw ml8 rows in LDS
-template <int SC>
+template <int NKV, int SC, int HPB = 2>
 static __device__ __forceinline__ ikf_h8 ikf_w_vfrag_direct(const uint8_t * sVr, int krow0, int g, int d, const ikf_rtab & t) {
-    using L = ikf_ml8_layout<SC>;
-    const int hh = g & 1, gb = (g >> 1) * L::BLK;
+    using L = ikf_ml8_hd<SC, HPB>;
+    constexpr int ROWN = ikf_ml8_row<NKV, SC, HPB>::ROW;
+    const int gb = L::base(g);
     uint32_t cb[8];
 #pragma unroll
     for (int j = 0; j < 8; ++j) {
-        const uint8_t * blk = sVr + (krow0 + j) * L::ROW + gb;
-        const uint32_t b   = blk[L::IDX + hh * 64 + (d >> 1)];
+        const uint8_t * blk = sVr + (krow0 + j) * ROWN + gb;
+        const uint32_t b   = blk[L::idx(g) + (d >> 1)];
         const uint32_t nib = (d & 1) ? (b >> 4) : (b & 0xF);
-        const uint32_t sg  = ((uint32_t)blk[L::SGN + hh * 16 + (d >> 3)] >> (d & 7)) & 1u;
+        const uint32_t sg  = ((uint32_t)blk[L::sgn(g) + (d >> 3)] >> (d & 7)) & 1u;
         cb[j] = nib | (sg << 4);
     }
     uint2 cw;
@@ -1687,22 +1796,23 @@ static __device__ __forceinline__ ikf_h8 ikf_w_vfrag_direct(const uint8_t * sVr,
 // Branch-free global loads: every thread issues every load. Units past 2 * UNITS and rows past kend are redirected to a
 // real unit / real key (always in bounds), and pfm (bit i) records which pf[i] are valid; ikf_w_store zeroes the rest.
 // Requires p0 < kend (both call sites guarantee it), so rowc = kend - 1 - p0 is a real key of this tile range.
-template <int NTHR, int NU, int SC>
+template <class G>
 static __device__ __forceinline__ void ikf_w_issue(const uint8_t * kc, const uint8_t * vc, int cap, int p0, int kend,
-                                                   int tid, uint2 (&pf)[NU], uint32_t & pfm) {
-    using L = ikf_ml8_layout<SC>;
-    static_assert(NU <= 32, "pfm holds one bit per unit");
+                                                   int tid, typename G::W (&pf)[G::NU], typename G::PFM & pfm) {
+    using R = typename G::Row;
+    constexpr int NU = G::NU, NTHR = G::NTHR;
+    static_assert(NU <= 64, "pfm holds one bit per unit");
     const int r0 = cap > 0 ? p0 % cap : 0;   // cap == 0: full attention, row = p (no ring)
     pfm = 0u;
 #pragma unroll
     for (int i = 0; i < NU; ++i) {
         const int u       = tid + i * NTHR;
-        const bool valid_u = u < 2 * L::UNITS;
-        const int uc      = valid_u ? u : (2 * L::UNITS - 1);   // clamp to a real unit
-        const int which   = uc >= L::UNITS;
-        const int uu      = which ? uc - L::UNITS : uc;
-        const int row     = uu / (L::ROW / 8);
-        const int w       = uu - row * (L::ROW / 8);
+        const bool valid_u = u < 2 * R::UNITS;
+        const int uc      = valid_u ? u : (2 * R::UNITS - 1);   // clamp to a real unit
+        const int which   = uc >= R::UNITS;
+        const int uu      = which ? uc - R::UNITS : uc;
+        const int row     = uu / (R::ROW / R::WB);
+        const int w       = uu - row * (R::ROW / R::WB);
         const bool inrange = (p0 + row < kend);
         const int rowc    = inrange ? row : (kend - 1 - p0);     // out of range: last key of this tile range
         int rr;
@@ -1710,30 +1820,31 @@ static __device__ __forceinline__ void ikf_w_issue(const uint8_t * kc, const uin
         else if (cap >= IKF_DEC_KT) { rr = r0 + rowc; rr -= (rr >= cap) ? cap : 0; }
         else                        rr = (p0 + rowc) % cap;
         const uint8_t * base = which ? vc : kc;
-        pf[i] = *(const uint2 *)(base + (size_t)rr * L::ROW + (size_t)w * 8);
-        if (valid_u && inrange) pfm |= 1u << i;
+        pf[i] = *(const typename G::W *)(base + (size_t)rr * R::ROW + (size_t)w * R::WB);
+        if (valid_u && inrange) pfm |= (typename G::PFM) 1 << i;
     }
 }
-template <int NTHR, int NU, int SC>
-static __device__ __forceinline__ void ikf_w_store(uint8_t * sKr, uint8_t * sVr, const uint2 (&pf)[NU], uint32_t pfm, int tid) {
-    using L = ikf_ml8_layout<SC>;
+template <class G>
+static __device__ __forceinline__ void ikf_w_store(uint8_t * sKr, uint8_t * sVr, const typename G::W (&pf)[G::NU], typename G::PFM pfm, int tid) {
+    using R = typename G::Row;
+    using W = typename G::W;
 #pragma unroll
-    for (int i = 0; i < NU; ++i) {
-        const int u = tid + i * NTHR;
-        if (u < 2 * L::UNITS) {
-            const int which = u >= L::UNITS;
-            const int uu    = which ? u - L::UNITS : u;
-            const uint2 v = ((pfm >> i) & 1u) ? pf[i] : make_uint2(0u, 0u);
-            *(uint2 *)((which ? sVr : sKr) + (size_t)uu * 8) = v;
+    for (int i = 0; i < G::NU; ++i) {
+        const int u = tid + i * G::NTHR;
+        if (u < 2 * R::UNITS) {
+            const int which = u >= R::UNITS;
+            const int uu    = which ? u - R::UNITS : u;
+            const W v = ((pfm >> i) & 1u) ? pf[i] : W{};
+            *(W *)((which ? sVr : sKr) + (size_t)uu * R::WB) = v;
         }
     }
 }
-template <int NTHR, int RPN>
-static __device__ __forceinline__ void ikf_w_relload(const float * rel, int wlo, int wn, int tid, float (&rp)[RPN]) {
+template <class G>
+static __device__ __forceinline__ void ikf_w_relload(const float * rel, int wlo, int wn, int tid, float (&rp)[G::RPN]) {
 #pragma unroll
-    for (int k = 0; k < RPN; ++k) {
+    for (int k = 0; k < G::RPN; ++k) {
         rp[k] = 0.0f;
-        const int i = tid + k * NTHR;
+        const int i = tid + k * G::NTHR;
         if (ikf_dec_staged(wn) && i < wn * IKF_NREL) rp[k] = rel[(size_t)(wlo + i / IKF_NREL) * IKF_NREL + i % IKF_NREL];
     }
 }
@@ -1759,38 +1870,46 @@ struct ikf_attn_dec_wmma_args {
     int kps;
     float scale;
     const int32_t * __restrict__ ms;
+    int k_lo;     // KV spill (full layers): first key considered; 0 = today
+    int k_hi;     // KV spill (full layers): one past last key; <= 0 = unbounded
 };
 
 // LDS of one virtual block of ikf_attn_dec_wmma_kernel (the former __shared__ arrays)
-template <int SC>
+// NB = 2 tile buffers for HPB = 1 (ping-pong by tile parity, one barrier per tile); 1 otherwise (store, barrier, compute).
+template <int SC, int NKV = 8, int HPB = 2>
 struct ikf_attn_dec_wmma_lds {
-    __align__(16) uint8_t sKr[IKF_DEC_KT * ikf_ml8_layout<SC>::ROW];
-    __align__(16) uint8_t sVr[IKF_DEC_KT * ikf_ml8_layout<SC>::ROW];
-    float sRel[IKF_DEC_RELW][IKF_NREL];
+    static constexpr int NB = (HPB == 1) ? 2 : 1;
+    __align__(16) uint8_t sKr[NB][IKF_DEC_KT * ikf_ml8_row<NKV, SC, HPB>::ROW];
+    __align__(16) uint8_t sVr[NB][IKF_DEC_KT * ikf_ml8_row<NKV, SC, HPB>::ROW];
+    float sRel[NB][IKF_DEC_RELW][IKF_NREL];
     // NT = 1 only: wave-private transposed V codes, [wave = kv head][dim][key] = nibble | sign << 4 (16 keys per tile).
-    // NT > 1 (several waves per kv head) would need 8 * NT copies: does not fit LDS, those bodies read the raw rows.
-    __align__(16) uint8_t sVc[8][IKF_HD][16];
+    // NT > 1 (several waves per kv head) would need NKV * NT copies: does not fit LDS, those bodies read the raw rows.
+    __align__(16) uint8_t sVc[NKV][IKF_HD][16];
 };
+static_assert(sizeof(ikf_attn_dec_wmma_lds<2, 8, 2>) <= RFP_LDS_MAX, "wmma LDS (NKV 8 HPB 2) over the body LDS budget");
+static_assert(sizeof(ikf_attn_dec_wmma_lds<2, 5, 1>) <= RFP_LDS_MAX, "wmma LDS (NKV 5 HPB 1) over the body LDS budget");
+static_assert(sizeof(ikf_attn_dec_wmma_lds<2, 3, 1>) <= RFP_LDS_MAX, "wmma LDS (NKV 3 HPB 1) over the body LDS budget");
 
 // LDS reads of one V-build item (4 keys x 8 dims of this kv head): index dwords I[kk] and sign bytes S[kk]. Reads only.
-template <int SC>
-static __device__ __forceinline__ void ikf_vb_ld(const uint8_t * sVr, int g, int hh, int item, uint32_t (&I)[4], uint32_t (&S)[4]) {
-    using L = ikf_ml8_layout<SC>;
+template <int NKV, int SC, int HPB = 2>
+static __device__ __forceinline__ void ikf_vb_ld(const uint8_t * sVr, int g, int item, uint32_t (&I)[4], uint32_t (&S)[4]) {
+    using L = ikf_ml8_hd<SC, HPB>;
+    constexpr int ROWN = ikf_ml8_row<NKV, SC, HPB>::ROW;
     const int c = item >> 2, kg = item & 3;
 #pragma unroll
     for (int kk = 0; kk < 4; ++kk) {
-        const uint8_t * blk = sVr + (4 * kg + kk) * L::ROW + (g >> 1) * L::BLK;
-        I[kk] = ikf_ld_idx4<SC>(blk + L::IDX + hh * 64 + 4 * c);   // index bytes of dims 8c .. 8c+7
-        S[kk] = blk[L::SGN + hh * 16 + c];                         // sign byte of dims 8c .. 8c+7
+        const uint8_t * blk = sVr + (4 * kg + kk) * ROWN + L::base(g);
+        I[kk] = ikf_ld_idx4<SC, HPB>(blk + L::idx(g) + 4 * c);     // index bytes of dims 8c .. 8c+7
+        S[kk] = blk[L::sgn(g) + c];                                // sign byte of dims 8c .. 8c+7
     }
 }
 
 // segment form of the WMMA verify body: query tokens tb .. tb+tn-1 of the batch (tn * GQA rows <= 16 * NT) against
 // the KV of one sequence, kc / vc already offset to that sequence. ws partials keep the batch token stride ar.T.
-template <int NT, int SC>
+template <int NT, int SC, int NKV = 8, int HPB = 2>
 __device__ __forceinline__ void ikf_attn_wmma_seg_body(const ikf_attn_dec_wmma_args & ar, const uint8_t * __restrict__ kc,
                                                        const uint8_t * __restrict__ vc, int tb, int tn, const rfp_vb & vb,
-                                                       ikf_attn_dec_wmma_lds<SC> & lds, int fold_pn = -1) {
+                                                       ikf_attn_dec_wmma_lds<SC, NKV, HPB> & lds, int fold_pn = -1) {
     const float * __restrict__ q = ar.q;
     const float * __restrict__ r = ar.r;
     const float * __restrict__ rel_bias = ar.rel_bias;
@@ -1807,18 +1926,20 @@ __device__ __forceinline__ void ikf_attn_wmma_seg_body(const ikf_attn_dec_wmma_a
     int n_head = ar.n_head;
     int kps = ar.kps;
     float scale = ar.scale;
-    constexpr int NTHR = 256 * NT;
-    using L = ikf_ml8_layout<SC>;
-    constexpr int NU   = (2 * L::UNITS + NTHR - 1) / NTHR;
-    constexpr int RPN  = (IKF_DEC_RELW * IKF_NREL + NTHR - 1) / NTHR;
+    using G    = ikf_ml8_geo<NKV, SC, NT, HPB>;
+    constexpr int NTHR = G::NTHR;             // 32 * NKV * NT
+    using L = ikf_ml8_hd<SC, HPB>;
+    constexpr int ROWN = ikf_ml8_row<NKV, SC, HPB>::ROW;
+    constexpr int NU   = G::NU;
+    constexpr int RPN  = G::RPN;
     constexpr int KT   = IKF_DEC_KT;          // 16 keys per tile = one WMMA key block
     constexpr bool kVT = (NT == 1);           // V codes through the per-wave transposed buffer (fits LDS only for NT = 1)
+    constexpr bool DB  = (HPB == 1);          // two LDS tile buffers: compute(b), store(b ^ 1), one barrier per tile
 
     const int s    = vb.x;              // key split
     const int tid  = threadIdx.x;
     const int lane = tid & 31, wv = tid >> 5;
-    const int g    = wv & 7, nt = wv >> 3;    // kv head, N tile of query rows
-    const int hh   = g & 1;
+    const int g    = wv % NKV, nt = wv / NKV;  // kv head, N tile of query rows
     const int qc   = lane & 15, half = lane >> 4;
     const int NQ   = IKF_GQA * tn;            // query rows per kv head
     const int j    = 16 * nt + qc;            // query row of this lane
@@ -1836,8 +1957,11 @@ __device__ __forceinline__ void ikf_attn_wmma_seg_body(const ikf_attn_dec_wmma_a
         ptmax = max(ptmax, p);
         lo_all = min(lo_all, lo);
     }
-    int kstart = lo_all + s * kps;
-    int kend   = min(ptmax + 1, kstart + kps);
+    kps = ikf_kps_resolve(kps, ptmax + 1);   // IKF_ATT_LIVEPLAN: host kps, or the live plan when it halves it
+    // KV spill: full layers keep keys k_lo .. k_hi - 1 (k_lo = 0, k_hi <= 0: unchanged)
+    const int kbeg = !is_swa && ar.k_lo > 0 ? max(lo_all, ar.k_lo) : lo_all;
+    int kstart = kbeg + s * kps;
+    int kend   = min(min(ptmax + 1, !is_swa && ar.k_hi > 0 ? ar.k_hi : 0x7fffffff), kstart + kps);
     if (fold_pn >= 0) {   // IKF_ATT_PREPFOLD: keys fold_pn .. ptmax (the segment's new rows) belong to the last split only
         const int dstart = min(fold_pn, lo_all + (vb.gx - 1) * kps);
         if (s == vb.gx - 1) {
@@ -1877,47 +2001,68 @@ __device__ __forceinline__ void ikf_attn_wmma_seg_body(const ikf_attn_dec_wmma_a
 #pragma unroll
         for (int i = 0; i < 8; ++i) oacc[db][i] = 0.0f;
 
-    uint2 pf[NU];
-    uint32_t pfm = 0u;
+    typename G::W pf[NU];
+    typename G::PFM pfm = 0u;
     float relpf[RPN];
     int wlo_pf = 0, wn_pf = 0;
     if (kstart < kend) {
-        ikf_w_issue<NTHR, NU, SC>(kc, vc, is_swa ? cap : 0, kstart, kend, tid, pf, pfm);
+        ikf_w_issue<G>(kc, vc, is_swa ? cap : 0, kstart, kend, tid, pf, pfm);
         ikf_dec_win(kstart, ptmin, ptmax, extent, wlo_pf, wn_pf);
-        ikf_w_relload<NTHR, RPN>(rel_bias, wlo_pf, wn_pf, tid, relpf);
+        ikf_w_relload<G>(rel_bias, wlo_pf, wn_pf, tid, relpf);
+        if constexpr (DB) {   // tile kstart -> buffer 0, the first tile the loop computes
+            ikf_w_store<G>(lds.sKr[0], lds.sVr[0], pf, pfm, tid);
+            if (ikf_dec_staged(wn_pf)) {
+#pragma unroll
+                for (int k = 0; k < RPN; ++k) {
+                    const int i = tid + k * NTHR;
+                    if (i < wn_pf * IKF_NREL) lds.sRel[0][i / IKF_NREL][i % IKF_NREL] = relpf[k];
+                }
+            }
+            __syncthreads();
+        }
     }
 
-    for (int p0 = kstart; p0 < kend; p0 += KT) {
-        // (a) current tile -> LDS
-        ikf_w_store<NTHR, NU, SC>(lds.sKr, lds.sVr, pf, pfm, tid);
-        const int wlo_s = wlo_pf, wn_s = wn_pf;
-        const bool staged = ikf_dec_staged(wn_s);
-        if (staged) {
-#pragma unroll
-            for (int k = 0; k < RPN; ++k) {
-                const int i = tid + k * NTHR;
-                if (i < wn_s * IKF_NREL) lds.sRel[i / IKF_NREL][i % IKF_NREL] = relpf[k];
-            }
-        }
-        __syncthreads();
-
-        // (b) prefetch the next tile (in flight during (c))
+    for (int p0 = kstart, cur = 0; p0 < kend; p0 += KT, cur ^= 1) {
         const int p1 = p0 + KT;
-        if (p1 < kend) {
-            ikf_w_issue<NTHR, NU, SC>(kc, vc, is_swa ? cap : 0, p1, kend, tid, pf, pfm);
-            ikf_dec_win(p1, ptmin, ptmax, extent, wlo_pf, wn_pf);
-            ikf_w_relload<NTHR, RPN>(rel_bias, wlo_pf, wn_pf, tid, relpf);
+        const bool have1 = p1 < kend;
+        const int wlo_s = wlo_pf, wn_s = wn_pf;   // window of tile p0 (set when its loads were issued)
+        const bool staged = ikf_dec_staged(wn_s);
+        const int b = DB ? cur : 0;               // LDS buffer of tile p0
+        if constexpr (DB) {
+            // (b) prefetch tile p1 into registers (in flight during (c)); stored to buffer b ^ 1 after (c)
+            if (have1) {
+                ikf_w_issue<G>(kc, vc, is_swa ? cap : 0, p1, kend, tid, pf, pfm);
+                ikf_dec_win(p1, ptmin, ptmax, extent, wlo_pf, wn_pf);
+                ikf_w_relload<G>(rel_bias, wlo_pf, wn_pf, tid, relpf);
+            }
+        } else {
+            // (a) current tile -> LDS
+            ikf_w_store<G>(lds.sKr[0], lds.sVr[0], pf, pfm, tid);
+            if (staged) {
+#pragma unroll
+                for (int k = 0; k < RPN; ++k) {
+                    const int i = tid + k * NTHR;
+                    if (i < wn_s * IKF_NREL) lds.sRel[0][i / IKF_NREL][i % IKF_NREL] = relpf[k];
+                }
+            }
+            __syncthreads();
+            // (b) prefetch the next tile (in flight during (c))
+            if (have1) {
+                ikf_w_issue<G>(kc, vc, is_swa ? cap : 0, p1, kend, tid, pf, pfm);
+                ikf_dec_win(p1, ptmin, ptmax, extent, wlo_pf, wn_pf);
+                ikf_w_relload<G>(rel_bias, wlo_pf, wn_pf, tid, relpf);
+            }
         }
 
         // (c) WMMA attention for this wave's (kv head g, row tile nt)
         if (active) {
             // V build, item 0 (kVT): LDS reads only, used after the QK phase
             uint32_t VI[2][4], VS[2][4];
-            if (kVT) ikf_vb_ld<SC>(lds.sVr, g, hh, lane, VI[0], VS[0]);
+            if (kVT) ikf_vb_ld<NKV, SC, HPB>(lds.sVr[b], g, lane, VI[0], VS[0]);
             // fp16 scales of this wave's head: lane l holds the scales of key (l & 15); the logit loop and the V fold take
             // key 8*half + i from the lane that holds it (same float values as reading them from LDS per element)
-            const float ks_l = ikf_ml8_scale_at(lds.sKr + (lane & 15) * L::ROW + (g >> 1) * L::BLK, g & (SC - 1));
-            const float vs_l = ikf_ml8_scale_at(lds.sVr + (lane & 15) * L::ROW + (g >> 1) * L::BLK, g & (SC - 1));
+            const float ks_l = ikf_ml8_scale_b(lds.sKr[b] + (lane & 15) * ROWN + L::base(g) + L::scl(g));
+            const float vs_l = ikf_ml8_scale_b(lds.sVr[b] + (lane & 15) * ROWN + L::base(g) + L::scl(g));
             float ksc[8], vsc[8];
 #pragma unroll
             for (int i = 0; i < 8; ++i) {
@@ -1929,7 +2074,7 @@ __device__ __forceinline__ void ikf_attn_wmma_seg_body(const ikf_attn_dec_wmma_a
             for (int i = 0; i < 8; ++i) sacc[i] = 0.0f;
 #pragma unroll
             for (int kk = 0; kk < 8; ++kk) {
-                const ikf_h8 af = ikf_w_kfrag<SC>(lds.sKr + qc * L::ROW, g, 2 * kk + half, tK);
+                const ikf_h8 af = ikf_w_kfrag<SC, HPB>(lds.sKr[b] + qc * ROWN, g, 2 * kk + half, tK);
                 sacc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(af, qf[kk], sacc);
             }
             // logits of keys p0 + 8*half + i for row j; bias unscaled
@@ -1946,17 +2091,17 @@ __device__ __forceinline__ void ikf_attn_wmma_seg_body(const ikf_attn_dec_wmma_a
                     xv = scale * ksc[i] * sacc[i];
                     const int dd = pt - p;                           // >= 0
                     if (dd < extent) {
-                        float b = 0.0f;
+                        float bsum = 0.0f;
                         if (staged) {
-                            const float * rb = &lds.sRel[dd - wlo_s][0];
+                            const float * rb = &lds.sRel[b][dd - wlo_s][0];
 #pragma unroll
-                            for (int rr = 0; rr < IKF_NREL; ++rr) b += rv[rr] * rb[rr];
+                            for (int rr = 0; rr < IKF_NREL; ++rr) bsum += rv[rr] * rb[rr];
                         } else {
                             const float * rb = rel_bias + (size_t)dd * IKF_NREL;
 #pragma unroll
-                            for (int rr = 0; rr < IKF_NREL; ++rr) b += rv[rr] * rb[rr];
+                            for (int rr = 0; rr < IKF_NREL; ++rr) bsum += rv[rr] * rb[rr];
                         }
-                        xv += b;
+                        xv += bsum;
                     }
                 }
                 x[i] = xv;
@@ -1988,7 +2133,7 @@ __device__ __forceinline__ void ikf_attn_wmma_seg_body(const ikf_attn_dec_wmma_a
                 // V build (wave-private sVc[g]): transposed codes and signs, stored to LDS. The first fence orders this
                 // wave's PV reads of the previous tile's sVc before the stores; the second orders the stores before this
                 // tile's PV reads.
-                ikf_vb_ld<SC>(lds.sVr, g, hh, lane + 32, VI[1], VS[1]);
+                ikf_vb_ld<NKV, SC, HPB>(lds.sVr[b], g, lane + 32, VI[1], VS[1]);
                 asm volatile("s_wait_dscnt 0x0" ::: "memory");   // this wave's LDS ops done (not the in-flight global prefetch)
                 __builtin_amdgcn_wave_barrier();
 #pragma unroll
@@ -2020,8 +2165,21 @@ __device__ __forceinline__ void ikf_attn_wmma_seg_body(const ikf_attn_dec_wmma_a
             for (int db = 0; db < 8; ++db) {
                 const ikf_h8 vf = kVT
                     ? ikf_w_vfrag_codes(*(const uint2 *)&lds.sVc[kVT ? g : 0][16 * db + qc][8 * half], tV)
-                    : ikf_w_vfrag_direct<SC>(lds.sVr, 8 * half, g, 16 * db + qc, tV);
+                    : ikf_w_vfrag_direct<NKV, SC, HPB>(lds.sVr[b], 8 * half, g, 16 * db + qc, tV);
                 oacc[db] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(vf, pb, oacc[db]);
+            }
+        }
+        if constexpr (DB) {
+            // (d) prefetched tile p1 -> buffer b ^ 1 (its last readers passed the barrier of the previous tile)
+            if (have1) {
+                ikf_w_store<G>(lds.sKr[b ^ 1], lds.sVr[b ^ 1], pf, pfm, tid);
+                if (ikf_dec_staged(wn_pf)) {
+#pragma unroll
+                    for (int k = 0; k < RPN; ++k) {
+                        const int i = tid + k * NTHR;
+                        if (i < wn_pf * IKF_NREL) lds.sRel[b ^ 1][i / IKF_NREL][i % IKF_NREL] = relpf[k];
+                    }
+                }
             }
         }
         __syncthreads();
@@ -2046,14 +2204,423 @@ __device__ __forceinline__ void ikf_attn_wmma_seg_body(const ikf_attn_dec_wmma_a
 
 // body of ikf_attn_dec_wmma_kernel<NT, SC> (native block: 256 * NT threads; NT = 1 only fits the 256-thread runner)
 // single-sequence batch: the whole batch is one segment. ms (if any) selects the sequence of token 0.
-template <int NT, int SC>
-__device__ __forceinline__ void ikf_attn_dec_wmma_body(const ikf_attn_dec_wmma_args & ar, const rfp_vb & vb, ikf_attn_dec_wmma_lds<SC> & lds) {
+template <int NT, int SC, int NKV = 8, int HPB = 2>
+__device__ __forceinline__ void ikf_attn_dec_wmma_body(const ikf_attn_dec_wmma_args & ar, const rfp_vb & vb, ikf_attn_dec_wmma_lds<SC, NKV, HPB> & lds) {
     const uint8_t * kc = ar.kc;
     const uint8_t * vc = ar.vc;
     if (ar.ms) {
-        const size_t off = (size_t) ar.ms[0] * ar.cap * ikf_ml8_layout<SC>::ROW;
+        const size_t off = (size_t) ar.ms[0] * ar.cap * ikf_ml8_row<NKV, SC, HPB>::ROW;
         kc += off;
         vc += off;
     }
-    ikf_attn_wmma_seg_body<NT, SC>(ar, kc, vc, 0, ar.T, vb, lds);
+    ikf_attn_wmma_seg_body<NT, SC, NKV, HPB>(ar, kc, vc, 0, ar.T, vb, lds);
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// kv_hpb = 1 WMMA decode (NKV 3 / 5): G groups of NKV waves per block (one wave per kv head and group). Each iteration
+// stages 16 * G keys with ONE barrier; group gr computes the 16-key tile gr of the iteration with its own online-softmax
+// state. At the end the G group states of each (kv head, row) merge by exact log-sum-exp into the one partial of the split
+// (same ws layout as before, so ikf_attn_combine_only is unchanged). The split is padded to whole iterations: tiles past
+// kend are skipped (no keys: the partial is unaffected).
+// ---------------------------------------------------------------------------------------------------------------------
+template <int NKV, int HPB>
+struct ikf_grp {
+    static constexpr int G = (HPB == 1) ? ((NKV == 5) ? 2 : 3) : 1;
+};
+template <int NKV, int SC, int HPB>
+struct ikf_grp_geo {
+    static_assert(HPB == 1 && (NKV == 3 || NKV == 5), "ikf_grp_geo: HPB 1, NKV 3 or 5");
+    static constexpr int G     = ikf_grp<NKV, HPB>::G;
+    using Row = ikf_ml8_row<NKV, SC, HPB>;
+    using W   = typename ikf_wordT<Row::WB>::t;
+    static constexpr int NTHR  = 32 * NKV * G;
+    static constexpr int ROWS  = 16 * G;                       // keys staged per barrier
+    static constexpr int RELW  = ROWS + 16;                    // rel-bias window capacity (keys)
+    static constexpr int UNITS = ROWS * (Row::ROW / Row::WB);  // word units of one K (or V) stage
+    static constexpr int NU    = (2 * UNITS + NTHR - 1) / NTHR;
+    static constexpr int RPN   = (RELW * IKF_NREL + NTHR - 1) / NTHR;
+    using PFM = typename ikf_pfmT<NU>::t;
+};
+
+// LDS of ikf_attn_grp_body: the tile stage (union with the merge accumulator, which reuses it after the last barrier),
+// and the small per-(group, head, row) merge state.
+template <int SC, int NKV, int HPB>
+struct ikf_attn_grp_lds {
+    using GG = ikf_grp_geo<NKV, SC, HPB>;
+    static constexpr int G = GG::G;
+    static constexpr int ROWN = ikf_ml8_row<NKV, SC, HPB>::ROW;
+    union {
+        struct {
+            __align__(16) uint8_t sKr[GG::ROWS][ROWN];
+            __align__(16) uint8_t sVr[GG::ROWS][ROWN];
+            float sRel[GG::RELW][IKF_NREL];
+            __align__(16) uint8_t sVc[NKV * G][IKF_HD][16];   // per-wave V codes (kVT)
+        } t;
+        __align__(16) float sAcc[NKV][16][IKF_HD];            // merge accumulator (after the loop)
+    } u;
+    float sMs[G][NKV][16];   // m per (group, kv head, row); sMs[0] holds the merged m afterwards
+    float sLs[G][NKV][16];   // l per (group, kv head, row); sLs[0] holds the merged l afterwards
+    float sWg[G][NKV][16];   // merge weights exp(m_g - M)
+};
+static_assert(sizeof(ikf_attn_grp_lds<2, 5, 1>) <= RFP_LDS_MAX, "grp LDS (NKV 5) over the body LDS budget");
+static_assert(sizeof(ikf_attn_grp_lds<2, 3, 1>) <= RFP_LDS_MAX, "grp LDS (NKV 3) over the body LDS budget");
+
+// window of the keys p0 .. p0 + span - 1 (ikf_dec_win for span = 16 * G)
+static __device__ __forceinline__ void ikf_grp_win(int p0, int span, int ptmin, int ptmax, int extent, int & wlo, int & wn) {
+    wlo = max(0, ptmin - (p0 + span - 1));
+    wn  = min(extent - 1, ptmax - p0) - wlo + 1;
+}
+template <class GG>
+static __device__ __forceinline__ void ikf_gw_issue(const uint8_t * kc, const uint8_t * vc, int cap, int p0, int kend, int tid,
+                                                    typename GG::W (&pf)[GG::NU], typename GG::PFM & pfm) {
+    using R = typename GG::Row;
+    constexpr int NU = GG::NU, NTHR = GG::NTHR, ROWS = GG::ROWS;
+    constexpr int UPR = R::ROW / R::WB, UN = ROWS * UPR;
+    static_assert(NU <= 64, "pfm holds one bit per unit");
+    const int r0 = cap > 0 ? p0 % cap : 0;   // cap == 0: full attention, row = p (no ring)
+    pfm = 0u;
+#pragma unroll
+    for (int i = 0; i < NU; ++i) {
+        const int u        = tid + i * NTHR;
+        const bool valid_u = u < 2 * UN;
+        const int uc       = valid_u ? u : (2 * UN - 1);
+        const int which    = uc >= UN;
+        const int uu       = which ? uc - UN : uc;
+        const int row      = uu / UPR;
+        const int w        = uu - row * UPR;
+        const bool inrange = (p0 + row < kend);
+        const int rowc     = inrange ? row : (kend - 1 - p0);
+        int rr;
+        if (cap == 0)               rr = p0 + rowc;
+        else if (cap >= ROWS)     { rr = r0 + rowc; rr -= (rr >= cap) ? cap : 0; }
+        else                        rr = (p0 + rowc) % cap;
+        const uint8_t * base = which ? vc : kc;
+        pf[i] = *(const typename GG::W *)(base + (size_t)rr * R::ROW + (size_t)w * R::WB);
+        if (valid_u && inrange) pfm |= (typename GG::PFM) 1 << i;
+    }
+}
+template <class GG>
+static __device__ __forceinline__ void ikf_gw_store(uint8_t * sKr, uint8_t * sVr, const typename GG::W (&pf)[GG::NU],
+                                                    typename GG::PFM pfm, int tid) {
+    using R = typename GG::Row;
+    using W = typename GG::W;
+    constexpr int UPR = R::ROW / R::WB, UN = GG::ROWS * UPR;
+#pragma unroll
+    for (int i = 0; i < GG::NU; ++i) {
+        const int u = tid + i * GG::NTHR;
+        if (u < 2 * UN) {
+            const int which = u >= UN;
+            const int uu    = which ? u - UN : u;
+            const W v = ((pfm >> i) & 1u) ? pf[i] : W{};
+            *(W *)((which ? sVr : sKr) + (size_t)uu * R::WB) = v;
+        }
+    }
+}
+template <class GG>
+static __device__ __forceinline__ void ikf_gw_relload(const float * rel, int wlo, int wn, int tid, float (&rp)[GG::RPN]) {
+#pragma unroll
+    for (int k = 0; k < GG::RPN; ++k) {
+        rp[k] = 0.0f;
+        const int i = tid + k * GG::NTHR;
+        if (wn > 0 && wn <= GG::RELW && i < wn * IKF_NREL) rp[k] = rel[(size_t)(wlo + i / IKF_NREL) * IKF_NREL + i % IKF_NREL];
+    }
+}
+
+// body of the kv_hpb = 1 WMMA decode split (single sequence, T <= 4: one 16-row N tile, NQ = 3 T rows per kv head)
+template <int SC, int NKV>
+__device__ __forceinline__ void ikf_attn_grp_body(const ikf_attn_dec_wmma_args & ar, const rfp_vb & vb, ikf_attn_grp_lds<SC, NKV, 1> & lds) {
+    constexpr int HPB = 1;
+    using GG = ikf_grp_geo<NKV, SC, HPB>;
+    constexpr int G = GG::G, NTHR = GG::NTHR, ROWS = GG::ROWS, RELW = GG::RELW, RPN = GG::RPN, NU = GG::NU;
+    constexpr int ROWN = ikf_ml8_row<NKV, SC, HPB>::ROW;
+    constexpr bool kVT = true;
+    using L = ikf_ml8_hd<SC, HPB>;
+    const float * __restrict__ q = ar.q;
+    const float * __restrict__ r = ar.r;
+    const float * __restrict__ rel_bias = ar.rel_bias;
+    const uint8_t * __restrict__ kc = ar.kc;
+    const uint8_t * __restrict__ vc = ar.vc;
+    const uint8_t * __restrict__ lut_k = ar.lut_k;
+    const uint8_t * __restrict__ lut_v = ar.lut_v;
+    const int32_t * __restrict__ pos = ar.pos;
+    float * __restrict__ ws_acc = ar.ws_acc;
+    float * __restrict__ ws_ml = ar.ws_ml;
+    const int T = ar.T;
+    const int cap = ar.cap;
+    const int is_swa = ar.is_swa;
+    const int window = ar.window;
+    const int extent = ar.extent;
+    const int n_head = ar.n_head;
+    const int kps = ar.kps;
+    const float scale = ar.scale;
+
+    const int s    = vb.x;                      // key split
+    const int tid  = threadIdx.x;
+    const int lane = tid & 31, wv = tid >> 5;
+    const int grp  = wv / NKV, g = wv % NKV;    // group, kv head
+    const int qc   = lane & 15, half = lane >> 4;
+    const int NQ   = IKF_GQA * T;               // query rows per kv head
+    const bool vt  = qc < NQ;
+    const int tk   = vt ? qc / IKF_GQA : 0;    // token of this row
+    const int hq   = g * IKF_GQA + (vt ? qc % IKF_GQA : 0);
+
+    int ptmin = 0x7fffffff, ptmax = -1, lo_all = 0x7fffffff;
+    for (int tt = 0; tt < T; ++tt) {
+        const int p  = pos[tt];
+        const int lo = is_swa ? max(0, p - window + 1) : 0;
+        ptmin = min(ptmin, p);
+        ptmax = max(ptmax, p);
+        lo_all = min(lo_all, lo);
+    }
+    // KV spill: full layers keep keys k_lo .. k_hi - 1 (k_lo = 0, k_hi <= 0: unchanged)
+    const int kbeg   = !is_swa && ar.k_lo > 0 ? max(lo_all, ar.k_lo) : lo_all;
+    const int kstart = kbeg + s * kps;
+    const int kend   = min(min(ptmax + 1, !is_swa && ar.k_hi > 0 ? ar.k_hi : 0x7fffffff), kstart + kps);
+
+    const int ta_c = vt ? tk : 0;
+    const int pt_r = pos[ta_c];
+    const int pt  = vt ? pt_r : -1;
+    const int lo  = (vt && is_swa) ? max(0, pt - window + 1) : 0;
+
+    const float * rrow = r + ((size_t)ta_c * n_head + hq) * IKF_NREL;
+    const float * qrow = q + ((size_t)ta_c * n_head + hq) * IKF_HD;
+    ikf_h8 qf[8];
+#pragma unroll
+    for (int kk = 0; kk < 8; ++kk) {
+        const float4 qa = *(const float4 *)(qrow + 16 * kk + 8 * half);
+        const float4 qb = *(const float4 *)(qrow + 16 * kk + 8 * half + 4);
+        const float v[8] = { qa.x, qa.y, qa.z, qa.w, qb.x, qb.y, qb.z, qb.w };
+        float vm[8];
+#pragma unroll
+        for (int e = 0; e < 8; ++e) vm[e] = vt ? v[e] : 0.0f;
+        qf[kk] = ikf_w_pack(vm);
+    }
+
+    const ikf_rtab tK = ikf_rtab_make(lut_k);
+    const ikf_rtab tV = ikf_rtab_make(lut_v);
+
+    float m_run = -INFINITY, l_run = 0.0f;
+    ikf_f8 oacc[8];
+#pragma unroll
+    for (int db = 0; db < 8; ++db)
+#pragma unroll
+        for (int i = 0; i < 8; ++i) oacc[db][i] = 0.0f;
+
+    // iterations: ROWS keys each; the last one may be partial (tiles past kend are masked / skipped)
+    const int niter = (kend > kstart) ? (kend - kstart + ROWS - 1) / ROWS : 0;   // block-uniform
+    typename GG::W pf[NU];
+    typename GG::PFM pfm = 0u;
+    float relpf[RPN];
+    int wlo_pf = 0, wn_pf = 0;
+    if (niter > 0) {
+        ikf_gw_issue<GG>(kc, vc, is_swa ? cap : 0, kstart, kend, tid, pf, pfm);
+        ikf_grp_win(kstart, ROWS, ptmin, ptmax, extent, wlo_pf, wn_pf);
+        ikf_gw_relload<GG>(rel_bias, wlo_pf, wn_pf, tid, relpf);
+    }
+
+    for (int it = 0; it < niter; ++it) {
+        const int p0 = kstart + it * ROWS;
+        // (a) this iteration's ROWS keys -> LDS
+        ikf_gw_store<GG>(&lds.u.t.sKr[0][0], &lds.u.t.sVr[0][0], pf, pfm, tid);
+        const int wlo_s = wlo_pf, wn_s = wn_pf;
+        const bool staged = wn_s > 0 && wn_s <= RELW;
+        if (staged) {
+#pragma unroll
+            for (int k = 0; k < RPN; ++k) {
+                const int i = tid + k * NTHR;
+                if (i < wn_s * IKF_NREL) lds.u.t.sRel[i / IKF_NREL][i % IKF_NREL] = relpf[k];
+            }
+        }
+        __syncthreads();
+
+        // (b) prefetch the next iteration (in flight during (c))
+        if (it + 1 < niter) {
+            ikf_gw_issue<GG>(kc, vc, is_swa ? cap : 0, p0 + ROWS, kend, tid, pf, pfm);
+            ikf_grp_win(p0 + ROWS, ROWS, ptmin, ptmax, extent, wlo_pf, wn_pf);
+            ikf_gw_relload<GG>(rel_bias, wlo_pf, wn_pf, tid, relpf);
+        }
+
+        // (c) this wave's 16-key tile of the iteration: group grp, kv head g
+        const int kt0 = p0 + 16 * grp;
+        const uint8_t * sKrG = &lds.u.t.sKr[16 * grp][0];
+        const uint8_t * sVrG = &lds.u.t.sVr[16 * grp][0];
+        if (kt0 < kend) {   // this wave's tile (empty tiles past kend are skipped)
+            // V build, item 0 (kVT): LDS reads only, used after the QK phase
+            uint32_t VI[2][4], VS[2][4];
+            if (kVT) ikf_vb_ld<NKV, SC, HPB>(sVrG, g, lane, VI[0], VS[0]);
+            // fp16 scales of this wave's head: lane l holds the scales of key (l & 15); the logit loop and the V fold take
+            // key 8*half + i from the lane that holds it (same float values as reading them from LDS per element)
+            const float ks_l = ikf_ml8_scale_b(sKrG + (lane & 15) * ROWN + L::base(g) + L::scl(g));
+            const float vs_l = ikf_ml8_scale_b(sVrG + (lane & 15) * ROWN + L::base(g) + L::scl(g));
+            float ksc[8], vsc[8];
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                ksc[i] = __shfl(ks_l, 8 * half + i);
+                vsc[i] = __shfl(vs_l, 8 * half + i);
+            }
+            ikf_f8 sacc;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) sacc[i] = 0.0f;
+#pragma unroll
+            for (int kk = 0; kk < 8; ++kk) {
+                const ikf_h8 af = ikf_w_kfrag<SC, HPB>(sKrG + qc * ROWN, g, 2 * kk + half, tK);
+                sacc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(af, qf[kk], sacc);
+            }
+            // logits of keys kt0 + 8*half + i for row j; bias unscaled
+            float rv[IKF_NREL];   // unconditional load; used only when vt
+#pragma unroll
+            for (int rr = 0; rr < IKF_NREL; ++rr) rv[rr] = rrow[rr];
+            float x[8];
+            float mloc = -INFINITY;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int p = kt0 + 8 * half + i;
+                float xv = -INFINITY;
+                if (vt && p < kend && p >= lo && p <= pt) {
+                    xv = scale * ksc[i] * sacc[i];
+                    const int dd = pt - p;                           // >= 0
+                    if (dd < extent) {
+                        float bsum = 0.0f;
+                        if (staged) {
+                            const float * rb = &lds.u.t.sRel[dd - wlo_s][0];
+#pragma unroll
+                            for (int rr = 0; rr < IKF_NREL; ++rr) bsum += rv[rr] * rb[rr];
+                        } else {
+                            const float * rb = rel_bias + (size_t)dd * IKF_NREL;
+#pragma unroll
+                            for (int rr = 0; rr < IKF_NREL; ++rr) bsum += rv[rr] * rb[rr];
+                        }
+                        xv += bsum;
+                    }
+                }
+                x[i] = xv;
+                mloc = fmaxf(mloc, xv);
+            }
+            // online softmax; row j lives in lanes qc and qc + 16
+            mloc = fmaxf(mloc, __shfl_xor(mloc, 16));
+            const float mnew = fmaxf(m_run, mloc);
+            const float corr = (mnew == -INFINITY) ? 1.0f : expf(m_run - mnew);
+            float pv[8];
+            float psum = 0.0f;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                pv[i] = (mnew == -INFINITY) ? 0.0f : expf(x[i] - mnew);
+                psum += pv[i];
+            }
+            l_run = l_run * corr + psum;
+            m_run = mnew;
+#pragma unroll
+            for (int db = 0; db < 8; ++db)
+#pragma unroll
+                for (int i = 0; i < 8; ++i) oacc[db][i] *= corr;
+
+            // O^T[dim][row] += V^T[dim][key] . P^T[key][row], P folded with the V block scale
+#pragma unroll
+            for (int i = 0; i < 8; ++i) pv[i] *= vsc[i];       // V block scale folded into P
+            const ikf_h8 pb = ikf_w_pack(pv);
+            if (kVT) {
+                // V build (wave-private sVc[g]): transposed codes and signs, stored to LDS. The first fence orders this
+                // wave's PV reads of the previous tile's sVc before the stores; the second orders the stores before this
+                // tile's PV reads.
+                ikf_vb_ld<NKV, SC, HPB>(sVrG, g, lane + 32, VI[1], VS[1]);
+                asm volatile("s_wait_dscnt 0x0" ::: "memory");   // this wave's LDS ops done (not the in-flight global prefetch)
+                __builtin_amdgcn_wave_barrier();
+#pragma unroll
+                for (int it = 0; it < 2; ++it) {
+                    const int item = lane + 32 * it;          // 64 items: chunk c (8 dims) x key group kg (4 keys)
+                    const int c = item >> 2, kg = item & 3;
+                    // even dims (low nibbles) and odd dims (high nibbles) of the 4 keys, byte-transposed: TE[b] / TO[b] byte kk
+                    // = dim 2b / 2b+1 code of key kk
+                    uint32_t E[4], O[4], TE[4], TO[4];
+#pragma unroll
+                    for (int kk = 0; kk < 4; ++kk) {
+                        E[kk] = VI[it][kk] & 0x0F0F0F0Fu;
+                        O[kk] = (VI[it][kk] >> 4) & 0x0F0F0F0Fu;
+                    }
+                    ikf_tr4_bytes(E[0], E[1], E[2], E[3], TE[0], TE[1], TE[2], TE[3]);
+                    ikf_tr4_bytes(O[0], O[1], O[2], O[3], TO[0], TO[1], TO[2], TO[3]);
+                    // Sw byte kk = sign byte of key kk; ikf_sgn4(Sw, e) puts sign bit e of each key at bit 4 of its byte
+                    const uint32_t Sw = VS[it][0] | (VS[it][1] << 8) | (VS[it][2] << 16) | (VS[it][3] << 24);
+#pragma unroll
+                    for (int b = 0; b < 4; ++b) {   // dim 2b (low nibble) and dim 2b+1 (high nibble) of 4 keys in one dword
+                        *(uint32_t *)&lds.u.t.sVc[wv][8 * c + 2 * b][4 * kg]     = TE[b] | ikf_sgn4(Sw, 2 * b);
+                        *(uint32_t *)&lds.u.t.sVc[wv][8 * c + 2 * b + 1][4 * kg] = TO[b] | ikf_sgn4(Sw, 2 * b + 1);
+                    }
+                }
+                asm volatile("s_wait_dscnt 0x0" ::: "memory");   // this wave's LDS ops done (not the in-flight global prefetch)
+                __builtin_amdgcn_wave_barrier();
+            }
+#pragma unroll
+            for (int db = 0; db < 8; ++db) {
+                const ikf_h8 vf = kVT
+                    ? ikf_w_vfrag_codes(*(const uint2 *)&lds.u.t.sVc[wv][16 * db + qc][8 * half], tV)
+                    : ikf_w_vfrag_direct<NKV, SC, HPB>(sVrG, 8 * half, g, 16 * db + qc, tV);
+                oacc[db] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(vf, pb, oacc[db]);
+            }
+        }
+        __syncthreads();
+    }
+
+    // merge: group states of each (kv head, row) by exact log-sum-exp (groups in fixed order)
+    const float l_tot = l_run + __shfl_xor(l_run, 16);   // both halves of row qc
+    __syncthreads();                                     // tile reads done: the union is reused below
+    if (half == 0) {
+        lds.sMs[grp][g][qc] = m_run;
+        lds.sLs[grp][g][qc] = l_tot;
+    }
+    __syncthreads();
+    if (tid < NKV * 16) {
+        const int gg = tid >> 4, qq = tid & 15;
+        float M = -INFINITY;
+#pragma unroll
+        for (int gr = 0; gr < G; ++gr) M = fmaxf(M, lds.sMs[gr][gg][qq]);
+        float Lm = 0.0f;
+#pragma unroll
+        for (int gr = 0; gr < G; ++gr) {
+            const float mg = lds.sMs[gr][gg][qq];
+            const float w  = (mg == -INFINITY) ? 0.0f : expf(mg - M);
+            lds.sWg[gr][gg][qq] = w;
+            Lm += w * lds.sLs[gr][gg][qq];
+        }
+        lds.sMs[0][gg][qq] = M;
+        lds.sLs[0][gg][qq] = Lm;
+    }
+    __syncthreads();
+#pragma unroll
+    for (int gr = 0; gr < G; ++gr) {
+        if (grp == gr) {
+            const float w = lds.sWg[gr][g][qc];
+#pragma unroll
+            for (int db = 0; db < 8; ++db)
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    float * dst = &lds.u.sAcc[g][qc][16 * db + 8 * half + i];
+                    if (gr == 0) *dst = w * oacc[db][i];
+                    else         *dst += w * oacc[db][i];
+                }
+        }
+        __syncthreads();
+    }
+    if (tid < NKV * 16) {
+        const int gg = tid >> 4, qq = tid & 15;
+        if (qq < NQ) {
+            const int ta = qq / IKF_GQA;
+            const int hh = gg * IKF_GQA + qq % IKF_GQA;
+            const size_t idx = ((size_t)s * T + ta) * n_head + hh;
+            ws_ml[idx * 2 + 0] = lds.sMs[0][gg][qq];
+            ws_ml[idx * 2 + 1] = lds.sLs[0][gg][qq];
+            for (int d = 0; d < IKF_HD; ++d) ws_acc[idx * IKF_HD + d] = lds.u.sAcc[gg][qq][d];
+        }
+    }
+}
+
+// kv_hpb = 1 WMMA split kernel: G * NKV waves per block (ikf_grp<NKV, 1>::G)
+template <int SC, int NKV>
+__global__ void __launch_bounds__((32 * NKV * ikf_grp<NKV, 1>::G))
+ikf_attn_xs_grp_kernel(const ikf_attn_dec_wmma_args ar, int s_lo, int ns_grid) {
+    __shared__ ikf_attn_grp_lds<SC, NKV, 1> s;
+    rfp_vb vb = rfp_vb_hw();
+    vb.x += s_lo;
+    vb.gx = ns_grid;
+    ikf_attn_grp_body<SC, NKV>(ar, vb, s);
 }

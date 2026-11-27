@@ -82,6 +82,11 @@ size_t server_prompt_cache::n_tokens() const {
 }
 
 server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & prompt, size_t state_size_tgt, size_t state_size_dft) {
+    // a zero-size target state restores nothing: never store it
+    if (state_size_tgt == 0) {
+        return nullptr;
+    }
+
     // first check if the current state is contained fully in the cache
     for (auto it = states.begin(); it != states.end(); ++it) {
         const int cur_lcp_len = it->prompt.tokens.get_common_prefix(prompt.tokens);
@@ -212,6 +217,12 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
 
         {
             auto & data = it_best->data.main;
+
+            if (data.empty()) {
+                // nothing to restore: drop the entry, the caller re-prefills
+                states.erase(it_best);
+                return false;
+            }
 
             const size_t size = data.size();
             const size_t n = llama_state_seq_set_data_ext(ctx_tgt, data.data(), size, id_slot, 0);

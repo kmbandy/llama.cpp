@@ -156,7 +156,7 @@ __device__ __forceinline__ bool ik_f16_nonfinite(uint4 v) {
 template <bool ML8, int NT, bool F16 = false>
 __device__ __forceinline__ bool ik_wm_tile_old(const rfp_seg & sg, int bt, int T_, int tid,
                                                float * s_red, int kk, int ks, int part0, int ctr_id, int & s_last,
-                                               const _Float16 * x16, bool use16) {
+                                               const _Float16 * x16, bool use16, float * wm_part, unsigned int * wm_ctr) {
     static_assert(!F16 || ML8, "the f16 path is for ML8 (e4m3) weights");
     constexpr int TOKW = 16 * NT;                      // tokens of the block
     constexpr int SR   = 16 + 1;                       // s_red row stride (one 16-token tile, padded)
@@ -344,7 +344,7 @@ __device__ __forceinline__ bool ik_wm_tile_old(const rfp_seg & sg, int bt, int T
     // a time through the same s_red (one 16-token buffer for any NT). Each output is summed over the 8 waves in wave
     // order, as before, so the values are unchanged.
     constexpr int NO = IK_WM_RT * 16 * TOKW;           // outputs of the block: row x token
-    float * pp = ks > 1 ? ik_wm_part + ((size_t) part0 + kk) * NO : nullptr;   // this K range's partial (ks > 1)
+    float * pp = ks > 1 ? wm_part + ((size_t) part0 + kk) * NO : nullptr;   // this K range's partial (ks > 1)
     #pragma unroll
     for (int n = 0; n < NT; ++n) {
         if (n > 0) __syncthreads();                    // tile n-1 fully read before s_red is overwritten
@@ -375,7 +375,7 @@ __device__ __forceinline__ bool ik_wm_tile_old(const rfp_seg & sg, int bt, int T
         __threadfence();
         __syncthreads();
         if (tid == 0) {
-            const unsigned int prev = atomicAdd(&ik_wm_ctr[ctr_id], 1u);
+            const unsigned int prev = atomicAdd(&wm_ctr[ctr_id], 1u);
             s_last = prev + 1u == (unsigned int) ks;
         }
         __syncthreads();
@@ -386,12 +386,12 @@ __device__ __forceinline__ bool ik_wm_tile_old(const rfp_seg & sg, int bt, int T
             const int grow = bt * IK_WM_RT * 16 + orow;
             if (tok < T_ && grow < sg.rows) {
                 float v = 0.0f;
-                for (int q = 0; q < ks; ++q) v += ((const volatile float *) ik_wm_part)[((size_t) part0 + q) * NO + o];
+                for (int q = 0; q < ks; ++q) v += ((const volatile float *) wm_part)[((size_t) part0 + q) * NO + o];
                 float * yp = sg.y + (size_t) tok * sg.y_ld + grow;
                 if (sg.accumulate) *yp += v; else *yp = v;
             }
         }
-        if (tid == 0) ik_wm_ctr[ctr_id] = 0u;
+        if (tid == 0) wm_ctr[ctr_id] = 0u;
     }
     return true;
 }
@@ -410,7 +410,7 @@ __device__ __forceinline__ uint4 ik_ld_w16_nt(const void * p) {
 // bit-identical. The reduction goes through s_red one (n, j) tile at a time (8 waves x 16 rows x 17).
 template <bool ML8, int NT, int RT, int C>
 __device__ __forceinline__ void ik_wm_tile_v3(const rfp_seg & sg, int bt, int T_, int tid, float * s_red, int kk, int ks,
-                                              int part0, int ctr_id, int & s_last) {
+                                              int part0, int ctr_id, int & s_last, float * wm_part, unsigned int * wm_ctr) {
     constexpr int TOKW = 16 * NT;                      // tokens of the block
     constexpr int SR   = 16 + 1;                       // s_red row stride
     constexpr int BR   = RT * 16;                      // rows per block
@@ -553,7 +553,7 @@ __device__ __forceinline__ void ik_wm_tile_v3(const rfp_seg & sg, int bt, int T_
 
     // reduction: one (n, j) tile at a time through s_red (rows wave*16 + 8h + i, column r), summed over the 8 waves in
     // wave order as in the old kernel
-    float * pp = ks > 1 ? ik_wm_part + ((size_t) part0 + kk) * NO : nullptr;   // this K range's partial (ks > 1)
+    float * pp = ks > 1 ? wm_part + ((size_t) part0 + kk) * NO : nullptr;   // this K range's partial (ks > 1)
     #pragma unroll
     for (int n = 0; n < NT; ++n) {
         #pragma unroll
@@ -585,7 +585,7 @@ __device__ __forceinline__ void ik_wm_tile_v3(const rfp_seg & sg, int bt, int T_
         __threadfence();
         __syncthreads();
         if (tid == 0) {
-            const unsigned int prev = atomicAdd(&ik_wm_ctr[ctr_id], 1u);
+            const unsigned int prev = atomicAdd(&wm_ctr[ctr_id], 1u);
             s_last = prev + 1u == (unsigned int) ks;
         }
         __syncthreads();
@@ -596,16 +596,18 @@ __device__ __forceinline__ void ik_wm_tile_v3(const rfp_seg & sg, int bt, int T_
             const int grow = bt * BR + orow;
             if (tok < T_ && grow < sg.rows) {
                 float v = 0.0f;
-                for (int q = 0; q < ks; ++q) v += ((const volatile float *) ik_wm_part)[((size_t) part0 + q) * NO + o];
+                for (int q = 0; q < ks; ++q) v += ((const volatile float *) wm_part)[((size_t) part0 + q) * NO + o];
                 float * yp = sg.y + (size_t) tok * sg.y_ld + grow;
                 if (sg.accumulate) *yp += v; else *yp = v;
             }
         }
-        if (tid == 0) ik_wm_ctr[ctr_id] = 0u;
+        if (tid == 0) wm_ctr[ctr_id] = 0u;
     }
 }
 
 struct RfpWmmaArgs {
+    float *       wm_part;                        // split-K partials of this call (null: ik_wm_part); rfp_gemv_wm_scratch_use
+    unsigned int * wm_ctr;                        // split-K arrival counters of this call (null: ik_wm_ctr)
     rfp_seg seg[RFP_MAX_SEG];
     int     tile_start[RFP_MAX_SEG + 1];   // first block of each segment (blocks = row tiles x ks)
     int     ks[RFP_MAX_SEG];               // K splits of each segment
@@ -684,27 +686,29 @@ __device__ __forceinline__ bool rfp_gemv_wmma_body_nt(const RfpWmmaArgs a, int T
     const int local = blk - b0, bt = local / ks, kk = local % ks;
     const int pb = part0 + bt * ks, cb = ctr0 + bt;
     const bool ml8 = sg.wtype == RFP_W_ML8;
+    float * const wp = a.wm_part ? a.wm_part : ik_wm_part;
+    unsigned int * const wc = a.wm_ctr ? a.wm_ctr : ik_wm_ctr;
     // MODE is a compile-time kernel variant (rfp-gemv.cu): each variant only instantiates its own tile body
     if constexpr (MODE == 0) {
-        if (ml8) return ik_wm_tile_old<true, NT>(sg, bt, T, threadIdx.x, s.s_red, kk, ks, pb, cb, s.s_last, nullptr, false);
-        else     return ik_wm_tile_old<false, NT>(sg, bt, T, threadIdx.x, s.s_red, kk, ks, pb, cb, s.s_last, nullptr, false);
+        if (ml8) return ik_wm_tile_old<true, NT>(sg, bt, T, threadIdx.x, s.s_red, kk, ks, pb, cb, s.s_last, nullptr, false, wp, wc);
+        else     return ik_wm_tile_old<false, NT>(sg, bt, T, threadIdx.x, s.s_red, kk, ks, pb, cb, s.s_last, nullptr, false, wp, wc);
     } else if constexpr (MODE == 3) {
         // IKF_GEMV_F16: ML8 segments take the f16 path (per sub-step fallback to fp32 x on overflow), bf16 segments unchanged
         if (ml8) {
             return ik_wm_tile_old<true, NT, true>(sg, bt, T, threadIdx.x, s.s_red, kk, ks, pb, cb, s.s_last,
                                                   a.x16_off[seg_i] >= 0 ? ik_x16 + a.x16_off[seg_i] : nullptr,
-                                                  a.x16_off[seg_i] >= 0);
+                                                  a.x16_off[seg_i] >= 0, wp, wc);
         } else {
-            return ik_wm_tile_old<false, NT>(sg, bt, T, threadIdx.x, s.s_red, kk, ks, pb, cb, s.s_last, nullptr, false);
+            return ik_wm_tile_old<false, NT>(sg, bt, T, threadIdx.x, s.s_red, kk, ks, pb, cb, s.s_last, nullptr, false, wp, wc);
         }
     } else if constexpr (MODE == 1) {
-        if (ml8) ik_wm_tile_v3<true, NT, 4, 2>(sg, bt, T, threadIdx.x, s.s_red, kk, ks, pb, cb, s.s_last);
-        else     ik_wm_tile_v3<false, NT, 4, 1>(sg, bt, T, threadIdx.x, s.s_red, kk, ks, pb, cb, s.s_last);
+        if (ml8) ik_wm_tile_v3<true, NT, 4, 2>(sg, bt, T, threadIdx.x, s.s_red, kk, ks, pb, cb, s.s_last, wp, wc);
+        else     ik_wm_tile_v3<false, NT, 4, 1>(sg, bt, T, threadIdx.x, s.s_red, kk, ks, pb, cb, s.s_last, wp, wc);
     } else {
         // RT = 8 accumulators (NT x 8 x 8 f32) fit the VGPR budget only at NT = 1
         static_assert(NT == 1, "v3 RT = 8 is instantiated for T <= 16 only");
-        if (ml8) ik_wm_tile_v3<true, NT, 8, 1>(sg, bt, T, threadIdx.x, s.s_red, kk, ks, pb, cb, s.s_last);
-        else     ik_wm_tile_v3<false, NT, 8, 1>(sg, bt, T, threadIdx.x, s.s_red, kk, ks, pb, cb, s.s_last);
+        if (ml8) ik_wm_tile_v3<true, NT, 8, 1>(sg, bt, T, threadIdx.x, s.s_red, kk, ks, pb, cb, s.s_last, wp, wc);
+        else     ik_wm_tile_v3<false, NT, 8, 1>(sg, bt, T, threadIdx.x, s.s_red, kk, ks, pb, cb, s.s_last, wp, wc);
     }
     return true;
 }

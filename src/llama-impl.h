@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ggml.h" // for ggml_log_level
+#include "ggml-backend.h"
 
 #include <string>
 #include <type_traits>
@@ -28,6 +29,30 @@ void llama_log_callback_default(ggml_log_level level, const char * text, void * 
 #define LLAMA_LOG_INFO(...)  llama_log_internal(GGML_LOG_LEVEL_INFO , __VA_ARGS__)
 #define LLAMA_LOG_WARN(...)  llama_log_internal(GGML_LOG_LEVEL_WARN , __VA_ARGS__)
 #define LLAMA_LOG_ERROR(...) llama_log_internal(GGML_LOG_LEVEL_ERROR, __VA_ARGS__)
+
+//
+// IKF_TP=2 expert buffers (llama-model.cpp): "<device>_EXPS" wraps a GPU's default buffer type so the expert tensors
+// of device 0 get their own buffer, which the engine can free after the split
+//
+
+// the wrapper for the default buffer type inner (created once, process lifetime); inner is returned unchanged for others
+ggml_backend_buffer_type_t llama_exps_buft_wrap(ggml_backend_buffer_type_t inner);
+// the wrapped buffer type of a wrapper, buft itself otherwise (nullptr stays nullptr)
+ggml_backend_buffer_type_t llama_exps_buft_inner(ggml_backend_buffer_type_t buft);
+// true for the names of the MoE expert tensors (blk.<n>.ffn_gate_up_exps.weight, blk.<n>.ffn_down_exps.weight)
+bool llama_exps_tensor_name(const char * name);
+
+//
+// IKF_VR_DENSEBUF (llama-model.cpp): "<device>_DENSE" wraps a GPU's default buffer type for the dense attention tensors that the
+// TP2 cut splits (row / column shards of device 0), so the engine can free the original buffer after the cut
+//
+
+// the wrapper for the default buffer type inner (process lifetime); inner is returned unchanged for others
+ggml_backend_buffer_type_t llama_dense_buft_wrap(ggml_backend_buffer_type_t inner);
+// true for a "<device>_DENSE" wrapper
+bool llama_dense_buft(ggml_backend_buffer_type_t buft);
+// true for the names of the dense attention tensors split by the TP2 cut (blk.<n>.attn_{q,k,v,output,gate,...}.weight)
+bool llama_dense_tensor_name(const char * name);
 #define LLAMA_LOG_DEBUG(...) llama_log_internal(GGML_LOG_LEVEL_DEBUG, __VA_ARGS__)
 #define LLAMA_LOG_CONT(...)  llama_log_internal(GGML_LOG_LEVEL_CONT , __VA_ARGS__)
 

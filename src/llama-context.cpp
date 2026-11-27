@@ -6839,6 +6839,8 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
             }
             dspark_phase("inkling.mem_apply (memory ctx apply)", dst_tl);
             if (!inkling_fast->decode(ub, out_tok, logits.data, vocab.n_tokens(), out_prev, use_taps ? &taps : nullptr)) {
+                LLAMA_LOG_ERROR("%s: inkling fast engine decode returned false (ubatch n_tokens %u, outputs %zu) at %s:%d\n",
+                                __func__, ub.n_tokens, out_tok.size(), __FILE__, __LINE__);
                 return -2;
             }
             dspark_phase("inkling_fast->decode (engine call, incl. pre-chunk work)", dst_tl);

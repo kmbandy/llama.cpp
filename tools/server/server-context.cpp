@@ -81,6 +81,10 @@ extern "C" void ggml_backend_cuda_ar_dump_state(const char * reason) __attribute
 
 constexpr int HTTP_POLLING_SECONDS = 1;
 
+// set once a target sequence state turns out to be unserializable (size 0, e.g. IKF_TP=2): prompt cache saves and
+// context checkpoints are skipped for the rest of the run
+static std::atomic<bool> g_tgt_state_unsupported{false};
+
 static bool server_ds4_const_shape_enabled() {
     const char * value = std::getenv("WP_DS4_CONST_SHAPE");
     return value != nullptr && value[0] == '1';
@@ -1045,7 +1049,7 @@ struct server_slot {
     server_prompt prompt;
 
     bool prompt_save(server_prompt_cache & prompt_cache) const {
-        if (prompt.tokens.size() == 0) {
+        if (prompt.tokens.size() == 0 || g_tgt_state_unsupported.load()) {
             return false;
         }
 
@@ -1054,6 +1058,13 @@ struct server_slot {
         // MAD-LAB DS4-Flash pipeline-streams: stream-local seq id, see
         // server_slot::stream_slot_idx.
         const size_t cur_size_tgt =           llama_state_seq_get_size_ext(ctx_tgt, stream_slot_idx, LLAMA_STATE_SEQ_FLAGS_NONE);
+        if (cur_size_tgt == 0) {
+            // a zero-size target state restores nothing: not cacheable
+            g_tgt_state_unsupported.store(true);
+            SLT_WRN(*this, "%s", "target state is not serializable (size 0): prompt cache disabled\n");
+            return false;
+        }
+
         const size_t cur_size_dft = ctx_dft ? llama_state_seq_get_size_ext(ctx_dft, stream_slot_idx, LLAMA_STATE_SEQ_FLAGS_NONE) : 0;
 
         const size_t cur_size = cur_size_tgt + cur_size_dft;
@@ -5561,6 +5572,9 @@ private:
                             common_context_seq_rm_type ctx_dft_seq_rm_type,
                             wp_spec_prefill_stats_state * wp_pp_stats = nullptr) {
         wp_ss_timer t_ckpt(&wp_step_stats().tick_sub.ckpt_ns, &wp_step_stats().tick_sub.n_ckpt);
+        if (g_tgt_state_unsupported.load()) {
+            return;
+        }
         const int id_task = slot.task->id;
 
         // MAD-LAB: under LLAMA_GDN_REPLAY a draft rejected by the last verify leaves a rollback that only the
@@ -5646,6 +5660,12 @@ private:
         }
 
         cur.update_tgt(slot.ctx_tgt, slot.stream_slot_idx, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY); // MAD-LAB: stream-local seq id
+        if (cur.data_tgt.empty()) {
+            // zero-size target state: no checkpoint, and no further attempts this run
+            g_tgt_state_unsupported.store(true);
+            SLT_WRN(slot, "%s", "target state is not serializable (size 0): context checkpoints disabled\n");
+            return;
+        }
         const int64_t t_ckpt_tgt = ggml_time_us();
 
         // MAD-LAB fix (draft-paged-holes-0912): draft-mtp's single-head pipeline

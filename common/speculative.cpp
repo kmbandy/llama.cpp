@@ -1901,6 +1901,16 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             }
         }
 
+        // DSPARK_FAST_INJ: the injection graph skips the context K/V work for ubatches of up to
+        // llama_dspark_fast_inj_max_rows() rows, and the driver writes it afterwards. That needs each such
+        // ubatch to be a single ubatch of ctx_dft. Otherwise switch the fast path off (graph and driver share
+        // the predicate) instead of aborting mid-request.
+        if (llama_dspark_fast_inj_applies(model_dft, 1) && llama_n_ubatch(ctx_dft) < llama_dspark_fast_inj_max_rows()) {
+            LOG_WRN("%s: DSPARK_FAST_INJ disabled: ctx_dft's n_ubatch (%u) is below the %d injection rows the fast path needs\n",
+                    __func__, (unsigned) llama_n_ubatch(ctx_dft), llama_dspark_fast_inj_max_rows());
+            llama_dspark_fast_inj_force_off();
+        }
+
         batch        = llama_batch_init(llama_n_batch(ctx_dft), 0,             n_seq);
         // MAD-LAB / #27310: n_embd_inject, per the contract picked above -- n_embd_enc on
         // the fused sidecar path, n_embd_nextn (= n_embd_out, NOT n_embd_dec) on the DS4

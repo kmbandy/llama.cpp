@@ -98,7 +98,7 @@ bool ggml_cuda_ml8fp8_moe_supports_op(const ggml_tensor * op, int cc) {
         return false;
     }
     // C3: expert e blob at data + e * nb[2]; the blob must fit the per-expert stride.
-    if ((int64_t) a->nb[2] < (int64_t) ml8fp8m_packed_bytes((int) N, (int) K) || n_as < 1 || n_as > 1024) {
+    if ((int64_t) a->nb[2] < (int64_t) ml8fp8m_packed_bytes((int) N, (int) K, ml8fp8m_s16_env()) || n_as < 1 || n_as > 1024) {
         return false;
     }
 
@@ -164,7 +164,7 @@ void ggml_cuda_mul_mat_id_ml8fp8_moe(ggml_backend_cuda_context & ctx, ggml_tenso
 
     // No expert pointer table: the stride must address every expert (C3).
     GGML_ASSERT(ggml_cuda_resolve_mul_mat_id_expert_ptrs(dst) == nullptr);
-    GGML_ASSERT(src0->nb[2] >= ml8fp8m_packed_bytes((int) N, (int) K));
+    GGML_ASSERT(src0->nb[2] >= ml8fp8m_packed_bytes((int) N, (int) K, ml8fp8m_s16_env()));
     GGML_ASSERT(n_as <= INT_MAX && n_tok * n_used <= INT_MAX);
 
     const int MT          = ml8fp8_moe_pick_mt(n_tok);
@@ -231,5 +231,5 @@ size_t ggml_backend_cuda_ml8fp8_moe_packed_bytes(int64_t N, int64_t K) {
     if (N <= 0 || K <= 0 || N > INT_MAX || K > INT_MAX || !ml8fp8m_shape_ok((int) N, (int) K)) {
         return 0;
     }
-    return ml8fp8m_packed_bytes((int) N, (int) K);
+    return ml8fp8m_packed_bytes((int) N, (int) K, ml8fp8m_s16_env());
 }

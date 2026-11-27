@@ -58,7 +58,8 @@ struct dspark_fast_args {
     int32_t N;          // shortlist size (rows of out_w / fold)
     int32_t n_vocab;    // markov_w1 rows (padded vocab)
     int32_t n_swa;      // SWA window
-    int32_t cap;        // cells per sequence in the host lists below
+    int32_t cap;        // cells per sequence in the host lists below (max over kinds)
+    int32_t cap_k[2];   // packed stride per kind (0: use cap); DSPARK_VR_CELLS=0 leaves both = cap
     float   eps;        // rms eps
     float   rope_base;  // NEOX rope, full head dim
     float   kq_scale;   // 1/sqrt(hd)

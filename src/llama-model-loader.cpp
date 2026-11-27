@@ -23,6 +23,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <future>
+#include <mutex>
 #include <regex>
 #include <unordered_set>
 
@@ -1426,6 +1427,43 @@ bool llama_model_loader::lazy_read::add(const std::string & name, const ggml_ten
     return true;
 }
 
+// IKF_TP=2 (RDNA4_INKLING_FAST=1; IKF_TP2_OWNBUF=0 turns it off): expert tensors of device 0 get their own buffer type
+static bool exps_own_buffer_enabled() {
+    static const bool on = [] {
+        const char * tp   = std::getenv("IKF_TP");
+        const char * own  = std::getenv("IKF_TP2_OWNBUF");
+        const char * fast = std::getenv("RDNA4_INKLING_FAST");
+        return tp && std::strcmp(tp, "2") == 0 && (!own || std::strcmp(own, "0") != 0) && fast && std::strcmp(fast, "1") == 0;
+    }();
+    return on;
+}
+
+// IKF_VR_DENSEBUF (default on; 0 = off), on top of the expert gate: the dense attention tensors of device 0 (the TP2 row / column
+// shards, llama_dense_tensor_name) go to their own "<device>_DENSE" buffer, which the engine frees after the cut
+static bool dense_own_buffer_enabled() {
+    static const bool on = [] {
+        const char * e = std::getenv("IKF_VR_DENSEBUF");
+        const bool req = !e || std::atoi(e) != 0;
+        const bool gate = exps_own_buffer_enabled();
+        const bool on_now = req && gate;
+        LLAMA_LOG_WARN("IKF_VR_DENSEBUF: dense routing %s (expert gate IKF_TP=2, RDNA4_INKLING_FAST=1, IKF_TP2_OWNBUF %s)\n",
+                       on_now ? "on" : "off", gate ? "on" : "off");
+        return on_now;
+    }();
+    return on;
+}
+
+// the first GPU device in the backend registry order (device index 0 of a default device list)
+static ggml_backend_dev_t exps_first_gpu_dev() {
+    for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+        ggml_backend_dev_t dev = ggml_backend_dev_get(i);
+        if (ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_GPU) {
+            return dev;
+        }
+    }
+    return nullptr;
+}
+
 struct ggml_tensor * llama_model_loader::create_tensor(
         const llama_hparams & hparams, const buft_list_t * buft_list_cpu, const buft_list_t * buft_list_input, const buft_list_t * buft_list_output,
         const buft_list_t * buft_list_layer, const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne, int flags,
@@ -1588,6 +1626,31 @@ struct ggml_tensor * llama_model_loader::create_tensor(
                 throw std::runtime_error("no CPU backend found");
             }
             buft = ggml_backend_dev_buffer_type(cpu_dev);
+        }
+
+        // IKF_TP=2: the expert tensors of device 0 go to their own buffer (ROCm0_EXPS), so the engine can free it after the split
+        if (buft && exps_own_buffer_enabled()) {
+            static ggml_backend_dev_t dev0 = exps_first_gpu_dev();
+            const std::string tname = tn.str();
+            if (dev0 && buft == ggml_backend_dev_buffer_type(dev0) && llama_exps_tensor_name(tname.c_str())) {
+                buft = llama_exps_buft_wrap(buft);
+                static std::once_flag exps_once;
+                std::call_once(exps_once, [] {
+                    LLAMA_LOG_WARN("IKF_TP2_OWNBUF: expert tensors in their own device-0 buffer\n");
+                });
+            }
+        }
+
+        // IKF_VR_DENSEBUF: the dense attention tensors of device 0 that the TP2 cut splits go to the "<device>_DENSE" buffer
+        // (the arch is not checked here: the name set and the IKF_TP / RDNA4_INKLING_FAST gates are specific to the TP2 path)
+        if (dense_own_buffer_enabled()) {
+            static ggml_backend_dev_t dev0d = exps_first_gpu_dev();
+            const std::string tname = tn.str();
+            const bool name_ok = llama_dense_tensor_name(tname.c_str());
+            const bool dev_ok  = buft != nullptr && dev0d != nullptr && buft == ggml_backend_dev_buffer_type(dev0d);
+            if (name_ok && dev_ok) {
+                buft = llama_dense_buft_wrap(buft);
+            }
         }
 
         if (buft != buft_list->front().second) {
@@ -2241,7 +2304,7 @@ bool llama_model_loader::load_all_data(
             return nullptr;
         }
 
-        if (buft != ggml_backend_dev_buffer_type(dev)) {
+        if (llama_exps_buft_inner(buft) != ggml_backend_dev_buffer_type(dev)) {   // IKF_TP=2 expert wrapper: its inner buft
             LLAMA_LOG_DEBUG("%s: buffer type %s is not the default buffer type for device %s for async uploads\n", func,
                 ggml_backend_buft_name(buft), ggml_backend_dev_name(dev));
             return nullptr;

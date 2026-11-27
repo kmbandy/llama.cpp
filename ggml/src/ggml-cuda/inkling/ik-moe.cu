@@ -43,6 +43,10 @@
 
 namespace {
 
+// Layout flags (process env, fixed): ML8 fp16 scales and the scalar NVFP4 G. Passed to every kernel that reads those regions.
+inline int ik_s16() { return ml8fp8m_s16_env() ? 1 : 0; }
+inline int ik_gs() { return nvfp4r_gs_env() ? 1 : 0; }
+
 // ---- per-pair decode kernels: thin wrappers (launch config unchanged); the bodies are in ik-moe-body.cuh ----
 template <int ET, int D, int F>
 __global__ void __launch_bounds__(IK_THREADS) ikf_moe_gu_kernel(const ikf_moe_gu_args a) {
@@ -138,7 +142,7 @@ __device__ __forceinline__ void ik_grp_gu_members(const float* __restrict__ x, c
 template <int ET, int D, int F>
 __global__ void __launch_bounds__(IK_THREADS) ikf_moe_gu_grp_kernel(
         const uint8_t* const* __restrict__ gu_ptr, const float* __restrict__ x, const float* __restrict__ w,
-        int k, float beta, float lb, float* __restrict__ h) {
+        int k, float beta, float lb, float* __restrict__ h, int s16, int gs) {
     constexpr int N = 2 * F;
     constexpr int NG = D / 16;
     constexpr int GPW = NG / IK_WAVES;
@@ -182,7 +186,7 @@ __global__ void __launch_bounds__(IK_THREADS) ikf_moe_gu_grp_kernel(
             ik_grp_gu_members<IK_MAXM>(x, xo, cnt, g0 + i, fg, fu, ik_e4m3_scale(sg[i]), ik_e4m3_scale(su[i]), ag, au);
         }
     } else {  // IKF_E_ML8FP8
-        const float* __restrict__ Sf = reinterpret_cast<const float*>(blob + ml8fp8m_off_s(N, D));
+        const uint8_t* __restrict__ Sf = blob + ml8fp8m_off_s(N, D);
         uint2 qg[GPW], qu[GPW];
         float sgf[GPW], suf[GPW];
 #pragma unroll
@@ -190,8 +194,8 @@ __global__ void __launch_bounds__(IK_THREADS) ikf_moe_gu_grp_kernel(
             const int g = g0 + i;
             qg[i] = *reinterpret_cast<const uint2*>(blob + ((size_t)tile_g * NG + g) * 256 + lane * 8);
             qu[i] = *reinterpret_cast<const uint2*>(blob + ((size_t)tile_u * NG + g) * 256 + lane * 8);
-            sgf[i] = Sf[(size_t)(g >> 1) * N + ng];
-            suf[i] = Sf[(size_t)(g >> 1) * N + nu];
+            sgf[i] = ml8fp8m_scale_f32(Sf, (size_t)(g >> 1) * N + ng, s16 != 0);
+            suf[i] = ml8fp8m_scale_f32(Sf, (size_t)(g >> 1) * N + nu, s16 != 0);
         }
 #pragma unroll
         for (int i = 0; i < GPW; i++) {
@@ -228,8 +232,8 @@ __global__ void __launch_bounds__(IK_THREADS) ikf_moe_gu_grp_kernel(
         }
         if constexpr (ET == IKF_E_NVFP4R) {
             const float* __restrict__ Gs = reinterpret_cast<const float*>(blob + nvfp4r_off_g(N, D));
-            G *= Gs[rt * 16 + rr];
-            U *= Gs[F + rt * 16 + rr];
+            G *= Gs[nvfp4r_g_index(rt * 16 + rr, gs != 0)];
+            U *= Gs[nvfp4r_g_index(F + rt * 16 + rr, gs != 0)];
         }
         const int p = ik_grp_mem[grp][m];
         const float sig = 1.f / (1.f + expf(-G));
@@ -243,7 +247,7 @@ __global__ void __launch_bounds__(IK_THREADS) ikf_moe_gu_grp_kernel(
 // all weights of the block are read once; member pairs are processed in passes of 8 (h staged in LDS per pass).
 template <int ET, int D, int F>
 __global__ void __launch_bounds__(IK_THREADS) ikf_moe_dn_grp_kernel(const uint8_t* const* __restrict__ dn_ptr,
-                                                                    const float* __restrict__ h) {
+                                                                    const float* __restrict__ h, int s16, int gs) {
     constexpr int N = D;
     constexpr int NG = F / 16;
     constexpr int GPW = NG / IK_WAVES;
@@ -318,21 +322,21 @@ __global__ void __launch_bounds__(IK_THREADS) ikf_moe_dn_grp_kernel(const uint8_
 #pragma unroll
                 for (int i = 0; i < IK_WAVES; i++) v += s_acc[i][m][rr];
                 const float* __restrict__ Gs = reinterpret_cast<const float*>(blob + nvfp4r_off_g(N, F));
-                v *= Gs[rt * 16 + rr];
+                v *= Gs[nvfp4r_g_index(rt * 16 + rr, gs != 0)];
                 const int p = ik_grp_mem[grp][pass + m];
                 ik_dn_out[(size_t)p * D + rt * 16 + rr] = v;
             }
             __syncthreads();   // s_h / s_acc are reused by the next pass
         }
     } else {  // IKF_E_ML8FP8
-        const float* __restrict__ Sf = reinterpret_cast<const float*>(blob + ml8fp8m_off_s(N, F));
+        const uint8_t* __restrict__ Sf = blob + ml8fp8m_off_s(N, F);
         uint2 q[GPW];
         float sf[GPW];
 #pragma unroll
         for (int i = 0; i < GPW; i++) {
             const int g = g0 + i;
             q[i] = *reinterpret_cast<const uint2*>(blob + ((size_t)rt * NG + g) * 256 + lane * 8);
-            sf[i] = Sf[(size_t)(g >> 1) * N + n];
+            sf[i] = ml8fp8m_scale_f32(Sf, (size_t)(g >> 1) * N + n, s16 != 0);
         }
         for (int pass = 0; pass < cnt; pass += PASS) {
             const int nm = cnt - pass < PASS ? cnt - pass : PASS;
@@ -406,7 +410,7 @@ constexpr int IK_DD_DT = IK_DD_DW * IK_WAVE;
 template <int ET, int D, int F>
 __global__ void __launch_bounds__(IK_THREADS) ikf_moe_gu_dd_kernel(
         const uint8_t* const* __restrict__ gu_ptr, const float* __restrict__ x, const float* __restrict__ w,
-        int k, float beta, float lb, float* __restrict__ h) {
+        int k, float beta, float lb, float* __restrict__ h, int s16, int gs) {
     constexpr int N = 2 * F;
     constexpr int NG = D / 16;
     constexpr int GPW = NG / IK_WAVES;
@@ -440,14 +444,14 @@ __global__ void __launch_bounds__(IK_THREADS) ikf_moe_gu_dd_kernel(
                 su[i] = Ws[(size_t)g * N + nu];
             }
         } else {
-            const float* __restrict__ Sf = reinterpret_cast<const float*>(blob + ml8fp8m_off_s(N, D));
+            const uint8_t* __restrict__ Sf = blob + ml8fp8m_off_s(N, D);
 #pragma unroll
             for (int i = 0; i < GPW; i++) {
                 const int g = g0 + i;
                 qg[i] = *reinterpret_cast<const uint2*>(blob + ((size_t)tile_g * NG + g) * 256 + lane * 8);
                 qu[i] = *reinterpret_cast<const uint2*>(blob + ((size_t)tile_u * NG + g) * 256 + lane * 8);
-                sgf[i] = Sf[(size_t)(g >> 1) * N + ng];
-                suf[i] = Sf[(size_t)(g >> 1) * N + nu];
+                sgf[i] = ml8fp8m_scale_f32(Sf, (size_t)(g >> 1) * N + ng, s16 != 0);
+                suf[i] = ml8fp8m_scale_f32(Sf, (size_t)(g >> 1) * N + nu, s16 != 0);
             }
         }
 
@@ -506,8 +510,8 @@ __global__ void __launch_bounds__(IK_THREADS) ikf_moe_gu_dd_kernel(
                 }
                 if constexpr (ET == IKF_E_NVFP4R) {
                     const float* __restrict__ Gs = reinterpret_cast<const float*>(blob + nvfp4r_off_g(N, D));
-                    G *= Gs[ng];
-                    U *= Gs[nu];
+                    G *= Gs[nvfp4r_g_index(ng, gs != 0)];
+                    U *= Gs[nvfp4r_g_index(nu, gs != 0)];
                 }
                 const float sig = 1.f / (1.f + expf(-G));
                 const float act = beta * tanhf(G / beta) * sig;
@@ -521,7 +525,7 @@ __global__ void __launch_bounds__(IK_THREADS) ikf_moe_gu_dd_kernel(
 // down: see header comment. Needs k <= IK_WAVES (the per-slot values are summed by ikf_moe_combine_grp_k in slot order).
 template <int ET, int D, int F>
 __global__ void __launch_bounds__(IK_DD_DT) ikf_moe_dn_dd_kernel(const uint8_t* const* __restrict__ dn_ptr,
-                                                                 const float* __restrict__ h) {
+                                                                 const float* __restrict__ h, int s16, int gs) {
     constexpr int N = D;
     constexpr int NG = F / 16;
     constexpr int NCH = NG / IK_DN_CHUNK;
@@ -585,7 +589,7 @@ __global__ void __launch_bounds__(IK_DD_DT) ikf_moe_dn_dd_kernel(const uint8_t* 
                     }
                 }
             } else {
-                const float* __restrict__ Sf = reinterpret_cast<const float*>(blob + ml8fp8m_off_s(N, F));
+                const uint8_t* __restrict__ Sf = blob + ml8fp8m_off_s(N, F);
 #pragma unroll 1
                 for (int c = 0; c < NCH; c++) {
                     uint2 q[IK_DN_CHUNK];
@@ -594,7 +598,7 @@ __global__ void __launch_bounds__(IK_DD_DT) ikf_moe_dn_dd_kernel(const uint8_t* 
                     for (int i = 0; i < IK_DN_CHUNK; i++) {
                         const int g = c * IK_DN_CHUNK + i;
                         q[i] = *reinterpret_cast<const uint2*>(blob + ((size_t)rt * NG + g) * 256 + lane * 8);
-                        sf[i] = Sf[(size_t)(g >> 1) * N + n];
+                        sf[i] = ml8fp8m_scale_f32(Sf, (size_t)(g >> 1) * N + n, s16 != 0);
                     }
 #pragma unroll
                     for (int i = 0; i < IK_DN_CHUNK; i++) {
@@ -622,7 +626,7 @@ __global__ void __launch_bounds__(IK_DD_DT) ikf_moe_dn_dd_kernel(const uint8_t* 
                     float v = acc[m];
                     if constexpr (ET == IKF_E_NVFP4R) {
                         const float* __restrict__ Gs = reinterpret_cast<const float*>(blob + nvfp4r_off_g(N, F));
-                        v *= Gs[n];
+                        v *= Gs[nvfp4r_g_index(n, gs != 0)];
                     }
                     ik_dn_out[(size_t)ik_grp_mem[grp][pass + m] * D + n] = v;
                 }
@@ -647,7 +651,7 @@ bool ikf_moe_gate_up(int etype, const uint8_t * const * gu_ptr, const float * x,
     if (D != IK_D || F != IK_F || k < 1 || k > 16 || T < 1 || T > 16) return false;
     if (!gu_ptr || !x || !w || !h || !(beta > 0.f)) return false;
     const dim3 grid(F / 16, T * k), block(IK_THREADS);
-    const ikf_moe_gu_args ga{gu_ptr, x, w, k, beta, lb, h};
+    const ikf_moe_gu_args ga{gu_ptr, x, w, k, beta, lb, h, ik_s16(), ik_gs()};
     rfp_rec_seg_heavy(st);
     if (rfp_rec_active() && !rfp_rec_segmented()) {
         if (etype != IKF_E_NVFP4R && etype != IKF_E_ML8FP8) return false;
@@ -683,7 +687,7 @@ bool ikf_moe_down(int etype, const uint8_t * const * dn_ptr, const float * h, in
     if (D != IK_D || F != IK_F || k < 1 || k > 16 || T < 1 || T > 16) return false;
     if (!dn_ptr || !h || !y) return false;
     const dim3 grid(D / 16, T), block(IK_THREADS);
-    const ikf_moe_dn_args da{dn_ptr, h, k, y, accumulate};
+    const ikf_moe_dn_args da{dn_ptr, h, k, y, accumulate, ik_s16(), ik_gs()};
     rfp_rec_seg_heavy(st);
     if (rfp_rec_active() && !rfp_rec_segmented()) {
         if (etype != IKF_E_NVFP4R && etype != IKF_E_ML8FP8) return false;
@@ -728,14 +732,14 @@ bool ikf_moe_grouped(int etype, const uint8_t * const * gu_ptr, const uint8_t * 
     hipLaunchKernelGGL(ikf_moe_group_k, dim3(1), blk, 0, st, gu_ptr, P);
     if (etype == IKF_E_NVFP4R) {
         hipLaunchKernelGGL((ikf_moe_gu_grp_kernel<IKF_E_NVFP4R, IK_D, IK_F>), dim3(IK_F / 16, P), blk, 0, st,
-                           gu_ptr, x, w, k, beta, lb, h);
+                           gu_ptr, x, w, k, beta, lb, h, ik_s16(), ik_gs());
         hipLaunchKernelGGL((ikf_moe_dn_grp_kernel<IKF_E_NVFP4R, IK_D, IK_F>), dim3(IK_D / 16, P), blk, 0, st,
-                           dn_ptr, h);
+                           dn_ptr, h, ik_s16(), ik_gs());
     } else {
         hipLaunchKernelGGL((ikf_moe_gu_grp_kernel<IKF_E_ML8FP8, IK_D, IK_F>), dim3(IK_F / 16, P), blk, 0, st,
-                           gu_ptr, x, w, k, beta, lb, h);
+                           gu_ptr, x, w, k, beta, lb, h, ik_s16(), ik_gs());
         hipLaunchKernelGGL((ikf_moe_dn_grp_kernel<IKF_E_ML8FP8, IK_D, IK_F>), dim3(IK_D / 16, P), blk, 0, st,
-                           dn_ptr, h);
+                           dn_ptr, h, ik_s16(), ik_gs());
     }
     const ikf_moe_combine_args ca{y, k, D, accumulate};
     hipLaunchKernelGGL(ikf_moe_combine_grp_k, dim3((IK_D + IK_THREADS - 1) / IK_THREADS, T), blk, 0, st, ca);
@@ -758,12 +762,12 @@ bool ikf_moe_dedup(int etype, const uint8_t * const * gu_ptr, const uint8_t * co
     hipLaunchKernelGGL(ikf_moe_group_k, dim3(1), blk, 0, st, gu_ptr, P);
     if (etype == IKF_E_NVFP4R) {
         hipLaunchKernelGGL((ikf_moe_gu_dd_kernel<IKF_E_NVFP4R, IK_D, IK_F>), dim3(IK_F / 16, gcap), blk, 0, st,
-                           gu_ptr, x, w, k, beta, lb, h);
-        hipLaunchKernelGGL((ikf_moe_dn_dd_kernel<IKF_E_NVFP4R, IK_D, IK_F>), dim3(IK_D / 16 / IK_DD_DW, gcap), dim3(IK_DD_DT), 0, st, dn_ptr, h);
+                           gu_ptr, x, w, k, beta, lb, h, ik_s16(), ik_gs());
+        hipLaunchKernelGGL((ikf_moe_dn_dd_kernel<IKF_E_NVFP4R, IK_D, IK_F>), dim3(IK_D / 16 / IK_DD_DW, gcap), dim3(IK_DD_DT), 0, st, dn_ptr, h, ik_s16(), ik_gs());
     } else {
         hipLaunchKernelGGL((ikf_moe_gu_dd_kernel<IKF_E_ML8FP8, IK_D, IK_F>), dim3(IK_F / 16, gcap), blk, 0, st,
-                           gu_ptr, x, w, k, beta, lb, h);
-        hipLaunchKernelGGL((ikf_moe_dn_dd_kernel<IKF_E_ML8FP8, IK_D, IK_F>), dim3(IK_D / 16 / IK_DD_DW, gcap), dim3(IK_DD_DT), 0, st, dn_ptr, h);
+                           gu_ptr, x, w, k, beta, lb, h, ik_s16(), ik_gs());
+        hipLaunchKernelGGL((ikf_moe_dn_dd_kernel<IKF_E_ML8FP8, IK_D, IK_F>), dim3(IK_D / 16 / IK_DD_DW, gcap), dim3(IK_DD_DT), 0, st, dn_ptr, h, ik_s16(), ik_gs());
     }
     const ikf_moe_combine_args ca{y, k, D, accumulate};
     hipLaunchKernelGGL(ikf_moe_combine_grp_k, dim3((IK_D + IK_THREADS - 1) / IK_THREADS, T), blk, 0, st, ca);
@@ -780,6 +784,24 @@ bool ikf_moe_wmma(int etype, const uint8_t * const * gu_ptr, const uint8_t * con
     d.D = D; d.F = F; d.k = k; d.T = T;
     d.gate_ptr = gu_ptr; d.up_ptr = nullptr; d.down_ptr = dn_ptr;
     d.x = x; d.x_ld = D; d.w = w; d.y = y; d.y_ld = D; d.accumulate = accumulate;
+    return rfp_moe_wmma(&d, st);
+}
+
+// ikf_moe_wmma with skip_null (IKF_EXPERT_SPLIT): pairs whose gate pointer is null are not computed and add nothing to y.
+// The engine calls it for the device-local pairs (null = remote) and for the device-1 pairs (null = local).
+bool ikf_moe_wmma_x(int etype, const uint8_t * const * gu_ptr, const uint8_t * const * dn_ptr, const float * x,
+                    const float * w, int k, int D, int F, float beta, float lb, float * y, int accumulate, int T,
+                    hipStream_t st, int skip_null, const int32_t * drop_ids, int drop_ge, int defer) {
+    rfp_moe_desc d = {};
+    d.etype = etype == IKF_E_NVFP4R ? RFP_E_NVFP4R : etype == IKF_E_NVFP4W ? RFP_E_NVFP4W : RFP_E_ML8FP8;
+    d.act = RFP_ACT_SITU; d.act_a = beta; d.act_b = lb;
+    d.D = D; d.F = F; d.k = k; d.T = T;
+    d.gate_ptr = gu_ptr; d.up_ptr = nullptr; d.down_ptr = dn_ptr;
+    d.x = x; d.x_ld = D; d.w = w; d.y = y; d.y_ld = D; d.accumulate = accumulate;
+    d.skip_null = skip_null ? 1 : 0;
+    d.drop_ids = drop_ids;
+    d.drop_ge = drop_ge;
+    if (defer) rfp_moe_defer_next(1);   // the combine is left pending (rfp_moe_flush_combine); accumulate 1 is allowed here
     return rfp_moe_wmma(&d, st);
 }
 

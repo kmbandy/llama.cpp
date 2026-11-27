@@ -24,22 +24,27 @@
 #include <cstdlib>
 #include <cstring>
 #include <cstdio>
+#include <deque>
 #include <map>
+#include <memory>
+#include <atomic>
 #include <mutex>
 #include <set>
 #include <stdexcept>
 #include <string>
 #include <vector>
+#include <ucontext.h>
 
 namespace {
 
-constexpr int IKF_MAX_CHUNK   = 2048;  // == IKF_MAX_CHUNK in inkling-fast.h (keep in sync)
+constexpr int IKF_MAX_CHUNK   = 4096;  // == IKF_MAX_CHUNK in inkling-fast.h (keep in sync); 2048 -> 4096 (TP2 prefill overlap: 2048-row sub-chunks)
 constexpr int IKF_MAX_STATES  = 8;     // == IKF_MAX_STATES in inkling-fast.h
 constexpr int IKF_HEAD_GROUP  = 64;    // output rows per LM-head group (bounds the logits scratch)
 constexpr int IKF_GRAPH_T_MAX = 16;    // batches 2..IKF_GRAPH_T_MAX are graph-replayed (IKF_GRAPH_MULTI, default on)
 constexpr int IKF_MS_T        = 32;    // == IKF_MS_T in inkling-fast.h: table capacity (runtime cap: ikf_t_fast())
 constexpr int IKF_GRAPH_KEY_T = IKF_MS_T + 1;   // graph / program key stride: > any graphed Tc and n_out (<= Tc)
 constexpr int IKF_MAX_SEQ     = 16;    // sequences one engine serves
+constexpr int IKF_SWA_SLACK   = 64;    // IKF_VR_SWASTAGE: SWA ring rows per sequence beyond n_swa (>= max batch rows + 1)
 constexpr int IKF_W_BF16      = 0;     // == IKF_W_BF16 in inkling-fast.h
 constexpr int IKF_W_F32       = 1;     // == IKF_W_F32 in inkling-fast.h
 constexpr int IKF_W_ML8       = 2;     // == IKF_W_ML8 in inkling-fast.h (GGML_TYPE_ML8_FP8 after ikf_ml8_repack)
@@ -63,10 +68,82 @@ static int ikf_t_fast() {
     return v;
 }
 
+// IKF_WIRE_EMU=none|ml8_4|ml8_6|ml8_8|q8_0|ml16_12|bf16|fp16 (quality emulator, default none): round trip the tensors
+// that would cross a link through the wire codec. IKF_WIRE_EMU_PHASE=prefill|decode|both (default prefill): prefill
+// = T > ikf_t_fast(), decode = T <= ikf_t_fast(), both = always. IKF_WIRE_EMU_SCOPE=attn|all (default attn),
+// IKF_WIRE_EMU_HEADS=first kv head on the far side (default 5: kv heads 5..7, q heads 15..23 of 24).
+static int ikf_wire_codec() {
+    static const int v = [] {
+        const char * e = std::getenv("IKF_WIRE_EMU");
+        if (!e || std::strcmp(e, "none") == 0) return 0;
+        if (std::strcmp(e, "ml8_4") == 0) return 1;
+        if (std::strcmp(e, "ml8_6") == 0) return 2;
+        if (std::strcmp(e, "ml8_8") == 0) return 3;
+        if (std::strcmp(e, "q8_0") == 0) return 4;
+        if (std::strcmp(e, "bf16") == 0) return 5;
+        if (std::strcmp(e, "fp16") == 0) return 6;
+        if (std::strcmp(e, "ml16_12") == 0) return 7;
+        return -1;
+    }();
+    return v;
+}
+
+static const char * ikf_wire_codec_name(int c) {
+    static const char * names[] = { "none", "ml8_4", "ml8_6", "ml8_8", "q8_0", "bf16", "fp16", "ml16_12" };
+    return c >= 0 && c <= 7 ? names[c] : "invalid";
+}
+
+// 0 = prefill, 1 = decode, 2 = both, -1 = invalid
+static int ikf_wire_phase() {
+    static const int v = [] {
+        const char * e = std::getenv("IKF_WIRE_EMU_PHASE");
+        if (!e || std::strcmp(e, "prefill") == 0) return 0;
+        if (std::strcmp(e, "decode") == 0) return 1;
+        if (std::strcmp(e, "both") == 0) return 2;
+        return -1;
+    }();
+    return v;
+}
+
+// decode / verify batches run eager (no graph, no runner recording): the emulator launches are not recorded
+static bool ikf_wire_eager() {
+    return ikf_wire_codec() > 0 && ikf_wire_phase() != 0;
+}
+
+// 0 = attn, 1 = all, -1 = invalid
+static int ikf_wire_scope() {
+    static const int v = [] {
+        const char * e = std::getenv("IKF_WIRE_EMU_SCOPE");
+        if (!e || std::strcmp(e, "attn") == 0) return 0;
+        if (std::strcmp(e, "all") == 0) return 1;
+        return -1;
+    }();
+    return v;
+}
+
+static int ikf_wire_heads() {
+    static const int v = [] { const char * e = std::getenv("IKF_WIRE_EMU_HEADS"); return e ? std::atoi(e) : 5; }();
+    return v;
+}
+
+static uint64_t ikf_wire_calls = 0;
+struct ikf_wire_report {
+    ~ikf_wire_report() {
+        if (ikf_wire_calls) fprintf(stderr, "IKF_WIRE_EMU: %llu round-trip calls\n", (unsigned long long) ikf_wire_calls);
+    }
+};
+static ikf_wire_report ikf_wire_report_at_exit;
+
 // IKF_MEM_LOG=1: print VRAM allocation accounting (per call site, engine totals).
 static bool ikf_mem_log() {
     static const bool on = [] { const char * e = std::getenv("IKF_MEM_LOG"); return e && std::atoi(e) != 0; }();
     return on;
+}
+
+// IKF_VR_ATTROWS (default 512, multiple of 16): rows per full-attention prefill slice under IKF_VR_WSATT
+static int vr_attrows() {
+    static const int v = [] { const char * e = std::getenv("IKF_VR_ATTROWS"); const int x = e ? std::atoi(e) : 512; return x >= 16 ? (x / 16) * 16 : 512; }();
+    return v;
 }
 
 // IKF_T32_FIRST=1: verify batches up to 32 tokens are graph-replayed (default 16), fused post conv + mix (IKF_FUSE_T
@@ -112,6 +189,10 @@ struct ikf_attn_prep_args {
     size_t conv_seq;
     float * cs;              // IKF_CSFOLD: K / V conv steps of this visit, null: none
     size_t cs_seq, cs_step;
+    int c1;                  // mirror of inkling-fast.h (IKF_KV_SPILL): > 0: full-layer rows with p >= c1 go to the *_hi buffers
+    void * k_hi_cache;       // pre-biased (KS - c1 * ROW), may be peer-mapped dev0 memory
+    void * v_hi_cache;
+    int cap_hi;              // rows per seq of the hi buffer (n_ctx - c1)
 };
 
 struct ikf_attn_args {
@@ -129,6 +210,12 @@ struct ikf_attn_args {
     int multi;
     int seg_all;
     const void * prep;       // IKF_ATT_PREPFOLD: ikf_attn_prep_args of this visit, null: none
+    int kv_hpb;              // mirror of inkling-fast.h (split entry points only; 0 = default layout)
+    int kv_split_mult;       // mirror of inkling-fast.h (kv_hpb 1 only; 0 = auto)
+    int k_lo;                // mirror of inkling-fast.h (IKF_KV_SPILL): first key position considered (0 = today)
+    int k_hi;                // one past last key position considered; <= 0 = unbounded (today)
+    const float * x_acc;     // optional extra partial for the combine: [T][n_head][hd] f32, null = none
+    const float * x_ml;      // its (m, l): [T][n_head][2] f32
 };
 
 // Kernel entry points and runtime calls, resolved by name from the device backend. Streams and device
@@ -138,6 +225,9 @@ struct Api {
     bool (*gemm_bf16)(const void *, int, int, const float *, int, float *, int, int, int, void *, size_t, void *);
     bool (*cvt_bf16)(const float *, int, int, int, uint16_t *, void *) = nullptr;                       // optional (W14)
     bool (*gemm_bf16_x16)(const void *, int, int, const uint16_t *, int, float *, int, int, int, void *) = nullptr;
+    bool (*gemm_bf16_x16_o16)(const void *, int, int, const uint16_t *, int, uint16_t *, int, int, void *) = nullptr;
+    bool (*ctrl_gfo)(const uint16_t *, int, const uint16_t * const *, const uint16_t * const *, int, const float *, const float *, float *,
+                     const float *, const float *, const float *, float *, float, int, int, int, int, void *) = nullptr;
     size_t (*gemm_ws)(int, int, int);
     bool (*mix_rms)(const float * const *, int, const float *, int, float * const *, float * const *,
                     const float * const *, float, int, int, void *);
@@ -183,6 +273,14 @@ struct Api {
     bool (*softcap)(float *, int, int, float, int, void *);
     bool (*attn)(const ikf_attn_args *, int, int, void *);
     size_t (*attn_ws)(int, int, int, int);
+    // IKF_KV_SPILL (optional; required when IKF_KV_SPILL_C1 is set, see create): split attention entries (ik-attn.cu)
+    bool   (*attn_part1)(const ikf_attn_args *, int, int, void *) = nullptr;
+    bool   (*attn_part2)(const ikf_attn_args *, int, int, void *) = nullptr;
+    bool   (*attn_partial)(const ikf_attn_args *, int, int, float *, float *, void *) = nullptr;
+    size_t (*attn_ws_part)(int, int, int, int) = nullptr;   // ikf_attn_ws_bytes_part (optional: attn_ws)
+    // IKF_KV_SPILL flags (required with the spill): device-side store / spin-wait on a 32-bit word of the executing device
+    int    (*spill_signal)(unsigned *, const unsigned *, unsigned, void *) = nullptr;                  // *flag = *base + ofs
+    int    (*spill_wait)(const unsigned *, const unsigned *, unsigned, unsigned *, void *) = nullptr;  // spin until *flag >= *base + ofs
     bool (*kv_init)(int, int, int, int);
     const uint8_t * (*kv_lut)(int, int);
     bool (*moe_gate_up)(int, const uint8_t * const *, const float *, const float *, int, int, int, float, float,
@@ -219,12 +317,71 @@ struct Api {
     bool (*moe_combine)(const float *, float *, int, int, int, int, void *);
     bool (*moe_defer)(int) = nullptr;     // rfp_moe_defer_next (IKF_FOLD_COMBINE)
     bool (*moe_flush)(void) = nullptr;    // rfp_moe_flush_combine (IKF_FOLD_COMBINE)
+    int  (*moe_abort_async)(void *) = nullptr;   // rfp_moe_check_abort_async (several engines: MoE queue timeouts)
+    int  (*moe_abort_read)(void *, unsigned int *, unsigned int *, unsigned int *, unsigned int *) = nullptr;   // rfp_moe_check_abort_read
+    void (*tok_wait)(int, void *) = nullptr;     // rfp_tok_wait: device-segment token (shared with the drafter)
+    void (*tok_record)(int, void *) = nullptr;   // rfp_tok_record
+    void (*tok_engines)(int) = nullptr;          // rfp_tok_engines (+1 per engine, -1 at its destruction)
+    void (*tok_batch_lock)(void) = nullptr;      // rfp_tok_batch_lock / _unlock: engine-call lock (two or more engines)
+    void (*tok_batch_unlock)(void) = nullptr;
     void * (*rt_malloc)(size_t);
+    int    (*rt_set_device)(int) = nullptr;   // ikf_rt_set_device (optional; two-card pipeline)
+    int    (*rt_get_device)(void) = nullptr;  // ikf_rt_get_device (optional)
+    // ik-xdev.cu (optional; two-card handoff, IKF_PIPE_SPLIT)
+    size_t (*xdev_slot_bytes)(int, int, int) = nullptr;
+    void * (*xdev_alloc_slot)(size_t) = nullptr;
+    int    (*tp_clk_src)(void *, unsigned long long, void *) = nullptr;                    // ikf_tp_clk_src (IKF_TP_XPH)
+    int    (*kst_set[6])(void *) = {};   // IKF_KST ring setters: ikf_kst_set_{small,attn,gemv,xdev}, rfp_kst_set_{moe,gemv}
+    int    (*tp_clk_probe)(void *, unsigned long long, int, long long *, void *) = nullptr;  // ikf_tp_clk_probe
+    int    (*xdev_send)(const float * const *, int, int, int, void *, unsigned, void *) = nullptr;
+    int    (*xdev_recv)(float * const *, int, int, int, const void *, unsigned, unsigned *, void *) = nullptr;
+    int    (*xdev_copy_peer)(void *, const void *, size_t, void *) = nullptr;
+    // IKF_EXPERT_SPLIT (optional): MoE with skip / drop / defer (ikf_moe_wmma_x) and the device-1 prologue (ikf_xsplit_dev1)
+    bool   (*moe_wmma_x)(int, const uint8_t * const *, const uint8_t * const *, const float *, const float *, int, int, int,
+                         float, float, float *, int, int, void *, int, const int32_t *, int, int) = nullptr;
+    int    (*xs_dev1)(const int32_t *, const float *, const float *, float *, float *, int, size_t, const uint8_t *,
+                      const uint8_t *, size_t, size_t, int, const uint8_t **, const uint8_t **, void *) = nullptr;
+    int    (*xdev_pull)(float * const *, int, int, int, const void *, void *) = nullptr;   // dev1, no poll
+    // IKF_TP (P8a, optional): MoE F-split (ik-xdev.cu): pair tables of one slice, partial encode (dev1), decode + add (dev0)
+    int    (*tp_tables)(const int32_t *, const float *, float *, const uint8_t *, const uint8_t *, size_t, size_t, int, int,
+                        const uint8_t **, const uint8_t **, void *) = nullptr;
+    int    (*tp_encode)(const float *, int, int, void *, unsigned, void *) = nullptr;
+    int    (*tp_decode_add)(const void *, float *, int, int, void *) = nullptr;
+    size_t (*tp_xchg_units)(int, int) = nullptr;   // IKF_TP=2: ikf_tp_xchg_units / ikf_tp_xchg / ikf_tp_seq_bump (ik-xdev.cu)
+    int    (*tp_seq_bump)(unsigned *, unsigned, void *) = nullptr;
+    bool   (*moe_tp_stream)(void *, void *, const unsigned *, unsigned, unsigned) = nullptr;   // rfp_moe_tp_stream_next
+    int    (*tp_push_agent)(const void *, void *, unsigned, const unsigned *, unsigned, unsigned *, int, void *) = nullptr;
+    int    (*tp_recv)(int, const void *, const void *, void *, float *, int, int, const unsigned *, unsigned, unsigned *, int,
+                      unsigned long long *, void *) = nullptr;                    // ikf_tp_recv
+    int    (*tp_xchg)(int, const float *, void *, void *, const void *, void *, float *, float *, float *, int, int,
+                      const unsigned *, unsigned, unsigned *, int, unsigned long long *, void *) = nullptr;
+    int    (*tp_xchg_moe)(int, const float *, void *, void *, const void *, void *, float *, float *, float *, int, int,
+                          const unsigned *, unsigned, unsigned *, int, unsigned long long *, void *) = nullptr;   // ikf_tp_xchg_moe
+    // IKF_TP2_PP (prefill overlap): ikf_tp_pp_enc / ikf_tp_pp_xfer / ikf_tp_pp_dec (ik-xdev.cu)
+    int    (*tp_pp_enc)(const float *, void *, int, int, const unsigned *, const float *, int, int, int, unsigned long long *, unsigned, void *) = nullptr;
+    int    (*tp_pp_enc_rel)(const float *, void *, int, int, const unsigned *, const float *, int, int, int, unsigned long long *, int, unsigned, void *) = nullptr;
+    int    (*tp_pp_xfer)(const void *, void *, const void *, void *, int, int, const unsigned *, unsigned *, int, unsigned long long *, void *) = nullptr;
+    int    (*tp_pp_dec)(const void *, const void *, float *, int, int, const unsigned *, unsigned *, int, unsigned long long *, unsigned, void *) = nullptr;
+    int    (*rt_enable_peer)(int) = nullptr;   // ikf_rt_enable_peer (optional; two-card pipeline)
+    int    (*rt_ptr_device)(const void *) = nullptr;   // ikf_rt_ptr_device (optional; two-card load check)
+    int    (*rt_take_last_error)(void) = nullptr;       // ikf_rt_take_last_error (optional; capture diagnostics)
+    int    (*rt_stream_capture_status)(void *) = nullptr;
+    const char * (*rt_error_name)(int) = nullptr;
     void   (*rt_free)(void *);
     void   (*mem_info)(size_t *, size_t *) = nullptr;   // ikf_rt_mem_info (optional, IKF_MEM_LOG)
     void * (*rt_host_malloc)(size_t);
     void   (*rt_host_free)(void *);
     void * (*stream_create)(void);
+    void * (*stream_create_hi)(int *) = nullptr;   // ikf_rt_stream_create_hi (optional)
+    // IKF_TP2_PP copy-engine transfers (ik-xdma.cu, optional)
+    int    (*dma_init)(void) = nullptr;
+    int    (*dma_pool)(int) = nullptr;
+    void   (*dma_reset)(void) = nullptr;
+    int    (*dma_release)(int, void *) = nullptr;
+    int    (*dma_copy)(void *, const void *, size_t, int, int, int) = nullptr;
+    void * (*dma_alloc_fine)(int, size_t) = nullptr;
+    int    (*dma_prof)(int, unsigned long long *) = nullptr;
+    int    (*dma_copy_time)(int, unsigned long long *, unsigned long long *) = nullptr;
     void   (*stream_destroy)(void *);
     int    (*stream_sync)(void *);
     int    (*memcpy)(void *, const void *, size_t, int, void *);
@@ -241,9 +398,14 @@ struct Api {
                       const float *, float *, int, int, void *, size_t, void *);
     bool   (*ml8_moe_pf)(const float *, int64_t, int64_t, bool, const int *, int, int, int, const void *, int64_t,
                       const float *, float *, int, int, void *, size_t, void *);
+    bool   (*radiance_moe_pf_situ)(const float *, const float *, float, float, const int *, int, int, int, const void *, int64_t,
+                                   float *, int, int, void *, size_t, void *) = nullptr;   // down GEMM with situ in the quant
     bool   (*radiance_moe_pf)(const float *, int64_t, int64_t, bool, const int *, int, int, int, const void *, int64_t,
                       const float *, float *, int, int, void *, size_t, void *);
     size_t (*ml8_ws)(int, int, int, int, int, int);
+    size_t (*pf_ws)(int, int, int, int, int) = nullptr;   // rdna4_nvfp4_radiance_pf_ws_bytes (optional): prefill layout bytes (IKF_VR_WSMOE2)
+    // IKF_WIRE_EMU (ik-wire-emu.cu), optional: in-place codec round trip of [rows][len] (row stride, codec, stream)
+    bool (*wire_rt)(float *, int, int64_t, int, int, void *) = nullptr;
     // IKF_PREFETCH (ik-prefetch.cu), optional: expert prefetch and the fork/join events
     bool (*pf_prefetch)(const int32_t *, int, int, int, int, int, const uint8_t *, int64_t, int64_t, const uint8_t *,
                         int64_t, int64_t, unsigned *, int, void *) = nullptr;   // (ids, T, stride, N, E, max_e, gu.., dn.., sink, blocks, stream)
@@ -267,7 +429,7 @@ F sym(void * p) {
 //   map record:    {step, -1, T}   then T rows x {seq, pos} (the batch row's sequence and position), written once per batch
 // step: 1-based id of the batch, bumped per batch (run_chunk). llama_ikf_route_dump_step() returns the latest id, so the
 // server can tag its acceptance lines (<path>.acc) with the verify batch they judge.
-static int g_rd_step = 0;
+static std::atomic<int> g_rd_step{ 0 };   // route dump only; engines on different threads bump it
 static FILE * route_dump_file() {
     static FILE * f = [] {
         const char * p = std::getenv("IKF_ROUTE_DUMP");
@@ -404,6 +566,44 @@ void lk_score(LkPred & p, size_t vis, const int32_t * P, const int32_t * A, cons
 
 } // namespace
 
+// the split graphs failed once in this process: every later engine takes the eager route
+static std::atomic<bool> g_split_graphs_failed{ false };   // read and set by engines on any thread
+
+// IKF_PIPE_SPLIT: device-1 copies of model tensors, shared by the engines of the process. Keyed by the source address, the
+// device ordinal and the size; refs counts the engines holding the copy, and the last release frees it.
+struct Dev1CacheKey {
+    const void * src;
+    int ord;
+    size_t nb;
+    bool operator<(const Dev1CacheKey & o) const {
+        if (src != o.src) return std::less<const void *>()(src, o.src);
+        if (ord != o.ord) return ord < o.ord;
+        return nb < o.nb;
+    }
+};
+struct Dev1CacheEnt {
+    void * p = nullptr;
+    int refs = 0;
+};
+static std::mutex g_dev1_mtx;   // held across the copy: engines building at the same time wait for each other
+static std::map<Dev1CacheKey, Dev1CacheEnt> g_dev1_cache;
+
+// IKF_SEG_TOKEN: process-wide device-segment token. last[ord] is the event of the most recent segment recorded on that device
+// by any engine; a new segment waits on it, so with two or more engines their segments run one after another per device.
+// Waits and records are enqueued under mu (the enqueue order is the order of the chain). One engine alone: no-op.
+struct SegTok {
+    std::mutex mu;
+    std::map<int, void *> last;
+    int engines = 0;
+};
+static SegTok g_segtok;
+
+// Decode-path failures: every false return of the batch path logs its file:line and the last HIP error (taken once, so the
+// number is the error that a failing launch or copy left on the device). Bound at create (api.rt_take_last_error); -1 before.
+static int (*g_ikf_rt_last_err)(void) = nullptr;
+#define IKF_FALSE_AT() do { LLAMA_LOG_ERROR("inkling fast path: false at %s:%d (rt error %d)\n", __FILE__, __LINE__, \
+    g_ikf_rt_last_err ? g_ikf_rt_last_err() : -1); } while (0)
+
 struct llama_inkling_fast::impl {
     using loop_layer = llama_model_inkling2::loop_layer;
 
@@ -430,6 +630,10 @@ struct llama_inkling_fast::impl {
         const uint8_t * lutk = nullptr, * lutv = nullptr;    // ml8_4 LUTs (device) for this visit
         float * conv = nullptr;
         float * qq = nullptr;   // SWA loop mix: attn_res_query row 0 replicated 3x ([3][D]), see layer()
+        void * kc_hi = nullptr, * vc_hi = nullptr;   // IKF_KV_SPILL (device-1 full layers): dev0 rows p >= spill_c1, biased
+        int cap_hi = 0;                              // rows per seq of kc_hi / vc_hi (n_ctx - spill_c1)
+        void * stg_k = nullptr, * stg_v = nullptr;   // IKF_VR_SWASTAGE (SWA visits): one-sequence staging ring, cap_st rows
+        int cap_st = 0;
     };
 
     const llama_model * model = nullptr;
@@ -455,21 +659,25 @@ struct llama_inkling_fast::impl {
     int log_floor = 1;
     float eps = 1e-6f, qk_clip = 0, rel_clip = 0, log_alpha = 0, situ_beta = 1, situ_lb = 0, softcap = 0, w_scale = 1;
     int nb = 0;      // attention-residual blocks of the current pass in BS
+    int bs_n = IKF_MAX_STATES;    // BS slots allocated (IKF_VR_BS): ceil(n_layer / block) + 1, set in create()
+    int bank_n = IKF_MAX_STATES;  // BANKS slots (IKF_VR_BANKS): blocks one core loop pushes, set in create()
     bool ready = false;
 
     // ---- sequences ----
     // Per-sequence device state lives side by side (inkling-fast.h IKF_MS_T): KV rows of sequence s at rows
-    // [s*cap, (s+1)*cap) of each visit's cache, conv history at conv_all + s*conv_seq. Batches of T <= IKF_MS_T read the
+    // [s*cap, (s+1)*cap) of each visit's cache, conv history at arena conv + s*conv_seq. Batches of T <= IKF_MS_T read the
     // sequence of every token from the device table MS (so one captured graph serves every sequence mix); larger
     // batches are single-sequence and get host-offset pointers (cur_seq).
     int n_seq = 1;
-    size_t conv_seq = 0;      // floats of conv history per sequence (n_slot * conv_elems)
     bool dchunk = false;      // decode-path batch with 16 < T <= cap: dense / router / MoE run in 16-token decode chunks
     int cur_seq = 0;          // sequence of an eager batch with T > IKF_MS_T
     bool cur_multi = false;   // the current batch holds more than one sequence
+    bool swa_stage_on = false;   // IKF_VR_SWASTAGE: per-sequence SWA rings are n_swa + IKF_SWA_SLACK rows, prefill uses staging
+    bool cur_stage = false;      // the current batch is a single-sequence prefill chunk (T > IKF_MS_T) on the staging rings
     bool cur_segall = false;  // IKF_ATT_FUSE: every segment has GQA * len <= 16 (ikf_attn_args::seg_all)
+    bool cur_spill = false;   // IKF_KV_SPILL: this batch reaches past spill_c1 (set in run_chunk; graph key bit 8)
     // graph / program key bits of the batch shape (the launch set of the attention depends on them)
-    int key_mode() const { return (cur_multi ? 1 : 0) + (cur_segall ? 2 : 0) + (rec_steps ? 4 : 0); }
+    int key_mode() const { return (cur_multi ? 1 : 0) + (cur_segall ? 2 : 0) + (rec_steps ? 4 : 0) + (cur_spill ? 8 : 0); }
     int32_t * MS = nullptr;   // device [3][IKF_MS_T] sequence table (see inkling-fast.h)
 
     std::vector<Layer> L;
@@ -485,7 +693,7 @@ struct llama_inkling_fast::impl {
     int gc_vis = 0;                  // visit index within the current pass
     std::vector<int> gc_slot;        // layer slot of each visit
     std::vector<float *> gc_ck[2];   // [pass][visit] checkpoint [IKF_MS_T][D] (rows of the batch in use)
-    float * gc_conv0 = nullptr;      // conv_all snapshot before the batch
+    float * gc_conv0 = nullptr;      // arena 0 conv snapshot before the batch
     bool pf_on = false;              // IKF_PREFETCH: prefetch of the next visit's predicted experts on pf_stream
     bool pf_pending = false;         // a prefetch was forked after the previous visit's MoE and is not yet joined
     bool oracle_on = false;          // IKF_PREFETCH_ORACLE: prefetch of the actual routed experts, main stream
@@ -555,13 +763,160 @@ struct llama_inkling_fast::impl {
     size_t ws_gemm_bytes = 0, ws_att_bytes = 0, ws_moe_bytes = 0;
 
     // ---- rewind / state (see the design notes in reports/FP-W8.txt) ----
-    // Conv history of all visit slots in one arena (slot il at conv_all + il * conv_elems), so a snapshot is one
-    // device-to-device copy. Snapshot arena: SN_DEC decode-end snapshots then SN_CHK chunk-end snapshots.
-    static constexpr int SN_DEC = 16;
+    // Conv history of the visit slots of each arena (one arena per device), so a snapshot is one copy per arena.
+    // Snapshot arena: SN_DEC decode-end snapshots then SN_CHK chunk-end snapshots.
+    static constexpr int SN_DEC = 16;   // array maximum of the decode-end ring (IKF_SN_DEC sets sn_dec)
     static constexpr int SN_CHK = 2;
-    float * conv_all = nullptr;
     size_t conv_elems = 0;                 // floats of conv history per visit slot
-    float * snap_arena = nullptr;          // [n_seq][SN_DEC + SN_CHK][conv_seq]
+    // Two-card layout (P6b-1). Visit slot il is owned by arenas[owner_dev[il]]; its local index there is loc[il].
+    // Arena d holds [n_seq][n_loc * conv_elems] of conv history, [n_seq][SN_DEC + SN_CHK][conv_seq] of snapshots and
+    // [n_seq][n_tok][conv_seq] of steps. Sequence s of slot il: conv_seq_ptr(d, s) + loc[il] * conv_elems.
+    // The default (no split) has one arena, owner 0 for every slot and loc[il] == il (same layout as before).
+    struct DevArena {
+        int ord = 0;                       // HIP device ordinal
+        int n_loc = 0;                     // visit slots held
+        size_t conv_seq = 0;               // floats of conv history per sequence on this arena
+        float * conv = nullptr;
+        float * snap = nullptr;
+        float * steps = nullptr;
+        void * st = nullptr;               // stream on ord
+    };
+    std::vector<DevArena> arenas;
+    std::vector<int> owner_dev, loc;       // [n_slot]
+    int pipe_S = 0;                        // IKF_PIPE_SPLIT: visit index of the cut (n_slot = no split)
+    bool pipe_chk = false;                 // IKF_PIPE_CHECK=1
+    bool two_card = false;                 // IKF_PIPE_SPLIT < n_slot: device 1 runs visits [pipe_S, n_slot)
+    int view = 0;                          // device of the current members (scratch, stream, tables): 0 or 1
+    bool pre_send = false;                 // the handoff carries PRE (a pass restart at or after the cut reads it)
+    void * xslot = nullptr;                // handoff slot (fine-grained, device 0)
+    unsigned * xerr = nullptr;             // [2] handoff error word: timeout flag, seq (fine-grained, device 0)
+    unsigned xseq = 0;                     // seq of the last handoff
+    unsigned * xerr_h = nullptr;
+    // two-card graphs: device 0's segment (visits [0,S), the send) and device 1's segment (receive, visits [S,48), head, taps)
+    // are two graphs; ev_xfer orders them (G0 on st0, event, G1 on device 1's stream)
+    std::map<int, void *> graphs0, graphs1;
+    void * cap_exec0 = nullptr;
+    int split_cap = 0;          // 1: device-0 segment capturing, 2: device-1 segment capturing
+    bool split_graphs = false;
+    void * ev_xfer = nullptr;
+    void * ev_send = nullptr;      // eager handoff: recorded on device 0 behind the sends, waited on device 1 before the pulls
+    bool xdev_spin = false;        // IKF_XDEV_SPIN=1: the bounded poll (ikf_xdev_recv) instead of the event-ordered pull (bench)
+    void * ev_h2d_d1 = nullptr;   // device-1 staging guard (two cards): recorded on device 1's stream after its uploads           // pinned host copy of xerr, read after the step's device-0 sync
+    bool wchk_done = false;   // IKF_PIPE_DIFF: the device-1 weight checksums ran (once)
+    // IKF_PIPE_DIFF stage trace: the first rows of each intermediate of visit V (IKF_PIPE_DIFF_VISIT; default pipe_S, or 42
+    // when not split) in the traced chunk. Each record is a tag, whether its words are ints, and its values.
+    struct StageRec {
+        std::string tag;
+        bool is_int;
+        std::vector<float> data;
+    };
+    std::vector<StageRec> stage_rec;
+    int diff_visit_id = -1, cur_visit = -1;
+    bool stage_on = false;
+    int visit_for_stage() const { return diff_visit_id >= 0 ? diff_visit_id : (two_card ? pipe_S : 42); }
+    void diff_stage(const char * tag, const void * p, int rows, size_t cols, bool is_int) {
+        if (!stage_on || !p || rows <= 0 || cols == 0) return;
+        const int r = std::min(rows, 4);
+        StageRec rec { tag, is_int, std::vector<float>((size_t) r * cols) };
+        if (api.memcpy(rec.data.data(), p, rec.data.size() * sizeof(float), 1, st) != 0) {
+            LLAMA_LOG_WARN("IKF_PIPE_DIFF stage %s: copy failed\n", tag);
+            return;
+        }
+        stage_rec.push_back(std::move(rec));
+    }
+    // IKF_PIPE_DIFF: a head-side record of the traced chunk (not a layer stage)
+    void diff_stage_vec(const char * tag, std::vector<float> v) {
+        if (diff_active) stage_rec.push_back(StageRec { tag, false, std::move(v) });
+    }
+    // writes the stage records to IKF_PIPE_DIFF_OUT.stages
+    void stage_write() const {
+        if (diff_out.empty()) return;
+        FILE * f = std::fopen((diff_out + ".stages").c_str(), "wb");
+        if (!f) return;
+        const int64_t n = (int64_t) stage_rec.size();
+        std::fwrite(&n, sizeof(n), 1, f);
+        for (const auto & r : stage_rec) {
+            const int64_t tl = (int64_t) r.tag.size(), ii = r.is_int ? 1 : 0, nv = (int64_t) r.data.size();
+            std::fwrite(&tl, sizeof(tl), 1, f);
+            std::fwrite(r.tag.data(), 1, r.tag.size(), f);
+            std::fwrite(&ii, sizeof(ii), 1, f);
+            std::fwrite(&nv, sizeof(nv), 1, f);
+            std::fwrite(r.data.data(), sizeof(float), r.data.size(), f);
+        }
+        std::fclose(f);
+    }
+    // compares the stage records with IKF_PIPE_DIFF_REF.stages (same order): max_abs per stage, and the first differing one
+    void stage_cmp() const {
+        if (diff_ref.empty()) return;
+        FILE * f = std::fopen((diff_ref + ".stages").c_str(), "rb");
+        if (!f) {
+            LLAMA_LOG_WARN("IKF_PIPE_DIFF: no stage reference %s.stages\n", diff_ref.c_str());
+            return;
+        }
+        int64_t n = 0;
+        if (std::fread(&n, sizeof(n), 1, f) != 1) {
+            std::fclose(f);
+            return;
+        }
+        std::string first;
+        for (int64_t i = 0; i < n; ++i) {
+            int64_t tl = 0, ii = 0, nv = 0;
+            if (std::fread(&tl, sizeof(tl), 1, f) != 1) break;
+            std::string tag((size_t) tl, '\0');
+            if (std::fread(&tag[0], 1, (size_t) tl, f) != (size_t) tl) break;
+            if (std::fread(&ii, sizeof(ii), 1, f) != 1 || std::fread(&nv, sizeof(nv), 1, f) != 1) break;
+            std::vector<float> ref((size_t) nv);
+            if (std::fread(ref.data(), sizeof(float), ref.size(), f) != ref.size()) break;
+            if ((size_t) i >= stage_rec.size() || stage_rec[(size_t) i].tag != tag || stage_rec[(size_t) i].data.size() != ref.size()) {
+                LLAMA_LOG_WARN("IKF_PIPE_DIFF stage sequence differs at record %lld (reference '%s', here '%s')\n", (long long) i,
+                               tag.c_str(), (size_t) i < stage_rec.size() ? stage_rec[(size_t) i].tag.c_str() : "-");
+                break;
+            }
+            const auto & h = stage_rec[(size_t) i].data;
+            if (ii) {
+                size_t bad = 0;
+                for (size_t k = 0; k < ref.size(); ++k) bad += std::memcmp(&h[k], &ref[k], sizeof(float)) != 0;
+                LLAMA_LOG_WARN("IKF_PIPE_DIFF stage %-8s ints: %zu of %zu words differ\n", tag.c_str(), bad, ref.size());
+                if (bad && first.empty()) first = tag;
+            } else {
+                float mx = 0.0f, rmx = 0.0f;
+                for (size_t k = 0; k < ref.size(); ++k) {
+                    mx = std::max(mx, std::fabs(h[k] - ref[k]));
+                    rmx = std::max(rmx, std::fabs(ref[k]));
+                }
+                LLAMA_LOG_WARN("IKF_PIPE_DIFF stage %-8s max_abs %.6g (ref max_abs %.6g)\n", tag.c_str(), (double) mx, (double) rmx);
+                if (mx > 0.0f && first.empty()) first = tag;
+            }
+        }
+        std::fclose(f);
+        LLAMA_LOG_WARN("IKF_PIPE_DIFF first differing stage: %s\n", first.empty() ? "none" : first.c_str());
+    }
+    void * xslot_m = nullptr, * xslot_b = nullptr;   // handoff slots: loop messages (MSG) and the jit pass bank (BANKS)
+    // ---- IKF_PIPE_MB (two cards): micro-batches run one after the other (run_chunk_mb) ----
+    // Set k: the host stage, the MS | TOK | POS and IDX blocks of each device, and the handoff slots. Set 0 is the set
+    // create() allocates (the members hold it between batches); set 1 is the second micro-batch's. use_mb_set(k) swaps a
+    // set into the members (view 0) and the device-1 scratch pointers.
+    struct MbSet {
+        int32_t * stage = nullptr;
+        int32_t * MS = nullptr, * IDX = nullptr;     // device 0
+        int32_t * MS1 = nullptr, * IDX1 = nullptr;   // device 1
+        void * xslot = nullptr, * xslot_m = nullptr, * xslot_b = nullptr;
+        unsigned * xerr = nullptr, * xerr_h = nullptr;
+    };
+    MbSet mb_set[2];
+    bool mb_on = false;    // IKF_PIPE_MB=1 on a two-card engine
+    bool mb_sub = false;   // the batch being run is one micro-batch of run_chunk_mb (eager, no bookkeeping, no graphs)
+    int tap_row0 = 0;      // first tap row of the micro-batch being run (tap_buf offset)
+    // IKF_PIPE_DIFF: trace of the first chunk (stream rows after every visit, logits) for split vs single-card runs
+    bool diff_on = false, diff_done = false, diff_active = false;   // diff_active: this run_chunk is traced
+    int diff_target = -1, diff_calls = 0;   // IKF_PIPE_DIFF_CHUNK: n-th run_chunk call (-1: first with T > 1)
+    uint64_t diff_hash = 0;                 // identity of the traced chunk: tokens, sequences, positions at its start
+    int diff_tc = 0, diff_nout = 0;
+    std::string diff_out, diff_ref;
+    std::vector<std::vector<float>> diff_x;   // [visit][diff_rows * D]
+    int diff_rows = 0;
+    std::vector<float> diff_logits;
+    bool no_fuse_post = false;   // IKF_NO_FUSE_POST=1: the FFN post conv is never deferred (same kernels on both sides)
     // A ring slot of SWA layer holds positions [n - cap, n). Positions [q - n_swa + 1, q) are needed by a query at
     // q, so a restore to q is exact iff n - q <= cap - n_swa + 1 (min over the SWA visit slots; see create()).
     int64_t swa_slack = 0;
@@ -576,7 +931,7 @@ struct llama_inkling_fast::impl {
     };
     std::vector<Seq> sq;
     // Fast rewind (IKF_REWIND_FAST): every batch of 2..n_tok tokens records the conv history after each prefix
-    // (steps_all[q][j-1]), so a rewind inside the last batch of q is one copy (rewind_fast). IKF_REWIND_CHECK=1 also
+    // (step_seq_ptr(d, q, j)), so a rewind inside the last batch of q is one copy (rewind_fast). IKF_REWIND_CHECK=1 also
     // runs the replay and compares the two conv states.
     bool fast_rw = false, fast_chk = false, rec_steps = false;   // rec_steps: the batch being run records its steps
     bool conv_fold = false;   // IKF_CONV_FOLD: WO / MO conv steps written by the post conv + mix (not by ikf_conv_steps)
@@ -584,15 +939,825 @@ struct llama_inkling_fast::impl {
     bool conv_kv = false;     // IKF_CSFOLD: K / V conv steps written by the attention prep (not by ikf_conv_steps / _2)
     bool ctrl_fused_on = false, conv2_on = false, router_t32 = false;
     int ctrl_fused_mode = 0;   // IKF_CTRL_FUSED: 1 (one launch, grid barrier) or 2 (three launches, no barrier)
+    // IKF_CTRL_SERIAL (default on; 0 = off; off under IKF_RUNNER): prefill (T > IKF_MS_T) runs the attention controllers q, k, v one
+    // at a time, so the controller scratch (M, C, PAIR, GT, GA, GF) is sized for one controller of chunk rows, plus the
+    // stack of the decode batches (T <= IKF_MS_T). Decode and the msg == null layers are unchanged.
+    bool ctrl_serial = false;
+    // controller scratch rows of a set with TS shared rows: 3 stacked controllers (default), or one chunk-sized controller
+    // with the decode stack (3 * IKF_MS_T rows) when ctrl_serial
+    int ctrl_rows(int TS) const { return ctrl_serial ? std::max(TS, 3 * IKF_MS_T) : 3 * TS; }
     // IKF_CTRL_FUSED, IKF_CONV_STEPS1, IKF_ROUTER_T32 (off under IKF_RUNNER)
     const float * cp_src = nullptr; float * cp_dst = nullptr; int64_t cp_n = 0; bool cp_done = false;   // block push folded into ikf_ctrl_fused
     int n_tok = 0;                         // steps per sequence (IKF_REWIND_STEPS, default ikf_t_fast())
-    float * steps_all = nullptr;           // [n_seq][n_tok][conv_seq]
     float * chk_conv = nullptr, * chk_fast = nullptr, * chk_snap = nullptr;   // check scratch
 
-    float * conv_of(int s) const { return conv_all + (size_t) s * conv_seq; }
-    float * snap_of(int s, int i) const { return snap_arena + ((size_t) s * (SN_DEC + SN_CHK) + i) * conv_seq; }
-    float * step_of(int s, int j) const { return steps_all + ((size_t) s * n_tok + (size_t) (j - 1)) * conv_seq; }
+    // whole-sequence state of sequence s on arena d (all slots of that arena)
+    float * conv_seq_ptr(int d, int s) const { return arenas[d].conv + (size_t) s * arenas[d].conv_seq; }
+    int sn_dec = 8;   // decode-end snapshots per sequence (IKF_SN_DEC, default 8; 1..SN_DEC)
+    int sn_tot() const { return sn_dec + SN_CHK; }
+    float * snap_seq_ptr(int d, int s, int i) const {
+        return arenas[d].snap + ((size_t) s * sn_tot() + i) * arenas[d].conv_seq;
+    }
+    float * step_seq_ptr(int d, int s, int j) const {
+        return arenas[d].steps + ((size_t) s * n_tok + (size_t) (j - 1)) * arenas[d].conv_seq;
+    }
+    // per-slot pointers: sequence s of visit slot il, and the steps base of slot il (sequence 0)
+    float * conv_slot(int s, int il) const { return conv_seq_ptr(owner_dev[il], s) + (size_t) loc[il] * conv_elems; }
+    float * steps_at(int il) const { return arenas[owner_dev[il]].steps + (size_t) loc[il] * conv_elems; }
+    size_t cseq_of(int il) const { return arenas[owner_dev[il]].conv_seq; }
+    // makes device d current before work for it is recorded; no-op without a split
+    bool dev_enter(int d) const {
+        if (arenas.size() < 2) return true;
+        return api.rt_set_device && api.rt_set_device(arenas[d].ord) == 0;
+    }
+    // IKF_PIPE_CHECK: the current device must own visit slot il before work for it is launched
+    bool pipe_assert(int il) const {
+        if (!pipe_chk || !api.rt_get_device) return true;
+        const int cur = api.rt_get_device();
+        if (cur == arenas[owner_dev[il]].ord) return true;
+        LLAMA_LOG_ERROR("%s: visit slot %d is owned by device %d, current device is %d\n", __func__, il,
+                        arenas[owner_dev[il]].ord, cur);
+        return false;
+    }
+    // ---- P6b-2b: per-device weights and scratch (IKF_PIPE_SPLIT < n_slot only; the forward pass does not run visits on
+    // device 1 yet). Device 1 gets shadow tensors: ggml_tensor copies with the source metadata (type, ne, nb, flags) and
+    // data pointing at the device-1 copy of the bytes, so the Layer / loop_layer / head fields are read the same way.
+    // Device 0 keeps the loader's tensors (L, loops, the head members) and the buffers of create().
+    struct Scratch {
+        float *A = nullptr, *B = nullptr, *Y = nullptr, *PRE = nullptr, *MSG = nullptr;
+        float *MSG1[2] = {};
+        float *BANKS = nullptr;
+        float *N0 = nullptr, *N1 = nullptr, *N2 = nullptr, *M0 = nullptr, *M1 = nullptr, *M2 = nullptr, *C = nullptr;
+        float *Qr = nullptr, *Qo = nullptr, *G = nullptr, *ATT = nullptr, *Kr = nullptr, *Vr = nullptr;
+        float *KD = nullptr, *VD = nullptr, *Rr = nullptr, *Ro = nullptr, *SK = nullptr, *WO = nullptr;
+        float *PAIR = nullptr, *GT = nullptr, *GA = nullptr, *GF = nullptr;
+        float *RL = nullptr, *NF = nullptr, *MF = nullptr, *W = nullptr, *GUP = nullptr, *H = nullptr, *DN = nullptr,
+              *MO = nullptr;
+        float *HN = nullptr, *HX = nullptr, *LOG = nullptr;
+        float *BS[IKF_MAX_STATES] = {};
+        int32_t *MS = nullptr, *TOK = nullptr, *POS = nullptr, *IDX = nullptr, *IDX0 = nullptr, *RIDS = nullptr;
+        int32_t *IDS = nullptr;                                  // only with gpu_argmax
+        const uint8_t ** GUP_PTR = nullptr, ** DNP_PTR = nullptr;
+        float *kvtmp = nullptr;                                  // ml8_4 KV only
+        uint16_t *w16 = nullptr;                                 // ML8 dense dequant scratch (w16_elems)
+        void *ws_gemm = nullptr, *ws_att = nullptr, *ws_moe = nullptr;
+        size_t bytes = 0;                                        // device bytes allocated for this set (device 1 only)
+    };
+    struct DevHead {
+        ggml_tensor * output_norm = nullptr, * output_res_query = nullptr;
+        ggml_tensor * output = nullptr;   // the bf16 LM head, only when it is device-resident (not head_host)
+        void * head_ml8 = nullptr;        // IKF_HEAD_ML8 copy (raw bytes, not a tensor)
+    };
+    struct DevWeights {
+        std::vector<Layer> L;             // [n_slot]: the slots device 1 owns; other entries stay default
+        std::vector<loop_layer> loops;    // [len]: the core layers device 1 runs; other entries stay empty
+        DevHead head;
+        size_t bytes_layers = 0, bytes_loops = 0, bytes_head = 0;
+    };
+    DevWeights wdev1;
+    Scratch scr[2];                                     // [0] = the members above (snapshot), [1] = device 1
+    std::vector<std::unique_ptr<ggml_tensor>> shadows;  // owns the shadow tensors of wdev1
+    char * qkv_ws = nullptr;                            // qkv_check scratch (debug path), per engine
+    size_t qkv_ws_have = 0;
+    std::vector<Dev1CacheKey> dev1_held;                // shared device-1 copies this engine holds a reference on
+
+    // the device-0 scratch set as Scratch pointers (create() allocates it through the members)
+    Scratch dev0_scratch() const {
+        Scratch sc;
+        sc.A = A; sc.B = B; sc.Y = Y; sc.PRE = PRE; sc.MSG = MSG;
+        sc.MSG1[0] = MSG1[0]; sc.MSG1[1] = MSG1[1]; sc.BANKS = BANKS;
+        sc.N0 = N0; sc.N1 = N1; sc.N2 = N2; sc.M0 = M0; sc.M1 = M1; sc.M2 = M2; sc.C = C;
+        sc.Qr = Qr; sc.Qo = Qo; sc.G = G; sc.ATT = ATT; sc.Kr = Kr; sc.Vr = Vr; sc.KD = KD; sc.VD = VD;
+        sc.Rr = Rr; sc.Ro = Ro; sc.SK = SK; sc.WO = WO; sc.PAIR = PAIR; sc.GT = GT; sc.GA = GA; sc.GF = GF;
+        sc.RL = RL; sc.NF = NF; sc.MF = MF; sc.W = W; sc.GUP = GUP; sc.H = H; sc.DN = DN; sc.MO = MO;
+        sc.HN = HN; sc.HX = HX; sc.LOG = LOG;
+        for (int i = 0; i < IKF_MAX_STATES; ++i) sc.BS[i] = BS[i];
+        sc.MS = MS; sc.TOK = TOK; sc.POS = POS; sc.IDX = IDX; sc.IDX0 = IDX0; sc.RIDS = RIDS; sc.IDS = IDS;
+        sc.GUP_PTR = GUP_PTR; sc.DNP_PTR = DNP_PTR; sc.kvtmp = kvtmp; sc.w16 = w16;
+        sc.ws_gemm = ws_gemm; sc.ws_att = ws_att; sc.ws_moe = ws_moe;
+        return sc;
+    }
+    // copies nb bytes into a new device-1 buffer (zeroed on the device-1 stream first). host_src: the source is host memory.
+    // Device-0 sources are read by the device-1 stream (kind 2 = device-to-device; the runtime stages if peer access is off).
+    // Bytes a device-0 tensor occupies in its buffer: the backend's allocation size, which covers the packed expert axis of the
+    // radiance / ML8 MoE layouts (nb[3] = E*P, past ggml_nbytes) and quantized row padding. Never less than ggml_nbytes.
+    static size_t expert_extent(const ggml_tensor * t) {
+        size_t n = ggml_nbytes(t);
+        if (t->buffer && !ggml_backend_buffer_is_host(t->buffer)) {
+            n = std::max(n, ggml_backend_buft_get_alloc_size(ggml_backend_buffer_get_type(t->buffer), t));
+        }
+        return n;
+    }
+    // Device-0 bytes go through the host: D2H on the device-0 stream, then H2D on the device-1 stream. No cross-device
+    // copy, so no peer access is needed at load time. Host sources are copied directly.
+    // shared copy (model tensors): one buffer per (source, device, size) for the process, see g_dev1_cache
+    bool dev1_copy_shared(const void * src, size_t nb, bool host_src, void *& out, size_t & bytes) {
+        const Dev1CacheKey key { src, arenas[1].ord, nb };
+        std::lock_guard<std::mutex> lock(g_dev1_mtx);
+        auto it = g_dev1_cache.find(key);
+        if (it != g_dev1_cache.end()) {
+            it->second.refs++;
+            dev1_held.push_back(key);
+            out = it->second.p;
+            bytes += nb;
+            return true;
+        }
+        std::vector<uint8_t> stage;
+        const void * hsrc = src;
+        if (!host_src) {
+            stage.resize(nb);
+            if (!dev_enter(0) || api.memcpy(stage.data(), src, nb, 1, arenas[0].st) != 0) return false;
+            hsrc = stage.data();
+        }
+        if (!dev_enter(1)) return false;
+        void * p = api.rt_malloc(nb);   // not in allocs: the cache owns it
+        if (!p || api.memset(p, 0, nb, arenas[1].st) != 0 || api.memcpy(p, hsrc, nb, 0, arenas[1].st) != 0 ||
+            api.stream_sync(arenas[1].st) != 0) {
+            if (p) api.rt_free(p);
+            return false;
+        }
+        g_dev1_cache[key] = Dev1CacheEnt { p, 1 };
+        dev1_held.push_back(key);
+        out = p;
+        bytes += nb;
+        return true;
+    }
+    bool dev1_copy(const void * src, size_t nb, bool host_src, void *& out, size_t & bytes, bool shared = false) {
+        if (shared) return dev1_copy_shared(src, nb, host_src, out, bytes);
+        std::vector<uint8_t> stage;
+        const void * hsrc = src;
+        if (!host_src) {
+            stage.resize(nb);
+            if (!dev_enter(0) || api.memcpy(stage.data(), src, nb, 1, arenas[0].st) != 0) return false;
+            hsrc = stage.data();
+        }
+        out = dalloc_on(1, nb);
+        if (!out || !dev_enter(1)) return false;
+        if (api.memcpy(out, hsrc, nb, 0, arenas[1].st) != 0 || api.stream_sync(arenas[1].st) != 0) return false;
+        bytes += nb;
+        return true;
+    }
+    // device-1 shadow of the tensor t (one copy per tensor: loop passes share their physical layer's tensors)
+    bool dev1_shadow(const ggml_tensor * t, ggml_tensor *& out, std::map<const ggml_tensor *, ggml_tensor *> & memo,
+                     size_t & bytes, bool shared) {
+        out = nullptr;
+        if (!t) return true;
+        auto it = memo.find(t);
+        if (it != memo.end()) {
+            out = it->second;
+            return true;
+        }
+        if (!t->buffer || !t->data) return false;
+        void * data = nullptr;
+        if (!dev1_copy(t->data, expert_extent(t), ggml_backend_buffer_is_host(t->buffer), data, bytes, shared)) return false;
+        auto sh = std::make_unique<ggml_tensor>(*t);
+        sh->buffer = nullptr;
+        sh->data = data;
+        out = sh.get();
+        shadows.push_back(std::move(sh));
+        memo[t] = out;
+        return true;
+    }
+    // builds wdev1: the layers of the slots device 1 owns, the core loop controllers its visits use, and the head.
+    // Device-0 weights must be final (ML8 repack, head quantize) when this runs: it syncs the device-0 stream first.
+    bool build_dev1_weights() {
+        if (arenas.size() != 2 || api.stream_sync(arenas[0].st) != 0) return false;
+        std::map<const ggml_tensor *, ggml_tensor *> memo;
+        wdev1 = DevWeights();
+        DevWeights & w = wdev1;
+        bool ok = true;
+        // only unmodified model tensors are shared: engine-owned sources (repacks, head copies) keep their own device-1 copy
+        std::set<const ggml_tensor *> model_tensors;
+        for (const auto & nt : model->tensors_by_name) model_tensors.insert(nt.second);
+        auto sh = [&](const ggml_tensor * t, size_t & cnt) -> ggml_tensor * {
+            ggml_tensor * o = nullptr;
+            ok = dev1_shadow(t, o, memo, cnt, model_tensors.count(t) > 0) && ok;
+            return o;
+        };
+        w.L.assign((size_t) n_slot, Layer());
+        for (int il = 0; il < n_slot; ++il) {
+            if (owner_dev[il] != 1) continue;
+            const Layer & src = L[il];
+            Layer & l = w.L[il];
+            l = src;   // per-slot state (kc, vc, conv, lut*, qq) already lives on device 1 (create())
+            for (Wt * x : { &l.wq, &l.wk, &l.wv, &l.wo, &l.wqkv_gate, &l.attn_rel, &l.attn_sink_proj,
+                            &l.attn_k_conv_proj, &l.attn_v_conv_proj, &l.gate_inp }) {
+                x->t = sh(x->t, w.bytes_layers);
+            }
+            l.attn_rel_bias    = sh(src.attn_rel_bias, w.bytes_layers);
+            l.attn_rel_clip    = sh(src.attn_rel_clip, w.bytes_layers);
+            l.attn_q_clip      = sh(src.attn_q_clip, w.bytes_layers);
+            l.attn_k_conv      = sh(src.attn_k_conv, w.bytes_layers);
+            l.attn_v_conv      = sh(src.attn_v_conv, w.bytes_layers);
+            l.attn_post_conv   = sh(src.attn_post_conv, w.bytes_layers);
+            l.ffn_post_conv    = sh(src.ffn_post_conv, w.bytes_layers);
+            l.attn_norm        = sh(src.attn_norm, w.bytes_layers);
+            l.attn_q_inp_norm  = sh(src.attn_q_inp_norm, w.bytes_layers);
+            l.attn_k_inp_norm  = sh(src.attn_k_inp_norm, w.bytes_layers);
+            l.attn_v_inp_norm  = sh(src.attn_v_inp_norm, w.bytes_layers);
+            l.attn_res_query   = sh(src.attn_res_query, w.bytes_layers);
+            l.ffn_res_query    = sh(src.ffn_res_query, w.bytes_layers);
+            l.ffn_norm         = sh(src.ffn_norm, w.bytes_layers);
+            l.exp_bias         = sh(src.exp_bias, w.bytes_layers);
+            l.gu               = sh(src.gu, w.bytes_layers);
+            l.dn               = sh(src.dn, w.bytes_layers);
+        }
+        // loop controllers of the core layers that device-1 visits run (visit v is core when start <= v < start + passes*len)
+        w.loops.assign((size_t) len, loop_layer());
+        std::vector<bool> need((size_t) len, true);   // a pass restart on device 1 reads every core controller
+        for (int c = 0; c < len; ++c) {
+            if (!need[(size_t) c]) continue;
+            const loop_layer & lp = loops[(size_t) c];
+            loop_layer & d = w.loops[(size_t) c];
+            d.msg_query = sh(lp.msg_query, w.bytes_loops);
+            for (int j = 0; j < (int) (sizeof(d.ctrl_down) / sizeof(d.ctrl_down[0])); ++j) {
+                d.ctrl_down[j]   = sh(lp.ctrl_down[j], w.bytes_loops);
+                d.ctrl_gain[j]   = sh(lp.ctrl_gain[j], w.bytes_loops);
+                d.ctrl_forget[j] = sh(lp.ctrl_forget[j], w.bytes_loops);
+            }
+        }
+        // head: output_norm and output_res_query (read by the head on the head device), the bf16 LM head only when it is
+        // device-resident, and the ML8 head copy (IKF_HEAD_ML8) which the decode / verify head uses
+        w.head.output_norm       = sh(model->output_norm, w.bytes_head);
+        w.head.output_res_query  = sh(model->output_res_query, w.bytes_head);
+        if (!head_host) w.head.output = sh(model->output, w.bytes_head);
+        if (!ok) return false;
+        if (head_ml8) {
+            const int K = (int) model->output->ne[0];
+            const size_t hb = (size_t) V * K + (size_t) V * (K / 32) * sizeof(uint16_t);
+            if (!dev1_copy(head_ml8, hb, false, w.head.head_ml8, w.bytes_head)) return false;
+        }
+        return dev_enter(1) && api.stream_sync(arenas[1].st) == 0 && dev_enter(0);
+    }
+    // IKF_VR_WSATT_ALIAS (default off): ws_att is carved from one arena with the stage temporaries that are dead while the
+    // attention kernels run. Liveness in layer() under IKF_VR_PPSHARE (stage rows shared by both halves, no per-half
+    // offsets; required): N (projection inputs) and M (raw mixes) are consumed before attention; C, PAIR, GA, GF are
+    // controller scratch of the q/k/v controllers, and PAIR / GA / GF are rewritten by the FFN controller after WO;
+    // GUP, H, DN (MoE) are first written after the router. Not members: GT (controller scratch, left out of the list),
+    // MO / NF / MF (live into the post conv and router), GUP while IKF_SCRATCH_ALIAS bit 0 keeps ATT in it.
+    static size_t arena_al(size_t b) { return (b + 255) & ~(size_t) 255; }
+    // ws_att bytes the attention kernels need (IKF_VR_WSATT: row slices of full layers; else the chunk rows)
+    size_t att_need_bytes() const {
+        const int nh = nh_max, hd = hd_max, T = chunk;
+        const int nkv = std::max(n_ctx, n_swa + chunk);
+        static const bool vr_wsatt = [] { const char * e = std::getenv("IKF_VR_WSATT"); return e && std::atoi(e) != 0; }();
+        size_t need = 0;
+        if (vr_wsatt) {
+            const int R = std::min(T, vr_attrows());
+            for (int tt : { 1, 2, 4, 8, 16, 24, IKF_MS_T }) need = std::max(need, api.attn_ws(tt, nh, hd, nkv));
+            need = std::max(need, api.attn_ws(R, nh, hd, nkv));
+            need = std::max(need, api.attn_ws(T, nh, hd, n_swa + chunk));
+        } else {
+            for (int tt : { 1, 2, 4, 8, 16, 24, IKF_MS_T, T }) need = std::max(need, api.attn_ws(tt, nh, hd, nkv));
+        }
+        if (spill_c1 > 0) {   // IKF_KV_SPILL: the split plans (falls back to the plain plan size)
+            for (int tt : { 1, 2, 4, 8, 16, 24, IKF_MS_T, T }) {
+                need = std::max(need, api.attn_ws_part ? api.attn_ws_part(tt, nh, hd, nkv) : api.attn_ws(tt, nh, hd, nkv));
+            }
+        }
+        return need;
+    }
+    // byte sizes (256-B aligned) of the arena members for TS stage rows, summed: N, M, C, [PAIR], GA, GF, [GUP], H, DN
+    size_t arena_members_bytes(int TS, bool al_att, bool al_pair) const {
+        const size_t c = (size_t) ctrl_rows(TS) * D * sizeof(float);
+        const size_t kf = (size_t) TS * k_max;
+        size_t sum = 3 * arena_al(c);                                                  // N, M, C
+        if (!al_pair) sum += arena_al(2 * c);                                          // PAIR (ctrl rows x 2D)
+        sum += 2 * arena_al(c);                                                        // GA, GF
+        if (!al_att) sum += arena_al(kf * 2 * F_max * sizeof(float));                 // GUP
+        sum += arena_al(kf * F_max * sizeof(float));                                   // H
+        sum += arena_al(kf * D * sizeof(float));                                       // DN
+        return sum;
+    }
+    // arena bytes for this device (0 = no arena): max(member bytes, ws_att need). Needs ws_att_bytes set.
+    size_t wsatt_arena_bytes(int TS, bool al_att, bool al_pair) const {
+        static const bool want = [] { const char * e = std::getenv("IKF_VR_WSATT_ALIAS"); return e && std::atoi(e) != 0; }();
+        if (!want || !ws_att_bytes) return 0;
+        if (!vr_ppshare) {
+            LLAMA_LOG_WARN("%s: IKF_VR_WSATT_ALIAS ignored: needs IKF_VR_PPSHARE (per-half stage offsets otherwise)\n", __func__);
+            return 0;
+        }
+        return std::max(arena_members_bytes(TS, al_att, al_pair), ws_att_bytes);
+    }
+    // device-1 scratch set: the buffers create() allocates on device 0 for the forward pass, with the same sizes
+    bool alloc_scratch_on(int dv, Scratch & sc) {
+        sc = Scratch();
+        const int T = chunk;
+        auto fa_on = [&](int64_t n) -> float * {
+            sc.bytes += (size_t) n * sizeof(float);
+            return (float *) dalloc_on(dv, (size_t) n * sizeof(float));
+        };
+        auto i32_on = [&](size_t n) -> int32_t * {
+            sc.bytes += n * sizeof(int32_t);
+            return (int32_t *) dalloc_on(dv, n * sizeof(int32_t));
+        };
+        auto raw_on = [&](size_t n) -> void * {
+            sc.bytes += n;
+            return dalloc_on(dv, n);
+        };
+        const int nh = nh_max, hd = hd_max, kv = nk_max, rk = gate_rank, nexp = n_expert, kk = k_max, F = F_max;
+        const int TS = vr_ppshare ? ppshare_rows : T;   // IKF_VR_PPSHARE: rows of the shared stage temporaries
+        sc.A = fa_on((int64_t) T * D);
+        sc.B = fa_on((int64_t) T * D);
+        sc.Y = fa_on((int64_t) T * D);
+        sc.PRE = fa_on((int64_t) T * D);
+        sc.MSG = fa_on((int64_t) std::max(1, len) * 4 * std::min(T, IKF_MS_T) * D);
+        if (T > IKF_MS_T) {
+            static const bool vr_msg1 = [] { const char * e = std::getenv("IKF_VR_MSG1"); return !e || std::atoi(e) != 0; }();
+            sc.MSG1[0] = fa_on((int64_t) 4 * T * D);
+            sc.MSG1[1] = vr_msg1 ? sc.MSG1[0] : fa_on((int64_t) 4 * T * D);
+            sc.BANKS = fa_on((int64_t) bank_n * T * D);
+            if (vr_msg1 && ikf_mem_log()) {
+                LLAMA_LOG_WARN("IKF_MEM IKF_VR_MSG1: device %d one MSG1 buffer, %.1f MiB saved\n", dv,
+                               4.0 * T * D * sizeof(float) / (1024.0 * 1024.0));
+            }
+        }
+        // G107 IKF_SCRATCH_ALIAS flags first (see create()): they decide which members exist in the attention arena
+        static const int scr_alias1 = [] { const char * e = std::getenv("IKF_SCRATCH_ALIAS"); return e ? std::atoi(e) : 0; }();
+        const bool al_att = (scr_alias1 & 1) && (int64_t) 4 * nh * hd <= (int64_t) kk * 2 * F;
+        const bool al_pair = (scr_alias1 & 2) && (int64_t) 3 * 2 * D <= (int64_t) kk * D;
+        // IKF_VR_WSATT_ALIAS (default off, see create()): ws_att and the dead stage members share one arena on this device
+        const size_t arena_sz = wsatt_arena_bytes(TS, al_att, al_pair);
+        float * arena = nullptr;
+        size_t arena_cur = 0;
+        if (arena_sz) {
+            arena = (float *) dalloc_on(dv, arena_sz);
+            if (!arena) return false;
+            sc.bytes += arena_sz;
+            sc.ws_att = arena;
+        }
+        auto dead_on = [&](int64_t n) -> float * {
+            if (!arena) return fa_on(n);
+            float * p = arena + arena_cur / sizeof(float);
+            arena_cur += arena_al((size_t) n * sizeof(float));
+            return p;
+        };
+        float * N3 = dead_on((int64_t) ctrl_rows(TS) * D), * MX = dead_on((int64_t) ctrl_rows(TS) * D);
+        sc.N0 = N3;
+        sc.N1 = ctrl_serial ? N3 : N3 + (size_t) TS * D; sc.N2 = ctrl_serial ? N3 : N3 + (size_t) 2 * TS * D;
+        sc.M0 = MX;
+        // IKF_CTRL_SERIAL: M1 / M2 are set per call (enqueue_layers: stride T); no 3-stack exists in this set
+        sc.M1 = ctrl_serial ? MX : MX + (size_t) TS * D; sc.M2 = ctrl_serial ? MX : MX + (size_t) 2 * TS * D;
+        sc.C = dead_on((int64_t) ctrl_rows(TS) * D);
+        // G107 IKF_SCRATCH_ALIAS: attention temporaries inside GUP, pair rows inside DN (see create())
+        if (!al_att) {
+            sc.Qr = fa_on((int64_t) TS * nh * hd);
+            sc.Qo = fa_on((int64_t) TS * nh * hd);
+            sc.G = fa_on((int64_t) TS * nh * hd);
+            sc.ATT = fa_on((int64_t) TS * nh * hd);
+        }
+        sc.Kr = fa_on((int64_t) TS * kv);
+        sc.Vr = fa_on((int64_t) TS * kv);
+        sc.KD = fa_on((int64_t) TS * nconv * nkv_max);
+        sc.VD = fa_on((int64_t) TS * nconv * nkv_max);
+        sc.Rr = fa_on((int64_t) TS * nrel_max * nh);
+        sc.Ro = fa_on((int64_t) TS * nrel_max * nh);
+        sc.SK = fa_on((int64_t) TS * nh);
+        sc.WO = fa_on((int64_t) TS * D);
+        if (!al_pair) sc.PAIR = dead_on((int64_t) ctrl_rows(TS) * 2 * D);
+        sc.GT = fa_on((int64_t) ctrl_rows(TS) * rk);
+        sc.GA = dead_on((int64_t) ctrl_rows(TS) * D);
+        sc.GF = dead_on((int64_t) ctrl_rows(TS) * D);
+        sc.RL = fa_on((int64_t) TS * nexp);
+        sc.NF = fa_on((int64_t) TS * D);
+        sc.MF = fa_on((int64_t) TS * D);
+        sc.W = fa_on((int64_t) TS * kk);
+        sc.GUP = al_att ? fa_on((int64_t) TS * kk * 2 * F) : dead_on((int64_t) TS * kk * 2 * F);   // ATT lives in GUP under al_att
+        sc.H = dead_on((int64_t) TS * kk * F);
+        sc.DN = dead_on((int64_t) TS * kk * D);
+        if (al_att && sc.GUP) {
+            const size_t q = (size_t) TS * nh * hd;
+            sc.Qr = sc.GUP; sc.Qo = sc.GUP + q; sc.G = sc.GUP + 2 * q; sc.ATT = sc.GUP + 3 * q;
+        }
+        if (al_pair && sc.DN) sc.PAIR = sc.DN;
+        sc.MO = fa_on((int64_t) TS * D);
+        sc.HN = fa_on((int64_t) T * D);
+        sc.HX = fa_on((int64_t) IKF_HEAD_GROUP * D);
+        sc.LOG = fa_on((int64_t) IKF_HEAD_GROUP * V);
+        for (int i = 0; i < bs_n; ++i) sc.BS[i] = fa_on((int64_t) T * D);
+        sc.MS = i32_on((size_t) 3 * IKF_MS_T + 2 * IKF_MAX_CHUNK);   // MS | TOK | POS, one upload
+        sc.TOK = sc.MS ? sc.MS + 3 * IKF_MS_T : nullptr;
+        sc.POS = sc.TOK ? sc.TOK + IKF_MAX_CHUNK : nullptr;
+        sc.IDX = i32_on((size_t) T);
+        sc.IDX0 = i32_on(1);
+        sc.RIDS = i32_on((size_t) TS * kk);
+        sc.GUP_PTR = (const uint8_t **) raw_on((size_t) TS * kk * sizeof(void *));
+        sc.DNP_PTR = (const uint8_t **) raw_on((size_t) TS * kk * sizeof(void *));
+        if (kv_fmt == IKF_KV_ML8_4) sc.kvtmp = fa_on((int64_t) TS * 2 * nk_max);
+        if (ws_gemm_bytes) sc.ws_gemm = raw_on(ws_gemm_bytes);
+        if (ws_att_bytes && !arena) sc.ws_att = raw_on(ws_att_bytes);   // the arena holds it otherwise (sc.ws_att = arena)
+        if (arena && ikf_mem_log()) {
+            const double MiB = 1024.0 * 1024.0;
+            LLAMA_LOG_WARN("IKF_MEM IKF_VR_WSATT_ALIAS: device %d ws_att %.1f MiB in an arena of %.1f MiB, %.1f MiB saved per device\n",
+                           dv, ws_att_bytes / MiB, arena_sz / MiB,
+                           ((double) arena_members_bytes(TS, al_att, al_pair) + (double) ws_att_bytes - (double) arena_sz) / MiB);
+        }
+        // IKF_VR_WSMOE (see create()): the MoE workspace lives in H / GUP of this device, no separate buffer
+        static const bool vr_wsmoe = [] { const char * e = std::getenv("IKF_VR_WSMOE"); return e && std::atoi(e) != 0; }();
+        const bool wsmoe_alias = vr_wsmoe && ws_moe_bytes && wsmoe_alias_fits(TS, F);
+        if (ws_moe_bytes && !wsmoe_alias) sc.ws_moe = raw_on(ws_moe_bytes);
+        if (w16_elems) {
+            sc.w16 = (uint16_t *) raw_on(w16_elems * sizeof(uint16_t));
+            if (!sc.w16) return false;
+        }
+        if (gpu_argmax) sc.IDS = i32_on(IKF_MAX_CHUNK);
+        if (vr_ppshare && ikf_mem_log()) {
+            LLAMA_LOG_WARN("IKF_MEM IKF_VR_PPSHARE: device %d stage temporaries %d rows (chunk %d), %.1f MiB saved per device\n",
+                           dv, TS, T, ppshare_saved_mib(al_att, al_pair));
+        }
+        if (ctrl_serial && ikf_mem_log()) {
+            const double saved = (3.0 * TS - ctrl_rows(TS)) * (7.0 * D + gate_rank) * sizeof(float) / (1024.0 * 1024.0);
+            LLAMA_LOG_WARN("IKF_MEM IKF_CTRL_SERIAL: device %d controller scratch %d rows (3 x %d), %.1f MiB saved per device\n",
+                           dv, ctrl_rows(TS), TS, saved);
+        }
+        return sc.A && sc.B && sc.Y && sc.PRE && sc.MSG && sc.N0 && sc.M0 && sc.C && sc.Qr && sc.Kr && sc.KD && sc.Rr &&
+               sc.SK && sc.WO && sc.PAIR && sc.GT && sc.GA && sc.GF && sc.RL && sc.NF && sc.MF && sc.W && sc.GUP && sc.H &&
+               sc.DN && sc.MO && sc.HN && sc.HX && sc.LOG && sc.BS[bs_n - 1] && sc.MS && sc.TOK && sc.POS &&
+               sc.IDX && sc.IDX0 && sc.RIDS && sc.GUP_PTR && sc.DNP_PTR && (kv_fmt != IKF_KV_ML8_4 || sc.kvtmp) &&
+               (!w16_elems || sc.w16) && (!gpu_argmax || sc.IDS) && (T <= IKF_MS_T || (sc.MSG1[0] && sc.BANKS)) &&
+               dev_enter(0);
+    }
+    // P6b-2b memory report (IKF_MEM_LOG): free / total per device and the device bytes of each category. Device-0 weights
+    // and scratch are loader and create() allocations (see the IKF_MEM line totals), so only device 1 has them here.
+    void log_devices() const {
+        for (int d = 0; d < (int) arenas.size(); ++d) {
+            size_t fr = 0, dt = 0;
+            if (dev_enter(d) && api.mem_info) api.mem_info(&fr, &dt);
+            size_t kvb = 0, qqb = 0;
+            for (int il = 0; il < n_slot; ++il) {
+                if (owner_dev[il] != d) continue;
+                const Layer & l = L[il];
+                kvb += 2 * (size_t) n_seq * (size_t) l.cap * kv_row_bytes(l);
+                if (l.qq) qqb += 3 * (size_t) D * sizeof(float);
+            }
+            const DevArena & a = arenas[d];
+            const size_t convb = (size_t) n_seq * a.conv_seq * sizeof(float) * (1 + sn_tot()) +
+                                 (a.steps ? (size_t) n_seq * n_tok * a.conv_seq * sizeof(float) : 0);
+            const double MiB = 1024.0 * 1024.0;
+            std::string wtxt = "loader", stxt = "create()";
+            if (d == 1) {
+                wtxt = std::to_string((wdev1.bytes_layers + wdev1.bytes_loops + wdev1.bytes_head) / MiB) + " MiB (layers " +
+                       std::to_string(wdev1.bytes_layers / MiB) + ", loops " + std::to_string(wdev1.bytes_loops / MiB) +
+                       ", head " + std::to_string(wdev1.bytes_head / MiB) + ")";
+                stxt = std::to_string(scr[1].bytes / MiB) + " MiB";
+            }
+            LLAMA_LOG_WARN("IKF_MEM dev%d (ord %d): free %.1f MiB of %.1f MiB | kv %.1f MiB | conv+snap+steps %.1f MiB | "
+                           "qq %.2f MiB | weights %s | scratch %s\n",
+                           d, a.ord, fr / MiB, dt / MiB, kvb / MiB, convb / MiB, qqb / MiB, wtxt.c_str(), stxt.c_str());
+        }
+        dev_enter(0);
+    }
+    // weights of device d: the loader table on device 0, the device-1 table once built (wdev1)
+    const std::vector<Layer> & weights_for_device(int dev) const { return dev == 1 && !wdev1.L.empty() ? wdev1.L : L; }
+    const Scratch & scratch_for_device(int dev) const { return scr[dev == 1 ? 1 : 0]; }
+    // ---- P6b-3: device views and the cut ----
+    // The forward pass reads its buffers, stream and weights through the members. set_view(1) swaps in device 1's set
+    // (scratch, stream, layer and loop tables, head copy) and set_view(0) swaps device 0's back. No-op without a split.
+    static constexpr int kXdevMax = 16;   // max blocks of one handoff (IKF_XDEV_MAX_BLOCKS in ik-xdev.cu)
+    // restores the view's device when the scope ends (per-arena work switches the device)
+    struct DevScope {
+        const impl * p;
+        ~DevScope() { p->dev_enter(p->view); }
+    };
+    const ggml_tensor * head_out() const { return view == 1 && !head_host ? wdev1.head.output : model->output; }
+    void apply_scratch(const Scratch & sc) {
+        A = sc.A;
+        B = sc.B;
+        Y = sc.Y;
+        PRE = sc.PRE;
+        MSG = sc.MSG;
+        MSG1[0] = sc.MSG1[0];
+        MSG1[1] = sc.MSG1[1];
+        BANKS = sc.BANKS;
+        N0 = sc.N0;
+        N1 = sc.N1;
+        N2 = sc.N2;
+        M0 = sc.M0;
+        M1 = sc.M1;
+        M2 = sc.M2;
+        C = sc.C;
+        Qr = sc.Qr;
+        Qo = sc.Qo;
+        G = sc.G;
+        ATT = sc.ATT;
+        Kr = sc.Kr;
+        Vr = sc.Vr;
+        KD = sc.KD;
+        VD = sc.VD;
+        Rr = sc.Rr;
+        Ro = sc.Ro;
+        SK = sc.SK;
+        WO = sc.WO;
+        PAIR = sc.PAIR;
+        GT = sc.GT;
+        GA = sc.GA;
+        GF = sc.GF;
+        RL = sc.RL;
+        NF = sc.NF;
+        MF = sc.MF;
+        W = sc.W;
+        GUP = sc.GUP;
+        H = sc.H;
+        DN = sc.DN;
+        MO = sc.MO;
+        HN = sc.HN;
+        HX = sc.HX;
+        LOG = sc.LOG;
+        MS = sc.MS;
+        TOK = sc.TOK;
+        POS = sc.POS;
+        IDX = sc.IDX;
+        IDX0 = sc.IDX0;
+        RIDS = sc.RIDS;
+        IDS = sc.IDS;
+        GUP_PTR = sc.GUP_PTR;
+        DNP_PTR = sc.DNP_PTR;
+        kvtmp = sc.kvtmp;
+        w16 = sc.w16;
+        ws_gemm = sc.ws_gemm;
+        ws_att = sc.ws_att;
+        ws_moe = sc.ws_moe;
+        for (int i = 0; i < IKF_MAX_STATES; ++i) BS[i] = sc.BS[i];
+    }
+    // IKF_PIPE_DIFF: FNV-1a checksums of the first device-1 slot's weights and head copies against the device-0 buffers they
+    // were copied from (the bytes, not the tensor metadata). Prints every mismatch by name. Runs once, on device 0.
+    // IKF_PIPE_DIFF: the loop controllers of every core index (msg_query, ctrl_down / gain / forget for q, k, v), device 0
+    // against the device-1 copies, full allocation extent. control_qkv reads the k and v controllers of this table.
+    void weight_check_loops() {
+        auto hash = [](const std::vector<uint8_t> & v) {
+            uint64_t h = 1469598103934665603ull;
+            for (uint8_t b : v) {
+                h ^= b;
+                h *= 1099511628211ull;
+            }
+            return h;
+        };
+        auto pair = [&](const char * name, const ggml_tensor * ta, const ggml_tensor * tb) {
+            if (!ta || !tb) {
+                if (ta != tb) LLAMA_LOG_WARN("IKF_PIPE_DIFF loops %s: missing on one device\n", name);
+                return;
+            }
+            const size_t n = expert_extent(ta);
+            std::vector<uint8_t> ha(n), hb(n);
+            const bool ok0 = dev_enter(0) && api.memcpy(ha.data(), ta->data, n, 1, arenas[0].st) == 0;
+            const bool ok1 = dev_enter(1) && api.memcpy(hb.data(), tb->data, n, 1, arenas[1].st) == 0;
+            dev_enter(0);
+            if (!ok0 || !ok1) {
+                LLAMA_LOG_WARN("IKF_PIPE_DIFF loops %s: copy failed\n", name);
+                return;
+            }
+            const uint64_t fa = hash(ha), fb = hash(hb);
+            if (fa != fb) {
+                LLAMA_LOG_WARN("IKF_PIPE_DIFF loops %-18s %8zu bytes dev0 %016llx dev1 %016llx MISMATCH\n", name, n,
+                               (unsigned long long) fa, (unsigned long long) fb);
+            }
+        };
+        for (int c = 0; c < len && c < (int) wdev1.loops.size() && c < (int) loops.size(); ++c) {
+            const impl::loop_layer & a = loops[(size_t) c];
+            const impl::loop_layer & b = wdev1.loops[(size_t) c];
+            char name[64];
+            std::snprintf(name, sizeof(name), "c%d msg_query", c);
+            pair(name, a.msg_query, b.msg_query);
+            for (int j = 0; j < (int) (sizeof(a.ctrl_down) / sizeof(a.ctrl_down[0])); ++j) {   // q, k, v, ffn
+                std::snprintf(name, sizeof(name), "c%d down[%d]", c, j);
+                pair(name, a.ctrl_down[j], b.ctrl_down[j]);
+                std::snprintf(name, sizeof(name), "c%d gain[%d]", c, j);
+                pair(name, a.ctrl_gain[j], b.ctrl_gain[j]);
+                std::snprintf(name, sizeof(name), "c%d forget[%d]", c, j);
+                pair(name, a.ctrl_forget[j], b.ctrl_forget[j]);
+            }
+        }
+        LLAMA_LOG_WARN("IKF_PIPE_DIFF loops: %d core indices checked\n", len);
+    }
+    void weight_check() {
+        wchk_done = true;
+        weight_check_loops();
+        for (int i = 0; i < n_slot; ++i) {
+            if (owner_dev[i] == 1 && !wdev1.L.empty()) weight_check_slot(i);
+        }
+    }
+    void weight_check_slot(int il) {
+        auto fnv = [](const std::vector<uint8_t> & v) {
+            uint64_t h = 1469598103934665603ull;
+            for (uint8_t b : v) {
+                h ^= b;
+                h *= 1099511628211ull;
+            }
+            return h;
+        };
+        auto bytes = [&](const void * p, size_t n, int dv, std::vector<uint8_t> & out) {
+            out.resize(n);
+            if (!dev_enter(dv)) return false;
+            const bool ok = api.memcpy(out.data(), p, n, 1, arenas[dv].st) == 0;
+            dev_enter(0);
+            return ok;
+        };
+        auto cmp = [&](const char * name, const void * a, const void * b, size_t na, size_t nb) {
+            if (!a && !b) return;
+            if (!a || !b || na != nb) {
+                LLAMA_LOG_WARN("IKF_PIPE_DIFF weights %s: missing or size differs (%zu vs %zu)\n", name, na, nb);
+                return;
+            }
+            std::vector<uint8_t> ha, hb;
+            if (!bytes(a, na, 0, ha) || !bytes(b, nb, 1, hb)) {
+                LLAMA_LOG_WARN("IKF_PIPE_DIFF weights %s: copy failed\n", name);
+                return;
+            }
+            const uint64_t fa = fnv(ha), fb = fnv(hb);
+            LLAMA_LOG_WARN("IKF_PIPE_DIFF weights %-16s %8zu bytes dev0 %016llx dev1 %016llx %s\n", name, na,
+                           (unsigned long long) fa, (unsigned long long) fb, fa == fb ? "same" : "MISMATCH");
+        };
+        const Layer & a = L[il];
+        const Layer & b = wdev1.L[il];
+        auto t = [&](const char * name, const ggml_tensor * ta, const ggml_tensor * tb) {
+            cmp(name, ta ? ta->data : nullptr, tb ? tb->data : nullptr, ta ? expert_extent(ta) : 0, tb ? expert_extent(tb) : 0);
+        };
+        LLAMA_LOG_WARN("IKF_PIPE_DIFF weights: device-1 slot %d\n", il);
+        t("wq", a.wq.t, b.wq.t);
+        t("wk", a.wk.t, b.wk.t);
+        t("wv", a.wv.t, b.wv.t);
+        t("wo", a.wo.t, b.wo.t);
+        t("wqkv_gate", a.wqkv_gate.t, b.wqkv_gate.t);
+        t("attn_rel", a.attn_rel.t, b.attn_rel.t);
+        t("attn_sink_proj", a.attn_sink_proj.t, b.attn_sink_proj.t);
+        t("attn_k_conv_proj", a.attn_k_conv_proj.t, b.attn_k_conv_proj.t);
+        t("attn_v_conv_proj", a.attn_v_conv_proj.t, b.attn_v_conv_proj.t);
+        t("gate_inp", a.gate_inp.t, b.gate_inp.t);
+        t("gu", a.gu, b.gu);
+        t("dn", a.dn, b.dn);
+        t("attn_norm", a.attn_norm, b.attn_norm);
+        t("ffn_norm", a.ffn_norm, b.ffn_norm);
+        t("attn_res_query", a.attn_res_query, b.attn_res_query);
+        t("ffn_res_query", a.ffn_res_query, b.ffn_res_query);
+        t("exp_bias", a.exp_bias, b.exp_bias);
+        t("ffn_post_conv", a.ffn_post_conv, b.ffn_post_conv);
+        t("attn_post_conv", a.attn_post_conv, b.attn_post_conv);
+        t("attn_k_conv", a.attn_k_conv, b.attn_k_conv);
+        t("attn_v_conv", a.attn_v_conv, b.attn_v_conv);
+        t("attn_q_clip", a.attn_q_clip, b.attn_q_clip);
+        t("attn_rel_clip", a.attn_rel_clip, b.attn_rel_clip);
+        t("attn_rel_bias", a.attn_rel_bias, b.attn_rel_bias);
+        t("attn_q_inp_norm", a.attn_q_inp_norm, b.attn_q_inp_norm);
+        t("attn_k_inp_norm", a.attn_k_inp_norm, b.attn_k_inp_norm);
+        t("attn_v_inp_norm", a.attn_v_inp_norm, b.attn_v_inp_norm);
+        t("output_norm", model->output_norm, wdev1.head.output_norm);
+        t("output_res_query", model->output_res_query, wdev1.head.output_res_query);
+        // per-call scratch (written before each read): a mismatch here is expected unless the content is produced first
+        if (w16 && scr[1].w16) cmp("w16 (scratch)", w16, scr[1].w16, w16_elems * sizeof(uint16_t), scr[1].w16 ? w16_elems * sizeof(uint16_t) : 0);
+        if (ws_moe && scr[1].ws_moe) cmp("ws_moe (scratch)", ws_moe, scr[1].ws_moe, ws_moe_bytes, ws_moe_bytes);
+        if (head_ml8 && wdev1.head.head_ml8) {
+            const int K = (int) model->output->ne[0];
+            const size_t hb = (size_t) V * K + (size_t) V * (K / 32) * sizeof(uint16_t);
+            cmp("head_ml8", head_ml8, wdev1.head.head_ml8, hb, hb);
+        }
+        // KV LUTs of the slot: 16 bytes per table, read on each device (the device owning the slot reads its own table)
+        for (int wk = 0; wk < 2; ++wk) {
+            uint8_t a16[16] = {}, b16[16] = {};
+            dev_enter(0);
+            const uint8_t * pa = api.kv_lut(il, wk);
+            dev_enter(1);
+            const uint8_t * pb = api.kv_lut(il, wk);
+            const bool ok = pa && pb && api.memcpy(b16, pb, 16, 1, arenas[1].st) == 0;
+            dev_enter(0);
+            const bool ok0 = pa && api.memcpy(a16, pa, 16, 1, arenas[0].st) == 0;
+            if (!ok || !ok0) {
+                LLAMA_LOG_WARN("IKF_PIPE_DIFF kv_lut slot %d %s: missing or copy failed (dev0 %p dev1 %p)\n", il, wk ? "v" : "k",
+                               (const void *) pa, (const void *) pb);
+                continue;
+            }
+            const bool same = std::memcmp(a16, b16, 16) == 0;
+            LLAMA_LOG_WARN("IKF_PIPE_DIFF kv_lut slot %d %s: %s (dev0 %p dev1 %p)\n", il, wk ? "v" : "k", same ? "same" : "MISMATCH",
+                           (const void *) pa, (const void *) pb);
+        }
+    }
+    // IKF_PIPE_DIFF: the handoff blocks on device 1 against the device-0 sources (bitwise, and max_abs)
+    void handoff_check(const std::vector<std::vector<float>> & href, const float * const * dst, int n, int T, bool pre) {
+        for (int k = 0; k < n; ++k) {
+            std::vector<float> hd((size_t) T * D);
+            if (api.memcpy(hd.data(), dst[k], hd.size() * sizeof(float), 1, st) != 0) {
+                LLAMA_LOG_WARN("IKF_PIPE_DIFF handoff block %d: device-1 copy failed\n", k);
+                continue;
+            }
+            float mx = 0.0f;
+            size_t diffs = 0;
+            for (size_t i = 0; i < hd.size(); ++i) {
+                if (std::memcmp(&hd[i], &href[k][i], sizeof(float)) != 0) ++diffs;
+                mx = std::max(mx, std::fabs(hd[i] - href[k][i]));
+            }
+            const char * label = k == 0 ? "x" : (pre && k == 1) ? "PRE" : "BS";
+            LLAMA_LOG_WARN("IKF_PIPE_DIFF handoff %-3s block %d: max_abs %.6g, %zu of %zu values differ bitwise\n", label, k, (double) mx,
+                           diffs, hd.size());
+        }
+    }
+    bool set_view(int d) {
+        if (arenas.size() < 2) return true;
+        if (split_cap != 0 && d == view) return true;   // capturing: the device is already current (no hipSetDevice in a capture)
+        if (d != view) {
+            scr[view] = dev0_scratch();   // the members of the view being left
+            std::swap(L, wdev1.L);
+            std::swap(loops, wdev1.loops);
+            std::swap(head_ml8, wdev1.head.head_ml8);
+            apply_scratch(scr[d]);
+            st = arenas[d].st;
+            view = d;
+            if (tp2) std::fill(owner_dev.begin(), owner_dev.end(), d);   // IKF_TP=2: every slot's conv history is on the view's arena
+        }
+        return dev_enter(d);
+    }
+    // dev1 side of one handoff (view 1, stream st): a plain pull ordered after the send by ev_send, or the bounded poll.
+    bool xdev_take(float * const * out, int n_blocks, int rows, const void * slot, unsigned seq, unsigned * err) {
+        if (xdev_spin || !api.xdev_pull) return api.xdev_recv(out, n_blocks, rows, D, slot, seq, err, st) == 0;
+        return api.xdev_pull(out, n_blocks, rows, D, slot, st) == 0;
+    }
+    // The first visit of device 1 (pipe_S). Device 0 flushes its deferred FFN post conv, then sends x (cur), PRE (pre_send)
+    // and BS[0..nb) through the handoff slot. Device 1 receives them into its scratch and becomes the view; cur is rebound.
+    // P6b-3 cut: the first visit of device 1 (pipe_S). Device 0 flushes its deferred FFN post conv, then sends x (cur), PRE
+    // (pre_send) and BS[0..nb) through the handoff slot. A cut inside a pass also sends the pass's loop messages: MSG (non-jit,
+    // computed at the pass start on device 0) or the BANKS copies (jit) with the message sources, and qs is refreshed on device 1.
+    // Device 1 receives everything into its scratch and becomes the view; cur is rebound.
+    bool cut_to_dev1(float *& cur, int T, const float ** qs, const float ** snap, int nsnap, bool msg_on, bool jit_on) {
+        if (!set_view(0) || !flush_pend()) return false;
+        if (cur != A && cur != B) return false;
+        const Scratch & d1 = scr[1];
+        const float * src[kXdevMax];
+        float * dst[kXdevMax];
+        int n = 0;
+        float * const x1 = cur == A ? d1.A : d1.B;
+        src[n] = cur;
+        dst[n++] = x1;
+        if (pre_send) {
+            src[n] = PRE;
+            dst[n++] = d1.PRE;
+        }
+        for (int i = 0; i < nb; ++i) {
+            src[n] = BS[i];
+            dst[n++] = d1.BS[i];
+        }
+        std::vector<std::vector<float>> href;   // device-0 sources of the main handoff (IKF_PIPE_DIFF)
+        if (diff_active) {
+            if (!wchk_done) weight_check();
+            href.resize((size_t) n);
+            for (int k = 0; k < n; ++k) {
+                href[k].resize((size_t) T * D);
+                if (api.memcpy(href[k].data(), src[k], href[k].size() * sizeof(float), 1, st) != 0) return false;
+            }
+        }
+        const unsigned seq = ++xseq;
+        if (api.memset(xerr, 0, 2 * sizeof(unsigned), st) != 0) return false;
+        if (api.xdev_send(src, n, T, D, xslot, seq, st) != 0) return false;
+        // loop messages: MSG holds len*4 blocks of [T][D] (non-jit, T <= IKF_MS_T); the pass bank is gone by now
+        const int rm = len * 4 * T;
+        unsigned seq_m = 0, seq_b = 0;
+        const float * ms[1] = { MSG };
+        float * md[1] = { d1.MSG };
+        if (msg_on) {
+            seq_m = ++xseq;
+            if (api.memset(xerr + 2, 0, 2 * sizeof(unsigned), st) != 0) return false;
+            if (api.xdev_send(ms, 1, rm, D, xslot_m, seq_m, st) != 0) return false;
+        }
+        const int nbk = jit_on ? nsnap : 0;
+        if (nbk > bank_n) return false;   // the bank copies of this pass need more slots than allocated
+        const float * bsrc[IKF_MAX_STATES];
+        float * bdst[IKF_MAX_STATES];
+        for (int i = 0; i < nbk; ++i) {
+            bsrc[i] = snap[i];
+            bdst[i] = d1.BANKS + (size_t) i * chunk * D;
+        }
+        if (nbk > 0) {
+            seq_b = ++xseq;
+            if (api.memset(xerr + 4, 0, 2 * sizeof(unsigned), st) != 0) return false;
+            if (api.xdev_send(bsrc, nbk, T, D, xslot_b, seq_b, st) != 0) return false;
+        }
+        // the stride members of the stacked q/k/v buffers depend on this call's T (enqueue_layers sets them); the device-1
+        // scratch was built for the chunk size, so they are set again here
+        if (split_cap == 0 && !api.ev_record(ev_send, arenas[0].st)) return false;   // the sends are queued: device 1 may pull
+        if (split_cap == 0) tok_record(0, arenas[0].st);
+        if (split_cap == 1) {   // device 0's segment is queued in full (sends included): end its capture here
+            cap_exec0 = api.graph_end(st);
+            if (!cap_exec0) return false;
+            split_cap = 2;
+        }
+        if (!set_view(1)) return false;
+        if (split_cap == 2 && api.graph_begin(arenas[1].st) != 0) return false;
+        if (split_cap == 0 && !api.ev_wait(ev_send, arenas[1].st)) return false;
+        if (split_cap == 0) tok_wait(1, arenas[1].st);
+        N1 = N0 + (size_t) T * D;
+        N2 = N0 + (size_t) 2 * T * D;
+        M1 = M0 + (size_t) T * D;
+        M2 = M0 + (size_t) 2 * T * D;
+        if (!xdev_take(dst, n, T, xslot, seq, xerr)) return false;
+        if (diff_active) handoff_check(href, dst, n, T, pre_send);
+        if (msg_on && !xdev_take(md, 1, rm, xslot_m, seq_m, xerr + 2)) return false;
+        if (nbk > 0) {
+            if (!xdev_take(bdst, nbk, T, xslot_b, seq_b, xerr + 4)) return false;
+            for (int i = 0; i < nbk; ++i) snap[i] = bdst[i];
+        }
+        if (msg_on || jit_on) {
+            for (int c = 0; c < len; ++c) qs[c] = (const float *) loops[c].msg_query->data;   // device-1 controllers
+        }
+        cur = x1;
+        return true;
+    }
     size_t kv_row_bytes(const Layer & l) const {
         return kv_fmt == IKF_KV_ML8_4 ? (size_t) l.n_head_kv * l.hd / 256 * ikf_ml8_blk(kv_sc)
                                       : (size_t) l.n_head_kv * l.hd * sizeof(uint16_t);
@@ -611,7 +1776,201 @@ struct llama_inkling_fast::impl {
     int tap_hn = -1;                       // tap slot of id n_slot (final normed hidden), or -1
     std::vector<float> host_tap;           // host staging of one tap slot (host mode scatter)
 
-    float * tap_buf(int j) const { return tapd + (size_t) j * chunk * D; }
+    float * tap_buf(int j) const { return tapd + ((size_t) j * chunk + (size_t) tap_row0) * D; }
+    // tap copy into device-0 tap memory; device 1 pushes it with its own stream (ikf_xdev_copy_peer)
+    bool tap_push(float * dst, const float * src, size_t bytes) {
+        if (view == 1) return api.xdev_copy_peer && api.xdev_copy_peer(dst, src, bytes, st) == 0;
+        return api.memcpy(dst, src, bytes, 2, st) == 0;
+    }
+    // IKF_PIPE_DIFF: the first 64 rows of the stream after visit v, for the traced chunk (diff_active), copied on the current
+    // view's stream (kind 1 syncs it). Runs eagerly: the trace is off while graphs are captured (IKF_PIPE_DIFF forces eager).
+    // IKF_PIPE_DIFF diagnostics: one line per decode call (the first 64) and per memory operation (the first 1024 lines)
+    int diag_lines = 0, diag_calls = 0;
+    void diag_op(const char * what, int a, int b) {
+        if (!diff_on || diag_lines >= 1024) return;
+        ++diag_lines;
+        LLAMA_LOG_WARN("IKF_PIPE_DIFF op %s %d %d\n", what, a, b);
+    }
+    void diag_chunk_begin(const int32_t * tok, const int32_t * tseq, int Tc, size_t n_out) {
+        if (!diff_on || diag_calls >= 64) return;
+        const int call = diag_calls++;
+        const int p0 = sq[tseq[0]].n_past;
+        LLAMA_LOG_WARN("IKF_PIPE_DIFF call %d: Tc %d n_out %zu seq %d..%d tok %d..%d pos %d..%d\n", call, Tc, n_out, tseq[0],
+                       tseq[Tc - 1], tok[0], tok[Tc - 1], p0, p0 + Tc - 1);
+    }
+    // the host's view of this call's outputs: the argmax of the host logits rows, and the ids_ring entries the engine returns
+    void diag_chunk_end(const float * logits, int n_out, int64_t n_vocab, int64_t row0, int64_t dec0) {
+        if (!diff_on || diag_calls == 0 || diag_calls > 64 || n_out <= 0 || !logits) return;
+        const int call = diag_calls - 1;
+        for (int r = 0; r < std::min(n_out, 8); ++r) {
+            const float * row = logits + (size_t) r * n_vocab;
+            int64_t best = 0;
+            for (int64_t v = 1; v < n_vocab; ++v) {
+                if (row[v] > row[best]) best = v;
+            }
+            const int64_t off = row0 - dec0 + r;
+            const int id_ring = (ids_ok && off >= 0 && off < IKF_MAX_CHUNK) ? ids_ring[off] : -1;
+            LLAMA_LOG_WARN("IKF_PIPE_DIFF call %d out %d (row %lld): host logits argmax %lld, ids_ring %d (%s, ids_ok %d)\n", call, r,
+                           (long long) (row0 + r), (long long) best, id_ring, two_card ? "split: IDS on dev1" : "single",
+                           ids_ok ? 1 : 0);
+        }
+    }
+    // IKF_PIPE_DIFF digests: per visit slot, a 64-bit FNV of the slot's conv state (sequence s), its recorded conv steps
+    // (sequence s, all steps) and its last 8 KV rows, read on the device that owns the slot. Logged once per call and
+    // around the rewind paths. A drift shows as the first (call, slot, buffer) whose digest differs between the two runs.
+    static uint64_t diag_fnv(const std::vector<uint8_t> & v) {
+        uint64_t h = 1469598103934665603ull;
+        for (uint8_t b : v) {
+            h ^= b;
+            h *= 1099511628211ull;
+        }
+        return h;
+    }
+    bool diag_read(std::vector<uint8_t> & out, const void * p, size_t n, int dv) {
+        out.resize(n);
+        if (!dev_enter(dv)) return false;
+        const bool ok = api.memcpy(out.data(), p, n, 1, arenas[dv].st) == 0;   // kind 1 syncs the stream
+        dev_enter(view);
+        return ok;
+    }
+    void diag_digest(int s, const char * tag) {
+        if (!diff_on || diag_calls == 0 || diag_calls > 64 || s < 0 || s >= n_seq) return;
+        const int call = diag_calls - 1;
+        for (int il = 0; il < n_slot; ++il) {
+            const int dv = owner_dev[il];
+            const impl::Layer & l = L[il];
+            std::vector<uint8_t> cv, sv, kv;
+            const size_t ce = conv_elems * sizeof(float);
+            const bool ok_c = diag_read(cv, conv_slot(s, il), ce, dv);
+            uint64_t hs = 0;
+            bool ok_s = true;
+            if (fast_rw && arenas[dv].steps) {
+                for (int j = 0; j < n_tok && ok_s; ++j) {
+                    const float * row = arenas[dv].steps + ((size_t) s * n_tok + (size_t) j) * arenas[dv].conv_seq + (size_t) loc[il] * conv_elems;
+                    ok_s = diag_read(sv, row, ce, dv);
+                    hs ^= diag_fnv(sv) + (uint64_t) j * 0x9E3779B97F4A7C15ull;
+                }
+            }
+            const int n_past = sq[s].n_past;
+            const size_t rb = kv_row_bytes(l);
+            uint64_t hk = 0;
+            bool ok_k = true;
+            for (int r = std::max(0, n_past - 8); r < n_past && ok_k; ++r) {
+                const int row = l.swa ? r % l.cap : r;
+                ok_k = diag_read(kv, (const char *) l.kc + (size_t) s * l.cap * rb + (size_t) row * rb, rb, dv);
+                hk ^= diag_fnv(kv) + (uint64_t) r * 0x9E3779B97F4A7C15ull;
+            }
+            float first = 0.0f;
+            if (ok_c && cv.size() >= sizeof(float)) std::memcpy(&first, cv.data(), sizeof(float));
+            LLAMA_LOG_WARN("IKF_PIPE_DIFF dig call %d %s seq %d slot %d dev %d conv %016llx steps %016llx kv %016llx first %.9g%s\n",
+                           call, tag, s, il, dv, (unsigned long long) (ok_c ? diag_fnv(cv) : 0), (unsigned long long) hs,
+                           (unsigned long long) hk, (double) first, (ok_c && ok_s && ok_k) ? "" : " (copy failed)");
+        }
+    }
+    void diff_visit(int v, const float * cur, int T) {
+        if (!diff_active || v < 0 || v >= n_slot) return;
+        const int rows = std::min(T, 64);
+        if (diff_x.size() != (size_t) n_slot) diff_x.assign((size_t) n_slot, std::vector<float>());
+        diff_rows = rows;
+        diff_x[v].resize((size_t) rows * D);
+        api.memcpy(diff_x[v].data(), cur, diff_x[v].size() * sizeof(float), 1, st);
+    }
+    // IKF_PIPE_DIFF: the trace holds the visit outputs, the logits (8 rows at most) and the drafter taps of the active config
+    // (first diff_rows rows each). IKF_PIPE_DIFF_OUT gets the trace; with IKF_PIPE_DIFF_REF the max_abs differences against that
+    // file are printed per visit, per tap and for the logits. Visits [0, pipe_S) ran on device 0, [pipe_S, n_slot) on device 1.
+    void diff_finish(const float * logits, int n_out, int64_t n_vocab) {
+        diff_done = true;
+        diff_logits.clear();
+        if (logits && n_out > 0) diff_logits.assign(logits, logits + (size_t) std::min(n_out, 8) * n_vocab);
+        std::vector<int64_t> tap_list;
+        std::vector<std::vector<float>> taps;
+        if (diff_rows > 0 && !tap_ids.empty() && set_view(0)) {   // tap buffers are device-0 memory
+            for (size_t j = 0; j < tap_ids.size(); ++j) {
+                std::vector<float> h((size_t) diff_rows * D);
+                if (api.memcpy(h.data(), tap_buf((int) j), h.size() * sizeof(float), 1, st) != 0) {
+                    LLAMA_LOG_WARN("IKF_PIPE_DIFF: tap %u copy failed\n", (unsigned) tap_ids[j]);
+                }
+                tap_list.push_back((int64_t) tap_ids[j]);
+                taps.push_back(std::move(h));
+            }
+        }
+        if (!diff_out.empty()) {
+            if (FILE * f = std::fopen(diff_out.c_str(), "wb")) {
+                const int64_t hdr[8] = { (int64_t) diff_x.size(), (int64_t) diff_rows, (int64_t) D,
+                                         (int64_t) diff_logits.size(), (int64_t) tap_list.size(), (int64_t) diff_tc,
+                                         (int64_t) diff_nout, (int64_t) diff_hash };
+                std::fwrite(hdr, sizeof(hdr), 1, f);
+                std::fwrite(tap_list.data(), sizeof(int64_t), tap_list.size(), f);
+                for (const auto & v : diff_x) std::fwrite(v.data(), sizeof(float), v.size(), f);
+                std::fwrite(diff_logits.data(), sizeof(float), diff_logits.size(), f);
+                for (const auto & t : taps) std::fwrite(t.data(), sizeof(float), t.size(), f);
+                std::fclose(f);
+            }
+        }
+        stage_write();
+        if (diff_ref.empty()) return;
+        FILE * f = std::fopen(diff_ref.c_str(), "rb");
+        if (!f) {
+            LLAMA_LOG_WARN("IKF_PIPE_DIFF: cannot read %s\n", diff_ref.c_str());
+            return;
+        }
+        int64_t hdr[8] = { 0, 0, 0, 0, 0, 0, 0, 0 };
+        if (std::fread(hdr, sizeof(hdr), 1, f) != 1 || hdr[0] != (int64_t) diff_x.size() || hdr[1] != diff_rows || hdr[2] != D) {
+            LLAMA_LOG_WARN("IKF_PIPE_DIFF: reference layout differs (visits %lld rows %lld D %lld)\n", (long long) hdr[0],
+                           (long long) hdr[1], (long long) hdr[2]);
+            std::fclose(f);
+            return;
+        }
+        if (hdr[5] != diff_tc || hdr[6] != diff_nout || (uint64_t) hdr[7] != diff_hash) {
+            LLAMA_LOG_ERROR("IKF_PIPE_DIFF: the traced chunks differ (reference Tc %lld n_out %lld hash %llx; here Tc %d n_out %d "
+                            "hash %llx): not comparable\n", (long long) hdr[5], (long long) hdr[6], (unsigned long long) hdr[7],
+                            diff_tc, diff_nout, (unsigned long long) diff_hash);
+            std::fclose(f);
+            return;
+        }
+        std::vector<int64_t> rtap((size_t) hdr[4]);
+        if (!rtap.empty() && std::fread(rtap.data(), sizeof(int64_t), rtap.size(), f) != rtap.size()) {
+            std::fclose(f);
+            return;
+        }
+        if (rtap != tap_list) {
+            LLAMA_LOG_WARN("IKF_PIPE_DIFF: tap lists differ (reference %zu taps, here %zu)\n", rtap.size(), tap_list.size());
+        }
+        int first = -1;
+        std::vector<float> ref((size_t) diff_rows * D);
+        for (int v = 0; v < (int) diff_x.size(); ++v) {
+            if (std::fread(ref.data(), sizeof(float), ref.size(), f) != ref.size()) break;
+            float mx = 0.0f, rmx = 0.0f;
+            for (size_t i = 0; i < ref.size(); ++i) {
+                mx = std::max(mx, std::fabs(diff_x[v][i] - ref[i]));
+                rmx = std::max(rmx, std::fabs(ref[i]));
+            }
+            if (mx > 0.0f && first < 0) first = v;
+            LLAMA_LOG_WARN("IKF_PIPE_DIFF visit %2d (dev%d) max_abs %.6g (ref max_abs %.6g)\n", v, v < pipe_S ? 0 : 1,
+                           (double) mx, (double) rmx);
+        }
+        std::vector<float> rl((size_t) hdr[3]);
+        if (!rl.empty() && std::fread(rl.data(), sizeof(float), rl.size(), f) == rl.size() && rl.size() == diff_logits.size()) {
+            float mx = 0.0f;
+            for (size_t i = 0; i < rl.size(); ++i) mx = std::max(mx, std::fabs(diff_logits[i] - rl[i]));
+            LLAMA_LOG_WARN("IKF_PIPE_DIFF logits max_abs %.6g over %zu values\n", (double) mx, rl.size());
+        }
+        for (size_t t = 0; t < rtap.size(); ++t) {
+            if (std::fread(ref.data(), sizeof(float), ref.size(), f) != ref.size()) break;
+            if (t >= taps.size()) continue;
+            float mx = 0.0f, rmx = 0.0f;
+            for (size_t i = 0; i < ref.size(); ++i) {
+                mx = std::max(mx, std::fabs(taps[t][i] - ref[i]));
+                rmx = std::max(rmx, std::fabs(ref[i]));
+            }
+            const int64_t id = rtap[t];
+            LLAMA_LOG_WARN("IKF_PIPE_DIFF tap %lld (%s) max_abs %.6g (ref max_abs %.6g)\n", (long long) id,
+                           id == n_slot ? "HN" : id < pipe_S ? "dev0" : "dev1", (double) mx, (double) rmx);
+        }
+        std::fclose(f);
+        LLAMA_LOG_WARN("IKF_PIPE_DIFF first differing visit: %d\n", first);
+        stage_cmp();
+    }
     int tap_at(int visit) const { return visit >= 0 && visit < (int) tap_of_visit.size() ? tap_of_visit[visit] : -1; }
 
     // Sets the active tap configuration. A change of the ids or of the scratch base drops the captured graphs
@@ -728,6 +2087,18 @@ struct llama_inkling_fast::impl {
     }
 
     void drop_graphs() {
+        for (auto & g : graphs0) {
+            if (g.second) api.graph_free(g.second);
+        }
+        graphs0.clear();
+        for (auto & g : graphs1) {
+            if (g.second) api.graph_free(g.second);
+        }
+        graphs1.clear();
+        for (auto & g : graphs1s) {
+            if (g.second) api.graph_free(g.second);
+        }
+        graphs1s.clear();
         for (auto & g : graphs) {
             if (g.second) api.graph_free(g.second);
         }
@@ -746,8 +2117,79 @@ struct llama_inkling_fast::impl {
         seglists.clear();
     }
 
+    impl() {
+        std::lock_guard<std::mutex> lock(g_segtok.mu);
+        g_segtok.engines++;
+    }
+    // device-segment token (rfp-moe.cu rfp_tok_*, shared with the DSpark drafter): a segment of device d waits on the last
+    // recorded event of d, then records its own. The table's host mutex is taken by each call, so the drafter's enqueue (it
+    // holds the mutex across its launches) and the engine's enqueues form one FIFO order per device.
+    bool tok_counted = false;   // this impl is counted in the module's token table (rfp_tok_engines)
+    bool tok_active() const { return api.tok_wait && api.tok_record; }
+    // engine-call scope: holds the process-wide batch lock from the call's start to its end (every return path), so this
+    // call's device windows are enqueued as one block. Taken only with two or more engines; single-engine: no-op.
+    struct batch_scope {
+        impl & s;
+        bool held = false;
+        explicit batch_scope(impl & q) : s(q) {
+            if (!s.tok_active() || !s.api.tok_batch_lock || !s.api.tok_batch_unlock) return;
+            bool multi = false;
+            {
+                std::lock_guard<std::mutex> lock(g_segtok.mu);
+                multi = g_segtok.engines >= 2;
+            }
+            if (multi) { s.api.tok_batch_lock(); held = true; }
+        }
+        ~batch_scope() { if (held) s.api.tok_batch_unlock(); }
+    };
+    void tok_wait(int d, void * stream) { if (tok_active()) api.tok_wait(arenas[d].ord, stream); }
+    void tok_record(int d, void * stream) { if (tok_active()) api.tok_record(arenas[d].ord, stream); }
+    void tok_engine_down() {   // the module's table frees its events with the last counted engine
+        {
+            std::lock_guard<std::mutex> lock(g_segtok.mu);
+            --g_segtok.engines;
+        }
+        if (tok_counted && api.tok_engines) api.tok_engines(-1);
+        tok_counted = false;
+    }
+
     ~impl() {
+        tok_engine_down();
         drop_graphs();
+        if (!dev1_held.empty()) {   // release the shared device-1 copies; the last holder frees one
+            if (arenas.size() == 2) {
+                dev_enter(1);
+                api.stream_sync(arenas[1].st);
+            }
+            std::lock_guard<std::mutex> lock(g_dev1_mtx);
+            for (const auto & key : dev1_held) {
+                auto it = g_dev1_cache.find(key);
+                if (it == g_dev1_cache.end()) continue;
+                if (--it->second.refs == 0) {
+                    api.rt_free(it->second.p);
+                    g_dev1_cache.erase(it);
+                }
+            }
+            dev1_held.clear();
+        }
+        for (int d = 0; d < 2; ++d) {   // IKF_W16_HOST: per device (the copy stream and events belong to its context)
+            W16HDev & D = w16h[d];
+            if (D.state == 1) {
+                LLAMA_LOG_WARN("IKF_MEM IKF_W16_HOST dev %d teardown: pinned host %.1f MiB, ring %.1f MiB, device bytes saved %.1f MiB, "
+                               "prefetch %zu, sync copies %zu, order deviations %zu\n", d, D.used / 1048576.0, D.ring_bytes / 1048576.0,
+                               (D.sum > D.ring_bytes ? D.sum - D.ring_bytes : 0) / 1048576.0, D.pref, D.sync, D.dev);
+            }
+            if (!D.arena && !D.cst && !D.ev_issue) continue;
+            dev_enter(d);
+            if (D.cst) api.stream_sync(D.cst);   // queued prefetches read the arena: finish them before it is freed
+            if (D.arena && api.rt_host_free) api.rt_host_free(D.arena);
+            if (api.ev_free) {
+                for (void * e : D.evpool) api.ev_free(e);
+                for (const auto & kv : D.live) if (kv.second.ev) api.ev_free(kv.second.ev);
+                if (D.ev_issue) api.ev_free(D.ev_issue);
+            }
+            if (D.cst) api.stream_destroy(D.cst);
+        }
         for (auto & a : allocs) {
             if (a.second) {
                 api.rt_host_free(a.first);
@@ -757,9 +2199,16 @@ struct llama_inkling_fast::impl {
         }
         if (st) api.stream_destroy(st);
         if (pf_stream) api.stream_destroy(pf_stream);
+        if (xs_st1) api.stream_destroy(xs_st1);
+        if (tp_st1) api.stream_destroy(tp_st1);
         if (api.ev_free) {
             if (ev_fork) api.ev_free(ev_fork);
             if (ev_join) api.ev_free(ev_join);
+            if (ev_send) api.ev_free(ev_send);
+            if (xs_ev_r) api.ev_free(xs_ev_r);
+            if (xs_ev_p) api.ev_free(xs_ev_p);
+            if (tp_ev_s) api.ev_free(tp_ev_s);
+            if (tp_ev_p) api.ev_free(tp_ev_p);
             for (int h = 0; h < 2; ++h) {
                 if (ev_ids[h]) api.ev_free(ev_ids[h]);
                 if (ev_h2d[h]) api.ev_free(ev_h2d[h]);
@@ -767,13 +2216,24 @@ struct llama_inkling_fast::impl {
         }
     }
 
-    void * dalloc(size_t n, int line = __builtin_LINE()) {
+    void * dalloc(size_t n, int line = __builtin_LINE()) { return dalloc_st(n, st, line, view); }
+
+    void * dalloc_st(size_t n, void * strm, int line, int dv = -1) {
+        // G105: device-0 allocations come out of the pooled dead expert tails first (not in allocs: the model buffer owns them)
+        if (dv == 0 && !pool0.empty()) {
+            if (void * q = pool0_take(n)) {
+                api.memset(q, 0, n, strm);
+                // IKF_MEM key: line * 16 + device (0, 1, 2 = view-relative / unknown) + 8 if pooled
+                if (ikf_mem_log()) { auto & m = mem_by_line[line * 16 + 8]; m.first += n; m.second += 1; }
+                return q;
+            }
+        }
         void * p = api.rt_malloc(n);
         if (p) {
             allocs.push_back({ p, false });
-            api.memset(p, 0, n, st);
+            api.memset(p, 0, n, strm);
             if (ikf_mem_log()) {
-                auto & m = mem_by_line[line];
+                auto & m = mem_by_line[line * 16 + (dv >= 0 && dv <= 1 ? dv : 2)];
                 m.first += n;
                 m.second += 1;
             }
@@ -782,6 +2242,13 @@ struct llama_inkling_fast::impl {
     }
 
     float * fa(int64_t n, int line = __builtin_LINE()) { return (float *) dalloc((size_t) n * sizeof(float), line); }
+    // allocation on device dv (zeroed on that device's stream); the same as dalloc when there is no split
+    void * dalloc_on(int dv, size_t n, int line = __builtin_LINE()) {
+        if (!dev_enter(dv)) return nullptr;
+        void * p = dalloc_st(n, arenas[dv].st, line, dv);
+        dev_enter(view);   // back to the view: the default allocation path targets the current view device
+        return p;
+    }
 
     ikf_seg seg(const Wt & w, int rows, int K, const float * x, int x_ld, float * y, int y_ld, int acc = 0) const {
         ikf_seg s {};
@@ -805,28 +2272,31 @@ struct llama_inkling_fast::impl {
     // The state after the call is the fold's (or (2)'s if the fold is not supported). False: a launch failed.
     bool qkv_check(const ikf_seg * segs, int ns, const ikf_seg * qs, int nq, const int * qb, const int * qr,
                    const ikf_attn_prep_args & pa, const Layer & l, float * lconv, void * lkc, void * lvc, bool swa, int T) {
-        (void) lconv;   // the layer's history is interleaved in conv_all: the whole buffer is snapshot
+        (void) lconv;   // the layer's history is interleaved in arenas[0].conv: the whole buffer is snapshot
         static int n_chk = 0;
-        const size_t cb = (size_t) n_seq * conv_seq * sizeof(float);
-        const size_t kb = (size_t) n_seq * l.cap * kv_row_bytes(l);
-        const size_t sb = pa.cs ? (size_t) n_seq * n_tok * conv_seq * sizeof(float) : 0;
+        const size_t cb = (size_t) n_seq * arenas[0].conv_seq * sizeof(float);
+        const size_t kb = (size_t) (swa && cur_stage ? 1 : n_seq) * pa.cap * kv_row_bytes(l);
+        const size_t sb = pa.cs ? (size_t) n_seq * n_tok * arenas[0].conv_seq * sizeof(float) : 0;
         const size_t qob = (size_t) T * pa.n_head * pa.hd * sizeof(float), rob = (size_t) T * pa.n_head * pa.n_rel * sizeof(float);
         size_t yb = 0;
         for (int i = 0; i < ns; ++i) yb += (size_t) T * segs[i].y_ld * sizeof(float);
         const size_t need = 2 * (cb + 2 * kb + sb) + qob + rob + yb;
-        static char * buf = nullptr;
-        static size_t have = 0;
-        if (need > have) { buf = (char *) api.rt_malloc(need); have = buf ? need : 0; }
+        if (need > qkv_ws_have) {   // per engine (was a process-wide static shared by all engines)
+            qkv_ws = (char *) api.rt_malloc(need);
+            if (qkv_ws) allocs.push_back({ qkv_ws, false });
+            qkv_ws_have = qkv_ws ? need : 0;
+        }
+        char * buf = qkv_ws;
         if (!buf) { LLAMA_LOG_WARN("IKF_QKV_PREP_CHECK fail point 1\n"); return false; }
         char * p = buf;
         auto take = [&](size_t n) { char * r = p; p += n; return r; };
         char * c0 = take(cb), * k0 = take(kb), * v0 = take(kb), * s0 = take(sb);
         char * c1 = take(cb), * k1 = take(kb), * v1 = take(kb), * s1 = take(sb), * q1 = take(qob), * r1 = take(rob);
         char * yd = take(yb);
-        float * cs_base = pa.cs ? steps_all : nullptr;
+        float * cs_base = pa.cs ? arenas[0].steps : nullptr;
         auto cp = [&](void * d, const void * src, size_t n) { return n == 0 || api.memcpy(d, src, n, 2, st) == 0; };
         // (1) default route
-        if (!cp(c0, conv_all, cb) || !cp(k0, lkc, kb) || !cp(v0, lvc, kb) || !cp(s0, cs_base, sb)) { LLAMA_LOG_WARN("IKF_QKV_PREP_CHECK fail point 2\n"); return false; }
+        if (!cp(c0, arenas[0].conv, cb) || !cp(k0, lkc, kb) || !cp(v0, lvc, kb) || !cp(s0, cs_base, sb)) { LLAMA_LOG_WARN("IKF_QKV_PREP_CHECK fail point 2\n"); return false; }
         if (!dense(const_cast<ikf_seg *>(segs), ns, T)) { LLAMA_LOG_WARN("IKF_QKV_PREP_CHECK fail point 3\n"); return false; }
         {
             size_t o = 0;
@@ -834,7 +2304,7 @@ struct llama_inkling_fast::impl {
         }
         // (2) single WMMA launch + prep (the reference of the fold)
         if (!api.gemv_wmma(qs, nq, T, st) || !api.attn_prep(&pa, T, st)) { LLAMA_LOG_WARN("IKF_QKV_PREP_CHECK fail point 5\n"); return false; }
-        if (!cp(c1, conv_all, cb) || !cp(k1, lkc, kb) || !cp(v1, lvc, kb) || !cp(s1, cs_base, sb) || !cp(q1, pa.q_out, qob) ||
+        if (!cp(c1, arenas[0].conv, cb) || !cp(k1, lkc, kb) || !cp(v1, lvc, kb) || !cp(s1, cs_base, sb) || !cp(q1, pa.q_out, qob) ||
             !cp(r1, pa.r_out, rob)) { LLAMA_LOG_WARN("IKF_QKV_PREP_CHECK fail point 6\n"); return false; }
         api.stream_sync(st);
         const bool log = n_chk++ < 48;
@@ -859,12 +2329,12 @@ struct llama_inkling_fast::impl {
             LLAMA_LOG_WARN("IKF_QKV_PREP_CHECK route T %d swa %d (maxdiff/maxabs):%s\n", T, swa ? 1 : 0, msg.c_str());
         }
         // (3) the fold on the restored state
-        if (!cp(conv_all, c0, cb) || !cp(lkc, k0, kb) || !cp(lvc, v0, kb) || !cp(cs_base, s0, sb)) { LLAMA_LOG_WARN("IKF_QKV_PREP_CHECK fail point 7\n"); return false; }
+        if (!cp(arenas[0].conv, c0, cb) || !cp(lkc, k0, kb) || !cp(lvc, v0, kb) || !cp(cs_base, s0, sb)) { LLAMA_LOG_WARN("IKF_QKV_PREP_CHECK fail point 7\n"); return false; }
         const int r = api.qkv_prep(qs, nq, qb, qr, T, &pa, st);
         if (r == 0) { LLAMA_LOG_WARN("IKF_QKV_PREP_CHECK fail point 8\n"); return false; }
         if (r < 0) {
             if (log) LLAMA_LOG_WARN("IKF_QKV_PREP_CHECK: fold not supported (T %d swa %d)\n", T, swa ? 1 : 0);
-            return cp(conv_all, c1, cb) && cp(lkc, k1, kb) && cp(lvc, v1, kb) && cp(cs_base, s1, sb) && cp(pa.q_out, q1, qob) &&
+            return cp(arenas[0].conv, c1, cb) && cp(lkc, k1, kb) && cp(lvc, v1, kb) && cp(cs_base, s1, sb) && cp(pa.q_out, q1, qob) &&
                    cp(pa.r_out, r1, rob);
         }
         api.stream_sync(st);
@@ -887,13 +2357,409 @@ struct llama_inkling_fast::impl {
                 LLAMA_LOG_WARN("IKF_QKV_PREP_CHECK qo maxabs %.3g maxrel %.3g\n", mx, rel);
             }
             LLAMA_LOG_WARN("IKF_QKV_PREP_CHECK fold T %d swa %d: differing bytes qo %zu ro %zu conv %zu kc %zu vc %zu cs %zu\n", T,
-                           swa ? 1 : 0, ndiff(q1, pa.q_out, qob), ndiff(r1, pa.r_out, rob), ndiff(c1, conv_all, cb),
+                           swa ? 1 : 0, ndiff(q1, pa.q_out, qob), ndiff(r1, pa.r_out, rob), ndiff(c1, arenas[0].conv, cb),
                            ndiff(k1, lkc, kb), ndiff(v1, lvc, kb), sb ? ndiff(s1, cs_base, sb) : (size_t) 0);
         }
         return true;
     }
 
+    // IKF_W16_CACHE_MB (default 2048 per device, 0 = off): prefill keeps each ML8 dense weight's bf16 dequant (identical to the
+    // per-call ml8_to_bf16 into w16) in a per-device cache filled on first use, so later chunks skip the dequant launch.
+    std::map<std::pair<int, const void *>, uint16_t *> w16_cache;
+    size_t w16_cache_bytes[2] = {};
+    bool w16_cache_full[2] = {};
+    // IKF_W16_HOST (default on; =0 device cache): the bf16 copies of the devices in IKF_W16_HOST_DEV (bit 0 = device 0,
+    // bit 1 = device 1; default 1) live in a pinned host arena per device (cap IKF_W16_CACHE_MB) and are read through a device ring of that
+    // device (IKF_W16_RING_MB per device, default 64). First use: dequantize into the w16 scratch, copy it to the arena
+    // (async, kind 3), read the ring copy. The request order is recorded over one full prefill chunk (from the first to the
+    // second w16_host_chunk_begin); later the next IKF_W16_AHEAD requests (default 6, at most half the ring) are copied on the
+    // device's copy stream, one event per region, which the compute stream waits on before the GEMM. The cursor restarts at
+    // each chunk. A request that is not resident is copied on the compute stream (in order). A ring region is overwritten only
+    // after the compute work queued before the copy is issued and its pending copy. Same bytes as the device cache.
+    static int w16h_mask() {
+        static const int m = [] {
+            const char * e = std::getenv("IKF_W16_HOST_DEV");
+            if (e) return std::atoi(e) & 3;
+            const char * h = std::getenv("IKF_W16_HOST");
+            return h && std::atoi(h) == 0 ? 0 : 1;   // default on, device 0 only; IKF_W16_HOST=0: device cache
+        }();
+        return m;
+    }
+    struct W16Host { size_t off, nb; };
+    struct W16Ring { size_t off, res; const void * W; void * ev; bool waited; };
+    struct W16HDev {
+        int state = 0;                        // 0 untried, 1 on, -1 off (setup or an API call failed: device cache path)
+        uint8_t * arena = nullptr;
+        size_t cap = 0, used = 0, sum = 0;
+        bool full_logged = false;
+        std::map<const void *, W16Host> map;
+        uint8_t * ring = nullptr;
+        size_t ring_bytes = 0, head = 0, next = 1;
+        std::map<size_t, W16Ring> live;      // ring id -> live region
+        std::map<const void *, size_t> id;   // weight -> ring id (live regions only)
+        std::deque<size_t> recent;           // ids of the last 8 regions handed out: their GEMMs may still be queued
+        std::vector<void *> evpool;
+        std::vector<const void *> order;     // recorded request order of one prefill chunk
+        bool fixed = false;
+        size_t cur = 0, ahead = 6, pass = 0;
+        size_t pref = 0, sync = 0, dev = 0;
+        void * cst = nullptr, * ev_issue = nullptr;
+    };
+    W16HDev w16h[2];
+    size_t w16h_chunks = 0;                  // prefill chunks begun (w16_host_chunk_begin)
+    static size_t al256(size_t n) { return (n + 255) & ~(size_t) 255; }
+
+    // run_chunk hook: a prefill chunk (T > 16, as dense()) starts. Each device's cursor restarts; the order is fixed at the
+    // start of the second chunk (the first chunk's requests are the order).
+    void w16_host_chunk_begin(int Tc) {
+        if (Tc <= 16 || !w16h_mask()) return;
+        ++w16h_chunks;
+        for (int d = 0; d < 2; ++d) {
+            W16HDev & D = w16h[d];
+            D.cur = 0;
+            if (!D.fixed && w16h_chunks == 2 && !D.order.empty()) {
+                D.fixed = true;
+                LLAMA_LOG_WARN("IKF_MEM IKF_W16_HOST dev %d: request order fixed over one prefill chunk (%zu requests)\n", d,
+                               D.order.size());
+            }
+        }
+    }
+    uint16_t * w16h_fail(int dv) {
+        LLAMA_LOG_ERROR("%s: IKF_W16_HOST dev %d: a copy or event call failed, the device falls back to the device cache\n",
+                        __func__, dv);
+        w16h[dv].state = -1;
+        return nullptr;
+    }
+    bool w16h_setup(int dv) {
+        W16HDev & D = w16h[dv];
+        if (D.state != 0) return D.state > 0;
+        D.state = -1;
+        static const size_t cap = [] { const char * e = std::getenv("IKF_W16_CACHE_MB"); return (size_t) (e ? std::atoi(e) : 2048) << 20; }();
+        static const size_t ring = [] { const char * e = std::getenv("IKF_W16_RING_MB"); return (size_t) (e ? std::atoi(e) : 64) << 20; }();
+        static const size_t ahead = [] { const char * e = std::getenv("IKF_W16_AHEAD"); return (size_t) (e ? std::max(0, std::atoi(e)) : 6); }();
+        if (!cap || !ring || (dv > 0 && arenas.size() < 2) || !api.rt_host_malloc || !api.rt_host_free || !api.stream_create ||
+            !api.ev_new || !api.ev_free || !api.ev_record || !api.ev_wait || !api.memcpy || !dev_enter(dv)) {
+            return false;
+        }
+        D.arena = (uint8_t *) api.rt_host_malloc(cap);
+        D.ring = (uint8_t *) dalloc_on(dv, ring);   // device dv (restores the view)
+        D.cst = api.stream_create();                 // current device dv: non-blocking copy stream
+        D.ev_issue = api.ev_new();
+        dev_enter(view);
+        if (!D.arena || !D.ring || !D.cst || !D.ev_issue) {
+            LLAMA_LOG_WARN("%s: IKF_W16_HOST dev %d: arena / ring / copy stream / event allocation failed\n", __func__, dv);
+            return false;
+        }
+        D.cap = cap;
+        D.ring_bytes = ring;
+        D.ahead = ahead;
+        D.state = 1;
+        LLAMA_LOG_WARN("IKF_MEM IKF_W16_HOST dev %d: pinned host arena %.1f MiB, device ring %.1f MiB, ahead %zu\n", dv,
+                       cap / 1048576.0, ring / 1048576.0, ahead);
+        return true;
+    }
+    // Ring region of res bytes (circular from the head, wraps to 0). The live regions it overlaps are evicted; false (nothing
+    // changed) when one of them is among the recent ones. wait_st (sync copies): the writer waits for the evicted regions'
+    // pending copies; null (prefetch on the copy stream): stream order does it.
+    bool w16r_alloc(W16HDev & D, size_t res, void * wait_st, size_t & off) {
+        if (res > D.ring_bytes) return false;
+        size_t cand = D.head;
+        if (cand + res > D.ring_bytes) cand = 0;
+        std::vector<size_t> victims;
+        for (const auto & kv : D.live) {
+            const W16Ring & r = kv.second;
+            if (r.off < cand + res && cand < r.off + r.res) {
+                if (std::find(D.recent.begin(), D.recent.end(), kv.first) != D.recent.end()) return false;
+                victims.push_back(kv.first);
+            }
+        }
+        for (size_t v : victims) {
+            const W16Ring r = D.live[v];
+            if (wait_st && r.ev) api.ev_wait(r.ev, wait_st);
+            auto wi = D.id.find(r.W);
+            if (wi != D.id.end() && wi->second == v) D.id.erase(wi);
+            if (r.ev) D.evpool.push_back(r.ev);
+            D.live.erase(v);
+        }
+        off = cand;
+        D.head = cand + res;
+        return true;
+    }
+    void w16r_insert(W16HDev & D, size_t id, size_t off, size_t res, const void * W, void * ev, bool waited) {
+        D.live[id] = W16Ring { off, res, W, ev, waited };
+        D.id[W] = id;
+    }
+    // copy on the device's copy stream: 1 issued, 0 no region, -1 failed
+    int w16r_prefetch(W16HDev & D, const void * W, const W16Host & h, size_t res) {
+        size_t off = 0;
+        if (!w16r_alloc(D, res, nullptr, off)) return 0;
+        void * ev = nullptr;
+        if (!D.evpool.empty()) { ev = D.evpool.back(); D.evpool.pop_back(); } else { ev = api.ev_new(); }
+        if (!ev || api.memcpy(D.ring + off, D.arena + h.off, h.nb, 0, D.cst) != 0 || !api.ev_record(ev, D.cst)) {
+            return -1;
+        }
+        w16r_insert(D, D.next++, off, res, W, ev, false);
+        D.pref++;
+        return 1;
+    }
+    // copy on the compute stream (ordered after the work queued before it): 1 done, 0 no region, -1 failed
+    int w16r_sync(W16HDev & D, const void * W, const W16Host & h, size_t res, size_t & id) {
+        size_t off = 0;
+        if (!w16r_alloc(D, res, st, off)) return 0;
+        if (api.memcpy(D.ring + off, D.arena + h.off, h.nb, 0, st) != 0) return -1;
+        id = D.next++;
+        w16r_insert(D, id, off, res, W, nullptr, true);
+        D.sync++;
+        return 1;
+    }
+    // device dv's w16 copy of W (rows x K), nullptr: dequantize per call. Same bytes as the device cache path.
+    uint16_t * w16_host_get(int dv, const void * W, int rows, int K) {
+        W16HDev & D = w16h[dv];
+        const size_t nb = (size_t) rows * K * sizeof(uint16_t);
+        const size_t res = al256(nb);
+        // request order: recorded during the first prefill chunk (see w16_host_chunk_begin)
+        size_t j = (size_t) -1;
+        if (!D.fixed) {
+            D.order.push_back(W);
+        }
+        const size_t N = D.order.size();
+        if (D.fixed && N) {
+            if (D.order[D.cur] == W) {
+                j = D.cur;
+            } else {
+                for (size_t k = 0; k < N && j == (size_t) -1; ++k) {
+                    if (D.order[(D.cur + k) % N] == W) j = (D.cur + k) % N;
+                }
+                D.dev++;   // off the recorded order: resyncs the cursor (or not in the order at all)
+            }
+        }
+        // first use: dequantize into the device scratch, copy to the pinned arena (stream order: before any later read)
+        auto it = D.map.find(W);
+        if (it == D.map.end()) {
+            if (!w16 || (size_t) rows * K > w16_elems || res > D.ring_bytes) return nullptr;
+            if (D.used + res > D.cap) {
+                if (!D.full_logged) {
+                    D.full_logged = true;
+                    LLAMA_LOG_WARN("IKF_MEM IKF_W16_HOST dev %d: pinned arena full at %.0f MiB (further weights dequantized per call)\n",
+                                   dv, D.used / 1048576.0);
+                }
+                return nullptr;
+            }
+            if (!api.ml8_to_bf16(W, rows, K, w16, st)) return w16h_fail(dv);
+            if (api.memcpy(D.arena + D.used, w16, nb, 3, st) != 0) return w16h_fail(dv);
+            it = D.map.emplace(W, W16Host { D.used, nb }).first;
+            D.used += res;
+            D.sum += nb;
+        }
+        const W16Host h = it->second;
+        // ring residency: a prefetched copy waits for its event on the compute stream once; otherwise copy now
+        size_t id = 0;
+        auto rit = D.id.find(W);
+        if (rit != D.id.end()) {
+            id = rit->second;
+            W16Ring & r = D.live[id];
+            if (r.ev && !r.waited) {
+                if (!api.ev_wait(r.ev, st)) return w16h_fail(dv);
+                r.waited = true;
+            }
+        } else {
+            const int r = w16r_sync(D, W, h, res, id);
+            if (r == 0) return nullptr;
+            if (r < 0) return w16h_fail(dv);
+        }
+        const size_t off = D.live[id].off;
+        D.recent.push_back(id);
+        if (D.recent.size() > 8) D.recent.pop_front();
+        // cursor: this request is index j of the recorded order
+        if (D.fixed && N && j != (size_t) -1) {
+            D.cur = (j + 1) % N;
+            if (D.cur == 0 && ++D.pass % 8 == 0) {
+                LLAMA_LOG_WARN("IKF_MEM IKF_W16_HOST dev %d: pass %zu: prefetch %zu, sync copies %zu, order deviations %zu, "
+                               "pinned %.1f MiB, ring %.1f MiB\n", dv, D.pass, D.pref, D.sync, D.dev, D.used / 1048576.0,
+                               D.ring_bytes / 1048576.0);
+            }
+        }
+        if (D.fixed && N) {
+            size_t ahead_bytes = 0;
+            bool issued = false;
+            for (size_t k = 0; k < D.ahead && k < N; ++k) {
+                const void * W2 = D.order[(D.cur + k) % N];
+                if (W2 == W) continue;
+                auto hit = D.map.find(W2);
+                if (hit == D.map.end()) continue;
+                const size_t r2 = al256(hit->second.nb);
+                if (D.id.count(W2)) { ahead_bytes += r2; continue; }
+                if (ahead_bytes && ahead_bytes + r2 > D.ring_bytes / 2) break;
+                if (!issued) {
+                    // the copy stream waits for the compute work queued so far (previous readers of any region it overwrites)
+                    if (!api.ev_record(D.ev_issue, st) || !api.ev_wait(D.ev_issue, D.cst)) return w16h_fail(dv);
+                    issued = true;
+                }
+                const int pr = w16r_prefetch(D, W2, hit->second, r2);
+                if (pr < 0) return w16h_fail(dv);
+                if (pr == 0) break;
+                ahead_bytes += r2;
+            }
+        }
+        return reinterpret_cast<uint16_t *>(D.ring + off);
+    }
+
+    // IKF_W16_CACHE_MB (default 2048 per device, 0 = off): prefill keeps each ML8 dense weight's bf16 dequant (identical to the
+    // per-call ml8_to_bf16 into w16) in a per-device cache filled on first use, so later chunks skip the dequant launch.
+    uint16_t * w16_cached(const void * W, int rows, int K) {
+        const int dv = view == 1 ? 1 : 0;
+        // IKF_W16_DEV1_OFF=1: device 1 keeps no bf16 copy (neither host arena nor device cache); nullptr makes the callers
+        // dequantize per call into the w16 scratch (seg_w16), the same bf16 values. Device 0 is unchanged.
+        static const bool dev1_off = [] { const char * e = std::getenv("IKF_W16_DEV1_OFF"); return e && std::atoi(e) == 1; }();
+        if (dev1_off && dv == 1) return nullptr;
+        if (((w16h_mask() >> dv) & 1) && w16h_setup(dv)) return w16_host_get(dv, W, rows, K);
+        static const size_t cap = [] { const char * e = std::getenv("IKF_W16_CACHE_MB"); return (size_t) (e ? std::atoi(e) : 2048) << 20; }();
+        auto it = w16_cache.find({ dv, W });
+        if (it != w16_cache.end()) return it->second;
+        const size_t nb = (size_t) rows * (size_t) K * sizeof(uint16_t);
+        if (cap == 0 || w16_cache_full[dv] || w16_cache_bytes[dv] + nb > cap) {
+            if (cap && !w16_cache_full[dv]) {
+                w16_cache_full[dv] = true;
+                LLAMA_LOG_WARN("%s: IKF_W16_CACHE device %d full at %.0f MiB (further weights dequantized per call)\n", __func__, dv,
+                               w16_cache_bytes[dv] / 1048576.0);
+            }
+            return nullptr;
+        }
+        uint16_t * p = (uint16_t *) dalloc_on(view, nb);
+        if (!p) { w16_cache_full[dv] = true; return nullptr; }
+        if (!api.ml8_to_bf16(W, rows, K, p, st)) return nullptr;
+        w16_cache[{ dv, W }] = p;
+        w16_cache_bytes[dv] += nb;
+        static int said[2] = {};
+        if (w16_cache_bytes[dv] >= ((size_t) said[dv] + 1) * (256u << 20)) {
+            said[dv] = (int) (w16_cache_bytes[dv] >> 28);
+            LLAMA_LOG_WARN("%s: IKF_W16_CACHE device %d: %.0f MiB (%zu weights)\n", __func__, dv, w16_cache_bytes[dv] / 1048576.0,
+                           w16_cache.size());
+        }
+        return p;
+    }
+
+    // Controller chain (prefill, T > 16): s1 (down) feeds s2 (gain/forget) only. With IKF_CTRL_O16 (default on) each s1
+    // GEMM writes its output in bf16 (RNE, the ikf_cvt_bf16 rounding) into the first half of its own y rows, and the s2
+    // GEMMs read it directly: no conversion launch between them. Any other case: dense(s1) then dense(s2).
+    const uint16_t * seg_w16(const ikf_seg & s) {
+        if (s.wtype == IKF_W_BF16) return (const uint16_t *) s.W;
+        if (s.wtype == IKF_W_ML8 && w16 && (size_t) s.rows * s.K <= w16_elems) {
+            const uint16_t * wb = w16_cached(s.W, s.rows, s.K);
+            if (wb) return wb;
+            if (!api.ml8_to_bf16(s.W, s.rows, s.K, w16, st)) {
+                LLAMA_LOG_ERROR("%s: ml8_to_bf16 failed: view %d W %p rows %d K %d w16 %p w16_elems %zu\n", __func__, view, s.W,
+                                s.rows, s.K, (void *) w16, w16_elems);
+                return nullptr;
+            }
+            return w16;
+        }
+        LLAMA_LOG_ERROR("%s: no bf16 weight: view %d wtype %d rows %d K %d w16 %p w16_elems %zu\n", __func__, view, s.wtype, s.rows,
+                        s.K, (void *) w16, w16_elems);
+        return nullptr;
+    }
+    // Optional fused tail (IKF_CTRL_GFO, default on): s2 = gain/forget pairs of s1 = down (s2[2j], s2[2j+1] read s1[j].y,
+    // the s1 outputs contiguous [n1 * T][gate_rank]); instead of the s2 GEMMs + blend, ikf_ctrl_gfo blends into o (= the
+    // gain output buffer) and norms into normed. gfo_cur / gfo_msg: rows [n1 * T][D]; nw*/rows_per_j as ctrl_blend*.
+    // G97 pair16 (IKF_PAIR16, default on): prefill chunks (T > IKF_MS_T) have the pair producers (ikf_mix_pair, ikf_ctrl_pair)
+    // write the controller pair rows as bf16 (bit 0 of the pointer = tag, ik-small-body.cuh ikf_pair_st), read directly by
+    // dense_chain's down GEMM: no ikf_cvt_bf16 of the [3T][2D] pair rows. Same RNE rounding as the conversion.
+    bool pair16_on(int T) const {
+        static const bool on = [] { const char * e = std::getenv("IKF_PAIR16"); return !e || std::atoi(e) != 0; }();
+        static const bool o16 = [] { const char * e = std::getenv("IKF_CTRL_O16"); return !e || std::atoi(e) != 0; }();
+        static const bool x16 = [] { const char * e = std::getenv("IKF_GEMM_X16"); return !e || std::atoi(e) != 0; }();
+        return on && o16 && x16 && T > IKF_MS_T && !dchunk && api.gemm_bf16_x16 && api.gemm_bf16_x16_o16;
+    }
+    float * pair_out(int T) const { return pair16_on(T) ? (float *) ((uintptr_t) PAIR | 1u) : PAIR; }
+    static bool tagged(const void * p) { return ((uintptr_t) p & 1u) != 0; }
+    // G99 norm16: the caller asks control_qkv for bf16 normed rows (want_n16, IKF_NORM16 default on); got_n16 = the fused
+    // controller tail wrote them (the q/k/v projection inputs are then tagged, read by dense() without a conversion)
+    bool want_n16 = false, got_n16 = false;
+    struct gfo_tail { const float * cur; const float * msg; float * o; const float * nw[3]; float * normed; int rows_per_j; };
+    bool dense_chain(ikf_seg * s1, int n1, ikf_seg * s2, int n2, int T, const gfo_tail * tail = nullptr, bool * tail_done = nullptr) {
+        if (tail_done) *tail_done = false;
+        static const bool on = [] { const char * e = std::getenv("IKF_CTRL_O16"); return !e || std::atoi(e) != 0; }();
+        static const bool x16_on = [] { const char * e = std::getenv("IKF_GEMM_X16"); return !e || std::atoi(e) != 0; }();
+        bool ok = on && x16_on && T > 16 && !dchunk && api.cvt_bf16 && api.gemm_bf16_x16 && api.gemm_bf16_x16_o16;
+        for (int i = 0; ok && i < n1; ++i) {
+            const ikf_seg & s = s1[i];
+            ok = (s.wtype == IKF_W_BF16 || (s.wtype == IKF_W_ML8 && w16 && (size_t) s.rows * s.K <= w16_elems)) &&
+                 !s.accumulate && (size_t) T * s.K * sizeof(uint16_t) <= ws_gemm_bytes;
+        }
+        for (int i = 0; ok && i < n2; ++i) {
+            const ikf_seg & s = s2[i];
+            bool fed = false;
+            for (int j = 0; j < n1; ++j) fed = fed || (s.x == s1[j].y && s.K == s1[j].rows && s.x_ld == s1[j].y_ld);
+            ok = fed && (s.wtype == IKF_W_BF16 || (s.wtype == IKF_W_ML8 && w16 && (size_t) s.rows * s.K <= w16_elems));
+        }
+        if (!ok) {
+            for (int i = 0; i < n1; ++i) {
+                if (tagged(s1[i].x)) {
+                    LLAMA_LOG_ERROR("%s: bf16 pair rows (IKF_PAIR16) but the bf16 chain declined (set IKF_PAIR16=0)\n", __func__);
+                    { IKF_FALSE_AT(); return false; }
+                }
+            }
+            return dense(s1, n1, T) && dense(s2, n2, T);
+        }
+        uint16_t * x16 = (uint16_t *) ws_gemm;
+        const float * x16_src = nullptr; int x16_K = 0;
+        for (int i = 0; i < n1; ++i) {
+            const ikf_seg & s = s1[i];
+            const uint16_t * xin = x16;
+            int xld = s.K;
+            if (tagged(s.x)) {
+                // pair16: the producer wrote bf16 rows in the first half of each f32 row
+                xin = (const uint16_t *) ((uintptr_t) s.x & ~(uintptr_t) 1);
+                xld = 2 * s.x_ld;
+            } else if (s.x != x16_src || s.K != x16_K) {
+                if (!api.cvt_bf16(s.x, s.x_ld, T, s.K, x16, st)) { IKF_FALSE_AT(); return false; }
+                x16_src = s.x; x16_K = s.K;
+            }
+            const uint16_t * wb = seg_w16(s);
+            if (!wb) { IKF_FALSE_AT(); return false; }
+            // bf16 rows at the f32 row stride (y_ld): row t starts at the f32 row's first byte, no overlap between rows
+            if (!api.gemm_bf16_x16_o16(wb, s.rows, s.K, xin, xld, (uint16_t *) s.y, 2 * s.y_ld, T, st)) { IKF_FALSE_AT(); return false; }
+        }
+        static const bool gfo_on = [] { const char * e = std::getenv("IKF_CTRL_GFO"); return !e || std::atoi(e) != 0; }();
+        if (tail && gfo_on && api.ctrl_gfo && n2 == 2 * n1 && n1 <= 3 && s1[0].rows == 64) {
+            const uint16_t * wg[3] = {}, * wf[3] = {};
+            bool wok = true;
+            for (int j = 0; j < n1 && wok; ++j) {
+                const ikf_seg & g = s2[2 * j], & f = s2[2 * j + 1];
+                wok = g.x == s1[j].y && f.x == s1[j].y && s1[j].y == s1[0].y + (size_t) j * T * s1[0].y_ld &&
+                      g.rows == f.rows && g.K == 64 && f.K == 64 && !g.accumulate && !f.accumulate;
+                auto w16of = [&](const ikf_seg & q) -> const uint16_t * {
+                    if (q.wtype == IKF_W_BF16) return (const uint16_t *) q.W;
+                    if (q.wtype == IKF_W_ML8) return w16_cached(q.W, q.rows, q.K);
+                    return nullptr;
+                };
+                if (wok) { wg[j] = w16of(g); wf[j] = w16of(f); wok = wg[j] && wf[j]; }
+            }
+            if (wok) {
+                // declined (shape): the s2 GEMMs below read the same bf16 GT
+                if (api.ctrl_gfo((const uint16_t *) s1[0].y, 2 * s1[0].y_ld, wg, wf, n1, tail->cur, tail->msg, tail->o,
+                                 tail->nw[0], tail->nw[1], tail->nw[2], tail->normed, eps, n1 * T, n1 > 1 ? T : 0,
+                                 tail->rows_per_j, s2[0].rows, st)) {
+                    if (tail_done) *tail_done = true;
+                    return true;
+                }
+            }
+        }
+        for (int i = 0; i < n2; ++i) {
+            const ikf_seg & s = s2[i];
+            const uint16_t * wb = seg_w16(s);
+            if (!wb) { IKF_FALSE_AT(); return false; }
+            if (!api.gemm_bf16_x16(wb, s.rows, s.K, (const uint16_t *) s.x, 2 * s.x_ld, s.y, s.y_ld, T, s.accumulate, st)) {
+                { IKF_FALSE_AT(); return false; }
+            }
+        }
+        return true;
+    }
+
     bool dense(ikf_seg * segs, int n, int T) {
+        for (int i = 0; i < n; ++i) {   // bf16-tagged inputs (G99 norm16) only on the bf16 GEMM branches below
+            if (tagged(segs[i].x) && (T <= 16 || dchunk)) { LLAMA_LOG_ERROR("%s: bf16-tagged input on the GEMV path\n", __func__); return false; }
+        }
         if (T <= 16) {
             return api.gemv_multi(segs, n, T, st);
         }
@@ -922,6 +2788,16 @@ struct llama_inkling_fast::impl {
         const float * x16_src = nullptr; int x16_K = 0;
         for (int i = 0; i < n; ++i) {
             const ikf_seg & s = segs[i];
+            if (tagged(s.x) && (s.wtype == IKF_W_BF16 || (s.wtype == IKF_W_ML8 && w16 && (size_t) s.rows * s.K <= w16_elems)) &&
+                    api.gemm_bf16_x16) {
+                // G99: bf16 rows in the first half of each f32 row (ld = 2 x f32 stride), no conversion
+                const uint16_t * xin = (const uint16_t *) ((uintptr_t) s.x & ~(uintptr_t) 1);
+                const uint16_t * wb = seg_w16(s);
+                if (!wb) return false;
+                if (!api.gemm_bf16_x16(wb, s.rows, s.K, xin, 2 * s.x_ld, s.y, s.y_ld, T, s.accumulate, st)) return false;
+                continue;
+            }
+            if (tagged(s.x)) { LLAMA_LOG_ERROR("%s: bf16-tagged input, weight type %d has no bf16 GEMM\n", __func__, s.wtype); return false; }
             if (s.wtype == IKF_W_BF16 && x16_on && api.cvt_bf16 && api.gemm_bf16_x16 &&
                     (size_t) T * s.K * sizeof(uint16_t) <= ws_gemm_bytes) {
                 uint16_t * x16 = (uint16_t *) ws_gemm;
@@ -940,8 +2816,12 @@ struct llama_inkling_fast::impl {
                     if (!api.cvt_bf16(s.x, s.x_ld, T, s.K, x16, st)) return false;
                     x16_src = s.x; x16_K = s.K;
                 }
-                if (!api.ml8_to_bf16(s.W, s.rows, s.K, w16, st)) return false;
-                if (!api.gemm_bf16_x16(w16, s.rows, s.K, x16, s.K, s.y, s.y_ld, T, s.accumulate, st)) return false;
+                const uint16_t * wb = w16_cached(s.W, s.rows, s.K);
+                if (!wb) {
+                    if (!api.ml8_to_bf16(s.W, s.rows, s.K, w16, st)) return false;
+                    wb = w16;
+                }
+                if (!api.gemm_bf16_x16(wb, s.rows, s.K, x16, s.K, s.y, s.y_ld, T, s.accumulate, st)) return false;
                 continue;
             }
             if (s.wtype == IKF_W_BF16) {
@@ -972,6 +2852,7 @@ struct llama_inkling_fast::impl {
         int ch_off = 0, L = 0; const float * res = nullptr; float * out = nullptr;
         int T = 1;
         float * cs = nullptr; size_t cs_seq = 0, cs_step = 0;   // IKF_CONV_FOLD: conv steps of this site (MO), else null
+        size_t cseq = 0;                                         // conv stride of the site's arena
     } pend;
 
     bool flush_pend() {
@@ -980,13 +2861,13 @@ struct llama_inkling_fast::impl {
         if (!pend.on) return true;
         pend.on = false;
         if (pend.cs) {   // steps not folded into a mix: recorded here, before the history update (pend.x is still MO)
-            if (!api.conv_steps(pend.x, D, D, pend.ch_off, nconv, pend.st, conv_seq, pend.cs, pend.cs_seq, pend.cs_step, MS,
+            if (!api.conv_steps(pend.x, D, D, pend.ch_off, nconv, pend.st, pend.cseq, pend.cs, pend.cs_seq, pend.cs_step, MS,
                                 pend.T, st)) {
                 return false;
             }
             pend.cs = nullptr;
         }
-        return api.post_conv(pend.x, pend.w, pend.st, pend.ch_off, nsconv, pend.L, pend.res, pend.out, MS, conv_seq,
+        return api.post_conv(pend.x, pend.w, pend.st, pend.ch_off, nsconv, pend.L, pend.res, pend.out, MS, pend.cseq,
                              pend.T, D, st);
     }
 
@@ -996,10 +2877,10 @@ struct llama_inkling_fast::impl {
                        float * copy) {
         const bool ok = pend.cs
             ? api.post_mix_cs(pend.x, pend.w, pend.st, pend.ch_off, nsconv, pend.L, pend.res, pend.out, copy, states, ns,
-                              query, nq, msg, mixed, normed, norms, pair, eps, MS, conv_seq, pend.T, D, pend.cs, pend.cs_seq,
+                              query, nq, msg, mixed, normed, norms, pair, eps, MS, pend.cseq, pend.T, D, pend.cs, pend.cs_seq,
                               pend.cs_step, st)
             : api.post_mix(pend.x, pend.w, pend.st, pend.ch_off, nsconv, pend.L, pend.res, pend.out, copy, states, ns, query,
-                           nq, msg, mixed, normed, norms, pair, eps, MS, conv_seq, pend.T, D, st);
+                           nq, msg, mixed, normed, norms, pair, eps, MS, pend.cseq, pend.T, D, st);
         pend.cs = nullptr;
         pend.on = false;
         return ok;
@@ -1038,7 +2919,7 @@ struct llama_inkling_fast::impl {
         const int cwt = ctrl_fused_on && T <= IKF_MS_T ? ctrl_wt(lp, 1, c) : -1;
         if (cwt >= 0) {
             // IKF_CTRL_FUSED=1: down, gain/forget, blend and norm in one launch (ikf_ctrl_fused, one controller)
-            if (!pair_ready && !api.ctrl_pair(raw, msg, PAIR, T, D, st)) return false;
+            if (!pair_ready && !api.ctrl_pair(raw, msg, PAIR, T, D, st)) { IKF_FALSE_AT(); return false; }
             const float * nw[1] = { norm_w };
             const void * const wd[1] = { lp.ctrl_down[c]->data };
             const void * const wg[1] = { lp.ctrl_gain[c]->data };
@@ -1048,18 +2929,21 @@ struct llama_inkling_fast::impl {
             }
             // declined (no co-resident grid, launch refused): the GEMV path below
         }
-        if (!pair_ready && !api.ctrl_pair(raw, msg, PAIR, T, D, st)) {
-            return false;
+        float * const PR = pair_out(T);
+        if (!pair_ready && !api.ctrl_pair(raw, msg, PR, T, D, st)) {
+            { IKF_FALSE_AT(); return false; }
         }
-        ikf_seg s1 = seg(wt(lp.ctrl_down[c]), gate_rank, 2 * D, PAIR, 2 * D, GT, gate_rank);
-        if (!dense(&s1, 1, T)) {
-            return false;
-        }
+        ikf_seg s1 = seg(wt(lp.ctrl_down[c]), gate_rank, 2 * D, PR, 2 * D, GT, gate_rank);
         ikf_seg s2[2] = { seg(wt(lp.ctrl_gain[c]), D, gate_rank, GT, gate_rank, GA, D),
                           seg(wt(lp.ctrl_forget[c]), D, gate_rank, GT, gate_rank, GF, D) };
-        if (!dense(s2, 2, T)) {
-            return false;
+        // want_n16 (IKF_CTRL_SERIAL prefill only; false elsewhere): the tail writes the bf16 tagged rows (got_n16)
+        float * const n1 = want_n16 ? (float *) ((uintptr_t) normed | 1u) : normed;
+        const gfo_tail tl = { raw, msg, GA, { norm_w, nullptr, nullptr }, n1, 0 };
+        bool tdone = false;
+        if (!dense_chain(&s1, 1, s2, 2, T, &tl, &tdone)) {
+            { IKF_FALSE_AT(); return false; }
         }
+        if (tdone) { got_n16 = want_n16; return true; }
         return api.ctrl_blend(raw, msg, GA, GF, nullptr, norm_w, normed, eps, T, D, st);
     }
 
@@ -1092,24 +2976,31 @@ struct llama_inkling_fast::impl {
         const bool stacked = 3 * T <= IKF_MAX_CHUNK;
         if (!pair_ready) {
             if (stacked) {
-                if (!api.ctrl_pair(raw3, msg3, PAIR, 3 * T, D, st)) return false;
+                if (!api.ctrl_pair(raw3, msg3, pair_out(T), 3 * T, D, st)) return false;
             } else {
                 for (int j = 0; j < 3; ++j) {
-                    if (!api.ctrl_pair(raw3 + j * TD, msg3 + j * TD, PAIR + 2 * j * TD, T, D, st)) return false;
+                    if (!api.ctrl_pair(raw3 + j * TD, msg3 + j * TD, pair_out(T) + 2 * j * TD, T, D, st)) return false;
                 }
             }
         }
         ikf_seg s1[3];
         for (int j = 0; j < 3; ++j) {
-            s1[j] = seg(wt(lp.ctrl_down[j]), gate_rank, 2 * D, PAIR + 2 * j * TD, 2 * D, GT + j * TR, gate_rank);
+            s1[j] = seg(wt(lp.ctrl_down[j]), gate_rank, 2 * D, pair_out(T) + 2 * j * TD, 2 * D, GT + j * TR, gate_rank);
         }
-        if (!dense(s1, 3, T)) return false;
         ikf_seg s2[6];
         for (int j = 0; j < 3; ++j) {
             s2[2 * j]     = seg(wt(lp.ctrl_gain[j]),   D, gate_rank, GT + j * TR, gate_rank, GA + j * TD, D);
             s2[2 * j + 1] = seg(wt(lp.ctrl_forget[j]), D, gate_rank, GT + j * TR, gate_rank, GF + j * TD, D);
         }
-        if (!dense(s2, 6, T)) return false;
+        // fused tail: one gfo + one norm launch over the 3T rows (raw3 / msg3 / GT / GA are [3][T][..] in both shapes)
+        float * const n3 = want_n16 ? (float *) ((uintptr_t) normed3 | 1u) : normed3;
+        const gfo_tail tl = { raw3, msg3, GA, { norm_w[0], shared_norm ? nullptr : norm_w[1], shared_norm ? nullptr : norm_w[2] },
+                              n3, shared_norm ? 0 : T };
+        bool tdone = false;
+        // IKF_CTRL_GFO_NS=0: fused tail only when stacked (3T <= IKF_MAX_CHUNK); default also the per-controller shapes
+        static const bool gfo_ns = [] { const char * e = std::getenv("IKF_CTRL_GFO_NS"); return !e || std::atoi(e) != 0; }();
+        if (!dense_chain(s1, 3, s2, 6, T, (stacked || gfo_ns) ? &tl : nullptr, &tdone)) return false;
+        if (tdone) { got_n16 = want_n16; return true; }
         if (stacked && shared_norm) {
             // out = nullptr: the blended state C has no reader on this path (blend kernels skip a null out)
             return api.ctrl_blend(raw3, msg3, GA, GF, nullptr, norm_w[0], normed3, eps, 3 * T, D, st);
@@ -1126,11 +3017,1977 @@ struct llama_inkling_fast::impl {
         return true;
     }
 
+    // ---- IKF_EXPERT_SPLIT (P7a): device 1 holds the experts [xs_lo1, n_expert) of every MoE layer (xs_build). A visit's MoE
+    // runs on both devices (xs_moe): device 0 keeps every expert and skips its remote pairs; device 1 computes the remote
+    // pairs into a partial that device 0 adds to its own. Eager only. Ordering is by events; no kernel spins.
+    static constexpr int XS_TMAX = 32;     // rows of a split visit (RFP_MOE_MAX_T)
+    static constexpr int XS_PMAX = 256;    // pairs of a split visit (T * k <= 256; stage: XS_PMAX ids, XS_PMAX weight words)
+    bool xs_on = false;
+    int xs_lo1 = 0;                        // first expert held by device 1
+    int xs_ord0 = 0, xs_ord1 = 1;          // device ordinals of the split
+    std::vector<void *> xs_gb1, xs_db1;    // [n_slot] device-1 slices of the gate|up and down blobs (expert xs_lo1 first)
+    std::vector<size_t> xs_gst, xs_dst;    // [n_slot] per-expert byte strides of those blobs
+    void * xs_st1 = nullptr;               // device-1 stream
+    void * xs_ev_r = nullptr;              // device 0: stage and local tables are ready (recorded on its stream)
+    void * xs_ev_p = nullptr;              // device 1: the partial is pushed (recorded on its stream)
+    const uint8_t ** xs_gp1 = nullptr, ** xs_dp1 = nullptr;   // device 1: pointer tables of its pairs
+    float * xs_x1 = nullptr, * xs_w1 = nullptr;               // device 1: activation and routing-weight copies
+
+    // makes split device d current (0 or 1). dev_enter is a no-op without two arenas, so the split uses this
+    bool xs_enter(int d) const {
+        return api.rt_set_device && api.rt_set_device(d == 0 ? xs_ord0 : xs_ord1) == 0;
+    }
+    // allocation on split device d (tracked in allocs); device 0 is current afterwards
+    void * xs_alloc(int d, size_t nb, int line = __builtin_LINE()) {
+        void * p = xs_enter(d) ? api.rt_malloc(nb) : nullptr;
+        xs_enter(0);
+        if (p) {
+            allocs.push_back({ p, false });
+            if (ikf_mem_log()) { auto & m = mem_by_line[line * 16 + (d == 0 ? 0 : 1)]; m.first += nb; m.second += 1; }
+        }
+        return p;
+    }
+    // device-1 copy of the expert slice [xs_lo1, n_expert) of t (device-0 sources go through the host); out = its address
+    bool xs_copy1(const ggml_tensor * t, void *& out) {
+        const size_t stride = t->nb[2];
+        const size_t nb = (size_t) (n_expert - xs_lo1) * stride;
+        const uint8_t * src = (const uint8_t *) t->data + (size_t) xs_lo1 * stride;
+        std::vector<uint8_t> stage;
+        const void * hsrc = src;
+        if (!ggml_backend_buffer_is_host(t->buffer)) {
+            stage.resize(nb);
+            if (!xs_enter(0) || api.memcpy(stage.data(), src, nb, 1, arenas[0].st) != 0 || api.stream_sync(arenas[0].st) != 0) {
+                return false;
+            }
+            hsrc = stage.data();
+        }
+        out = xs_alloc(1, nb);
+        if (!out || !xs_enter(1) || api.memcpy(out, hsrc, nb, 0, xs_st1) != 0 || api.stream_sync(xs_st1) != 0) return false;
+        return xs_enter(0);
+    }
+    // streams, events, buffers and the device-1 expert slices of every layer (device-0 tensors are final when this runs)
+    bool xs_build() {
+        if (!xs_on || xs_lo1 < 1 || xs_lo1 >= n_expert || arenas.empty()) return false;
+        xs_st1 = xs_enter(1) ? api.stream_create() : nullptr;
+        xs_enter(0);
+        xs_ev_r = api.ev_new();
+        xs_ev_p = xs_enter(1) ? api.ev_new() : nullptr;
+        xs_enter(0);
+        if (!xs_st1 || !xs_ev_r || !xs_ev_p) return false;
+        const size_t fb = (size_t) XS_TMAX * D * sizeof(float);
+        xs_gp1 = (const uint8_t **) xs_alloc(1, XS_PMAX * sizeof(void *));
+        xs_dp1 = (const uint8_t **) xs_alloc(1, XS_PMAX * sizeof(void *));
+        xs_x1 = (float *) xs_alloc(1, fb);
+        xs_w1 = (float *) xs_alloc(1, XS_PMAX * sizeof(float));
+        if (!xs_gp1 || !xs_dp1 || !xs_x1 || !xs_w1) return false;
+        // expert slices; loop passes share their physical layer's tensors, so each tensor is copied once
+        std::map<const ggml_tensor *, void *> mg, md;
+        xs_gb1.assign((size_t) n_slot, nullptr);
+        xs_db1.assign((size_t) n_slot, nullptr);
+        xs_gst.assign((size_t) n_slot, 0);
+        xs_dst.assign((size_t) n_slot, 0);
+        for (int il = 0; il < n_slot; ++il) {
+            const Layer & l = L[il];
+            if (!l.gu || !l.dn || !l.gu->buffer || !l.dn->buffer) return false;
+            xs_gst[il] = l.gu->nb[2];
+            xs_dst[il] = l.dn->nb[2];
+            auto g = mg.find(l.gu);
+            if (g == mg.end()) {
+                void * p = nullptr;
+                if (!xs_copy1(l.gu, p)) return false;
+                g = mg.emplace(l.gu, p).first;
+            }
+            xs_gb1[il] = g->second;
+            auto d = md.find(l.dn);
+            if (d == md.end()) {
+                void * p = nullptr;
+                if (!xs_copy1(l.dn, p)) return false;
+                d = md.emplace(l.dn, p).first;
+            }
+            xs_db1[il] = d->second;
+        }
+        return true;
+    }
+    // logs the failed step of a split visit with its HIP error (taken from the sticky state) and the device; returns ok
+    bool xs_chk(const char * what, bool ok, int slot, int T) const {
+        if (ok) return true;
+        const int ec = api.rt_take_last_error ? api.rt_take_last_error() : -1;
+        const int dv = api.rt_get_device ? api.rt_get_device() : -2;
+        LLAMA_LOG_ERROR("%s: IKF_EXPERT_SPLIT step '%s' failed (visit slot %d, T %d, current device %d, hip error %d: %s)\n",
+                        __func__, what, slot, T, dv, ec, (ec > 0 && api.rt_error_name) ? api.rt_error_name(ec) : "none");
+        return false;
+    }
+    // One split visit (eager; device 0 current, st its stream), enqueued in this order: ev_r after the router; device 1 waits
+    // for it, its prologue reads device 0's ids, weights and activations and builds its tables and copies, its experts write
+    // their partial straight into mo (device-0 memory); device 0 then runs its experts into mo with the remote pairs dropped
+    // (deferred combine, accumulate 1), waits for ev_p, and the pending combine adds its slots onto the partial. Device 1
+    // is enqueued before device 0's experts so the two overlap. Device 0 is current on return.
+    bool xs_moe(int slot, const float * nf, const float * w, const int32_t * rids, const uint8_t * const * gup,
+                const uint8_t * const * dnp, float * mo, int T, void * st) {
+        const Layer & l = L[slot];
+        const int k = l.k, F = l.F, P = T * k;
+        if (!xs_chk("preconditions", xs_on && xs_gb1[slot] && xs_db1[slot] && T >= 1 && T <= XS_TMAX && P >= 1 && P <= XS_PMAX,
+                    slot, T)) {
+            return false;
+        }
+        bool ok = xs_chk("set device 0", xs_enter(0), slot, T);
+        ok = ok && xs_chk("record ev_r (dev0 stream)", api.ev_record(xs_ev_r, st), slot, T);
+        bool ok1 = ok && xs_chk("set device 1", xs_enter(1), slot, T);
+        ok1 = ok1 && xs_chk("wait ev_r (dev1 stream)", api.ev_wait(xs_ev_r, xs_st1), slot, T);
+        ok1 = ok1 && xs_chk("prologue (dev1: ids, weights, x, tables)",
+                            api.xs_dev1(rids, w, nf, xs_x1, xs_w1, P, (size_t) T * D, (const uint8_t *) xs_gb1[slot],
+                                        (const uint8_t *) xs_db1[slot], xs_gst[slot], xs_dst[slot], xs_lo1, xs_gp1, xs_dp1,
+                                        xs_st1) == 0, slot, T);
+        ok1 = ok1 && xs_chk("moe_wmma_x (dev1, partial into dev0 mo)",
+                            api.moe_wmma_x(l.etype, xs_gp1, xs_dp1, xs_x1, xs_w1, k, D, F, situ_beta, situ_lb, mo, 0, T, xs_st1, 1,
+                                           nullptr, 0, 0), slot, T);
+        ok1 = ok1 && xs_chk("record ev_p (dev1 stream)", api.ev_record(xs_ev_p, xs_st1), slot, T);
+        const bool dev0_back = xs_chk("set device 0 (after dev1)", xs_enter(0), slot, T);
+        if (!ok1 || !dev0_back) return false;
+        ok = xs_chk("moe_wmma_x (dev0, remote pairs dropped, combine deferred)",
+                    api.moe_wmma_x(l.etype, gup, dnp, nf, w, k, D, F, situ_beta, situ_lb, mo, 1, T, st, 1, rids, xs_lo1, 1),
+                    slot, T);
+        ok = ok && xs_chk("wait ev_p (dev0 stream)", api.ev_wait(xs_ev_p, st), slot, T);
+        return ok && xs_chk("combine onto the partial (dev0)", api.moe_flush(), slot, T);
+    }
+
+    // ---- IKF_TP (P8a): MoE F-split. Every expert is split along F (its gate|up rows and its down columns) into a device-0
+    // slice of F0 columns and a device-1 slice of F - F0. Both cards run every routed pair on their slice (eager, decode-size
+    // WMMA visits); device 1's partial goes to device 0 as ml16_12 units and is added onto device 0's partial. The host
+    // copies of the experts are repacked once (tp_build); the originals stay in place for prefill and the other visit sizes.
+    static constexpr int TP_ALIGN = 128;   // slice widths are whole WMMA column blocks (rfp_moe_wmma: F % 128 == 0)
+    bool tp_on = false;
+    unsigned tp_side = 0;   // IKF_TP_SIDE mask (debug): TP side effects without the visit path
+    std::vector<int> tp_F0;                                // [n_slot] device-0 slice width of the layer
+    std::vector<void *> tp_gb0, tp_db0, tp_gb1, tp_db1;   // [n_slot] device blobs (gate|up, down) of each slice
+    std::vector<size_t> tp_gs0, tp_ds0, tp_gs1, tp_ds1;   // [n_slot] per-expert strides of those blobs
+    void * tp_st1 = nullptr;                              // device-1 stream
+    void * tp_ev_s = nullptr;                             // device 0: activations are in the slot (recorded behind the send)
+    void * tp_ev_p = nullptr;                             // device 1: the encoded partial is in the slot (recorded on its stream)
+    void * tp_slot_in = nullptr;                          // dev0 fine-grained: activations (f32, lossless)
+    void * tp_slot_out = nullptr;                         // dev0 fine-grained: device-1 partial (ml16_12)
+    unsigned tp_seq = 0;
+    const uint8_t ** tp_gp0 = nullptr, ** tp_dp0 = nullptr, ** tp_gp1 = nullptr, ** tp_dp1 = nullptr;   // pair tables per device
+    float * tp_x1 = nullptr, * tp_w1 = nullptr, * tp_p1 = nullptr;   // device 1: pulled activations, route weights, partial
+
+    // ---- IKF_TP=2 (P8 G3): shared-residual tensor parallel. Both cards run every visit on the same residual stream:
+    // device 0 owns q heads [0, nh/2) and kv heads [0, nkv/2), device 1 the rest (row slices of q / gate / rel / sink / k / v /
+    // k,v conv proj, column slice of wo, per-head clip vectors and k / v conv channels), and every NVFP4 expert is F-split
+    // (tp_build slices: F0 on device 0, F - F0 on device 1). The ML8 expert layers (20..23) run whole on device 0 (device 1
+    // contributes zeros). Two exchanges per visit (after the attention output projection, after the MoE): each card sends its
+    // partial as ml16_12 and both add dec(p0) + dec(p1) in the same order (ikf_tp_xchg), so the residual, the mixes, the
+    // router and all conv / KV state of the replicated ops stay bit-identical on both cards. Eager, chunks <= 32 rows (every
+    // batch on the decode-size kernels). Step order: device 0 embeds and hands the stream to device 1; device 1's whole step
+    // is enqueued, then device 0's; the head and drafter run on device 0.
+    bool tp2 = false;
+    // IKF_KV_SPILL (B1-B2): dev1 full-layer rows p >= spill_c1 live in dev0 memory (Layer::kc_hi / vc_hi). 0 = off.
+    // Exchange words on dev0, per sub-chunk (PP A / B; non-PP uses 0) and per visit index (< 128, the tp2 base step):
+    // sp_qf (Q: dev1 pushed Qo / Ro) and sp_pf (P: dev0 partial done). sp_qs / sp_rs: dev1 Qo / Ro rows; sp_pa / sp_pm:
+    // dev0 partial (acc, m, l) for dev1's heads.
+    int spill_c1 = 0;
+    unsigned * sp_qf[2] = {}, * sp_pf[2] = {};
+    void * sp_qs[2] = {}, * sp_rs[2] = {}, * sp_pa[2] = {}, * sp_pm[2] = {};
+    std::vector<char> tp2_split;                     // [n_slot] the layer's experts are F-split (else whole on device 0)
+    void * tp2_S0 = nullptr, * tp2_M1 = nullptr;     // device 0 fine-grained: [2 n_slot][units] device-0 partials / device-1 pushes
+    void * tp2_S1 = nullptr, * tp2_R0 = nullptr;     // device 1: own encoded partial, pulled device-0 units ([units] each)
+    float * tp2_dA[2] = {}, * tp2_dB[2] = {};        // per device: decode scratch [chunk][D]
+    unsigned * tp2_base[2] = {}, * tp2_err[2] = {};  // per device: step seq base word, error words [2]
+    unsigned * tp2_ring = nullptr;                   // pinned host: seq base of the last 64 steps (async upload sources)
+    unsigned * tp2_errh = nullptr;                   // pinned host: [2][2] error words read after the step
+    unsigned tp2_step = 0;
+    size_t tp2_units = 0;                            // units of one exchange slot (chunk rows x D)
+    int tp2_nblk = 8;                                // blocks per exchange (IKF_TP_XBLK)
+    uint16_t * tp2_emb1 = nullptr;                   // device 1: the step's gathered embedding rows (host embedding, as EMB)
+    int32_t * tp2_iota1 = nullptr;                   // device 1: 0 .. chunk-1 (as IOTA)
+    const ggml_tensor * tp2_toknorm1 = nullptr;      // device 1: tok_norm
+    bool tp2_graph = true;                           // IKF_TP2_GRAPH (default 1): one graph per card per batch
+    bool tp2_stream = true;                          // IKF_TP_STREAM=1|2: the MoE streams its partial (no separate encode / push)
+    int tp2_stream_mode = 0;                         // 1: device 1 pushes from the MoE; 2: device 1's push agent on a side stream
+    char * tp2_S1all = nullptr;                      // mode 2: device-1 local units, [2 n_slot][units]
+    void * tp2_side1 = nullptr, * tp2_evf1 = nullptr, * tp2_evj1 = nullptr;   // mode 2: side stream, fork / join events (device 1)
+    // mode 2 graphed: a HIP graph replays a forked branch in topological order on one queue, so a push agent captured in
+    // device 1's graph can run before the MoE it waits on. The agents are recorded here during the device-1 capture and
+    // captured as their own graph on tp2_side1; the seq bump is issued before the fork (the agents read base at start).
+    struct Tp2Push { void * units; void * dst; unsigned nu, e; };
+    bool tp2_side_cap = false;
+    std::vector<Tp2Push> tp2_side_rec;
+    std::map<int, void *> graphs1s;
+    std::chrono::steady_clock::time_point tp2_t_l1{};   // host time device 1's batch launch returned
+    // IKF_TP_XPH=1 (measurement): exchange phase stamps per card ([2 n_slot][8] wall-clock ticks), accumulated per batch
+    unsigned long long * tp2_xph[2] = {};
+    std::vector<unsigned long long> tp2_xph_h[2];
+    struct Tp2Acc { double v[2][8] = {}; double seg[2][2] = {}; double n = 0, nseg[2][2] = {}, batches = 0, ex_ms[2] = {}, seg_ms[2][2] = {}, span_ms[2] = {};
+                    // per exchange type (0 = attention / WO, 1 = MoE): phase sums [type][device][phase], count; step gap per device
+                    double vt[2][2][6] = {}, nt[2] = {}, step_ms[2] = {}, nstep = 0;
+                    // aligned clocks (dev1 stamps on dev0's clock): per type, dev1-minus-dev0 arrival, |lateness|, dev1 later
+                    // count, completion after the later arrival per card; n aligned; clock read round trip
+                    double al_late[2] = {}, al_abs[2] = {}, al_d1late[2] = {}, al_done[2][2] = {}, al_n[2] = {}, al_rt = 0, al_cal = 0,
+                           al_drift = 0, al_ndrift = 0;
+                    // IKF_KST: per device, segment type (0 = before the WO exchange, 1 = before the MoE exchange), kernel id:
+                    // duration, gap before it, calls; segments counted
+                    double kd[2][2][20] = {}, kg[2][2][20] = {}, kc[2][2][20] = {}, kseg[2][2] = {}; };
+    static constexpr size_t KST_N = 16384, KST_BYTES = 16 + KST_N * 16 + KST_N * 4;   // ikf_kst_ring (ik-kstamp.cuh)
+    void * tp2_kst[2] = {}; std::vector<uint8_t> tp2_kst_h[2]; unsigned tp2_kst_last[2] = {};
+    void * tp2_clk0 = nullptr; long long * tp2_clk1 = nullptr, * tp2_clk_h = nullptr; unsigned long long tp2_clk_gen = 0;
+    long long tp2_clk_off = 0; bool tp2_clk_have = false;
+    size_t tp2_xall = 0;         // bytes of tp2_S0 / tp2_M1 (each)
+    // G114 exchange slot layout on device 0 (IKF_TP2_XRING, default 4 when the half-chunk path is on and no streamed exchange):
+    // region A = one slot per exchange for rows <= x_rows_a (decode, short prefill chunks), region B = x_ring chunk-sized
+    // slots reused round robin (half-chunk exchanges, larger plain exchanges). 0: one chunk-sized slot per exchange (old).
+    int x_ring = 0, x_rows_a = 0;
+    size_t x_units_a = 0, x_units_b = 0, x_bytes_a = 0;
+    size_t xoff(unsigned e, int T) const {
+        if (!x_ring) return (size_t) e * tp2_units * 16u;
+        if (T <= x_rows_a) return (size_t) e * x_units_a * 16u;
+        return x_bytes_a + (size_t) (e % (unsigned) x_ring) * x_units_b * 16u;
+    }
+    size_t xoff_pp(unsigned e) const {
+        return x_ring ? x_bytes_a + (size_t) (e % (unsigned) x_ring) * x_units_b * 16u : (size_t) e * tp2_units * 16u;
+    }
+    size_t tp2_inplace_bytes = 0;   // device-0 expert bytes left unused inside the original tensors (slices written in place)
+    bool   exps_own = false;        // IKF_TP2_OWNBUF: the expert tensors sit in their own device-0 buffer (ROCm0_EXPS)
+    bool   exps_released = false;   // ... and that buffer has been freed (every expert layer was split and copied out)
+    size_t exps_freed_bytes = 0;    // its size (IKF_MEM summary)
+    bool   dense_released = false;  // IKF_VR_DENSEBUF: the dense attention buffer ("<device>_DENSE") was freed after the cut
+    size_t dense_freed_bytes = 0;   // its size (IKF_MEM)
+    size_t dense_new0_bytes = 0;    // device-0 copies the cut made of dense tensors (IKF_MEM)
+    unsigned long tp2_pk_steps = 0;   // IKF_TP_PK: batches since start (schedules the 64-step buffer clear)
+    unsigned long long tp2_xph_prev[2] = {};   // last exchange end of the previous batch, per device clock
+    std::map<int, Tp2Acc> tp2_acc;   // by T bucket (1, 2-5, 6-16, 17-32)
+    long tp2_batches = 0;
+    void tp2_xph_take(int T) {
+        const size_t n = (size_t) 2 * n_slot * 8;
+        for (int d = 0; d < 2; ++d) {
+            tp2_xph_h[d].resize(n);
+            if (!dev_enter(d) || api.memcpy(tp2_xph_h[d].data(), tp2_xph[d], n * sizeof(unsigned long long), 1, arenas[d].st) != 0 ||
+                api.stream_sync(arenas[d].st) != 0) return;
+        }
+        dev_enter(view);
+        const int bk = T <= 1 ? 1 : T <= 5 ? 5 : T <= 16 ? 16 : T <= 32 ? 32 : 4096;   // 4096: prefill chunks (IKF_TP2_PF)
+        Tp2Acc & a = tp2_acc[bk];
+        a.batches += 1;
+        const int ne = 2 * n_slot;
+        bool stepok = true;
+        double gg[2] = {};
+        for (int d = 0; d < 2; ++d) {
+            const unsigned long long * xf = tp2_xph_h[d].data(), * xl = tp2_xph_h[d].data() + (size_t) (ne - 1) * 8;
+            if (xl[5] > xf[0]) a.span_ms[d] += (double) (xl[5] - xf[0]) / 1e5;
+            // step gap: previous batch's last exchange end -> this batch's first exchange start (head, drafter, host, embed)
+            gg[d] = (tp2_xph_prev[d] && xf[0] > tp2_xph_prev[d]) ? (double) (xf[0] - tp2_xph_prev[d]) / 1e5 : -1.0;
+            if (gg[d] < 0.0 || gg[d] > 200.0) stepok = false;
+            tp2_xph_prev[d] = xl[5];
+        }
+        if (stepok) { a.step_ms[0] += gg[0]; a.step_ms[1] += gg[1]; a.nstep += 1; }
+        // IKF_TP_XPH_CAL=<n>: clock calibration every n batches (default 1; 0 = no aligned stats); between calibrations the
+        // last offset is used. The offset change between consecutive calibrations (drift) is accumulated.
+        static const int cal_every = [] { const char * e = std::getenv("IKF_TP_XPH_CAL"); return e ? std::atoi(e) : 1; }();
+        if (tp2_clk0 && cal_every > 0) {
+            bool have = tp2_clk_have;
+            if (tp2_batches % cal_every == 0 || !have) {
+                const unsigned long long gen = ++tp2_clk_gen;
+                const bool okc = dev_enter(0) && api.tp_clk_src(tp2_clk0, gen, arenas[0].st) == 0 &&
+                                 dev_enter(1) && api.tp_clk_probe(tp2_clk0, gen, 64, tp2_clk1, arenas[1].st) == 0 &&
+                                 api.memcpy(tp2_clk_h, tp2_clk1, 3 * sizeof(long long), 3, arenas[1].st) == 0 &&
+                                 api.stream_sync(arenas[1].st) == 0 && dev_enter(0) && api.stream_sync(arenas[0].st) == 0;
+                dev_enter(view);
+                if (okc && tp2_clk_h[2] > 0) {
+                    const long long o = tp2_clk_h[0] - tp2_clk_h[1] / 2;   // dev1 clock - dev0 clock (ticks), +- rt / 2
+                    if (have) { const double dd = (double) (o - tp2_clk_off); a.al_drift += dd < 0 ? -dd : dd; a.al_ndrift += 1; }
+                    tp2_clk_off = o; tp2_clk_have = true; have = true;
+                    a.al_rt += (double) tp2_clk_h[1]; a.al_cal += 1;
+                }
+            }
+            if (have) {
+                const long long off = tp2_clk_off;
+                for (int e = 0; e < ne; ++e) {
+                    const unsigned long long * x0 = tp2_xph_h[0].data() + (size_t) e * 8, * x1 = tp2_xph_h[1].data() + (size_t) e * 8;
+                    const long long a0 = (long long) x0[0], a1 = (long long) x1[0] - off;
+                    const long long later = a0 > a1 ? a0 : a1;
+                    const long long d0 = (long long) x0[5] - later, d1 = ((long long) x1[5] - off) - later;
+                    const int ty = e & 1;
+                    if (d0 < 0 || d1 < 0 || d0 > 1000000 || d1 > 1000000) continue;   // a stamp outside this batch
+                    a.al_late[ty] += (double) (a1 - a0); a.al_abs[ty] += (double) (a1 > a0 ? a1 - a0 : a0 - a1);
+                    a.al_d1late[ty] += a1 > a0 ? 1.0 : 0.0;
+                    a.al_done[ty][0] += (double) d0; a.al_done[ty][1] += (double) d1; a.al_n[ty] += 1;
+                }
+            }
+        }
+        if (tp2_kst[0] && tp2_kst[1]) {   // IKF_KST: this batch's kernels per device, split at the exchanges
+            for (int d = 0; d < 2; ++d) {
+                if (!dev_enter(d) || api.memcpy(tp2_kst_h[d].data(), tp2_kst[d], KST_BYTES, 1, arenas[d].st) != 0 ||
+                    api.stream_sync(arenas[d].st) != 0) break;
+                const uint8_t * b = tp2_kst_h[d].data();
+                const unsigned cnt = *(const unsigned *) b;
+                const unsigned long long (*tt)[2] = (const unsigned long long (*)[2]) (b + 16);
+                const unsigned * ids = (const unsigned *) (b + 16 + KST_N * 16);
+                const unsigned last = tp2_kst_last[d];
+                tp2_kst_last[d] = cnt;
+                if (cnt - last > KST_N || cnt == last) continue;
+                const unsigned xid = d == 0 ? 14u : 15u;   // IKF_KST_XCHG0 / XCHG1
+                int xi = -1;                               // exchanges seen in this batch
+                unsigned long long prev_end = 0;
+                for (unsigned i = last; i != cnt; ++i) {
+                    const unsigned c = i % KST_N, id = ids[c] < 20 ? ids[c] : 0;
+                    const unsigned long long t0k = tt[c][0], t1k = tt[c][1];
+                    const int ty = (xi + 1) % 2 == 1 ? 1 : 0;   // segment before exchange xi + 1: odd = MoE
+                    if (xi >= 0 && prev_end && t0k >= prev_end && t1k >= t0k && t1k - t0k < 10000000ull) {
+                        a.kd[d][ty][id] += (double) (t1k - t0k); a.kg[d][ty][id] += (double) (t0k - prev_end); a.kc[d][ty][id] += 1;
+                    }
+                    if (id == xid) { if (xi >= 0) a.kseg[d][ty] += 1; xi++; }
+                    prev_end = t1k;
+                }
+            }
+            dev_enter(view);
+        }
+        for (int e = 0; e < ne; ++e) {   // per exchange type: segment before it and its phases
+            const int ty = e & 1;
+            for (int d = 0; d < 2; ++d) {
+                const unsigned long long * x = tp2_xph_h[d].data() + (size_t) e * 8;
+                auto df = [](unsigned long long hi, unsigned long long lo) { return hi > lo ? (double) (hi - lo) : 0.0; };
+                // dev0 stamps 0 1 3 5 (enc, wait, dec); dev1 0 1 2 3 5 (enc, push, wait, dec)
+                a.vt[ty][d][0] += df(x[1], x[0]);
+                if (d == 0) { a.vt[ty][d][1] += df(x[3], x[1]); a.vt[ty][d][3] += df(x[5], x[3]); }
+                else { a.vt[ty][d][1] += df(x[2], x[1]); a.vt[ty][d][2] += df(x[3], x[2]); a.vt[ty][d][3] += df(x[5], x[3]); }
+                if (e > 0) {
+                    const unsigned long long * pv = tp2_xph_h[d].data() + (size_t) (e - 1) * 8;
+                    if (x[0] > pv[5]) a.vt[ty][d][5] += (double) (x[0] - pv[5]);
+                }
+            }
+            a.nt[ty] += 1;
+        }
+        for (int e = 0; e < ne; ++e) {
+            for (int d = 0; d < 2; ++d) {
+                const unsigned long long * x = tp2_xph_h[d].data() + (size_t) e * 8;
+                if (d == 0) {   // enc p1-p0, wait p3-p1, dec p5-p3, total
+                    a.v[0][0] += (double) (x[1] - x[0]); a.v[0][2] += (double) (x[3] - x[1]); a.v[0][4] += (double) (x[5] - x[3]);
+                } else {        // enc, push, wait, copy, dec
+                    a.v[1][0] += (double) (x[1] - x[0]); a.v[1][1] += (double) (x[2] - x[1]); a.v[1][2] += (double) (x[3] - x[2]);
+                    a.v[1][3] += (double) (x[4] - x[3]); a.v[1][4] += (double) (x[5] - x[4]);
+                }
+                a.v[d][5] += (double) (x[5] - x[0]);
+                a.ex_ms[d] += (double) (x[5] - x[0]) / 1e5;
+                if (e > 0) {    // compute segment before this exchange (from the previous exchange's end)
+                    const unsigned long long * pv = tp2_xph_h[d].data() + (size_t) (e - 1) * 8;
+                    if (x[0] > pv[5]) {
+                        a.seg[d][e & 1] += (double) (x[0] - pv[5]);
+                        a.nseg[d][e & 1] += 1;
+                        a.seg_ms[d][e & 1] += (double) (x[0] - pv[5]) / 1e5;
+                    }
+                }
+            }
+            a.n += 1;
+        }
+        ++tp2_batches;
+        if (tp2_batches % 50 == 0 || (bk == 4096 && (long) a.batches % 10 == 0)) tp2_xph_print();
+    }
+    void tp2_xph_print() const {
+        for (const auto & kv : tp2_acc) {
+            const Tp2Acc & a = kv.second;
+            if (a.n == 0) continue;
+            const double u = 100.0 * a.n;   // ticks (100 MHz) -> us per exchange
+            LLAMA_LOG_WARN("IKF_TP_XPH T<=%d (%.0f batches, us/exchange): dev0 enc %.1f wait %.1f dec %.1f tot %.1f | dev1 enc %.1f push %.1f "
+                           "wait %.1f copy %.1f dec %.1f tot %.1f | seg us dev0 attn %.1f moe %.1f, dev1 attn %.1f moe %.1f | per batch ms: "
+                           "exch dev0 %.2f dev1 %.2f, compute dev0 %.2f dev1 %.2f, span dev0 %.2f dev1 %.2f\n", kv.first, a.batches,
+                           a.v[0][0] / u, a.v[0][2] / u, a.v[0][4] / u, a.v[0][5] / u, a.v[1][0] / u, a.v[1][1] / u, a.v[1][2] / u,
+                           a.v[1][3] / u, a.v[1][4] / u, a.v[1][5] / u,
+                           a.nseg[0][0] ? a.seg[0][0] / (100.0 * a.nseg[0][0]) : 0.0, a.nseg[0][1] ? a.seg[0][1] / (100.0 * a.nseg[0][1]) : 0.0,
+                           a.nseg[1][0] ? a.seg[1][0] / (100.0 * a.nseg[1][0]) : 0.0, a.nseg[1][1] ? a.seg[1][1] / (100.0 * a.nseg[1][1]) : 0.0,
+                           a.ex_ms[0] / a.batches, a.ex_ms[1] / a.batches, (a.seg_ms[0][0] + a.seg_ms[0][1]) / a.batches,
+                           (a.seg_ms[1][0] + a.seg_ms[1][1]) / a.batches, a.span_ms[0] / a.batches, a.span_ms[1] / a.batches);
+            for (int ty = 0; ty < 2; ++ty) {
+                if (a.nt[ty] == 0) continue;
+                const double u2 = 100.0 * a.nt[ty];
+                const double (*q)[6] = a.vt[ty];
+                LLAMA_LOG_WARN("IKF_TP_XPH2 T<=%d %s exchange (us each): segment before it dev0 %.1f dev1 %.1f | dev0 enc %.1f wait %.1f dec %.1f | "
+                               "dev1 enc %.1f push %.1f wait %.1f dec %.1f\n", kv.first, ty ? "moe" : "wo", q[0][5] / u2, q[1][5] / u2,
+                               q[0][0] / u2, q[0][1] / u2, q[0][3] / u2, q[1][0] / u2, q[1][1] / u2, q[1][2] / u2, q[1][3] / u2);
+            }
+            for (int ty = 0; ty < 2; ++ty) {
+                if (a.al_n[ty] == 0) continue;
+                const double m = 100.0 * a.al_n[ty];
+                if (ty == 0 && a.al_ndrift > 0)
+                    LLAMA_LOG_WARN("IKF_TP_XPH3 T<=%d clock: %.0f calibrations, mean |offset change| between calibrations %.2f us\n",
+                                   kv.first, a.al_cal, a.al_drift / (100.0 * a.al_ndrift));
+                LLAMA_LOG_WARN("IKF_TP_XPH3 T<=%d %s exchange, aligned clocks (%.0f exchanges, clock read rt %.1f us): dev1 arrives later in %.0f%%, "
+                               "dev1 - dev0 arrival %+.1f us (mean |diff| %.1f) | after the later arrival: dev0 done +%.1f us, dev1 done +%.1f us\n",
+                               kv.first, ty ? "moe" : "wo", a.al_n[ty], a.al_cal ? a.al_rt / (100.0 * a.al_cal) : 0.0,
+                               100.0 * a.al_d1late[ty] / a.al_n[ty], a.al_late[ty] / m, a.al_abs[ty] / m, a.al_done[ty][0] / m, a.al_done[ty][1] / m);
+            }
+            static const char * kname[20] = { "other", "post_mix_sa", "post_mix_sb", "post_mix(1)", "ctrl_blend_pf", "router2",
+                                              "attn_prep_fq", "rw_prep", "rw_moe2", "gemv_wmma", "gemv_mlp", "gemv_multi",
+                                              "attn_seg_nkv", "attn_combine", "xchg0", "xchg1", "rw_combine", "", "", "" };
+            for (int d = 0; d < 2; ++d) {
+                for (int ty = 0; ty < 2; ++ty) {
+                    const double ns = a.kseg[d][ty];
+                    if (ns <= 0) continue;
+                    double td = 0, tg = 0;
+                    for (int id = 0; id < 20; ++id) { td += a.kd[d][ty][id]; tg += a.kg[d][ty][id]; }
+                    std::string line;
+                    for (int id = 0; id < 20; ++id) {
+                        if (a.kc[d][ty][id] <= 0) continue;
+                        char buf[96];
+                        snprintf(buf, sizeof(buf), " %s %.2fx %.1f+gap %.1f", kname[id], a.kc[d][ty][id] / ns,
+                                 a.kd[d][ty][id] / (100.0 * ns), a.kg[d][ty][id] / (100.0 * ns));
+                        line += buf;
+                    }
+                    LLAMA_LOG_WARN("IKF_KST T<=%d dev%d %s segment (us per segment, %.0f segments): kernels %.1f gaps %.1f |%s\n",
+                                   kv.first, d, ty ? "moe" : "wo", ns, td / (100.0 * ns), tg / (100.0 * ns), line.c_str());
+                }
+            }
+            if (a.nstep > 0)
+                LLAMA_LOG_WARN("IKF_TP_XPH2 T<=%d step gap (last exchange -> next batch's first, ms/batch over %.0f): dev0 %.2f dev1 %.2f\n",
+                               kv.first, a.nstep, a.step_ms[0] / a.nstep, a.step_ms[1] / a.nstep);
+        }
+    }
+
+    // ---- IKF_TP=2 weight shards ----
+    // A shard of tensor t: rows [r0, r0 + nr) of a row-major 2-D tensor (ne[1] rows of ne[0] values), or (kslice) the value
+    // columns [k0, k0 + nk) of every row (ML8_FP8 rows of 32-value blocks: whole blocks only). Shadow tensors (owned by
+    // `shadows`) carry the source metadata with the shard's ne / nb and data on the shard's device.
+    ggml_tensor * tp2_shadow(const ggml_tensor * t, void * data, int64_t ne0, int64_t ne1) {
+        auto sh = std::make_unique<ggml_tensor>(*t);
+        sh->buffer = nullptr;
+        sh->data = data;
+        sh->ne[0] = ne0;
+        sh->ne[1] = ne1;
+        sh->nb[1] = ggml_row_size(t->type, ne0);
+        sh->nb[2] = sh->nb[1] * ne1;
+        sh->nb[3] = sh->nb[2] * sh->ne[2];
+        ggml_tensor * o = sh.get();
+        shadows.push_back(std::move(sh));
+        return o;
+    }
+    // raw bytes of a device-0 tensor (before any repack), staged through the host
+    bool tp2_read(const ggml_tensor * t, std::vector<uint8_t> & out) {
+        out.resize(ggml_nbytes(t));
+        if (ggml_backend_buffer_is_host(t->buffer)) { std::memcpy(out.data(), t->data, out.size()); return true; }
+        return dev_enter(0) && api.memcpy(out.data(), t->data, out.size(), 1, arenas[0].st) == 0 && api.stream_sync(arenas[0].st) == 0;
+    }
+    // a host buffer onto device dv (new allocation)
+    void * tp2_upload(int dv, const void * host, size_t n) {
+        void * p = dalloc_on(dv, n);
+        if (!p || !dev_enter(dv) || api.memcpy(p, host, n, 0, arenas[dv].st) != 0 || api.stream_sync(arenas[dv].st) != 0) return nullptr;
+        return p;
+    }
+    struct Tp2Pair { ggml_tensor * t0 = nullptr, * t1 = nullptr; };
+    std::map<const ggml_tensor *, Tp2Pair> tp2_memo;
+    std::vector<ggml_tensor *> tp2_ml8_dev1;   // device-1 ML8 shards (raw bytes until tp2_build1 repacks them)
+    // IKF_VR_DENSEBUF: t sits in the device-0 dense buffer ("<device>_DENSE"), so the cut must not keep a view into it
+    static bool dense_buf(const ggml_tensor * t) { return t && t->buffer && llama_dense_buft(ggml_backend_buffer_get_type(t->buffer)); }
+    // row split at the half: device 0 = rows [0, ne1/2) (a prefix view of the source, no copy), device 1 = the rest (copy).
+    // Dense buffer tensors: device 0 gets its own exact-size copy of its half instead, so the buffer can be freed.
+    bool tp2_rows(const ggml_tensor * t, Tp2Pair & r) {
+        auto it = tp2_memo.find(t);
+        if (it != tp2_memo.end()) { r = it->second; return true; }
+        if (!t || t->ne[2] != 1 || t->ne[3] != 1 || t->ne[1] % 2 != 0) return false;
+        const int64_t half = t->ne[1] / 2;
+        const size_t rb = ggml_row_size(t->type, t->ne[0]);
+        std::vector<uint8_t> raw;
+        if (!tp2_read(t, raw)) return false;
+        void * d1 = tp2_upload(1, raw.data() + (size_t) half * rb, (size_t) half * rb);
+        if (!d1) return false;
+        if (dense_buf(t)) {
+            void * d0 = tp2_upload(0, raw.data(), (size_t) half * rb);
+            if (!d0) return false;
+            dense_new0_bytes += (size_t) half * rb;
+            r.t0 = tp2_shadow(t, d0, t->ne[0], half);
+        } else {
+            r.t0 = tp2_shadow(t, t->data, t->ne[0], half);
+        }
+        r.t1 = tp2_shadow(t, d1, t->ne[0], half);
+        if (t->type == GGML_TYPE_ML8_FP8) tp2_ml8_dev1.push_back(r.t1);
+        tp2_memo[t] = r;
+        return dev_enter(0);
+    }
+    // value-column split at the half (wo: its input is the heads' attention output): both shards are copies
+    bool tp2_cols(const ggml_tensor * t, Tp2Pair & r) {
+        auto it = tp2_memo.find(t);
+        if (it != tp2_memo.end()) { r = it->second; return true; }
+        if (!t || t->ne[2] != 1 || t->ne[3] != 1 || t->ne[0] % 64 != 0) return false;
+        const int64_t K = t->ne[0], Kh = K / 2, R = t->ne[1];
+        const size_t rb = ggml_row_size(t->type, K), hb = ggml_row_size(t->type, Kh);
+        if (2 * hb != rb) return false;   // whole blocks on both sides
+        std::vector<uint8_t> raw, h0((size_t) R * hb), h1((size_t) R * hb);
+        if (!tp2_read(t, raw)) return false;
+        for (int64_t i = 0; i < R; ++i) {
+            std::memcpy(h0.data() + (size_t) i * hb, raw.data() + (size_t) i * rb, hb);
+            std::memcpy(h1.data() + (size_t) i * hb, raw.data() + (size_t) i * rb + hb, hb);
+        }
+        void * d0 = tp2_upload(0, h0.data(), h0.size()), * d1 = tp2_upload(1, h1.data(), h1.size());
+        if (!d0 || !d1) return false;
+        if (dense_buf(t)) dense_new0_bytes += h0.size();   // copies already: the original (dense buffer) is freed by tp2_dense_release
+        r.t0 = tp2_shadow(t, d0, Kh, R);
+        r.t1 = tp2_shadow(t, d1, Kh, R);
+        if (t->type == GGML_TYPE_ML8_FP8) tp2_ml8_dev1.push_back(r.t1);
+        tp2_memo[t] = r;
+        return dev_enter(0);
+    }
+    std::vector<Layer> tp2_L1;   // device-1 shard tensors of every slot (completed into wdev1.L by tp2_build1)
+
+    // before the dense ML8 repack: cut the per-head shards; device 0's Layer table gets its shard tensors (the repack then
+    // repacks them), device 1's are kept in tp2_L1 (repacked on device 1 by tp2_build1)
+    bool tp2_cut() {
+        tp2_L1.assign((size_t) n_slot, Layer());
+        for (int il = 0; il < n_slot; ++il) {
+            Layer & l = L[il];
+            Layer & l1 = tp2_L1[(size_t) il];
+            l1 = l;
+            Tp2Pair r;
+            auto rows = [&](Wt & w0, Wt & w1) {
+                if (!w0.t) return true;
+                if (!tp2_rows(w0.t, r)) return false;
+                w0.t = r.t0; w1.t = r.t1;
+                return true;
+            };
+            auto rows_t = [&](const ggml_tensor *& t0, const ggml_tensor *& t1) {
+                if (!t0) return true;
+                if (!tp2_rows(t0, r)) return false;
+                t0 = r.t0; t1 = r.t1;
+                return true;
+            };
+            if (!rows(l.wq, l1.wq) || !rows(l.wqkv_gate, l1.wqkv_gate) || !rows(l.attn_rel, l1.attn_rel) ||
+                !rows(l.attn_sink_proj, l1.attn_sink_proj) || !rows(l.wk, l1.wk) || !rows(l.wv, l1.wv) ||
+                !rows(l.attn_k_conv_proj, l1.attn_k_conv_proj) || !rows(l.attn_v_conv_proj, l1.attn_v_conv_proj) ||
+                !rows_t(l.attn_q_clip, l1.attn_q_clip) || !rows_t(l.attn_rel_clip, l1.attn_rel_clip) ||
+                !rows_t(l.attn_k_conv, l1.attn_k_conv) || !rows_t(l.attn_v_conv, l1.attn_v_conv)) {
+                LLAMA_LOG_ERROR("%s: IKF_TP=2: row shard of visit slot %d failed\n", __func__, il);
+                return false;
+            }
+            if (!tp2_cols(l.wo.t, r)) {
+                LLAMA_LOG_ERROR("%s: IKF_TP=2: column shard of wo (visit slot %d) failed\n", __func__, il);
+                return false;
+            }
+            l.wo.t = r.t0; l1.wo.t = r.t1;
+        }
+        return dev_enter(0);
+    }
+
+    // IKF_VR_DENSEBUF: frees the dense buffer ("<device>_DENSE") once nothing reads it. Runs after tp2_cut, the ML8 repacks
+    // (they act on the shards) and tp2_build1. Every tensor of the buffer must have an engine copy (tp2_memo) and no engine
+    // pointer may still point into it; otherwise the buffer is kept and the reason is logged. Returns true when freed.
+    bool tp2_dense_release() {
+        std::vector<const ggml_tensor *> dense;
+        std::set<ggml_backend_buffer_t> bufs;
+        for (const auto & nt : model->tensors_by_name) {
+            if (dense_buf(nt.second)) {
+                dense.push_back(nt.second);
+                bufs.insert(nt.second->buffer);
+            }
+        }
+        if (dense.empty()) return false;
+        size_t n_nocopy = 0;
+        for (const ggml_tensor * t : dense) {
+            if (tp2_memo.find(t) == tp2_memo.end()) n_nocopy++;
+        }
+        size_t n_ptr = 0;   // engine pointers (the cut fields of every slot, both cards) still on a dense-buffer tensor
+        auto chk = [&](const ggml_tensor * t) { if (dense_buf(t)) n_ptr++; };
+        auto chkw = [&](const Wt & w) { chk(w.t); };
+        for (int il = 0; il < n_slot; ++il) {
+            for (const Layer * l : { &L[il], &tp2_L1[il] }) {
+                chkw(l->wq); chkw(l->wk); chkw(l->wv); chkw(l->wo); chkw(l->wqkv_gate);
+                chkw(l->attn_rel); chkw(l->attn_sink_proj); chkw(l->attn_k_conv_proj); chkw(l->attn_v_conv_proj);
+                chk(l->attn_rel_clip); chk(l->attn_q_clip); chk(l->attn_k_conv); chk(l->attn_v_conv);
+            }
+        }
+        if (n_nocopy || n_ptr) {
+            LLAMA_LOG_WARN("IKF_MEM IKF_VR_DENSEBUF: dense buffer kept: %zu of %zu tensors without an engine copy, %zu engine pointers "
+                           "still on it\n", n_nocopy, dense.size(), n_ptr);
+            return false;
+        }
+        size_t freed = 0;
+        for (ggml_backend_buffer_t b : bufs) freed += ggml_backend_buffer_get_size(b);
+        if (!llama_model_release_tensor_buffer(*model, dense.front())) {
+            LLAMA_LOG_WARN("IKF_MEM IKF_VR_DENSEBUF: dense buffer kept: release refused\n");
+            return false;
+        }
+        dense_released = true;
+        dense_freed_bytes = freed;
+        LLAMA_LOG_WARN("IKF_MEM IKF_VR_DENSEBUF: device 0 freed %.1f MiB (%zu dense tensors); new device-0 copies %.1f MiB, "
+                       "net %.1f MiB\n", freed / 1048576.0, dense.size(), dense_new0_bytes / 1048576.0,
+                       ((double) freed - (double) dense_new0_bytes) / 1048576.0);
+        return true;
+    }
+
+    // after the device-0 repack: device 1's Layer table (shards repacked on device 1, replicated tensors copied, F slices of
+    // the experts, its own KV / conv / LUT / query state), its loop controllers, its scratch and the exchange buffers
+    // IKF_MEM_LOG: free VRAM on device 0 (G113 bisect)
+    void memck0(const char * tag) {
+        if (!ikf_mem_log() || !api.mem_info) return;
+        const int cur = api.rt_get_device ? api.rt_get_device() : -1;
+        if (!dev_enter(0)) return;
+        size_t fr = 0, tt = 0;
+        api.mem_info(&fr, &tt);
+        LLAMA_LOG_WARN("IKF_MEMCK %-28s free %.1f MiB (device 0)\n", tag, fr / 1048576.0);
+        if (cur >= 0 && api.rt_set_device) api.rt_set_device(cur);
+    }
+    // IKF_KV_SPILL (B2, B3; tp2_build1, after the device-0 exchange slots): dev0 rows KS / VS of every device-1 full layer
+    // (rows >= spill_c1, peer-visible), the Q / P words and the per-sub-chunk exchange buffers, and the check that dev0's
+    // ml8_4 LUTs and rel_bias hold the bytes of dev1's (the dev0 partial reads dev0's copies).
+    bool spill_build() {
+        if (!dev_enter(0)) return false;
+        size_t ks_total = 0;
+        int nhm = 0, hdm = 0, nrm = 0;
+        for (int il = 0; il < n_slot; ++il) {
+            Layer & m = wdev1.L[(size_t) il];
+            if (m.swa) continue;
+            const Layer & l0 = L[(size_t) il];
+            nhm = std::max(nhm, m.n_head);
+            hdm = std::max(hdm, m.hd);
+            nrm = std::max(nrm, m.n_rel);
+            const size_t rb = kv_row_bytes(m);
+            const size_t hb = (size_t) n_seq * (size_t) m.cap_hi * rb;
+            void * ks = api.xdev_alloc_slot(hb), * vs = api.xdev_alloc_slot(hb);
+            if (!ks || !vs) return false;
+            allocs.push_back({ ks, false });
+            allocs.push_back({ vs, false });
+            ks_total += 2 * hb;
+            m.kc_hi = (char *) ks - (size_t) spill_c1 * rb;   // biased: row seq * cap_hi + p lands at KS + (seq * cap_hi + p - C1) * rb
+            m.vc_hi = (char *) vs - (size_t) spill_c1 * rb;
+            if (l0.lutk && m.lutk) {
+                const size_t nl = 16;
+                std::vector<uint8_t> a(nl), b(nl);
+                if (!dev_enter(0) || api.memcpy(a.data(), l0.lutk, nl, 1, arenas[0].st) != 0 ||
+                    !dev_enter(1) || api.memcpy(b.data(), m.lutk, nl, 1, arenas[1].st) != 0 || a != b) {
+                    LLAMA_LOG_ERROR("%s: IKF_KV_SPILL: K LUT of visit slot %d differs between the devices\n", __func__, il);
+                    return false;
+                }
+            }
+            if (m.attn_rel_bias && l0.attn_rel_bias) {
+                const size_t nb = ggml_nbytes(l0.attn_rel_bias);
+                std::vector<char> a(nb), b(nb);
+                if (!dev_enter(0) || api.memcpy(a.data(), l0.attn_rel_bias->data, nb, 1, arenas[0].st) != 0 ||
+                    !dev_enter(1) || api.memcpy(b.data(), m.attn_rel_bias->data, nb, 1, arenas[1].st) != 0 || a != b) {
+                    LLAMA_LOG_ERROR("%s: IKF_KV_SPILL: rel_bias of visit slot %d differs between the devices\n", __func__, il);
+                    return false;
+                }
+            }
+        }
+        if (!dev_enter(0)) return false;
+        if (nhm == 0) return true;
+        auto al256 = [](size_t x) { return (x + 255) & ~(size_t) 255; };
+        const size_t qb = al256((size_t) chunk * nhm * hdm * sizeof(float));
+        const size_t rbb = al256((size_t) chunk * nhm * nrm * sizeof(float));
+        const size_t pmb = al256((size_t) chunk * nhm * 2 * sizeof(float));
+        const size_t fb = 128 * sizeof(unsigned);
+        for (int c = 0; c < 2; ++c) {
+            sp_qs[c] = api.xdev_alloc_slot(qb);
+            sp_rs[c] = api.xdev_alloc_slot(rbb);
+            sp_pa[c] = api.xdev_alloc_slot(qb);
+            sp_pm[c] = api.xdev_alloc_slot(pmb);
+            sp_qf[c] = (unsigned *) api.xdev_alloc_slot(fb);
+            sp_pf[c] = (unsigned *) api.xdev_alloc_slot(fb);
+            if (!sp_qs[c] || !sp_rs[c] || !sp_pa[c] || !sp_pm[c] || !sp_qf[c] || !sp_pf[c]) return false;
+            allocs.push_back({ sp_qs[c], false });
+            allocs.push_back({ sp_rs[c], false });
+            allocs.push_back({ sp_pa[c], false });
+            allocs.push_back({ sp_pm[c], false });
+            allocs.push_back({ sp_qf[c], false });
+            allocs.push_back({ sp_pf[c], false });
+            if (api.memset(sp_qf[c], 0, fb, arenas[0].st) != 0 || api.memset(sp_pf[c], 0, fb, arenas[0].st) != 0 ||
+                api.stream_sync(arenas[0].st) != 0) {
+                return false;
+            }
+        }
+        const double MiB = 1024.0 * 1024.0;
+        LLAMA_LOG_WARN("%s: IKF_KV_SPILL: C1 %d rows per sequence on device 1, %d rows on device 0; device 1 KV saved %.1f MiB "
+                       "(device 0 KS/VS), exchange %.2f MiB per device 0\n", __func__, spill_c1, n_ctx - spill_c1,
+                       ks_total / MiB, (2.0 * (qb + rbb + qb + pmb) + 4.0 * fb) / MiB);
+        return true;
+    }
+
+    bool tp2_build1() {
+        memck0("tp2_build1 start");
+        // the device-1 ML8 shards: repacked in place on device 1
+        if (!tp2_ml8_dev1.empty()) {
+            size_t mx = 0;
+            for (const ggml_tensor * t : tp2_ml8_dev1) mx = std::max(mx, ggml_nbytes(t));
+            if (!dev_enter(1)) return false;
+            void * tmp = api.rt_malloc(mx);
+            if (!tmp) return false;
+            bool ok = true;
+            for (const ggml_tensor * t : tp2_ml8_dev1) {
+                ok = ok && api.ml8_repack(t->data, (int) t->ne[1], (int) t->ne[0], tmp, arenas[1].st);
+            }
+            ok = ok && api.stream_sync(arenas[1].st) == 0;
+            api.rt_free(tmp);
+            if (!ok || !dev_enter(0)) return false;
+        }
+        memck0("after dev1 ML8 repack");
+        // device-0 expert slices (tp_build: F0 on device 0, F - F0 on device 1, NVFP4 layers only)
+        xs_ord0 = arenas[0].ord;
+        xs_ord1 = arenas[1].ord;
+        // IKF_TP2_MOE=0 (debug): experts stay whole on device 0 for every layer (device 1 contributes zeros)
+        static const bool moe_split = [] { const char * e = std::getenv("IKF_TP2_MOE"); return !e || std::atoi(e) != 0; }();
+        if (!tp_build(moe_split)) return false;
+        tp2_split.assign((size_t) n_slot, 0);
+        std::map<const ggml_tensor *, ggml_tensor *> memo;
+        std::set<const ggml_tensor *> model_tensors;
+        for (const auto & nt : model->tensors_by_name) model_tensors.insert(nt.second);
+        bool ok = true;
+        size_t bytes = 0;
+        auto sh = [&](const ggml_tensor * t) -> ggml_tensor * {
+            ggml_tensor * o = nullptr;
+            ok = dev1_shadow(t, o, memo, bytes, model_tensors.count(t) > 0) && ok;
+            return o;
+        };
+        auto slice = [&](const ggml_tensor * t, void * data, size_t stride, int rows) {
+            auto x = std::make_unique<ggml_tensor>(*t);
+            x->buffer = nullptr;
+            x->data = data;
+            x->ne[1] = rows;
+            x->nb[2] = stride;
+            x->nb[3] = stride * (size_t) x->ne[2];
+            ggml_tensor * o = x.get();
+            shadows.push_back(std::move(x));
+            return o;
+        };
+        wdev1 = DevWeights();
+        DevWeights & w = wdev1;
+        w.L.assign((size_t) n_slot, Layer());
+        const bool ml8kv = kv_fmt == IKF_KV_ML8_4;
+        for (int il = 0; il < n_slot; ++il) {
+            Layer & l0 = L[il];
+            Layer & l = w.L[il];
+            l = tp2_L1[(size_t) il];   // metadata + device-1 shards (wq, wk, wv, wo, gate, rel, sink, conv proj, clips, k/v conv)
+            l.gate_inp.t      = sh(l0.gate_inp.t);
+            l.attn_rel_bias   = sh(l0.attn_rel_bias);
+            l.attn_post_conv  = sh(l0.attn_post_conv);
+            l.ffn_post_conv   = sh(l0.ffn_post_conv);
+            l.attn_norm       = sh(l0.attn_norm);
+            l.attn_q_inp_norm = sh(l0.attn_q_inp_norm);
+            l.attn_k_inp_norm = sh(l0.attn_k_inp_norm);
+            l.attn_v_inp_norm = sh(l0.attn_v_inp_norm);
+            l.attn_res_query  = sh(l0.attn_res_query);
+            l.ffn_res_query   = sh(l0.ffn_res_query);
+            l.ffn_norm        = sh(l0.ffn_norm);
+            l.exp_bias        = sh(l0.exp_bias);
+            if (!ok) return false;
+            // experts: F slices (split layers); unsplit layers run on device 0 only (device 1 has no expert weights)
+            if (tp_F0[il] > 0) {
+                const int F0 = tp_F0[il], F1 = l0.F - F0;
+                const ggml_tensor * gu = l0.gu, * dn = l0.dn;
+                l0.gu = slice(gu, tp_gb0[il], tp_gs0[il], 2 * F0);
+                l0.dn = slice(dn, tp_db0[il], tp_ds0[il], (int) dn->ne[1]);
+                l.gu  = slice(gu, tp_gb1[il], tp_gs1[il], 2 * F1);
+                l.dn  = slice(dn, tp_db1[il], tp_ds1[il], (int) dn->ne[1]);
+                l0.F = F0;
+                l.F = F1;
+                tp2_split[(size_t) il] = 1;
+            } else {
+                l.gu = nullptr;
+                l.dn = nullptr;
+            }
+            // per-slot state on device 1 (IKF_KV_SPILL: full layers keep the first spill_c1 rows; the rest is on device 0)
+            if (spill_c1 > 0 && !l.swa) {
+                l.cap = spill_c1;
+                l.cap_hi = n_ctx - spill_c1;
+            }
+            const size_t kvb = (size_t) n_seq * l.cap * kv_row_bytes(l);
+            l.kc = dalloc_on(1, kvb);
+            l.vc = dalloc_on(1, kvb);
+            l.conv = conv_seq_ptr(1, 0) + (size_t) il * conv_elems;
+            if (!l.kc || !l.vc) return false;
+            if (l.swa && swa_stage_on) {   // IKF_VR_SWASTAGE: device 1's staging ring of this SWA visit (the copy of dev0's is replaced)
+                l.cap_st = n_swa + chunk;
+                const size_t sb = (size_t) l.cap_st * kv_row_bytes(l);
+                l.stg_k = dalloc_on(1, sb);
+                l.stg_v = dalloc_on(1, sb);
+                if (!l.stg_k || !l.stg_v) return false;
+            }
+            if (ml8kv) {
+                if (!dev_enter(1)) return false;
+                l.lutk = api.kv_lut(il, 0);
+                l.lutv = api.kv_lut(il, 1);
+                if (!l.lutk || !l.lutv) return false;
+            }
+            if (l0.qq) {
+                std::vector<float> q3((size_t) 3 * D);
+                if (!dev_enter(0) || api.memcpy(q3.data(), l0.qq, q3.size() * sizeof(float), 1, arenas[0].st) != 0 ||
+                    api.stream_sync(arenas[0].st) != 0) {
+                    return false;
+                }
+                l.qq = (float *) tp2_upload(1, q3.data(), q3.size() * sizeof(float));
+                if (!l.qq) return false;
+            }
+        }
+        memck0("after tp_build + layer mirrors");
+        // loop controllers (repacked on device 0 already: their bytes are copied as they are)
+        w.loops.assign((size_t) len, loop_layer());
+        for (int c = 0; c < len; ++c) {
+            const loop_layer & lp = loops[(size_t) c];
+            loop_layer & d = w.loops[(size_t) c];
+            d.msg_query = sh(lp.msg_query);
+            for (int j = 0; j < (int) (sizeof(d.ctrl_down) / sizeof(d.ctrl_down[0])); ++j) {
+                d.ctrl_down[j]   = sh(lp.ctrl_down[j]);
+                d.ctrl_gain[j]   = sh(lp.ctrl_gain[j]);
+                d.ctrl_forget[j] = sh(lp.ctrl_forget[j]);
+            }
+        }
+        if (!ok) return false;
+        memck0("after loop controllers");
+        // scratch and exchange buffers
+        if (!alloc_scratch_on(1, scr[1])) return false;
+        scr[0] = dev0_scratch();
+        memck0("after dev1 scratch");
+        tp2_units = api.tp_xchg_units(chunk, D);
+        if (!tp2_units) return false;
+        const size_t slot_bytes = tp2_units * 16u;
+        size_t all = (size_t) 2 * n_slot * slot_bytes;
+        {
+            static const int xr_env = [] { const char * e = std::getenv("IKF_TP2_XRING"); return e ? std::atoi(e) : 4; }();
+            const int sm = [] { const char * e = std::getenv("IKF_TP_STREAM"); return e ? std::atoi(e) : 0; }();
+            const int pmin = pp_min();
+            if (xr_env >= 2 && pmin > 0 && sm == 0 && pmin < chunk) {
+                x_ring = xr_env;
+                // IKF_VR_XROWS (default on, =0 off): region A holds 32-row slots only (decode / verify T <= 32); prefill chunks
+                // with 32 < T <= pmin take a region B ring slot, the same plain-exchange path as T > pmin
+                static const bool vr_xrows = [] { const char * e = std::getenv("IKF_VR_XROWS"); return !e || std::atoi(e) != 0; }();
+                x_rows_a = vr_xrows ? 32 : std::max(pmin, IKF_MS_T);
+                x_units_a = api.tp_xchg_units(x_rows_a, D);
+                x_units_b = tp2_units;
+                x_bytes_a = (size_t) 2 * n_slot * x_units_a * 16u;
+                if (vr_xrows && ikf_mem_log()) {
+                    const size_t old_a = (size_t) 2 * n_slot * api.tp_xchg_units(std::max(pmin, IKF_MS_T), D) * 16u;
+                    LLAMA_LOG_WARN("IKF_MEM IKF_VR_XROWS: device-0 region A %d rows, %.1f MiB saved\n", x_rows_a,
+                                   ((double) old_a - (double) x_bytes_a) / (1024.0 * 1024.0));
+                }
+                all = x_bytes_a + (size_t) x_ring * x_units_b * 16u;
+                // IKF_TP2_XRING_PAD=1 (measurement): ring offsets in the old full-size allocation
+                if (const char * pe = std::getenv("IKF_TP2_XRING_PAD"); pe && std::atoi(pe) == 1) all = (size_t) 2 * n_slot * slot_bytes;
+                LLAMA_LOG_WARN("%s: IKF_TP2_XRING: device-0 exchange slots %zu MiB each (%d x %d-row slots + %d-slot ring; was %zu MiB)\n",
+                               __func__, all >> 20, 2 * n_slot, x_rows_a, x_ring, ((size_t) 2 * n_slot * slot_bytes) >> 20);
+            }
+        }
+        tp2_xall = all;
+        tp2_S0 = api.xdev_alloc_slot(all);
+        tp2_M1 = api.xdev_alloc_slot(all);
+        if (!tp2_S0 || !tp2_M1) return false;
+        allocs.push_back({ tp2_S0, false });
+        allocs.push_back({ tp2_M1, false });
+        memck0("after S0 / M1");
+        if (spill_c1 > 0 && !spill_build()) return false;
+        tp2_S1 = dalloc_on(1, slot_bytes);
+        tp2_R0 = dalloc_on(1, slot_bytes);
+        for (int dv = 0; dv < 2; ++dv) {
+            tp2_dA[dv] = (float *) dalloc_on(dv, (size_t) chunk * D * sizeof(float));
+            tp2_dB[dv] = (float *) dalloc_on(dv, (size_t) chunk * D * sizeof(float));
+            tp2_base[dv] = (unsigned *) dalloc_on(dv, 64);
+            tp2_err[dv] = (unsigned *) dalloc_on(dv, 64);
+            if (!tp2_dA[dv] || !tp2_dB[dv] || !tp2_base[dv] || !tp2_err[dv] || !dev_enter(dv) ||
+                api.memset(tp2_base[dv], 0, 64, arenas[dv].st) != 0 || api.memset(tp2_err[dv], 0, 64, arenas[dv].st) != 0 ||
+                api.stream_sync(arenas[dv].st) != 0) {
+                return false;
+            }
+        }
+        if (!tp2_S1 || !tp2_R0) return false;
+        tp2_ring = (unsigned *) api.rt_host_malloc(64 * sizeof(unsigned));
+        tp2_errh = (unsigned *) api.rt_host_malloc(4 * sizeof(unsigned));
+        if (!tp2_ring || !tp2_errh) return false;
+        allocs.push_back({ tp2_ring, true });
+        allocs.push_back({ tp2_errh, true });
+        if (const char * e = std::getenv("IKF_TP_XBLK")) tp2_nblk = std::min(std::max(std::atoi(e), 1), 64);
+        if (const char * e = std::getenv("IKF_TP_XPH"); e && std::atoi(e) == 1) {
+            for (int dv = 0; dv < 2; ++dv) {
+                tp2_xph[dv] = (unsigned long long *) dalloc_on(dv, (size_t) 2 * n_slot * 8 * sizeof(unsigned long long));
+                if (!tp2_xph[dv]) return false;
+            }
+            if (const char * ke = std::getenv("IKF_KST"); ke && std::atoi(ke) == 1) {   // per-kernel stamps (ik-kstamp.cuh)
+                bool all = true;
+                for (int i = 0; i < 6; ++i) all = all && api.kst_set[i];
+                for (int dv = 0; all && dv < 2; ++dv) {
+                    tp2_kst[dv] = dalloc_on(dv, KST_BYTES);
+                    if (!tp2_kst[dv] || !dev_enter(dv) || api.memset(tp2_kst[dv], 0, KST_BYTES, arenas[dv].st) != 0 ||
+                        api.stream_sync(arenas[dv].st) != 0) { all = false; break; }
+                    for (int i = 0; i < 6; ++i) all = all && api.kst_set[i](tp2_kst[dv]) == 0;
+                    tp2_kst_h[dv].resize(KST_BYTES);
+                }
+                if (!dev_enter(0)) return false;
+                if (!all) { tp2_kst[0] = tp2_kst[1] = nullptr; LLAMA_LOG_WARN("%s: IKF_KST: setters missing, off\n", __func__); }
+                else LLAMA_LOG_WARN("%s: IKF_KST: per-kernel stamps on (both devices)\n", __func__);
+            }
+            if (api.tp_clk_src && api.tp_clk_probe && api.xdev_alloc_slot) {   // clock alignment (optional)
+                tp2_clk0 = api.xdev_alloc_slot(256);
+                tp2_clk1 = (long long *) dalloc_on(1, 4 * sizeof(long long));
+                tp2_clk_h = (long long *) api.rt_host_malloc(4 * sizeof(long long));
+                if (tp2_clk0) allocs.push_back({ tp2_clk0, false });
+                if (!tp2_clk0 || !tp2_clk1 || !tp2_clk_h) { tp2_clk0 = nullptr; tp2_clk1 = nullptr; tp2_clk_h = nullptr; }
+            }
+        }
+        memck0("after dA / dB / kst");
+        // device 1 embeds the step's tokens itself (host embedding: the gathered rows are uploaded to both cards)
+        if (!emb_host || emb_dev || !api.tp_seq_bump) {
+            LLAMA_LOG_ERROR("%s: IKF_TP=2 needs the host token embedding (gathered rows) and ikf_tp_seq_bump\n", __func__);
+            return false;
+        }
+        tp2_emb1 = (uint16_t *) dalloc_on(1, (size_t) chunk * D * sizeof(uint16_t));
+        {
+            std::vector<int32_t> io((size_t) chunk);
+            for (int t = 0; t < chunk; ++t) io[(size_t) t] = t;
+            tp2_iota1 = (int32_t *) tp2_upload(1, io.data(), io.size() * sizeof(int32_t));
+        }
+        tp2_toknorm1 = sh(model->tok_norm);
+        if (!tp2_emb1 || !tp2_iota1 || !tp2_toknorm1 || !ok) return false;
+        tp2_graph = [] { const char * e = std::getenv("IKF_TP2_GRAPH"); return !e || std::atoi(e) != 0; }();
+        tp2_stream_mode = [] { const char * e = std::getenv("IKF_TP_STREAM"); return e ? std::atoi(e) : 0; }();
+        tp2_stream = (tp2_stream_mode == 1 || tp2_stream_mode == 2 || tp2_stream_mode == 3) && api.moe_tp_stream && api.tp_recv &&
+                     (tp2_stream_mode != 2 || api.tp_push_agent);
+        if (tp2_stream && tp2_stream_mode == 2) {
+            tp2_S1all = (char *) dalloc_on(1, (size_t) 2 * n_slot * tp2_units * 16u);
+            if (!tp2_S1all || !dev_enter(1)) return false;
+            tp2_side1 = api.stream_create();
+            tp2_evf1 = api.ev_new();
+            tp2_evj1 = api.ev_new();
+            if (!tp2_side1 || !tp2_evf1 || !tp2_evj1 || !dev_enter(0)) return false;
+        }
+        int nsplit = 0;
+        for (char c : tp2_split) nsplit += c;
+        LLAMA_LOG_WARN("%s: IKF_TP=2: shared-residual tensor parallel on devices %d + %d: heads %d + %d, kv heads %d + %d per card, "
+                       "%d of %d visit slots with F-split experts, exchange %zu KiB per slot, %d blocks\n", __func__,
+                       arenas[0].ord, arenas[1].ord, L[0].n_head, w.L[0].n_head, L[0].n_head_kv, w.L[0].n_head_kv, nsplit,
+                       n_slot, slot_bytes >> 10, tp2_nblk);
+        LLAMA_LOG_WARN("%s: IKF_TP=2: device-0 expert slices written in place (%zu MiB of the original expert memory now unused; "
+                       "no separate allocation)\n", __func__, tp2_inplace_bytes >> 20);
+        // IKF_VR_PPSHARE: a batch above ppshare_rows rows only runs on the ping-pong path when the copy-engine transfer is up
+        // (run_visits_tp2 falls back to run_visits otherwise); refuse here rather than fail a prompt later
+        if (vr_ppshare && x_ring && !pp_dma_setup()) {
+            LLAMA_LOG_ERROR("%s: IKF_VR_PPSHARE: ping-pong prefill cannot be guaranteed (copy-engine transfer unavailable with the "
+                            "exchange ring); unset IKF_VR_PPSHARE or fix IKF_TP2_PP_DMA\n", __func__);
+            return false;
+        }
+        return dev_enter(0);
+    }
+
+    // streamed MoE exchange of the current visit: request for the next MoE launch (this card's units, device 1's push target)
+    bool tp2_stream_arm(int T) {
+        const unsigned e = 2u * (unsigned) cur_visit + 1u;
+        const size_t off = xoff(e, T);
+        if (view == 1 && tp2_stream_mode == 2) {
+            // the MoE writes local units (agent fence); the push agent on the side stream forwards them to device 0
+            void * units = tp2_S1all + off;
+            if (!api.moe_tp_stream(units, nullptr, tp2_base[1], e, 1u)) return false;
+            const unsigned nu = (unsigned) ((size_t) T * (D / 192) * 25);
+            if (tp2_side_cap) { tp2_side_rec.push_back({ units, (char *) tp2_M1 + off, nu, e }); return true; }
+            return api.ev_record(tp2_evf1, st) && api.ev_wait(tp2_evf1, tp2_side1) &&
+                   api.tp_push_agent(units, (char *) tp2_M1 + off, nu, tp2_base[1], e, tp2_err[1], 2, tp2_side1) == 0;
+        }
+        void * units = view == 0 ? (void *) ((char *) tp2_S0 + off) : tp2_S1;
+        void * push = view == 0 ? nullptr : (void *) ((char *) tp2_M1 + off);
+        return api.moe_tp_stream(units, push, tp2_base[view], e, 0u);
+    }
+    // receive side of the streamed MoE exchange: out (T x D) = dec(p0) + dec(p1)
+    bool tp2_recv(float * out, int T) {
+        const unsigned e = 2u * (unsigned) cur_visit + 1u;
+        const size_t off = xoff(e, T);
+        char * s0 = (char *) tp2_S0 + off, * m1 = (char *) tp2_M1 + off;
+        const int r = view == 0
+            ? api.tp_recv(0, s0, m1, nullptr, out, T, D, tp2_base[0], e, tp2_err[0], tp2_nblk, tp2_xph[0], st)
+            : api.tp_recv(1, tp2_stream_mode == 2 ? (void *) (tp2_S1all + off) : tp2_S1, s0, tp2_R0, out, T, D, tp2_base[1], e,
+                          tp2_err[1], tp2_nblk, tp2_xph[1], st);
+        if (r != 0) LLAMA_LOG_ERROR("%s: IKF_TP=2 receive launch failed (visit %d, view %d)\n", __func__, cur_visit, view);
+        return r == 0;
+    }
+    // ---- IKF_TP2_PP=1 (prefill overlap; IKF_TP2_PF=1 ml8_4 wire, eager prefill chunks of T >= pp_min rows): each card runs
+    // the chunk as two sub-chunks (rows [0, Ta), [Ta, T)) interleaved at the exchanges, so one sub-chunk's link transfer
+    // runs while the other computes. Each sub-chunk is a coroutine (ucontext, same host thread: the HIP device, rocBLAS
+    // handles and the thread_local MoE state are shared) running run_visits on a row-offset view of the scratch (every
+    // row-shaped buffer offset by its multiplicity x Ta rows; one stream, so the shared workspaces hold nothing across a
+    // switch). An exchange enqueues the encode (+ device 1's transfer on its side stream), switches to the other
+    // sub-chunk, and on return enqueues the decode. Sub-chunk A runs each layer's ops before B (KV, conv state: causal).
+    struct PpCtx {
+        Scratch sc; int T = 0, r0 = 0; bool done = false; float * cur = nullptr;
+        int nb = 0, cur_visit = -1; pend_pc pend; ucontext_t uc; std::vector<char> stack;
+    };
+    bool pp_on = false;            // inside a sub-chunk coroutine
+    const float * pp_fold_dn = nullptr;   // IKF_TP2_PP_FOLD (default 1): the running sub-chunk's MoE slot outputs, combined by
+    int pp_fold_k = 0;                    // the MoE exchange's encode (no ikf_moe_combine launch)
+    bool pp_ran = false;           // the current batch ran split (pp_stamp_take after the step)
+    int pp_cur = 0;                // running sub-chunk
+    // IKF_VR_PPSHARE (default off, decided by ppshare_decide in create): the stage temporaries that no yield keeps live are
+    // shared by both halves at row offset 0 and sized for ppshare_rows = (chunk + 1) / 2 rows (see pp_view)
+    bool vr_ppshare = false;
+    int ppshare_rows = 0;
+    PpCtx pp_ctx[4];               // [view * 2 + sub]: dev0 A, dev0 B, dev1 A, dev1 B
+    // IKF_TP2_PP_IL (default 1): one scheduler runs both cards' sub-chunks interleaved (device 1's part only prepares its
+    // coroutines; device 0's part runs all four), so the host enqueues both cards' work from the start of the chunk.
+    // G73: enqueueing all of device 1's chunk first left device 0 ~73 ms behind per 4096-row chunk (device 1 waited 15.5 ms per
+    // 1024 rows for device 0's halves).
+    bool pp_il_pending = false;    // device 1's coroutines are prepared and waiting for device 0's run
+    Scratch pp_base[2];            // per view: the view's own scratch members
+    float * pp_nm[2][4] = {};      // per view: N1 N2 M1 M2 of the call
+    ucontext_t pp_main;
+    void * pp_side1 = nullptr;     // device 1: transfer stream
+    void * pp_ev[2][2] = {};       // device 1: [sub][0 = encoded, 1 = transferred]
+    int pp_xblk = 8;               // transfer blocks (IKF_TP2_PP_XBLK)
+    // IKF_TP2_PP_DMA (default 1): the transfer runs on device 1's copy engines (ik-xdma.cu; measured G49: the shader
+    // transfer stalls device 1's own kernels 13-20x while it runs). Device 1 executes both copies (device 0 never initiates
+    // peer traffic); each copy waits on a ROCr signal released by a one-thread kernel after the producer's encode.
+    // Device-1 send / receive buffers are per exchange ([2 n_slot] slots of chunk rows, fine-grained: the receiver polls).
+    int pp_dma = -1;               // -1: not decided, 0: shader transfer, 1: copy engines
+    char * pp_S1f = nullptr, * pp_R0f = nullptr;
+    size_t pp_slot = 0;            // bytes of one exchange slot (ml8_4: 128 B per job, chunk rows)
+    int pp_ring = 0;               // G106 IKF_TP2_PP_RING (default 4): device-1 slots reused round robin (0: one per exchange)
+    int pp_nsig = 0;               // signals per kind: 2 n_slot exchanges x 2 sub-chunks
+    double pp_dma_freq = 0;        // IKF_TP2_PP_STAMP: copy profiling on (HSA timestamp ticks per second)
+    struct PpCopyAcc { double n = 0, push_us = 0, pull_us = 0, push_busy = 0, pull_busy = 0, span = 0, idle_push = 0, idle_pull = 0,
+                       overlap = 0, rows = 0, bytes = 0; } pp_cacc;
+    bool pp_dma_setup() {
+        if (pp_dma >= 0) return pp_dma == 1;
+        pp_dma = 0;
+        static const bool want = [] { const char * e = std::getenv("IKF_TP2_PP_DMA"); return !e || std::atoi(e) != 0; }();
+        if (!want) return false;
+        if (!api.dma_init || !api.dma_pool || !api.dma_reset || !api.dma_release || !api.dma_copy || !api.dma_alloc_fine) {
+            LLAMA_LOG_WARN("%s: IKF_TP2_PP_DMA: copy-engine functions missing, shader transfer\n", __func__);
+            return false;
+        }
+        const int r = api.dma_init();
+        pp_nsig = 2 * n_slot * 2;
+        pp_slot = (size_t) chunk * (size_t) (D / 192) * 128u;
+        // G106: a ring of pp_ring slots instead of one per exchange (2 n_slot): exchange e + R reuses slot e only after its
+        // copy and decode are complete (causal chain through the other card's decode), the salted seq rejects stale units
+        static const int ring_env = [] { const char * e = std::getenv("IKF_TP2_PP_RING"); return e ? std::atoi(e) : 4; }();
+        pp_ring = (ring_env >= 2 && ring_env < 2 * n_slot && 2 * n_slot <= 128) ? ring_env : 0;
+        const size_t all = pp_slot * (size_t) (pp_ring > 0 ? pp_ring : 2 * n_slot);
+        if (r != 0 || api.dma_pool(4 * pp_nsig) < 4 * pp_nsig ||
+            !(pp_S1f = (char *) api.dma_alloc_fine(1, all)) || !(pp_R0f = (char *) api.dma_alloc_fine(1, all)) || !dev_enter(view)) {
+            LLAMA_LOG_WARN("%s: IKF_TP2_PP_DMA: setup failed (init %d), shader transfer\n", __func__, r);
+            dev_enter(view);
+            return false;
+        }
+        pp_dma = 1;
+        static const bool stamp = [] { const char * e = std::getenv("IKF_TP2_PP_STAMP"); return e && std::atoi(e) == 1; }();
+        if (stamp && api.dma_prof) { unsigned long long f = 0; if (api.dma_prof(1, &f) == 0) pp_dma_freq = (double) f; }
+        LLAMA_LOG_WARN("%s: IKF_TP2_PP_DMA: device-1 copy engines, %d signals, 2 x %.0f MiB fine-grained device-1 slots\n", __func__,
+                       4 * pp_nsig, all / 1048576.0);
+        return true;
+    }
+    // IKF_TP2_PP_STAMP=1 (measurement, unprofiled): per device [2 n_slot][2 sub][8] wall-clock stamps of the split exchange
+    // kernels (ik-xdev.cu ikf_tp_pp_enc), summed per batch by pp_stamp_take and printed every 10 prefill batches
+    unsigned long long * pp_xs[2] = {};
+    // host: enqueue ms of device 1's part / device 0's part (body) of eager TP2 prefill batches, wall ms enqueue start ->
+    // after the step's sync (error-word read), rows; printed every 10 such batches with IKF_TP2_HOSTT=1 or the stamps
+    double pp_host[2] = {}, pp_host_wall = 0, pp_host_rows = 0, pp_host_n = 0, pp_host_prep = 0, pp_host_outside = 0;
+    std::chrono::steady_clock::time_point pp_host_entry{}, pp_host_last_done{};
+    std::chrono::steady_clock::time_point pp_host_t0{};
+    bool pp_host_have = false;
+    void pp_host_take(int T) {
+        if (!pp_host_have) return;
+        pp_host_have = false;
+        pp_host_last_done = std::chrono::steady_clock::now();
+        pp_host_wall += std::chrono::duration<double, std::milli>(pp_host_last_done - pp_host_t0).count();
+        pp_host_rows += T; pp_host_n += 1;
+        static const bool on = [] { const char * a = std::getenv("IKF_TP2_HOSTT"), * b = std::getenv("IKF_TP2_PP_STAMP");
+                                    return (a && std::atoi(a) == 1) || (b && std::atoi(b) == 1); }();
+        if (on && (long) pp_host_n % 10 == 0) {
+            const double k = 1024.0 / pp_host_rows;
+            LLAMA_LOG_WARN("IKF_TP2_HOSTT %.0f batches, ms per 1024 rows: host enqueue dev1 %.1f dev0 %.1f (sum %.1f) | wall enqueue -> synced %.1f | "
+                           "engine prep before enqueue %.1f | outside the engine between batches %.1f\n",
+                           pp_host_n, pp_host[0] * k, pp_host[1] * k, (pp_host[0] + pp_host[1]) * k, pp_host_wall * k, pp_host_prep * k,
+                           pp_host_outside * k);
+        }
+    }
+    std::vector<unsigned long long> pp_xs_h[2];
+    struct PpAcc { double rows = 0, batches = 0, seg[2] = {}, enc[2] = {}, dec[2] = {}, dwait[2] = {}, gap[2] = {}, xfer = 0, push = 0,
+                   span[2] = {}, xstart = 0; std::vector<double> gaps[2]; } pp_acc;
+    void pp_stamp_take(int T) {
+        const size_t n = (size_t) 2 * n_slot * 2 * 8;
+        for (int d = 0; d < 2; ++d) {
+            pp_xs_h[d].resize(n);
+            if (!dev_enter(d) || api.memcpy(pp_xs_h[d].data(), pp_xs[d], n * sizeof(unsigned long long), 1, arenas[d].st) != 0 ||
+                api.stream_sync(arenas[d].st) != 0) { dev_enter(view); return; }
+        }
+        dev_enter(view);
+        const int ne = 2 * n_slot;
+        PpAcc & a = pp_acc;
+        a.rows += T; a.batches += 1;
+        auto at = [&](int d, int e, int c, int p) -> double { return (double) pp_xs_h[d][((size_t) e * 2 + c) * 8 + p] / 100.0; };   // us
+        for (int d = 0; d < 2; ++d) {
+            for (int e = 0; e < ne; ++e) {
+                for (int c = 0; c < 2; ++c) {
+                    a.enc[d] += at(d, e, c, 1) - at(d, e, c, 0);
+                    a.dec[d] += at(d, e, c, 4) - at(d, e, c, 2);
+                    a.dwait[d] += at(d, e, c, 3) - at(d, e, c, 2);
+                    if (e > 0) a.seg[d] += at(d, e, c, 0) - at(d, e - 1, c, 4);   // the sub-chunk's work between its decode and next encode
+                    // stream gap before the decode: after enc(1, e) for sub 0, after enc(0, e + 1) for sub 1 (device 1: the transfer event)
+                    double gv = -1.0;
+                    if (c == 0) gv = at(d, e, 0, 2) - at(d, e, 1, 1);
+                    else if (e + 1 < ne) gv = at(d, e, 1, 2) - at(d, e + 1, 0, 1);
+                    if (gv >= 0.0) { a.gap[d] += gv; a.gaps[d].push_back(gv); }
+                    if (d == 1) { a.xfer += at(1, e, c, 7) - at(1, e, c, 5); a.push += at(1, e, c, 6) - at(1, e, c, 5);
+                                  a.xstart += at(1, e, c, 5) - at(1, e, c, 1); }
+                }
+            }
+            a.span[d] += at(d, ne - 1, 1, 4) - at(d, 0, 0, 0);
+        }
+        if (pp_dma == 1 && pp_dma_freq > 0 && api.dma_copy_time) {   // SDMA copy timestamps of this batch
+            std::vector<std::pair<double, double>> cp[2];   // [0] push, [1] pull: (start, end) us
+            for (int e = 0; e < ne; ++e) for (int c = 0; c < 2; ++c) {
+                const int ix = e * 2 + c;
+                for (int w = 0; w < 2; ++w) {
+                    unsigned long long s0 = 0, s1 = 0;
+                    if (api.dma_copy_time((2 + w) * pp_nsig + ix, &s0, &s1) == 0 && s1 > s0)
+                        cp[w].push_back({ s0 * 1e6 / pp_dma_freq, s1 * 1e6 / pp_dma_freq });
+                }
+            }
+            PpCopyAcc & q = pp_cacc;
+            double t0 = 1e300, t1 = 0;
+            for (int w = 0; w < 2; ++w) {
+                auto & v = cp[w];
+                std::sort(v.begin(), v.end());
+                double busy = 0, idle = 0;
+                for (size_t i = 0; i < v.size(); ++i) {
+                    busy += v[i].second - v[i].first;
+                    if (i) idle += std::max(0.0, v[i].first - v[i - 1].second);
+                    t0 = std::min(t0, v[i].first); t1 = std::max(t1, v[i].second);
+                }
+                (w ? q.pull_busy : q.push_busy) += busy;
+                (w ? q.idle_pull : q.idle_push) += idle;
+                q.n += (double) v.size() / 2.0;
+            }
+            // time both engines are copying at once
+            for (const auto & p : cp[0]) for (const auto & u : cp[1]) q.overlap += std::max(0.0, std::min(p.second, u.second) - std::max(p.first, u.first));
+            if (t1 > t0) q.span += t1 - t0;
+            q.rows += T;
+            q.bytes += 2.0 * 128.0 * T * (D / 192) * ne;   // both directions, all exchanges of the batch
+        }
+        if ((long) a.batches % 10 == 0) {
+            if (pp_cacc.rows > 0) {
+                const PpCopyAcc & q = pp_cacc;
+                const double kq = 1024.0 / q.rows / 1000.0;
+                LLAMA_LOG_WARN("IKF_TP2_PP_STAMP SDMA per 1024 rows: push busy %.1f ms, pull busy %.1f ms, both at once %.1f ms, idle between copies "
+                               "push %.1f pull %.1f, copy span %.1f ms | mean copy push %.0f us pull %.0f us | link %.2f GB/s while busy\n",
+                               q.push_busy * kq, q.pull_busy * kq, q.overlap * kq, q.idle_push * kq, q.idle_pull * kq, q.span * kq,
+                               q.push_busy / std::max(1.0, q.n), q.pull_busy / std::max(1.0, q.n),
+                               q.bytes / std::max(1.0, (q.push_busy + q.pull_busy - q.overlap)) / 1e3);
+            }
+            const double k = 1024.0 / a.rows / 1000.0;   // ms per 1024 rows
+            LLAMA_LOG_WARN("IKF_TP2_PP_STAMP %.0f batches %.0f rows, ms per 1024 rows | span dev0 %.1f dev1 %.1f | seg dev0 %.1f dev1 %.1f | "
+                           "enc %.1f / %.1f | dec %.1f / %.1f (in-kernel wait %.1f / %.1f) | gap before dec %.1f / %.1f | dev1 xfer %.1f "
+                           "(push %.1f, start after enc %.1f)\n", a.batches, a.rows, a.span[0] * k, a.span[1] * k, a.seg[0] * k, a.seg[1] * k,
+                           a.enc[0] * k, a.enc[1] * k, a.dec[0] * k, a.dec[1] * k, a.dwait[0] * k, a.dwait[1] * k, a.gap[0] * k, a.gap[1] * k, a.xfer * k,
+                           a.push * k, a.xstart * k);
+            for (int d = 0; d < 2; ++d) {   // the gaps before the decodes: distribution (us) and the share of the largest
+                std::vector<double> g = a.gaps[d];
+                if (g.empty()) continue;
+                std::sort(g.begin(), g.end());
+                double top = 0;
+                const size_t ntop = std::max<size_t>(1, g.size() / 100);
+                for (size_t i = g.size() - ntop; i < g.size(); ++i) top += g[i];
+                LLAMA_LOG_WARN("IKF_TP2_PP_STAMP dev%d gap before dec (us): n %zu p50 %.1f p90 %.1f p99 %.1f max %.1f | largest 1%% = %.1f ms per 1024 rows\n",
+                               d, g.size(), g[g.size() / 2], g[g.size() * 9 / 10], g[g.size() * 99 / 100], g.back(), top * k);
+            }
+        }
+    }
+    static int pp_min() {
+        static const int v = [] {
+            const char * e = std::getenv("IKF_TP2_PP"), * m = std::getenv("IKF_TP2_PP_MIN");
+            if (!e || std::atoi(e) != 1) return 0;
+            return m ? std::max(64, std::atoi(m)) : 256;
+        }();
+        return v;
+    }
+    // IKF_VR_PPSHARE: device bytes one device saves by sharing the stage temporaries (chunk rows -> ppshare_rows rows).
+    // Per row (floats; RIDS 1, GUP_PTR / DNP_PTR 2 each for 8-byte pointers): mirrors the allocation lists in create() and
+    // alloc_scratch_on(); the al_* flags are the G107 aliases of those functions.
+    double ppshare_saved_mib(bool al_att, bool al_pair) const {
+        if (!vr_ppshare) return 0.0;
+        const double nh = nh_max, hd = hd_max, d = D, kk = k_max, F = F_max;
+        double f = (al_att ? 0.0 : 4.0 * nh * hd) + 2.0 * nk_max + 2.0 * nconv * nkv_max + 2.0 * nrel_max * nh + nh + d +
+                   (al_pair ? 0.0 : 6.0 * d) + 3.0 * gate_rank + 6.0 * d + n_expert + 2.0 * d + kk + 2.0 * kk * F + kk * F +
+                   kk * d + d + 9.0 * d + (kv_fmt == IKF_KV_ML8_4 ? 2.0 * nk_max : 0.0) + 5.0 * kk;
+        return (double) (chunk - ppshare_rows) * f * sizeof(float) / (1024.0 * 1024.0);
+    }
+    // IKF_VR_PPSHARE (default on; 0 = off): the shared stage temporaries need every batch above ppshare_rows rows to take the
+    // ping-pong path. Active only when it does: IKF_TP=2, IKF_TP2_PF=1, IKF_TP2_PP=1 with pp_min <= ppshare_rows, the
+    // device-1 transfer kernels, and no streamed exchange (IKF_TP_STREAM=0). Otherwise every buffer keeps its chunk size; the
+    // "ignored" warning is printed only when the switch is set explicitly. The copy-engine check (x_ring needs pp_dma_setup)
+    // runs at the end of tp2_build1.
+    bool ppshare_decide() {
+        static const bool want = [] { const char * e = std::getenv("IKF_VR_PPSHARE"); return !e || std::atoi(e) != 0; }();
+        static const bool explicit_on = [] { const char * e = std::getenv("IKF_VR_PPSHARE"); return e && std::atoi(e) != 0; }();
+        vr_ppshare = false;
+        ppshare_rows = 0;
+        if (!want) return false;
+        static const bool pf = [] { const char * e = std::getenv("IKF_TP2_PF"); return e && std::atoi(e) == 1; }();
+        static const int sm = [] { const char * e = std::getenv("IKF_TP_STREAM"); return e ? std::atoi(e) : 0; }();
+        // the exchange ring (tp2_build1: x_ring) and the copy-engine transfer it needs (run_visits_tp2: pp_dma_setup)
+        static const int xr_env = [] { const char * e = std::getenv("IKF_TP2_XRING"); return e ? std::atoi(e) : 4; }();
+        static const bool dma_off = [] { const char * e = std::getenv("IKF_TP2_PP_DMA"); return e && std::atoi(e) == 0; }();
+        const bool xr_on = xr_env >= 2 && sm == 0 && pp_min() > 0 && pp_min() < chunk;
+        const int ts = (chunk + 1) / 2;
+        const int pmin = pp_min();
+        const char * why = nullptr;
+        if (!tp2) why = "IKF_TP=2 not set";
+        else if (!pf) why = "IKF_TP2_PF=1 not set";
+        else if (!pmin) why = "IKF_TP2_PP=1 not set";
+        else if (pmin > ts) why = "IKF_TP2_PP_MIN above half the chunk";
+        else if (!api.tp_pp_enc || !api.tp_pp_xfer || !api.tp_pp_dec) why = "ping-pong kernels missing";
+        else if (sm != 0) why = "IKF_TP_STREAM set";
+        else if (dma_off && xr_on) why = "IKF_TP2_PP_DMA=0 with the exchange ring (PP would fall back)";
+        if (why) {
+            if (explicit_on) LLAMA_LOG_WARN("%s: IKF_VR_PPSHARE ignored (%s): full-size stage buffers\n", __func__, why);
+            return false;
+        }
+        vr_ppshare = true;
+        ppshare_rows = ts;
+        LLAMA_LOG_WARN("%s: IKF_VR_PPSHARE: stage temporaries shared by both halves, %d rows (chunk %d)\n", __func__, ts, chunk);
+        return true;
+    }
+    // the sub-chunk view: rows [r0, r0 + Tc) of every row-shaped buffer (stacked [n][T][w] buffers: offset n w r0).
+    // IKF_VR_PPSHARE: the shared stage temporaries (see tp2 notes in create) are not offset: both halves use rows from 0
+    Scratch pp_view(const Scratch & b, int r0) const {
+        Scratch v = b;
+        const size_t r = (size_t) r0, d = (size_t) D;
+        const int nh = nh_max, hd = hd_max;
+        const bool sh = vr_ppshare;
+        auto of = [&](float * p, size_t w) { return p ? p + r * w : nullptr; };
+        auto ofs = [&](float * p, size_t w) { return (sh || !p) ? p : p + r * w; };   // shared when IKF_VR_PPSHARE
+        auto ofi = [&](auto * p, size_t w) { return (sh || !p) ? p : p + r * w; };   // shared int / pointer tables
+        v.A = of(b.A, d); v.B = of(b.B, d); v.Y = of(b.Y, d); v.PRE = of(b.PRE, d);
+        v.MSG1[0] = of(b.MSG1[0], 4 * d); v.MSG1[1] = of(b.MSG1[1], 4 * d);
+        v.BANKS = of(b.BANKS, d);   // blocks of chunk rows (BANKS + i chunk D): rows r0.. of each block
+        const size_t kc = ctrl_serial ? 1 : 3;   // controller rows per chunk row (IKF_CTRL_SERIAL: one controller)
+        v.N0 = ofs(b.N0, kc * d); v.M0 = ofs(b.M0, kc * d); v.C = ofs(b.C, kc * d);
+        v.N1 = v.N2 = v.M1 = v.M2 = nullptr;   // set per call (N0 + T D, ...)
+        v.Qr = ofs(b.Qr, (size_t) nh * hd); v.Qo = ofs(b.Qo, (size_t) nh * hd); v.G = ofs(b.G, (size_t) nh * hd);
+        v.ATT = ofs(b.ATT, (size_t) nh * hd);
+        v.Kr = ofs(b.Kr, (size_t) nk_max); v.Vr = ofs(b.Vr, (size_t) nk_max);
+        v.KD = ofs(b.KD, (size_t) nconv * nkv_max); v.VD = ofs(b.VD, (size_t) nconv * nkv_max);
+        v.Rr = ofs(b.Rr, (size_t) nrel_max * nh); v.Ro = ofs(b.Ro, (size_t) nrel_max * nh);
+        v.SK = ofs(b.SK, (size_t) nh); v.WO = ofs(b.WO, d);
+        v.PAIR = ofs(b.PAIR, 2 * kc * d); v.GT = ofs(b.GT, kc * (size_t) gate_rank); v.GA = ofs(b.GA, kc * d); v.GF = ofs(b.GF, kc * d);
+        v.RL = ofs(b.RL, (size_t) n_expert); v.NF = ofs(b.NF, d); v.MF = ofs(b.MF, d); v.W = ofs(b.W, (size_t) k_max);
+        v.GUP = ofs(b.GUP, (size_t) k_max * 2 * F_max); v.H = ofs(b.H, (size_t) k_max * F_max); v.DN = ofs(b.DN, (size_t) k_max * d);
+        v.MO = ofs(b.MO, d); v.HN = of(b.HN, d);   // HN: the head reads the whole batch, always per row
+        for (int i = 0; i < IKF_MAX_STATES; ++i) v.BS[i] = of(b.BS[i], d);
+        v.TOK = b.TOK ? b.TOK + r : nullptr; v.POS = b.POS ? b.POS + r : nullptr;
+        v.IDX = b.IDX ? b.IDX + r : nullptr;
+        v.RIDS = ofi(b.RIDS, (size_t) k_max);
+        v.GUP_PTR = ofi(b.GUP_PTR, (size_t) k_max); v.DNP_PTR = ofi(b.DNP_PTR, (size_t) k_max);
+        v.kvtmp = ofs(b.kvtmp, 2 * (size_t) nk_max);
+        return v;   // shared: MSG (decode size), HX, LOG, MS, IDX0, IDS, w16, workspaces
+    }
+    // switch the members to view v (from the current view): the current view's own scratch goes back first, so set_view
+    // stores the view's base set (not a sub-chunk view) and restores v's
+    bool pp_switch_view(int v) {
+        if (v == view) return true;
+        apply_scratch(pp_base[view]);
+        N1 = pp_nm[view][0]; N2 = pp_nm[view][1]; M1 = pp_nm[view][2]; M2 = pp_nm[view][3];
+        return set_view(v);
+    }
+    void pp_enter(int c) {
+        PpCtx & x = pp_ctx[c];
+        (void) pp_switch_view(c / 2);
+        apply_scratch(x.sc);
+        N1 = N0 + (size_t) x.T * D; N2 = N0 + (size_t) 2 * x.T * D;
+        M1 = M0 + (size_t) x.T * D; M2 = M0 + (size_t) 2 * x.T * D;
+        nb = x.nb; pend = x.pend; cur_visit = x.cur_visit;
+        pp_cur = c;
+    }
+    void pp_leave(int c) {
+        PpCtx & x = pp_ctx[c];
+        x.nb = nb; x.pend = pend; x.cur_visit = cur_visit;
+    }
+    static void pp_tramp(unsigned lo, unsigned hi, int c) {
+        impl * self = (impl *) (((uintptr_t) hi << 32) | (uintptr_t) lo);
+        PpCtx & x = self->pp_ctx[c];
+        x.cur = self->run_visits(x.T);
+        if (x.cur && !self->flush_pend()) x.cur = nullptr;
+        x.done = true;
+        swapcontext(&x.uc, &self->pp_main);   // never resumed
+    }
+    // the running sub-chunk yields to the scheduler (inside an exchange, after its encode / transfer were enqueued)
+    void pp_yield() {
+        const int c = pp_cur;
+        swapcontext(&pp_ctx[c].uc, &pp_main);
+    }
+    float * run_visits_tp2(int T) {
+        const int pmin = pp_min();
+        {
+            static int said = 0;
+            if (said < 4 && T > 32) {
+                ++said;
+                LLAMA_LOG_WARN("%s: IKF_TP2_PP gate: view %d T %d min %d api %d%d%d pend %d\n", __func__, view, T, pmin,
+                               api.tp_pp_enc != nullptr, api.tp_pp_xfer != nullptr, api.tp_pp_dec != nullptr, (int) pend.on);
+            }
+        }
+        if (!pmin || T < pmin || !api.tp_pp_enc || !api.tp_pp_xfer || !api.tp_pp_dec ||
+            [] { const char * a = std::getenv("IKF_TP2_PF"); return !(a && std::atoi(a) == 1); }() || pend.on) {
+            // IKF_VR_PPSHARE: a batch above ppshare_rows rows must not reach the shared buffers without the ping-pong split
+            if (vr_ppshare && T > ppshare_rows) {
+                LLAMA_LOG_ERROR("%s: IKF_VR_PPSHARE: batch of %d rows needs the ping-pong path (%d rows shared)\n", __func__, T, ppshare_rows);
+                IKF_FAIL_NULL;
+            }
+            return run_visits(T);
+        }
+        if (x_ring && !pp_dma_setup()) {   // G114: the ring needs the salted copy-engine path
+            if (vr_ppshare && T > ppshare_rows) {
+                LLAMA_LOG_ERROR("%s: IKF_VR_PPSHARE: copy-engine transfer unavailable for a %d-row batch (%d rows shared)\n", __func__, T, ppshare_rows);
+                IKF_FAIL_NULL;
+            }
+            return run_visits(T);
+        }
+        static const int xb = [] { const char * e = std::getenv("IKF_TP2_PP_XBLK"); return e ? std::max(1, std::atoi(e)) : 8; }();
+        pp_xblk = xb;
+        if (view == 1 && !pp_side1) {
+            // IKF_TP2_PP_PRIO (default 1): the transfer stream at high priority, so it gets a hardware queue of its own
+            // (measured: a normal-priority side stream shared device 1's compute queue and the transfer serialized with it)
+            static const bool hi = [] { const char * e = std::getenv("IKF_TP2_PP_PRIO"); return !e || std::atoi(e) != 0; }();
+            int pr = 0;
+            pp_side1 = (hi && api.stream_create_hi) ? api.stream_create_hi(&pr) : api.stream_create();
+            LLAMA_LOG_INFO("%s: IKF_TP2_PP: device-1 transfer stream %s (priority %d)\n", __func__,
+                           (hi && api.stream_create_hi) ? "high priority" : "normal priority", pr);
+            for (auto & a : pp_ev) for (auto & e : a) e = api.ev_new();
+            if (!pp_side1 || !pp_ev[0][0] || !pp_ev[0][1] || !pp_ev[1][0] || !pp_ev[1][1]) {
+                LLAMA_LOG_ERROR("%s: IKF_TP2_PP: device-1 stream / events unavailable\n", __func__);
+                IKF_FAIL_NULL;
+            }
+        }
+        const Scratch base = dev0_scratch();   // the view's members
+        float * const n1 = N1, * const n2 = N2, * const m1 = M1, * const m2 = M2;
+        static const bool il = [] { const char * e = std::getenv("IKF_TP2_PP_IL"); return !e || std::atoi(e) != 0; }();
+        pp_base[view] = base;
+        pp_nm[view][0] = n1; pp_nm[view][1] = n2; pp_nm[view][2] = m1; pp_nm[view][3] = m2;
+        static const bool stamp = [] { const char * e = std::getenv("IKF_TP2_PP_STAMP"); return e && std::atoi(e) == 1; }();
+        if (stamp && !pp_xs[view]) {
+            pp_xs[view] = (unsigned long long *) dalloc_on(view, (size_t) 2 * n_slot * 2 * 8 * sizeof(unsigned long long));
+            if (!pp_xs[view] || !dev_enter(view)) IKF_FAIL_NULL;
+        }
+        pp_ran = true;
+        // copy-engine signals back to 1 once per chunk: device 1's part is enqueued first, both cards are drained
+        if (view == 1 && pp_dma_setup()) api.dma_reset();
+        const int Ta = (T + 1) / 2;
+        static const size_t stack_bytes = 8u << 20;
+        const int v0 = view;
+        for (int sb = 0; sb < 2; ++sb) {
+            const int c = 2 * v0 + sb;
+            PpCtx & x = pp_ctx[c];
+            x.r0 = sb == 0 ? 0 : Ta;
+            x.T = sb == 0 ? Ta : T - Ta;
+            x.sc = pp_view(base, x.r0);
+            x.done = false; x.cur = nullptr; x.nb = nb; x.pend = pend; x.cur_visit = cur_visit;
+            if (x.stack.size() != stack_bytes) x.stack.assign(stack_bytes, 0);
+            getcontext(&x.uc);
+            x.uc.uc_stack.ss_sp = x.stack.data();
+            x.uc.uc_stack.ss_size = x.stack.size();
+            x.uc.uc_link = nullptr;
+            const uintptr_t me = (uintptr_t) this;
+            makecontext(&x.uc, (void (*)()) &impl::pp_tramp, 3, (unsigned) (me & 0xffffffffu), (unsigned) (me >> 32), c);
+        }
+        // interleaved: device 1 only prepares (its part is enqueued first); device 0 runs both cards' coroutines
+        if (il && v0 == 1) { pp_il_pending = true; return A; }
+        const bool both = il && v0 == 0 && pp_il_pending;
+        pp_il_pending = false;
+        int order[4], no = 0;
+        if (both) { order[no++] = 2; order[no++] = 0; order[no++] = 3; order[no++] = 1; }
+        else { order[no++] = 2 * v0; order[no++] = 2 * v0 + 1; }
+        pp_on = true;
+        bool failed = false;
+        auto all_done = [&] { for (int i = 0; i < no; ++i) if (!pp_ctx[order[i]].done) return false; return true; };
+        while (!failed && !all_done()) {
+            for (int i = 0; i < no && !failed; ++i) {
+                const int c = order[i];
+                if (pp_ctx[c].done) continue;
+                pp_enter(c);
+                swapcontext(&pp_main, &pp_ctx[c].uc);
+                pp_leave(c);
+                if (pp_ctx[c].done && !pp_ctx[c].cur) failed = true;
+            }
+        }
+        pp_on = false;
+        bool apart = false;
+        if (both) {   // device 1's sub-chunks: back on view 1 with its own scratch, check, then view 0
+            if (!pp_switch_view(1)) failed = true;
+            apply_scratch(pp_base[1]);
+            N1 = pp_nm[1][0]; N2 = pp_nm[1][1]; M1 = pp_nm[1][2]; M2 = pp_nm[1][3];
+            const PpCtx & a1 = pp_ctx[2], & b1 = pp_ctx[3];
+            if (!failed && (a1.nb != b1.nb || b1.cur != a1.cur + (size_t) Ta * D || a1.pend.on || b1.pend.on)) apart = true;
+            nb = a1.nb;
+            pend = pend_pc();
+            if (!pp_switch_view(0)) failed = true;
+        }
+        apply_scratch(base);
+        N1 = n1; N2 = n2; M1 = m1; M2 = m2;
+        if (failed || apart) {
+            LLAMA_LOG_ERROR("%s: IKF_TP2_PP: sub-chunk %s (view %d, T %d)\n", __func__, failed ? "failed" : "outputs apart on device 1", view, T);
+            IKF_FAIL_NULL;
+        }
+        const PpCtx & a = pp_ctx[2 * v0], & b = pp_ctx[2 * v0 + 1];
+        if (a.nb != b.nb || b.cur != a.cur + (size_t) Ta * D || a.pend.on || b.pend.on) {
+            LLAMA_LOG_ERROR("%s: IKF_TP2_PP: sub-chunks ended apart (nb %d / %d, outputs %p / %p)\n", __func__, a.nb, b.nb,
+                            (void *) a.cur, (void *) b.cur);
+            IKF_FAIL_NULL;
+        }
+        nb = a.nb;
+        pend = pend_pc();
+        return a.cur;
+    }
+    // the exchange of a sub-chunk: units of job j of the sub-chunk at slot + 8 (j + r0 D / 192) units
+    bool tp2_xchg_pp(int which, float * P, int T) {
+        const PpCtx & x = pp_ctx[pp_cur];
+        const int c = pp_cur % 2;   // sub-chunk (A / B) of the running coroutine
+        const unsigned e = 2u * (unsigned) cur_visit + (unsigned) which;
+        const size_t sub = (size_t) 8 * (size_t) x.r0 * (size_t) (D / 192) * 16u;
+        const size_t off = xoff_pp(e) + sub;   // G114: the device-0 ring slot (salted seq) or the per-exchange slot
+        char * s0 = (char *) tp2_S0 + off, * m1 = (char *) tp2_M1 + off;
+        auto fail = [&](const char * what) {
+            LLAMA_LOG_ERROR("%s: IKF_TP2_PP %s failed (visit %d, which %d, view %d, sub %d)\n", __func__, what, cur_visit, which, view, c);
+            return false;
+        };
+        unsigned long long * xs = pp_xs[view] ? pp_xs[view] + ((size_t) e * 2 + (size_t) c) * 8 : nullptr;
+        // prefill MoE fold (moe_prefill left its combine to this encode): the slot outputs of this sub-chunk
+        const float * fdn = nullptr;
+        int fk = 0;
+        if (which == 1 && pp_fold_dn) { fdn = pp_fold_dn; fk = pp_fold_k; }
+        pp_fold_dn = nullptr;
+        if (pp_dma == 1) {
+            const int ix = (int) e * 2 + c, dep0 = ix, dep1 = pp_nsig + ix, dpush = 2 * pp_nsig + ix, dpull = 3 * pp_nsig + ix;
+            // G106: with the slot ring the wire seq carries the exchange (a reused slot never holds this exchange's seq)
+            const unsigned salt = (pp_ring > 0 || x_ring > 0) ? e : 0u;
+            const size_t bytes = (size_t) 128 * (size_t) T * (size_t) (D / 192);
+            // IKF_TP2_PP_ENCSYS=0 (measurement): the encode ends with an agent-scope fence instead of the system-scope one
+            static const int encsys = [] { const char * e = std::getenv("IKF_TP2_PP_ENCSYS"); return (e && std::atoi(e) == 0) ? 0 : 1; }();
+            // IKF_TP2_PP_ENCREL (G92): the copy-signal release fused into the encode's last block
+            // 0 off, 1 both devices, 2 device 0 only (G92: both = -0.7%: device 1's single end fence lengthens its gap)
+            static const int encrel = [] { const char * e = std::getenv("IKF_TP2_PP_ENCREL"); return e ? std::atoi(e) : 0; }();
+            // 3: both fused, device 1 without the system fence (fine-grained units, relaxed signal store; G94 measurement)
+            const bool frel = api.tp_pp_enc_rel && (encrel == 1 || encrel == 3 || (encrel == 2 && view == 0));
+            if (view == 0) {
+                if (frel) {
+                    if (api.tp_pp_enc_rel(P, s0, T, D, tp2_base[0], fdn, fk, which == 1, encsys, xs, dep0, salt, st) != 0) return fail("encode");
+                } else {
+                    if (api.tp_pp_enc(P, s0, T, D, tp2_base[0], fdn, fk, which == 1, encsys, xs, salt, st) != 0) return fail("encode");
+                    if (api.dma_release(dep0, st) != 0) return fail("release");
+                }
+                pp_yield();
+                if (api.tp_pp_dec(s0, m1, P, T, D, tp2_base[0], tp2_err[0], 1, xs, salt, st) != 0) return fail("decode");
+                return true;
+            }
+            // G106 ring: exchange e uses device-1 slot e % pp_ring (pp_ring 0: one slot per exchange, as before)
+            const size_t ri = pp_ring > 0 ? (size_t) (e % (unsigned) pp_ring) : (size_t) e;
+            char * s1 = pp_S1f + ri * pp_slot + sub, * r0 = pp_R0f + ri * pp_slot + sub;
+            if (frel) {
+                if (api.tp_pp_enc_rel(P, s1, T, D, tp2_base[1], fdn, fk, which == 1, encrel == 3 ? 0 : encsys, xs, dep1, salt, st) != 0) return fail("encode");
+            } else {
+                if (api.tp_pp_enc(P, s1, T, D, tp2_base[1], fdn, fk, which == 1, encsys, xs, salt, st) != 0) return fail("encode");
+                if (api.dma_release(dep1, st) != 0) return fail("release");
+            }
+            if (api.dma_copy(m1, s1, bytes, dep1, dpush, 0) != 0) return fail("copy push");   // device 1 -> device 0 memory
+            if (api.dma_copy(r0, s0, bytes, dep0, dpull, 1) != 0) return fail("copy pull");   // device 0 -> device 1 memory
+            pp_yield();
+            if (api.tp_pp_dec(r0, s1, P, T, D, tp2_base[1], tp2_err[1], 2, xs, salt, st) != 0) return fail("decode");   // poll r0
+            return true;
+        }
+        if (view == 0) {
+            if (api.tp_pp_enc(P, s0, T, D, tp2_base[0], fdn, fk, which == 1, 1, xs, 0u, st) != 0) return fail("encode");
+            pp_yield();
+            if (api.tp_pp_dec(s0, m1, P, T, D, tp2_base[0], tp2_err[0], 1, xs, 0u, st) != 0) return fail("decode");
+            return true;
+        }
+        char * s1 = (char *) tp2_S1 + sub, * r0 = (char *) tp2_R0 + sub;
+        if (api.tp_pp_enc(P, s1, T, D, tp2_base[1], fdn, fk, which == 1, 0, xs, 0u, st) != 0) return fail("encode");
+        if (!api.ev_record(pp_ev[c][0], st) || !api.ev_wait(pp_ev[c][0], pp_side1)) return fail("encode event");
+        if (api.tp_pp_xfer(s1, m1, s0, r0, T, D, tp2_base[1], tp2_err[1], pp_xblk, xs, pp_side1) != 0) return fail("transfer");
+        if (!api.ev_record(pp_ev[c][1], pp_side1)) return fail("transfer event");
+        pp_yield();
+        if (!api.ev_wait(pp_ev[c][1], st)) return fail("transfer wait");
+        if (api.tp_pp_dec(r0, s1, P, T, D, tp2_base[1], tp2_err[1], 0, xs, 0u, st) != 0) return fail("decode");
+        return true;
+    }
+    // exchange `which` (0: attention output, 1: MoE output) of the current visit: P (T x D partial, this card) -> P = sum
+    // exchange blocks for T rows: IKF_TP_XBLK (default 8) for decode sizes, more for prefill chunks (a block holds at most 64
+    // 192-value jobs: ikf_tp_xchg kTpMaxJobs)
+    int tp2_blocks(int T) const {
+        const int J = T * (D / 192);
+        return std::min(std::max(tp2_nblk, (J + 63) / 64), 4096);
+    }
+    bool tp2_xchg(int which, float * P, int T) {
+        if (pp_on) return tp2_xchg_pp(which, P, T);
+        const unsigned e = 2u * (unsigned) cur_visit + (unsigned) which;
+        const size_t off = xoff(e, T);   // G114: region A (T <= x_rows_a) or a ring slot (the plain exchange's seq carries e)
+        char * s0 = (char *) tp2_S0 + off, * m1 = (char *) tp2_M1 + off;
+        // MoE exchange: ikf_tp_xchg_moe folds a pending MoE combine (tp2_fold) into its encode
+        auto xf = (which == 1 && api.tp_xchg_moe) ? api.tp_xchg_moe : api.tp_xchg;
+        const int nblk = tp2_blocks(T);
+        const int r = view == 0
+            ? xf(0, P, s0, m1, nullptr, nullptr, tp2_dA[0], tp2_dB[0], P, T, D, tp2_base[0], e, tp2_err[0], nblk, tp2_xph[0], st)
+            : xf(1, P, tp2_S1, m1, s0, tp2_R0, tp2_dA[1], tp2_dB[1], P, T, D, tp2_base[1], e, tp2_err[1], nblk, tp2_xph[1], st);
+        if (r != 0) LLAMA_LOG_ERROR("%s: IKF_TP=2 exchange launch failed (visit %d, which %d, view %d)\n", __func__, cur_visit, which, view);
+        return r == 0;
+    }
+
+    // NVFP4R blob sizes (mirrors rdna4_fp8_gemm/nvfp4_radiance_layout.h; N % 16 == 0, K % 64 == 0)
+    static constexpr size_t tp_al256(size_t x) { return (x + 255) & ~(size_t) 255; }
+    static constexpr size_t tp_off_s(int N, int K) { return (size_t) N * K / 2; }
+    static constexpr size_t tp_off_g(int N, int K) { return tp_al256(tp_off_s(N, K) + (size_t) (K / 16) * N); }
+    // NVFP4 G: one fp32 per row, or one per expert matrix with RDNA4_NVFP4_G_SCALAR=1 (gs; nvfp4_radiance_layout.h)
+    static constexpr size_t tp_pbytes(int N, int K, bool gs) { return tp_al256(tp_off_g(N, K) + 4 * (gs ? (size_t) 1 : (size_t) N)); }
+    static bool tp_env_gs() {   // default on (unset); RDNA4_NVFP4_G_SCALAR=0 off
+        static const bool on = [] { const char * e = std::getenv("RDNA4_NVFP4_G_SCALAR"); return !e || e[0] != '0'; }();
+        return on;
+    }
+    static bool tp_env_s16() {   // ML8 scales as fp16 (RDNA4_ML8FP8_MOE_S16, default on; ml8fp8_moe_layout.h)
+        static const bool on = [] { const char * e = std::getenv("RDNA4_ML8FP8_MOE_S16"); return !e || e[0] != '0'; }();
+        return on;
+    }
+
+    // width of device 0's slice of an expert of width F: whole 128-column blocks, round(nb / 1.82) of nb = F / 128 blocks
+    // (5 of 9 for F = 1152: the R9700 share when the 9070 runs at 0.82 of its speed). IKF_TP_BLK0=<n> overrides the count.
+    static int tp_F0_of(int F) {
+        if (F <= 0 || F % TP_ALIGN != 0 || F / TP_ALIGN < 2) return 0;
+        static const int env_b0 = [] { const char * e = std::getenv("IKF_TP_BLK0"); return e ? std::atoi(e) : 0; }();
+        const int nb = F / TP_ALIGN;
+        int b0 = env_b0 > 0 ? env_b0 : (int) std::lround(nb / 1.82);
+        b0 = std::min(std::max(b0, 1), nb - 1);
+        return TP_ALIGN * b0;
+    }
+
+    // a layer runs split when its experts are NVFP4R (etype 0) or NVFP4 16-byte lane order (etype 2, RDNA4_NVFP4_W16) and
+    // its width gives two whole column blocks. Other layers (ML8_FP8, odd widths) run unsplit on device 0 with full experts.
+    static bool tp_layer_ok(const Layer & l) {
+        static const bool ml8_split = [] { const char * e = std::getenv("IKF_TP_ML8"); return !e || std::atoi(e) != 0; }();
+        const bool tp2_on = [] { const char * e = std::getenv("IKF_TP"); return e && std::atoi(e) == 2; }();
+        // IKF_TP=2 also splits the ML8_FP8 expert layers (IKF_TP_ML8=0: whole on device 0)
+        return (l.etype == 0 || l.etype == 2 || (l.etype == 1 && tp2_on && ml8_split)) && tp_F0_of(l.F) > 0;
+    }
+
+    // ML8_FP8 MoE blob (ml8fp8_moe_layout.h): W = 16x16 tiles of 256 B, tile (n / 16) * (K / 16) + k / 16; S = fp32 at g * N + n
+    static constexpr size_t tp_m8_bytes(int N, int K, bool s16) {
+        return tp_al256((size_t) N * K + (size_t) (K / 32) * N * (s16 ? 2 : 4));
+    }
+    static void tp_pack_ml8_gu(const uint8_t * s, uint8_t * d, int D, int F, int g0, int Fc, bool s16) {
+        const int Ns = 2 * F, Nd = 2 * Fc, K = D;
+        const size_t tws = (size_t) (K / 16) * 256;
+        auto src_row = [&](int n) { return n < Fc ? g0 + n : F + g0 + (n - Fc); };
+        for (int t = 0; t < Nd / 16; ++t) std::memcpy(d + (size_t) t * tws, s + (size_t) (src_row(16 * t) / 16) * tws, tws);
+        const size_t so_s = (size_t) Ns * K, so_d = (size_t) Nd * K, es = s16 ? 2 : 4;   // scale element bytes
+        for (int g = 0; g < K / 32; ++g) {
+            std::memcpy(d + so_d + es * ((size_t) g * Nd), s + so_s + es * ((size_t) g * Ns + g0), es * (size_t) Fc);
+            std::memcpy(d + so_d + es * ((size_t) g * Nd + Fc), s + so_s + es * ((size_t) g * Ns + F + g0), es * (size_t) Fc);
+        }
+    }
+    static void tp_pack_ml8_dn(const uint8_t * s, uint8_t * d, int N, int F, int k0, int Kc, bool s16) {
+        const size_t tws = (size_t) (F / 16) * 256, twd = (size_t) (Kc / 16) * 256;
+        for (int t = 0; t < N / 16; ++t) std::memcpy(d + (size_t) t * twd, s + (size_t) t * tws + (size_t) (k0 / 16) * 256, twd);
+        const size_t es = s16 ? 2 : 4;
+        std::memcpy(d + (size_t) N * Kc, s + (size_t) N * F + es * (size_t) (k0 / 32) * N, es * (size_t) (Kc / 32) * N);
+    }
+
+    // gate|up blob of one expert (N = 2F rows, K = D) -> the slice [g0, g0 + Fc) of gate and of up (N' = 2 Fc, K = D).
+    // W: 16-row tiles of (K / 16) * 128 bytes in both orders. S: default order index g * N + n (group-major over rows);
+    // 16-byte order (w16, RDNA4_NVFP4_W16): index ((t * (K / 64) + q) * 16 + r) * 4 + c, i.e. K bytes per 16-row tile.
+    // G: one fp32 per row.
+    static void tp_pack_gu(const uint8_t * s, uint8_t * d, int D, int F, int g0, int Fc, bool w16, bool gs) {
+        const int Ns = 2 * F, Nd = 2 * Fc, K = D;
+        const size_t tws = (size_t) (K / 16) * 128;
+        auto src_row = [&](int n) { return n < Fc ? g0 + n : F + g0 + (n - Fc); };
+        for (int t = 0; t < Nd / 16; ++t) {
+            std::memcpy(d + (size_t) t * tws, s + (size_t) (src_row(16 * t) / 16) * tws, tws);
+        }
+        const size_t so_s = tp_off_s(Ns, K), so_d = tp_off_s(Nd, K);
+        if (w16) {
+            const size_t sts = (size_t) K;   // S bytes of one 16-row tile
+            for (int t = 0; t < Nd / 16; ++t) {
+                std::memcpy(d + so_d + (size_t) t * sts, s + so_s + (size_t) (src_row(16 * t) / 16) * sts, sts);
+            }
+        } else {
+            for (int g = 0; g < K / 16; ++g) {
+                std::memcpy(d + so_d + (size_t) g * Nd, s + so_s + (size_t) g * Ns + g0, (size_t) Fc);
+                std::memcpy(d + so_d + (size_t) g * Nd + Fc, s + so_s + (size_t) g * Ns + F + g0, (size_t) Fc);
+            }
+        }
+        const size_t go_s = tp_off_g(Ns, K), go_d = tp_off_g(Nd, K);
+        if (gs) {   // one scalar per expert matrix: both halves carry the same value (the gate|up matrix has one scale2)
+            std::memcpy(d + go_d, s + go_s, 4);
+        } else {
+            std::memcpy(d + go_d, s + go_s + 4 * (size_t) g0, 4 * (size_t) Fc);
+            std::memcpy(d + go_d + 4 * (size_t) Fc, s + go_s + 4 * (size_t) (F + g0), 4 * (size_t) Fc);
+        }
+    }
+
+    // down blob of one expert (N = D rows, K = F) -> the columns [k0, k0 + Kc) (N, K' = Kc); k0 and Kc are multiples of 64.
+    // W: the group g0 of a tile starts at byte g0 * 128 in both orders, so the slice is one copy per tile. S: default order
+    // is group-major (one copy); 16-byte order is per tile, starting at group g0 * 16 bytes (quads of 4 groups).
+    static void tp_pack_dn(const uint8_t * s, uint8_t * d, int N, int F, int k0, int Kc, bool w16, bool gs) {
+        const size_t tws = (size_t) (F / 16) * 128, twd = (size_t) (Kc / 16) * 128;
+        for (int t = 0; t < N / 16; ++t) {
+            std::memcpy(d + (size_t) t * twd, s + (size_t) t * tws + (size_t) (k0 / 16) * 128, twd);
+        }
+        if (w16) {
+            const size_t sts = (size_t) F, std_ = (size_t) Kc;   // S bytes of one 16-row tile: K each way
+            for (int t = 0; t < N / 16; ++t) {
+                std::memcpy(d + tp_off_s(N, Kc) + (size_t) t * std_, s + tp_off_s(N, F) + (size_t) t * sts + (size_t) (k0 / 16) * 16,
+                            std_);
+            }
+        } else {
+            std::memcpy(d + tp_off_s(N, Kc), s + tp_off_s(N, F) + (size_t) (k0 / 16) * N, (size_t) (Kc / 16) * N);
+        }
+        std::memcpy(d + tp_off_g(N, Kc), s + tp_off_g(N, F), 4 * (gs ? (size_t) 1 : (size_t) N));
+    }
+
+    struct TpHalves { void * p0 = nullptr, * p1 = nullptr; size_t s0 = 0, s1 = 0; };
+
+    // both slices of one expert tensor (gu: gate|up, else down) onto device 0 and device 1; F0 = width of the device-0 slice
+    bool tp_split(const ggml_tensor * t, bool gu, bool w16, int F, int F0, TpHalves & h, bool ml8 = false) {
+        const int F1 = F - F0;
+        const bool gs = tp_env_gs(), s16 = tp_env_s16();   // fixed per process: the blob layout of every tensor
+        auto pb = [&](int N, int K) { return ml8 ? tp_m8_bytes(N, K, s16) : tp_pbytes(N, K, gs); };
+        const size_t ps = gu ? pb(2 * F, D) : pb(D, F);
+        h.s0 = gu ? pb(2 * F0, D) : pb(D, F0);
+        h.s1 = gu ? pb(2 * F1, D) : pb(D, F1);
+        if (!ps || !h.s0 || !h.s1 || t->nb[2] != ps) return false;
+        const size_t nb = (size_t) n_expert * ps;
+        std::vector<uint8_t> stage;
+        const uint8_t * src = (const uint8_t *) t->data;
+        void * const st0 = arenas.empty() ? st : arenas[0].st;   // tp_compact_early runs before the arenas exist
+        if (!ggml_backend_buffer_is_host(t->buffer)) {
+            stage.resize(nb);
+            if (!xs_enter(0) || api.memcpy(stage.data(), src, nb, 1, st0) != 0 || api.stream_sync(st0) != 0) return false;
+            src = stage.data();
+        }
+        std::vector<uint8_t> o0((size_t) n_expert * h.s0), o1((size_t) n_expert * h.s1);
+        for (int e = 0; e < n_expert; ++e) {
+            const uint8_t * se = src + (size_t) e * ps;
+            if (ml8 && gu) {
+                tp_pack_ml8_gu(se, o0.data() + (size_t) e * h.s0, D, F, 0, F0, s16);
+                tp_pack_ml8_gu(se, o1.data() + (size_t) e * h.s1, D, F, F0, F1, s16);
+            } else if (ml8) {
+                tp_pack_ml8_dn(se, o0.data() + (size_t) e * h.s0, D, F, 0, F0, s16);
+                tp_pack_ml8_dn(se, o1.data() + (size_t) e * h.s1, D, F, F0, F1, s16);
+            } else if (gu) {
+                tp_pack_gu(se, o0.data() + (size_t) e * h.s0, D, F, 0, F0, w16, gs);
+                tp_pack_gu(se, o1.data() + (size_t) e * h.s1, D, F, F0, F1, w16, gs);
+            } else {
+                tp_pack_dn(se, o0.data() + (size_t) e * h.s0, D, F, 0, F0, w16, gs);
+                tp_pack_dn(se, o1.data() + (size_t) e * h.s1, D, F, F0, F1, w16, gs);
+            }
+        }
+        // IKF_TP=2: device 0's slices go into the original expert tensor's own memory (compact, n_expert * s0 <= nb bytes):
+        // after the split no device-0 path reads the full experts, so a second allocation would keep ~15 GB of dead weights
+        // (IKF_TP2_INPLACE=0: separate allocation). The source was staged to the host above, so nothing is read after it is
+        // overwritten.
+        static const bool inplace_env = [] { const char * e = std::getenv("IKF_TP2_INPLACE"); return !e || std::atoi(e) != 0; }();
+        // IKF_TP2_OWNBUF (exps_own): the device-0 half is a fresh allocation, so the expert buffer can be freed after the split
+        const bool inplace = tp2 && inplace_env && !exps_own && !ggml_backend_buffer_is_host(t->buffer) && o0.size() <= nb;
+        h.p0 = inplace ? (void *) t->data : xs_alloc(0, o0.size());
+        if (inplace) tp2_inplace_bytes += nb - o0.size();
+        if (!h.p0 || !xs_enter(0) || api.memcpy(h.p0, o0.data(), o0.size(), 0, st0) != 0 ||
+            api.stream_sync(st0) != 0) {
+            return false;
+        }
+        if (inplace && tp_defer1) {   // G105: the tail [compact size, nb) is dead from here on: pool it for device-0 allocations
+            // absolute 256-byte alignment (the tensor base is only 128-byte aligned; the MoE GEMMs need 256-aligned workspaces)
+            char * const base = (char *) t->data, * const end = base + nb;
+            char * const lo = (char *) (((uintptr_t) (base + o0.size()) + 255) & ~(uintptr_t) 255);
+            if (end > lo && (size_t) (end - lo) >= ((size_t) 1 << 20)) {
+                pool0.push_back({ lo, (size_t) (end - lo) });
+                pool0_total += (size_t) (end - lo);
+            }
+        }
+        if (tp_defer1) {   // device 1's half waits on the host until tp_build (device 1 is not set up yet)
+            tp_pend1[t] = std::move(o1);
+            h.p1 = nullptr;
+            return xs_enter(0);
+        }
+        h.p1 = xs_alloc(1, o1.size());
+        if (!h.p1 || !xs_enter(1) || api.memcpy(h.p1, o1.data(), o1.size(), 0, tp_st1) != 0 || api.stream_sync(tp_st1) != 0) {
+            return false;
+        }
+        return xs_enter(0);
+    }
+
+    // streams, events, slots, pair tables, buffers and the sliced expert blobs of every layer (device-0 tensors are final)
+    // restores device 0 as the current device when its scope ends, on every return path
+    struct TpDev0Restore {
+        const impl * s;
+        ~TpDev0Restore() { s->xs_enter(0); }
+    };
+
+    // device-0 width of slot il's expert slice (0: not split)
+    int tp_f0_slot(int il, bool split) const {
+        const Layer & l = L[il];
+        int F0 = split && tp_layer_ok(l) ? tp_F0_of(l.F) : 0;
+        if (F0 > 0 && l.etype != 1) {   // IKF_TP_ALT=1: device-0 width alternates by physical layer (F0, F0 - 128): average balance
+            static const bool alt = [] { const char * e = std::getenv("IKF_TP_ALT"); return e && std::atoi(e) == 1; }();
+            const int phys = il < n_phys ? il : start + (il - n_phys) % len;
+            if (alt && (phys & 1) && F0 - TP_ALIGN >= TP_ALIGN) F0 -= TP_ALIGN;
+        }
+        if (F0 > 0 && l.etype == 1) {   // IKF_TP_BLK0_ML8=<n>: device-0 width of the ML8_FP8 expert layers (blocks of 128)
+            static const int b8 = [] { const char * e = std::getenv("IKF_TP_BLK0_ML8"); return e ? std::atoi(e) : 0; }();
+            if (b8 > 0 && b8 < l.F / TP_ALIGN) F0 = TP_ALIGN * b8;
+        }
+        if (F0 > 0) {   // IKF_TP_F0 / IKF_TP_F0_ML8=<columns>: device-0 width in columns (multiple of 64; the V2 MoE takes F % 64)
+            static const int c0 = [] { const char * e = std::getenv("IKF_TP_F0"); return e ? std::atoi(e) : 0; }();
+            static const int c8 = [] { const char * e = std::getenv("IKF_TP_F0_ML8"); return e ? std::atoi(e) : 0; }();
+            const int c = l.etype == 1 ? c8 : c0;
+            if (c > 0 && c % 64 == 0 && c < l.F && (l.F - c) >= 64) F0 = c;
+        }
+        return F0;
+    }
+
+    // G105 dead-tail pool: IKF_TP=2 compacts device 0's expert slices in place, leaving the tail of every original expert
+    // tensor unused. tp_compact_early() does that compaction BEFORE the engine's device-0 allocations (device 1's halves wait
+    // on the host until tp_build uploads them), and dalloc_st carves device-0 allocations out of those tails first, so the
+    // ~6.8 GB holds the scratch / KV / head instead of being dead weight next to fresh hipMallocs. IKF_TP2_POOL=0: off.
+    struct DeadRange { char * p; size_t n; };
+    std::vector<DeadRange> pool0;
+    size_t pool0_total = 0, pool0_used = 0;
+    bool tp_defer1 = false;                                         // tp_split: keep device 1's half on the host
+    std::map<const ggml_tensor *, std::vector<uint8_t>> tp_pend1;   // deferred device-1 halves
+    std::map<const ggml_tensor *, TpHalves> tp_done;                // tensors already split (by tp_compact_early)
+    void * pool0_take(size_t n) {
+        const size_t need = (n + 255) & ~(size_t) 255;   // range starts stay 256-byte aligned (absolute): every take is too
+        int best = -1;
+        for (int i = 0; i < (int) pool0.size(); ++i) {   // best fit: the smallest range that holds it
+            if (pool0[i].n >= need && (best < 0 || pool0[i].n < pool0[best].n)) best = i;
+        }
+        if (best < 0) return nullptr;
+        char * p = pool0[(size_t) best].p;
+        pool0[(size_t) best].p += need;
+        pool0[(size_t) best].n -= need;
+        pool0_used += need;
+        return p;
+    }
+    bool tp_compact_early(bool split) {
+        tp_defer1 = true;
+        for (int il = 0; il < n_slot; ++il) {
+            const Layer & l = L[il];
+            if (!l.gu || !l.dn || !l.gu->buffer || !l.dn->buffer) { tp_defer1 = false; return false; }
+            const int F0 = tp_f0_slot(il, split);
+            if (F0 <= 0) continue;
+            for (int w = 0; w < 2; ++w) {
+                const ggml_tensor * t = w == 0 ? l.gu : l.dn;
+                if (tp_done.count(t)) continue;
+                TpHalves h;
+                if (!tp_split(t, w == 0, l.etype == 2, l.F, F0, h, l.etype == 1)) { tp_defer1 = false; return false; }
+                tp_done.emplace(t, h);
+            }
+        }
+        tp_defer1 = false;
+        LLAMA_LOG_WARN("%s: IKF_TP2_POOL: %zu tensors compacted early, %.0f MiB of dead expert tails pooled for device-0 allocations "
+                       "(%zu ranges)\n", __func__, tp_done.size(), pool0_total / 1048576.0, pool0.size());
+        return true;
+    }
+    // the halves of t: from tp_compact_early (uploading the deferred device-1 half now) or a fresh tp_split
+    bool tp_halves(const ggml_tensor * t, bool gu, bool w16, int F, int F0, TpHalves & h, bool ml8) {
+        auto it = tp_done.find(t);
+        if (it == tp_done.end()) return tp_split(t, gu, w16, F, F0, h, ml8);
+        h = it->second;
+        if (!h.p1) {
+            auto pe = tp_pend1.find(t);
+            if (pe == tp_pend1.end() || pe->second.size() != h.s1 * (size_t) n_expert) return false;
+            h.p1 = xs_alloc(1, pe->second.size());
+            if (!h.p1 || !xs_enter(1) || api.memcpy(h.p1, pe->second.data(), pe->second.size(), 0, tp_st1) != 0 ||
+                api.stream_sync(tp_st1) != 0) {
+                return false;
+            }
+            tp_pend1.erase(pe);
+            it->second.p1 = h.p1;
+            xs_enter(0);
+        }
+        return true;
+    }
+
+    bool tp_build(bool split) {
+        if (arenas.empty()) return false;
+        const TpDev0Restore dev0_restore{ this };
+        tp_st1 = xs_enter(1) ? api.stream_create() : nullptr;
+        xs_enter(0);
+        tp_ev_s = api.ev_new();
+        tp_ev_p = xs_enter(1) ? api.ev_new() : nullptr;
+        xs_enter(0);
+        if (!tp_st1 || !tp_ev_s || !tp_ev_p) return false;
+        const size_t fb = (size_t) XS_TMAX * D * sizeof(float);
+        const int nbk = D / 32, units = 4 * nbk + (nbk + 5) / 6;   // ik_wire_row_units(D)
+        const size_t in_bytes = api.xdev_slot_bytes ? api.xdev_slot_bytes(1, XS_TMAX, D) : 0;
+        tp_slot_in = in_bytes ? api.xdev_alloc_slot(in_bytes) : nullptr;
+        tp_slot_out = api.xdev_alloc_slot((size_t) XS_TMAX * units * 16);
+        if (!tp_slot_in || !tp_slot_out) return false;
+        allocs.push_back({ tp_slot_in, false });
+        allocs.push_back({ tp_slot_out, false });
+        tp_gp0 = (const uint8_t **) xs_alloc(0, XS_PMAX * sizeof(void *));
+        tp_dp0 = (const uint8_t **) xs_alloc(0, XS_PMAX * sizeof(void *));
+        tp_gp1 = (const uint8_t **) xs_alloc(1, XS_PMAX * sizeof(void *));
+        tp_dp1 = (const uint8_t **) xs_alloc(1, XS_PMAX * sizeof(void *));
+        tp_x1 = (float *) xs_alloc(1, fb);
+        tp_p1 = (float *) xs_alloc(1, fb);
+        tp_w1 = (float *) xs_alloc(1, XS_PMAX * sizeof(float));
+        if (!tp_gp0 || !tp_dp0 || !tp_gp1 || !tp_dp1 || !tp_x1 || !tp_p1 || !tp_w1) return false;
+        tp_F0.assign((size_t) n_slot, 0);
+        tp_gb0.assign((size_t) n_slot, nullptr); tp_db0.assign((size_t) n_slot, nullptr);
+        tp_gb1.assign((size_t) n_slot, nullptr); tp_db1.assign((size_t) n_slot, nullptr);
+        tp_gs0.assign((size_t) n_slot, 0); tp_ds0.assign((size_t) n_slot, 0);
+        tp_gs1.assign((size_t) n_slot, 0); tp_ds1.assign((size_t) n_slot, 0);
+        // loop passes share their physical layer's tensors, so each tensor is split once
+        std::map<const ggml_tensor *, TpHalves> mg, md;
+        for (int il = 0; il < n_slot; ++il) {
+            const Layer & l = L[il];
+            if (!l.gu || !l.dn || !l.gu->buffer || !l.dn->buffer) return false;
+            const int F0 = tp_f0_slot(il, split);
+            tp_F0[il] = F0;
+            if (F0 <= 0) continue;   // not split: this layer's visits run unsplit on device 0 with the full experts
+            auto g = mg.find(l.gu);
+            if (g == mg.end()) {
+                TpHalves h;
+                if (!tp_halves(l.gu, true, l.etype == 2, l.F, F0, h, l.etype == 1)) return false;
+                g = mg.emplace(l.gu, h).first;
+            }
+            tp_gb0[il] = g->second.p0; tp_gb1[il] = g->second.p1; tp_gs0[il] = g->second.s0; tp_gs1[il] = g->second.s1;
+            auto d = md.find(l.dn);
+            if (d == md.end()) {
+                TpHalves h;
+                if (!tp_halves(l.dn, false, l.etype == 2, l.F, F0, h, l.etype == 1)) return false;
+                d = md.emplace(l.dn, h).first;
+            }
+            tp_db0[il] = d->second.p0; tp_db1[il] = d->second.p1; tp_ds0[il] = d->second.s0; tp_ds1[il] = d->second.s1;
+        }
+        return true;
+    }
+
+    // logs the failed step of a TP visit with its HIP error (sticky state) and the device; returns ok
+    bool tp_chk(const char * what, bool ok, int slot, int T) const {
+        if (ok) return true;
+        const int ec = api.rt_take_last_error ? api.rt_take_last_error() : -1;
+        const int dv = api.rt_get_device ? api.rt_get_device() : -2;
+        LLAMA_LOG_ERROR("%s: IKF_TP step '%s' failed (visit slot %d, T %d, current device %d, hip error %d: %s)\n",
+                        __func__, what, slot, T, dv, ec, (ec > 0 && api.rt_error_name) ? api.rt_error_name(ec) : "none");
+        return false;
+    }
+
+    // IKF_TP_DEBUG=2: waits for the stream of a step that enqueued work, so a device fault is reported at that step
+    bool tp_step(const char * what, bool ok, void * stream, int dev, int slot, int T) const {
+        static const bool sync_on = [] { const char * e = std::getenv("IKF_TP_DEBUG"); return e && std::atoi(e) == 2; }();
+        if (ok && sync_on && api.stream_sync(stream) != 0) {
+            LLAMA_LOG_ERROR("%s: IKF_TP_DEBUG: step '%s' faulted on device %d (visit slot %d, T %d)\n", __func__, what, dev, slot, T);
+            ok = false;
+        }
+        return tp_chk(what, ok, slot, T);
+    }
+
+    // One TP visit (eager; device 0 current, st its stream). Enqueued in this order:
+    //   dev0: send the activations to the slot (f32), tables and slice F0 of every pair into mo (accumulate 0), record ev_s.
+    //   dev1: wait ev_s, pull the activations, tables and slice F1 into tp_p1, encode tp_p1 (ml16_12) into the dev0 slot,
+    //         record ev_p.
+    //   dev0: wait ev_p, mo += decode(slot). The sum is always p0 + p1. Device 0 is current on return.
+    // No kernel spins: the only cross-device ordering is the two events.
+    bool tp_moe(int slot, const float * nf, const float * w, const int32_t * rids, float * mo, int T, void * st) {
+        const TpDev0Restore dev0_restore{ this };
+        const Layer & l = L[slot];
+        const int k = l.k, F = l.F, P = T * k, F0 = tp_F0[slot], F1 = F - F0;
+        if (!tp_chk("preconditions", tp_on && tp_gb0[slot] && tp_db0[slot] && tp_gb1[slot] && tp_db1[slot] && T >= 1 &&
+                    T <= XS_TMAX && P >= 1 && P <= XS_PMAX && F0 > 0 && F1 > 0, slot, T)) {
+            return false;
+        }
+        const float * blk0[1] = { nf };
+        float * blk1[1] = { tp_x1 };
+        const unsigned seq = ++tp_seq;
+        bool ok = tp_chk("set device 0", xs_enter(0), slot, T);
+        ok = ok && tp_step("send activations (dev0 slot)", api.xdev_send(blk0, 1, T, D, tp_slot_in, seq, st) == 0, st, 0, slot, T);
+        ok = ok && tp_chk("record ev_s (dev0 stream)", api.ev_record(tp_ev_s, st), slot, T);
+        ok = ok && tp_step("tables (dev0)",
+                           api.tp_tables(rids, w, nullptr, (const uint8_t *) tp_gb0[slot], (const uint8_t *) tp_db0[slot],
+                                         tp_gs0[slot], tp_ds0[slot], n_expert, P, tp_gp0, tp_dp0, st) == 0, st, 0, slot, T);
+        ok = ok && tp_step("moe (dev0, F0 columns, into mo)",
+                           api.moe_wmma(l.etype, tp_gp0, tp_dp0, nf, w, k, D, F0, situ_beta, situ_lb, mo, 0, T, st), st, 0, slot, T);
+        // device 1
+        bool ok1 = ok && tp_chk("set device 1", xs_enter(1), slot, T);
+        ok1 = ok1 && tp_chk("wait ev_s (dev1 stream)", api.ev_wait(tp_ev_s, tp_st1), slot, T);
+        ok1 = ok1 && tp_step("pull activations (dev1)", api.xdev_pull(blk1, 1, T, D, tp_slot_in, tp_st1) == 0, tp_st1, 1, slot, T);
+        ok1 = ok1 && tp_step("tables (dev1)",
+                             api.tp_tables(rids, w, tp_w1, (const uint8_t *) tp_gb1[slot], (const uint8_t *) tp_db1[slot],
+                                           tp_gs1[slot], tp_ds1[slot], n_expert, P, tp_gp1, tp_dp1, tp_st1) == 0, tp_st1, 1, slot, T);
+        ok1 = ok1 && tp_step("moe (dev1, F1 columns, partial)",
+                             api.moe_wmma(l.etype, tp_gp1, tp_dp1, tp_x1, tp_w1, k, D, F1, situ_beta, situ_lb, tp_p1, 0, T, tp_st1),
+                             tp_st1, 1, slot, T);
+        ok1 = ok1 && tp_step("encode partial (dev1 -> dev0 slot)", api.tp_encode(tp_p1, T, D, tp_slot_out, seq, tp_st1) == 0, tp_st1, 1,
+                             slot, T);
+        ok1 = ok1 && tp_chk("record ev_p (dev1 stream)", api.ev_record(tp_ev_p, tp_st1), slot, T);
+        const bool dev0_back = tp_chk("set device 0 (after dev1)", xs_enter(0), slot, T);
+        if (!ok1 || !dev0_back) return false;
+        // device 0: the partial is complete; add it onto mo
+        ok = tp_chk("wait ev_p (dev0 stream)", api.ev_wait(tp_ev_p, st), slot, T);
+        return ok && tp_step("decode + add partial (dev0)", api.tp_decode_add(tp_slot_out, mo, T, D, st) == 0, st, 0, slot, T);
+    }
+
     // One layer visit. X: input stream, Z: output stream (!= X). msg: pass>0 messages [4][T][D] or null.
     // T == 1: the ffn post conv is deferred (pend) and returned as Z unwritten; the next consumer runs it.
+    // IKF_WIRE_EMU: in-place wire-codec round trip of rows [rows][len] (row stride `stride`)
+    bool wire_rt(float * x, int rows, int stride, int len) {
+        static bool announced = false;
+        if (!announced) {
+            announced = true;
+            static const char * phase_names[] = { "prefill", "decode", "both" };
+            fprintf(stderr, "IKF_WIRE_EMU engaged: codec %s scope %s phase %s heads %d eager-decode %d (T_max %d)\n",
+                    ikf_wire_codec_name(ikf_wire_codec()), ikf_wire_scope() == 1 ? "all" : "attn",
+                    phase_names[ikf_wire_phase()], ikf_wire_heads(), ikf_wire_eager() ? 1 : 0, ikf_t_fast());
+        }
+        ikf_wire_calls++;
+        return api.wire_rt(x, rows, stride, len, ikf_wire_codec(), st);
+    }
+
+    // IKF_KV_SPILL, device 1, full layer of a spill batch: this card's Qo / Ro rows to device 0 (sub-chunk buffers), the Q
+    // word, the split over keys [0, C1) into ATT's partials (part1), then the device-0 partial (P word) and the merge (part2).
+    // aa.prep is null here (the prep ran with c1 before). Words: base + visit + 1 (tp2_base steps by 128 per step).
+    bool spill_d1_attn(ikf_attn_args & aa, const Layer & l, const float * qo, const float * ro, int T) {
+        if (cur_visit < 0 || cur_visit >= 128) {
+            LLAMA_LOG_ERROR("%s: IKF_KV_SPILL: visit %d outside the 128 flag words of a step\n", __func__, cur_visit);
+            return false;
+        }
+        const int sub = pp_on ? (pp_cur & 1) : 0;
+        const unsigned vi = (unsigned) cur_visit, ofs = vi + 1u;
+        const size_t qb = (size_t) T * aa.n_head * aa.hd * sizeof(float);
+        const size_t rbytes = (size_t) T * aa.n_head * aa.n_rel * sizeof(float);
+        if (api.xdev_copy_peer(sp_qs[sub], qo, qb, st) != 0 || api.xdev_copy_peer(sp_rs[sub], ro, rbytes, st) != 0) return false;
+        if (api.spill_signal(sp_qf[sub] + vi, tp2_base[1], ofs, st) != 0) return false;
+        aa.k_lo = 0;
+        aa.k_hi = l.cap;   // = spill_c1: keys [0, C1) of this card's rows
+        if (!api.attn_part1(&aa, T, l.cap, st)) return false;
+        if (pp_on) pp_yield();   // the other sub-chunk enqueues its part1 while the P word is awaited
+        if (api.spill_wait(sp_pf[sub] + vi, tp2_base[1], ofs, tp2_err[1], st) != 0) return false;
+        aa.x_acc = (const float *) sp_pa[sub];
+        aa.x_ml = (const float *) sp_pm[sub];
+        return api.attn_part2(&aa, T, l.cap, st);
+    }
+    // IKF_KV_SPILL, device 0, full layer of a spill batch: the partial over keys [C1, pos] of device 1's heads (rows QS / RS
+    // of the sub-chunk, device-0 KS / VS of the visit), then the P word. aa: this card's own attention args (positions,
+    // ms, LUTs, rel_bias, ws are the same for both cards). so: the host sequence offset (0 with ms).
+    bool spill_d0_partial(const ikf_attn_args & aa, const Layer & l1, int T, size_t so) {
+        if (cur_visit < 0 || cur_visit >= 128) {
+            LLAMA_LOG_ERROR("%s: IKF_KV_SPILL: visit %d outside the 128 flag words of a step\n", __func__, cur_visit);
+            return false;
+        }
+        const int sub = pp_on ? (pp_cur & 1) : 0;
+        const unsigned vi = (unsigned) cur_visit, ofs = vi + 1u;
+        if (api.spill_wait(sp_qf[sub] + vi, tp2_base[0], ofs, tp2_err[0], st) != 0) return false;
+        const size_t rb = kv_row_bytes(l1);
+        ikf_attn_args pa2 = aa;
+        pa2.q = (const float *) sp_qs[sub];
+        pa2.r = (const float *) sp_rs[sub];
+        pa2.sink = nullptr;
+        pa2.gate = nullptr;
+        pa2.prep = nullptr;
+        pa2.k_cache = (const char *) l1.kc_hi + so * (size_t) l1.cap_hi * rb;
+        pa2.v_cache = (const char *) l1.vc_hi + so * (size_t) l1.cap_hi * rb;
+        pa2.cap = l1.cap_hi;
+        pa2.is_swa = 0;
+        pa2.k_lo = spill_c1;
+        pa2.k_hi = 0;
+        pa2.x_acc = nullptr;
+        pa2.x_ml = nullptr;
+        pa2.out = nullptr;
+        if (!api.attn_partial(&pa2, T, l1.cap_hi, (float *) sp_pa[sub], (float *) sp_pm[sub], st)) return false;
+        return api.spill_signal(sp_pf[sub] + vi, tp2_base[0], ofs, st) == 0;
+    }
+
     float * layer(int slot, int ip, float * X, float * Z, int T, const float * msg, const loop_layer * lp, int tap = -1) {
         const Layer & l = L[slot];
+        if (!pipe_assert(slot)) IKF_FAIL_NULL;
+        const size_t cseq = cseq_of(slot);
+        float * const conv_dev = arenas[owner_dev[slot]].conv;
         const bool swa = l.swa;
+        // IKF_KV_SPILL: full layers of a spill batch; sp_d1 = device 1's prep / part1 / part2, sp_d0 = device 0's partial
+        const bool sp_full = cur_spill && !swa;
+        const bool sp_d1 = sp_full && view == 1;
+        const bool sp_d0 = sp_full && view == 0;
         const int nq = swa ? 1 : 3;
         const int nh = l.n_head, nkv = l.n_head_kv, hd = l.hd, nr = l.n_rel, nk = l.nk;
         const bool push = ip % block == 0;
@@ -1142,12 +4999,56 @@ struct llama_inkling_fast::impl {
         const bool f1 = T <= std::min(fuse_t, ikf_t_fast());
         // per-sequence state: decode-size batches index it on device through MS, larger ones are one host sequence
         const bool use_ms = T <= ikf_t_fast();
+        // IKF_WIRE_EMU: by phase (prefill = !use_ms, decode = use_ms). attn scope: full layers, q rows and attn output of
+        // the remote q heads. all scope: every layer, attention / MoE inputs and outputs (the wire_all blocks below).
+        const int wire_ph = ikf_wire_phase();
+        const bool wire_pf  = ikf_wire_codec() > 0 && (wire_ph == 2 || (wire_ph == 0 ? !use_ms : use_ms));
+        const bool wire_all = wire_pf && ikf_wire_scope() == 1;
+        const bool wire_att = wire_pf && !wire_all && !swa;
+        const int  wire_q0  = (nkv > 0 ? nh / nkv : 1) * ikf_wire_heads();   // first remote q head
         const int32_t * ms = use_ms ? MS : nullptr;
         const size_t so = use_ms ? 0 : (size_t) cur_seq;
-        float * const lconv = l.conv + so * conv_seq;
-        const size_t kvo = so * (size_t) l.cap * kv_row_bytes(l);
-        void * const lkc = (char *) l.kc + kvo;
-        void * const lvc = (char *) l.vc + kvo;
+        float * const lconv = l.conv + so * cseq;
+        stage_on = diff_active && cur_visit == visit_for_stage();
+        if (stage_on) {   // the visit's inputs that are not weights (weights: the checksums)
+            diff_stage("conv", lconv, 1, std::min<size_t>(cseq, 4096), false);
+            // a KV LUT is 16 bytes (LUT_BYTES in mt_turbo_fp8_lut_registry.cu): 4 words, not 16
+            diff_stage("lutk", l.lutk, 1, 4, true);
+            diff_stage("lutv", l.lutv, 1, 4, true);
+            diff_stage("arq", l.attn_res_query ? l.attn_res_query->data : nullptr, 1, (size_t) D, false);
+            diff_stage("qq", l.qq, 3, (size_t) D, false);
+            diff_stage("pos", POS, 1, (size_t) T, true);
+            diff_stage("ms", MS, 1, (size_t) 3 * IKF_MS_T, true);
+            diff_stage("tok", TOK, 1, (size_t) T, true);
+            if (msg) diff_stage("msg", msg, 1, (size_t) 4 * D, false);   // this visit's loop message (4 blocks, first row each)
+            if (nb > 0) diff_stage("BS0", BS[0], T, (size_t) D, false);   // first attention-residual block
+            if (api.rt_ptr_device) {
+                LLAMA_LOG_WARN("IKF_PIPE_DIFF visit %d (slot %d) lut devices: k %d v %d, current %d\n", cur_visit, slot,
+                               api.rt_ptr_device(l.lutk), api.rt_ptr_device(l.lutv), api.rt_get_device ? api.rt_get_device() : -1);
+            }
+            if (l.qq && l.attn_res_query) {   // qq rows must be 3x attn_res_query (copied on device 1 through the host)
+                std::vector<float> q3((size_t) 3 * D), a1((size_t) D);
+                const bool ok = api.memcpy(q3.data(), l.qq, q3.size() * sizeof(float), 1, st) == 0 &&
+                                api.memcpy(a1.data(), l.attn_res_query->data, a1.size() * sizeof(float), 1, st) == 0;
+                size_t bad = 0;
+                for (int j = 0; ok && j < 3; ++j) {
+                    bad += std::memcmp(q3.data() + (size_t) j * D, a1.data(), (size_t) D * sizeof(float)) != 0;
+                }
+                LLAMA_LOG_WARN("IKF_PIPE_DIFF visit %d qq vs 3 x attn_res_query: %zu of 3 rows differ\n", cur_visit, bad);
+            }
+        }
+        // IKF_VR_SWASTAGE: SWA visits of a single-sequence prefill chunk use the staging ring (sequence 0, cap_st rows)
+        // (a sub-chunk of <= IKF_MS_T rows reads the MS table, which names cur_seq: the base is biased back by its offset)
+        const bool stg = swa && cur_stage;
+        const int kcap = stg ? l.cap_st : l.cap;
+        const size_t kvo = stg ? 0 : so * (size_t) l.cap * kv_row_bytes(l);
+        const size_t stg_bias = stg && use_ms ? (size_t) cur_seq * (size_t) l.cap_st * kv_row_bytes(l) : 0;
+        void * const lkc = (char *) (stg ? l.stg_k : l.kc) + kvo - stg_bias;
+        void * const lvc = (char *) (stg ? l.stg_v : l.vc) + kvo - stg_bias;
+        if (stage_on) {   // the slot's K / V cache words (sequence 0, first rows)
+            diff_stage("KV.k", lkc, 1, 64, true);
+            diff_stage("KV.v", lvc, 1, 64, true);
+        }
 
         if (pend.on && pend.out != X && !flush_pend()) IKF_FAIL_NULL;
 
@@ -1155,8 +5056,27 @@ struct llama_inkling_fast::impl {
         const bool shared_in = swa && !msg;
         float * in[3] = { N0, shared_in ? N0 : N1, shared_in ? N0 : N2 };
         bool pushed = false;   // block push already stored by a fused mix
+        bool serial_proj = false;   // IKF_CTRL_SERIAL: the q / k / v projections ran with their controllers (no dense below)
+        // IKF_CTRL_SERIAL: projection group i (0 q, 1 k, 2 v) of the normed input inp, run right after its controller
+        auto serial_group = [&](int i, const float * inp) -> bool {
+            ikf_seg gs[4];
+            int gn = 0;
+            if (i == 0) {   // q group: wq, attn_rel, attn_sink, wqkv_gate (input 0)
+                gs[gn++] = seg(l.wq, nh * hd, D, inp, D, Qr, nh * hd);
+                gs[gn++] = seg(l.attn_rel, nr * nh, D, inp, D, Rr, nr * nh);
+                gs[gn++] = seg(l.attn_sink_proj, nh, D, inp, D, SK, nh);
+                gs[gn++] = seg(l.wqkv_gate, nh * hd, D, inp, D, G, nh * hd);
+            } else if (i == 1) {   // k group: wk, k conv (input 1)
+                gs[gn++] = seg(l.wk, nkv * hd, D, inp, D, Kr, nkv * hd);
+                if (!swa) gs[gn++] = seg(l.attn_k_conv_proj, nconv * nkv, D, inp, D, KD, nconv * nkv);
+            } else {   // v group: wv, v conv (input 2)
+                gs[gn++] = seg(l.wv, nkv * hd, D, inp, D, Vr, nkv * hd);
+                if (!swa) gs[gn++] = seg(l.attn_v_conv_proj, nconv * nkv, D, inp, D, VD, nconv * nkv);
+            }
+            return dense(gs, gn, T);
+        };
         // the block push copies this visit's input: fused into the mix when the input is pending (decode)
-        float * push_dst = (push && nb < IKF_MAX_STATES - 1) ? BS[nb] : nullptr;
+        float * push_dst = (push && nb < bs_n - 1) ? BS[nb] : nullptr;
         if (l.attn_res_query) {
             const float * states[IKF_MAX_STATES];
             int ns = 0;
@@ -1172,14 +5092,37 @@ struct llama_inkling_fast::impl {
                     norms[1] = (const float *) l.attn_k_inp_norm->data;
                     norms[2] = (const float *) l.attn_v_inp_norm->data;
                 }
-                if (fuse) {
+                if (ctrl_serial && T > IKF_MS_T && !swa) {
+                    // IKF_CTRL_SERIAL: the q / k / v inputs one at a time (mix_rms of query i into N0), each with its group
+                    serial_proj = true;
+                    if (!flush_pend()) IKF_FAIL_NULL;
+                    static const bool n16_env_m = [] { const char * e = std::getenv("IKF_NORM16"); return !e || std::atoi(e) != 0; }();
+                    const bool n16 = n16_env_m && pair16_on(T) && !wire_all;
+                    for (int i = 0; i < 3; ++i) {
+                        float * const nn[1] = { n16 ? (float *) ((uintptr_t) N0 | 1u) : N0 };
+                        const float * nw[1] = { norms[i] };
+                        if (!api.mix_rms(states, ns, q_query + (size_t) i * D, 1, nullptr, nn, nw, eps, T, D, st)) IKF_FAIL_NULL;
+                        const float * inp = n16 ? (const float *) ((uintptr_t) N0 | 1u) : N0;
+                        if (wire_all && !wire_rt(N0, T, D, D)) IKF_FAIL_NULL;
+                        if (!serial_group(i, inp)) IKF_FAIL_NULL;
+                    }
+                } else if (fuse) {
                     pushed = push && push_dst;
                     if (!post_mix_pend(states, ns, q_query, nq, nullptr, nullptr, nullptr, normed, norms,
                                        push ? push_dst : nullptr)) IKF_FAIL_NULL;
                 } else {
                     if (!flush_pend()) IKF_FAIL_NULL;
-                    if (!api.mix_rms(states, ns, q_query, nq, nullptr, normed, norms, eps, T, D, st)) {
+                    // G101 norm16 for the plain mix: the q/k/v normed rows as bf16 (tag), read by the projections only
+                    static const bool n16_env = [] { const char * e = std::getenv("IKF_NORM16"); return !e || std::atoi(e) != 0; }();
+                    const size_t td = (size_t) T * D;
+                    const bool mn16 = n16_env && pair16_on(T) && !wire_all && N1 == N0 + td && N2 == N0 + 2 * td;
+                    float * normed16[3];
+                    for (int j = 0; j < 3; ++j) normed16[j] = mn16 ? (float *) ((uintptr_t) normed[j] | 1u) : normed[j];
+                    if (!api.mix_rms(states, ns, q_query, nq, nullptr, normed16, norms, eps, T, D, st)) {
                         IKF_FAIL_NULL;
+                    }
+                    if (mn16) {
+                        for (int j = 0; j < 3; ++j) in[j] = (float *) ((uintptr_t) in[j] | 1u);
                     }
                 }
             } else {
@@ -1191,20 +5134,63 @@ struct llama_inkling_fast::impl {
                     swa ? (const float *) l.attn_norm->data : (const float *) l.attn_k_inp_norm->data,
                     swa ? (const float *) l.attn_norm->data : (const float *) l.attn_v_inp_norm->data,
                 };
-                if (fuse) {
+                // IKF_CTRL_SERIAL (T > IKF_MS_T, so never fused: f1): each controller is mixed, controlled and projected
+                // in turn (its raw mix and pair rows in M0 / PAIR), then the projection group of its input follows.
+                if (ctrl_serial && T > IKF_MS_T) {
+                    serial_proj = true;
+                    if (!flush_pend()) IKF_FAIL_NULL;
+                    static const bool n16_env_s = [] { const char * e = std::getenv("IKF_NORM16"); return !e || std::atoi(e) != 0; }();
+                    const size_t td = (size_t) T * D;
+                    const bool n16 = n16_env_s && pair16_on(T) && !wire_all;   // N is one buffer here (no stride check)
+                    float * const mixed1[1] = { M0 };
+                    for (int i = 0; i < 3; ++i) {
+                        const float * msg_i = msg + (size_t) i * td;
+                        if (!api.mix_pair(states, ns, qq + (size_t) i * D, 1, msg_i, mixed1, pair_out(T), T, D, st)) IKF_FAIL_NULL;
+                        want_n16 = n16;
+                        got_n16 = false;
+                        if (!control(M0, msg_i, *lp, i, norms[i], N0, T, true)) IKF_FAIL_NULL;
+                        want_n16 = false;
+                        const float * inp = N0;
+                        if (got_n16) inp = (const float *) ((uintptr_t) N0 | 1u);
+                        got_n16 = false;
+                        if (wire_all && !wire_rt(N0, T, D, D)) IKF_FAIL_NULL;
+                        if (!serial_group(i, inp)) IKF_FAIL_NULL;
+                    }
+                    want_n16 = false;
+                } else if (fuse) {
                     pushed = push && push_dst;
                     if (!post_mix_pend(states, ns, qq, 3, msg, mixed, PAIR, nullptr, nullptr,
                                        push ? push_dst : nullptr)) IKF_FAIL_NULL;
                 } else {
                     if (!flush_pend()) IKF_FAIL_NULL;
-                    if (!api.mix_pair(states, ns, qq, 3, msg, mixed, PAIR, T, D, st)) IKF_FAIL_NULL;
+                    if (!api.mix_pair(states, ns, qq, 3, msg, mixed, pair_out(T), T, D, st)) IKF_FAIL_NULL;
                 }
                 // block push of this visit's input (X is unchanged until the visit output): folded into the fused
                 // controller launch when IKF_CTRL_FUSED is on, else copied after it (same order as the push below)
-                const bool cp_fold = push && !pushed && nb < IKF_MAX_STATES - 1 && ctrl_fused_on;
+                const bool cp_fold = push && !pushed && nb < bs_n - 1 && ctrl_fused_on;
                 if (cp_fold) { cp_src = X; cp_dst = BS[nb]; cp_n = (int64_t) T * D; }
-                if (!control_qkv(M0, msg, *lp, norms, swa, N0, T, true)) {
+                {
+                    static const bool n16_env = [] { const char * e = std::getenv("IKF_NORM16"); return !e || std::atoi(e) != 0; }();
+                    const size_t td = (size_t) T * D;
+                    want_n16 = n16_env && pair16_on(T) && !wire_all && N1 == N0 + td && N2 == N0 + 2 * td;
+                    got_n16 = false;
+                }
+                const bool qkv_ok = serial_proj || control_qkv(M0, msg, *lp, norms, swa, N0, T, true);
+                want_n16 = false;
+                if (!qkv_ok) {
                     IKF_FAIL_NULL;
+                }
+                if (got_n16) {   // bf16 rows: the projection inputs below read them through the tag
+                    for (int j = 0; j < 3; ++j) in[j] = (float *) ((uintptr_t) in[j] | 1u);
+                    got_n16 = false;
+                }
+                for (int j = 0; !serial_proj && j < 3; ++j) {   // the q / k / v controller pieces of the traced visit (stage_on guards)
+                    diff_stage("M0", M0 + (size_t) j * T * D, 1, (size_t) D, false);
+                    diff_stage("PAIR", PAIR + (size_t) 2 * j * T * D, 1, (size_t) D, false);
+                    diff_stage("GT", GT + (size_t) j * T * gate_rank, 1, (size_t) gate_rank, false);
+                    diff_stage("GA", GA + (size_t) j * T * D, 1, (size_t) D, false);
+                    diff_stage("GF", GF + (size_t) j * T * D, 1, (size_t) D, false);
+                    diff_stage("N", N0 + (size_t) j * T * D, 1, (size_t) D, false);
                 }
                 if (cp_dst && !cp_done && api.memcpy(cp_dst, cp_src, (size_t) cp_n * sizeof(float), 2, st) != 0) {
                     IKF_FAIL_NULL;
@@ -1218,22 +5204,45 @@ struct llama_inkling_fast::impl {
             // prelude layer 0: no attention-residual mix, plain RMSNorm of the stream
             if (!flush_pend()) IKF_FAIL_NULL;
             const float * nw0 = (const float *) (swa ? l.attn_norm : l.attn_q_inp_norm)->data;
-            if (fuse_cp && push_dst && api.rmsnorm_cp) {
+            if (ctrl_serial && T > IKF_MS_T && !swa) {
+                // IKF_CTRL_SERIAL: the three input norms of the stream one at a time into N0, each with its group (the
+                // block push is the trailing copy below: pushed stays false)
+                serial_proj = true;
+                const float * pn[3] = { (const float *) l.attn_q_inp_norm->data, (const float *) l.attn_k_inp_norm->data,
+                                        (const float *) l.attn_v_inp_norm->data };
+                for (int i = 0; i < 3; ++i) {
+                    if (!api.rmsnorm(X, pn[i], N0, T, D, eps, st)) IKF_FAIL_NULL;
+                    if (wire_all && !wire_rt(N0, T, D, D)) IKF_FAIL_NULL;
+                    if (!serial_group(i, N0)) IKF_FAIL_NULL;
+                }
+            } else if (fuse_cp && push_dst && api.rmsnorm_cp) {
                 // IKF_FUSE: the block push of this visit (a copy of X) is written by the first norm launch
                 if (!api.rmsnorm_cp(X, nw0, N0, T, D, eps, push_dst, st)) IKF_FAIL_NULL;
                 pushed = true;
             } else if (!api.rmsnorm(X, nw0, N0, T, D, eps, st)) {
                 IKF_FAIL_NULL;
             }
-            if (!swa) {
+            if (!swa && !serial_proj) {
                 if (!api.rmsnorm(X, (const float *) l.attn_k_inp_norm->data, N1, T, D, eps, st)) IKF_FAIL_NULL;
                 if (!api.rmsnorm(X, (const float *) l.attn_v_inp_norm->data, N2, T, D, eps, st)) IKF_FAIL_NULL;
             }
         }
 
+        diff_stage("N0", N0, T, (size_t) D, false);
+        if (!serial_proj) {
+            diff_stage("N1", N1, T, (size_t) D, false);
+            diff_stage("N2", N2, T, (size_t) D, false);
+        }
+        // IKF_WIRE_EMU all: attention block input (distinct buffers only: a shared SWA input is one buffer)
+        if (wire_all && !serial_proj) {
+            if (!wire_rt(in[0], T, D, D)) IKF_FAIL_NULL;
+            if (in[1] != in[0] && !wire_rt(in[1], T, D, D)) IKF_FAIL_NULL;
+            if (in[2] != in[0] && in[2] != in[1] && !wire_rt(in[2], T, D, D)) IKF_FAIL_NULL;
+        }
+
         // layer-input tap: the stream entering this visit. Materialized here on every path (the fused mix above writes
         // the pending post conv into X), so the copy is ordered after it on the stream.
-        if (tap >= 0 && api.memcpy(tap_buf(tap), X, (size_t) T * D * sizeof(float), 2, st) != 0) IKF_FAIL_NULL;
+        if (tap >= 0 && !(tp2 && view == 1) && !tap_push(tap_buf(tap), X, (size_t) T * D * sizeof(float))) IKF_FAIL_NULL;
 
         ikf_seg segs[8];
         int ns = 0;
@@ -1241,23 +5250,33 @@ struct llama_inkling_fast::impl {
         segs[ns++] = seg(l.attn_rel, nr * nh, D, in[0], D, Rr, nr * nh);
         segs[ns++] = seg(l.attn_sink_proj, nh, D, in[0], D, SK, nh);
         segs[ns++] = seg(l.wqkv_gate, nh * hd, D, in[0], D, G, nh * hd);
+        // G98: prefill (T > IKF_MS_T) groups the segments by input (k, k conv | v, v conv) so dense() converts each input to bf16
+        // once (it reuses only a consecutive same input); decode keeps the old order. Independent outputs: same values.
+        static const bool qkv_group = [] { const char * e = std::getenv("IKF_QKV_GROUP"); return !e || std::atoi(e) != 0; }();
+        if (qkv_group && !swa && T > IKF_MS_T && !dchunk) {   // not the T <= 32 qkv_prep path below (positional segs[4..7])
+            segs[ns++] = seg(l.wk, nkv * hd, D, in[1], D, Kr, nkv * hd);
+            segs[ns++] = seg(l.attn_k_conv_proj, nconv * nkv, D, in[1], D, KD, nconv * nkv);
+            segs[ns++] = seg(l.wv, nkv * hd, D, in[2], D, Vr, nkv * hd);
+            segs[ns++] = seg(l.attn_v_conv_proj, nconv * nkv, D, in[2], D, VD, nconv * nkv);
+        } else {
         segs[ns++] = seg(l.wk, nkv * hd, D, in[1], D, Kr, nkv * hd);
         segs[ns++] = seg(l.wv, nkv * hd, D, in[2], D, Vr, nkv * hd);
         if (!swa) {
             segs[ns++] = seg(l.attn_k_conv_proj, nconv * nkv, D, in[1], D, KD, nconv * nkv);
             segs[ns++] = seg(l.attn_v_conv_proj, nconv * nkv, D, in[2], D, VD, nconv * nkv);
         }
-        const bool fold_kv = rec_steps && conv_kv;   // IKF_CSFOLD: the prep below writes the K / V steps
+        }
+        const bool fold_kv = rec_steps && conv_kv && !sp_full;   // IKF_CSFOLD: the prep below writes the K / V steps (not on spill visits)
         ikf_attn_prep_args pa {};
         pa.q = Qr; pa.k = Kr; pa.v = Vr; pa.r = Rr;
         pa.kdyn = swa ? nullptr : KD; pa.vdyn = swa ? nullptr : VD;
         pa.k_conv_w = (const float *) l.attn_k_conv->data; pa.v_conv_w = (const float *) l.attn_v_conv->data;
         pa.q_clip_w = (const float *) l.attn_q_clip->data; pa.rel_clip_w = (const float *) l.attn_rel_clip->data;
         pa.conv_state = lconv;
-        pa.k_cache = lkc; pa.v_cache = lvc; pa.cap = l.cap; pa.is_swa = swa ? 1 : 0;
-        pa.ms = ms; pa.conv_seq = conv_seq;
-        pa.cs = fold_kv ? steps_all + (size_t) slot * conv_elems : nullptr;
-        pa.cs_seq = (size_t) n_tok * conv_seq; pa.cs_step = conv_seq;
+        pa.k_cache = lkc; pa.v_cache = lvc; pa.cap = kcap; pa.is_swa = swa ? 1 : 0;
+        pa.ms = ms; pa.conv_seq = cseq;
+        pa.cs = fold_kv ? steps_at(slot) : nullptr;
+        pa.cs_seq = (size_t) n_tok * cseq; pa.cs_step = cseq;
         pa.kv_fmt = kv_fmt; pa.k_lut = l.lutk; pa.v_lut = l.lutv; pa.kv_tmp = kvtmp;
         pa.pos = POS;
         pa.q_out = Qo; pa.r_out = Ro;
@@ -1268,8 +5287,15 @@ struct llama_inkling_fast::impl {
         static const int kv_rot = [] { const char * e = std::getenv("IKF_KV_ROT"); return e ? std::atoi(e) : 0; }();
         pa.kv_rot = (kv_fmt == IKF_KV_ML8_4) ? kv_rot : 0;
         pa.kv_sc = kv_sc;
+        if (sp_d1) {   // IKF_KV_SPILL: full-layer rows p >= spill_c1 are written to device 0 (biased per sequence offset)
+            pa.c1 = spill_c1;
+            pa.k_hi_cache = (char *) l.kc_hi + so * (size_t) l.cap_hi * kv_row_bytes(l);
+            pa.v_hi_cache = (char *) l.vc_hi + so * (size_t) l.cap_hi * kv_row_bytes(l);
+            pa.cap_hi = l.cap_hi;
+        }
         // IKF_ATT_PREPFOLD: ikf_attn runs the prep (folded into its seg kernel, or as its own launch)
         static const bool pf_env = [] { const char * e = std::getenv("IKF_ATT_PREPFOLD"); return e && std::atoi(e) != 0; }();
+        const bool pfold_on = pf_env && !sp_full;   // IKF_KV_SPILL visits: the prep runs as its own launch (c1 routing / split attention)
 
         // IKF_QKV_PREP=1: the qkv segments in ONE WMMA launch, ordered [KD, VD, rel, k, v, q, sink, gate] (the prep inputs
         // first), with the attention prep folded in (ikf_qkv_prep: the block completing a head runs its prep). The small
@@ -1283,7 +5309,7 @@ struct llama_inkling_fast::impl {
         }();
         static const bool route_old_q = [] { const char * e = std::getenv("IKF_VERIFY_ROUTE_OLD"); return e && std::atoi(e) == 1; }();
         bool qkv_done = false;
-        if (qkv_mode > 0 && T > 16 && T <= 32 && dchunk && !route_old_q && use_ms && !(rec_steps && !fold_kv) && !pf_env &&
+        if (qkv_mode > 0 && T > 16 && T <= 32 && dchunk && !route_old_q && use_ms && !(rec_steps && !fold_kv) && !pfold_on && !sp_full &&
                 api.gemv_wmma && api.qkv_prep && slot != dump_slot()) {
             ikf_seg qs[8];
             int qb[8], qr[8], nq = 0;
@@ -1307,7 +5333,17 @@ struct llama_inkling_fast::impl {
             }
         }
         if (!qkv_done) {
-            if (!dense(segs, ns, T)) IKF_FAIL_NULL;
+            if (!serial_proj && !dense(segs, ns, T)) IKF_FAIL_NULL;
+            diff_stage("Qr", Qr, T, (size_t) nh * hd, false);
+            diff_stage("Kr", Kr, T, (size_t) nkv * hd, false);
+            diff_stage("Vr", Vr, T, (size_t) nkv * hd, false);
+            diff_stage("Rr", Rr, T, (size_t) nr * nh, false);
+            diff_stage("SK", SK, T, (size_t) nh, false);
+            diff_stage("G", G, T, (size_t) nh * hd, false);
+            if (!swa) {
+                diff_stage("KD", KD, T, (size_t) nconv * nkv, false);
+                diff_stage("VD", VD, T, (size_t) nconv * nkv, false);
+            }
             if (rec_steps && !fold_kv) {
                 if (conv2_on) {
                     if (!rec_conv2(slot, Kr, Vr, nkv * hd, lconv, T)) IKF_FAIL_NULL;
@@ -1316,18 +5352,29 @@ struct llama_inkling_fast::impl {
                     IKF_FAIL_NULL;
                 }
             }
-            if (!pf_env && !api.attn_prep(&pa, T, st)) IKF_FAIL_NULL;
+            if (!pfold_on && !api.attn_prep(&pa, T, st)) IKF_FAIL_NULL;
+            diff_stage("Qo", Qo, T, (size_t) nh * hd, false);
+            diff_stage("Ro", Ro, T, (size_t) nr * nh, false);
         }
         kv_dump(slot, T, nkv * hd);
         if (slot == dump_slot()) { dump("N0", 0, slot, N0, T); dump("N1", 0, slot, N1, T); dump("N2", 0, slot, N2, T); dump("Qo", 0, 0, Qo, T, nh * hd); dump("Ro", 0, 0, Ro, T, nh * nr); dump("SK", 0, 0, SK, T, nh); if (kv_fmt == IKF_KV_BF16) { dump_bf16("Kc", slot, (const uint16_t *) l.kc, T, nkv * hd); dump_bf16("Vc", slot, (const uint16_t *) l.vc, T, nkv * hd); } }
 
+        // IKF_WIRE_EMU attn: remote q heads of Qo (after the prep, before attention)
+        if (wire_att && wire_q0 < nh) {
+            if (pf_env) {
+                LLAMA_LOG_ERROR("%s: IKF_WIRE_EMU does not support IKF_ATT_PREPFOLD\n", __func__);
+                IKF_FAIL_NULL;
+            }
+            if (!wire_rt(Qo + (size_t) wire_q0 * hd, T, nh * hd, (nh - wire_q0) * hd)) IKF_FAIL_NULL;
+        }
+
         ikf_attn_args aa {};
         aa.q = Qo; aa.r = Ro; aa.sink = SK; aa.gate = G;
         aa.rel_bias = (const float *) l.attn_rel_bias->data;
-        aa.k_cache = lkc; aa.v_cache = lvc; aa.cap = l.cap; aa.is_swa = swa ? 1 : 0;
+        aa.k_cache = lkc; aa.v_cache = lvc; aa.cap = kcap; aa.is_swa = swa ? 1 : 0;
         aa.ms = ms; aa.multi = (use_ms && (cur_multi || T > 16)) ? 1 : 0;   // T > 16: per-token decode kernels (no WMMA verify kernel past 16)
-        aa.seg_all = (use_ms && cur_segall) ? 1 : 0;
-        aa.prep = pf_env ? (const void *) &pa : nullptr;
+        aa.seg_all = (use_ms && cur_segall && !sp_full) ? 1 : 0;   // IKF_ATT_FUSE: not on spill visits
+        aa.prep = pfold_on ? (const void *) &pa : nullptr;
         aa.kv_fmt = kv_fmt; aa.k_lut = l.lutk; aa.v_lut = l.lutv; aa.kv_sc = kv_sc;
         aa.window = swa ? n_swa : n_ctx;
         aa.extent = swa ? n_swa : n_extent_full;
@@ -1335,14 +5382,40 @@ struct llama_inkling_fast::impl {
         aa.n_head = nh; aa.n_head_kv = nkv; aa.hd = hd; aa.n_rel = nr;
         aa.scale = 1.0f / std::sqrt((float) hd);
         aa.ws = ws_att; aa.ws_bytes = ws_att_bytes;
-        if (!api.attn(&aa, T, l.cap, st)) IKF_FAIL_NULL;
+        // IKF_VR_WSATT (see create): full-attention prefill in row slices. The plan of a full layer depends on n_kv only and
+        // every row is independent (per-row pos / q / r / sink / gate / out), so slice rows [r0, r0 + Ts) give the same bits.
+        // The prep (pf_env) runs once per call over all rows, so slicing is not used with it; multi-sequence batches neither.
+        static const bool vr_wsatt = [] { const char * e = std::getenv("IKF_VR_WSATT"); return e && std::atoi(e) != 0; }();
+        if (sp_d1) {
+            if (!spill_d1_attn(aa, l, Qo, Ro, T)) IKF_FAIL_NULL;
+        } else if (vr_wsatt && !swa && !pfold_on && !aa.multi && !aa.ms && T > vr_attrows()) {
+            const int R = vr_attrows();
+            for (int r0 = 0; r0 < T; r0 += R) {
+                const int Ts = std::min(R, T - r0);
+                ikf_attn_args b = aa;
+                b.q = Qo + (size_t) r0 * nh * hd;
+                b.r = Ro + (size_t) r0 * nh * nr;
+                b.sink = SK + (size_t) r0 * nh;
+                b.gate = G + (size_t) r0 * nh * hd;
+                b.pos = POS + r0;
+                b.out = ATT + (size_t) r0 * nh * hd;
+                if (!api.attn(&b, Ts, kcap, st)) IKF_FAIL_NULL;
+            }
+        } else if (!api.attn(&aa, T, kcap, st)) {
+            IKF_FAIL_NULL;
+        }
+        // IKF_KV_SPILL, device 0: partial of device 1's heads over the spill rows, merged on device 1 (its part2)
+        if (sp_d0 && !spill_d0_partial(aa, wdev1.L[(size_t) slot], T, so)) IKF_FAIL_NULL;
+        diff_stage("ATT", ATT, T, (size_t) nh * hd, false);
+        // IKF_WIRE_EMU attn: remote q heads of the attention output (before attn_output)
+        if (wire_att && wire_q0 < nh && !wire_rt(ATT + (size_t) wire_q0 * hd, T, nh * hd, (nh - wire_q0) * hd)) IKF_FAIL_NULL;
 
         ikf_seg wo = seg(l.wo, D, nh * hd, ATT, nh * hd, WO, D);
         if (slot == dump_slot()) dump("ATT", 0, 0, ATT, T, nh * hd);
 
         // block push: the first layer of a block stores its input and drops the residual
         if (push) {
-            if (nb >= IKF_MAX_STATES - 1) {
+            if (nb >= bs_n - 1) {
                 LLAMA_LOG_ERROR("%s: too many attention-residual blocks for the fast path\n", __func__);
                 IKF_FAIL_NULL;
             }
@@ -1359,7 +5432,7 @@ struct llama_inkling_fast::impl {
         const float * fmsg = msg ? msg + (size_t) 3 * T * D : nullptr;
         // IKF_CONV_FOLD: the WO steps are written by the post mix below (f1 only); the other paths record them here
         const bool fold_wo = rec_steps && conv_fold && f1;
-        float * const wo_cs = fold_wo ? steps_all + (size_t) slot * conv_elems : nullptr;
+        float * const wo_cs = fold_wo ? steps_at(slot) : nullptr;
         // IKF_WO_PMA: the WO GEMV runs inside the post conv + mix below (no WO dense launch). -1: not supported for this
         // shape (nothing launched), the dense WO and the plain post mix run as before.
         bool wo_done = false;
@@ -1367,7 +5440,7 @@ struct llama_inkling_fast::impl {
         // plain path as usual, and log the max abs difference of Y, the mix outputs and the conv history.
         static const bool pma_check = [] { const char * e = std::getenv("IKF_WO_PMA_CHECK"); return e && std::atoi(e) == 1; }();
         bool pma_cmp = false;
-        const size_t conv_bytes = (size_t) n_seq * conv_seq * sizeof(float);
+        const size_t conv_bytes = (size_t) n_seq * cseq * sizeof(float);
         static float *pc_cs0 = nullptr, *pc_csp = nullptr, *pc_y = nullptr, *pc_a = nullptr, *pc_b = nullptr;
         const bool pma_chk_t = pma_check && T >= 4 && T <= 32;   // the WO_PMA route needs T >= 4 (eager with IKF_GRAPH_MULTI=0)
         if (pma_chk_t && wo_pma && !pc_cs0) {
@@ -1377,20 +5450,20 @@ struct llama_inkling_fast::impl {
             pc_a = (float *) api.rt_malloc((size_t) 32 * D * sizeof(float));
             pc_b = (float *) api.rt_malloc((size_t) 3 * 32 * 2 * D * sizeof(float));
         }
-        if (wo_pma && f1 && slot != dump_slot() && (!rec_steps || fold_wo)) {
-            if (pma_chk_t) api.memcpy(pc_cs0, conv_all, conv_bytes, 2, st);
+        if (wo_pma && f1 && !wire_all && slot != dump_slot() && (!rec_steps || fold_wo)) {
+            if (pma_chk_t) api.memcpy(pc_cs0, conv_dev, conv_bytes, 2, st);
             int fr;
             if (!msg) {
                 float * normed[1] = { NF };
                 const float * nw[1] = { (const float *) l.ffn_norm->data };
                 fr = api.wo_post_mix(&wo, 1, WO, (const float *) l.attn_post_conv->data, lconv, 2 * nk, nsconv, nconv,
                                      push ? nullptr : X, Y, nullptr, fstates, nst, fq, 1, nullptr, nullptr, normed, nw,
-                                     nullptr, eps, ms, conv_seq, T, D, wo_cs, (size_t) n_tok * conv_seq, conv_seq, st);
+                                     nullptr, eps, ms, cseq, T, D, wo_cs, (size_t) n_tok * cseq, cseq, st);
             } else {
                 float * mixed[1] = { MF };
                 fr = api.wo_post_mix(&wo, 1, WO, (const float *) l.attn_post_conv->data, lconv, 2 * nk, nsconv, nconv,
                                      push ? nullptr : X, Y, nullptr, fstates, nst, fq, 1, fmsg, mixed, nullptr, nullptr,
-                                     PAIR, eps, ms, conv_seq, T, D, wo_cs, (size_t) n_tok * conv_seq, conv_seq, st);
+                                     PAIR, eps, ms, cseq, T, D, wo_cs, (size_t) n_tok * cseq, cseq, st);
             }
             if (fr == 0) IKF_FAIL_NULL;
             wo_done = fr > 0;
@@ -1399,16 +5472,21 @@ struct llama_inkling_fast::impl {
                 if (!msg) api.memcpy(pc_a, NF, (size_t) T * D * sizeof(float), 2, st);
                 else { api.memcpy(pc_a, MF, (size_t) T * D * sizeof(float), 2, st);
                        api.memcpy(pc_b, PAIR, (size_t) T * 2 * D * sizeof(float), 2, st); }
-                api.memcpy(pc_csp, conv_all, conv_bytes, 2, st);
-                api.memcpy(conv_all, pc_cs0, conv_bytes, 2, st);   // restore: the plain path runs on the same state
+                api.memcpy(pc_csp, conv_dev, conv_bytes, 2, st);
+                api.memcpy(conv_dev, pc_cs0, conv_bytes, 2, st);   // restore: the plain path runs on the same state
                 wo_done = false;
                 pma_cmp = true;
             }
         }
         if (!wo_done) {
             if (!dense(&wo, 1, T)) IKF_FAIL_NULL;
+            diff_stage("WO", WO, T, (size_t) D, false);
             if (slot == dump_slot()) dump("WO", 0, 0, WO, T);
         }
+        // IKF_TP=2: this card's heads gave a partial attention output projection; both cards continue with the sum
+        if (tp2 && !tp2_xchg(0, WO, T)) IKF_FAIL_NULL;
+        // IKF_WIRE_EMU all: attention block output before the residual (post conv) add
+        if (wire_all && !wire_rt(WO, T, D, D)) IKF_FAIL_NULL;
         if (rec_steps && !fold_wo && !rec_conv(slot, WO, D, D, 2 * nk, lconv, T)) IKF_FAIL_NULL;
         if (f1) {
             // post conv of the attention output (WO -> Y) fused with the FFN mix
@@ -1418,10 +5496,10 @@ struct llama_inkling_fast::impl {
                 const bool ok = wo_done ? true : wo_cs
                     ? api.post_mix_cs(WO, (const float *) l.attn_post_conv->data, lconv, 2 * nk, nsconv, nconv,
                                       push ? nullptr : X, Y, nullptr, fstates, nst, fq, 1, nullptr, nullptr, normed, nw,
-                                      nullptr, eps, ms, conv_seq, T, D, wo_cs, (size_t) n_tok * conv_seq, conv_seq, st)
+                                      nullptr, eps, ms, cseq, T, D, wo_cs, (size_t) n_tok * cseq, cseq, st)
                     : api.post_mix(WO, (const float *) l.attn_post_conv->data, lconv, 2 * nk, nsconv, nconv,
                                    push ? nullptr : X, Y, nullptr, fstates, nst, fq, 1, nullptr, nullptr, normed, nw,
-                                   nullptr, eps, ms, conv_seq, T, D, st);
+                                   nullptr, eps, ms, cseq, T, D, st);
                 if (!ok) {
                     IKF_FAIL_NULL;
                 }
@@ -1430,10 +5508,10 @@ struct llama_inkling_fast::impl {
                 const bool ok = wo_done ? true : wo_cs
                     ? api.post_mix_cs(WO, (const float *) l.attn_post_conv->data, lconv, 2 * nk, nsconv, nconv,
                                       push ? nullptr : X, Y, nullptr, fstates, nst, fq, 1, fmsg, mixed, nullptr, nullptr,
-                                      PAIR, eps, ms, conv_seq, T, D, wo_cs, (size_t) n_tok * conv_seq, conv_seq, st)
+                                      PAIR, eps, ms, cseq, T, D, wo_cs, (size_t) n_tok * cseq, cseq, st)
                     : api.post_mix(WO, (const float *) l.attn_post_conv->data, lconv, 2 * nk, nsconv, nconv,
                                    push ? nullptr : X, Y, nullptr, fstates, nst, fq, 1, fmsg, mixed, nullptr, nullptr,
-                                   PAIR, eps, ms, conv_seq, T, D, st);
+                                   PAIR, eps, ms, cseq, T, D, st);
                 if (!ok) {
                     IKF_FAIL_NULL;
                 }
@@ -1441,7 +5519,7 @@ struct llama_inkling_fast::impl {
             }
         } else {
             if (!api.post_conv(WO, (const float *) l.attn_post_conv->data, lconv, 2 * nk, nsconv, nconv,
-                               push ? nullptr : X, Y, ms, conv_seq, T, D, st)) {
+                               push ? nullptr : X, Y, ms, cseq, T, D, st)) {
                 IKF_FAIL_NULL;
             }
             if (!msg) {
@@ -1450,7 +5528,7 @@ struct llama_inkling_fast::impl {
                 if (!api.mix_rms(fstates, nst, fq, 1, nullptr, normed, nw, eps, T, D, st)) IKF_FAIL_NULL;
             } else {
                 float * mixed[1] = { MF };
-                if (!api.mix_pair(fstates, nst, fq, 1, fmsg, mixed, PAIR, T, D, st)) IKF_FAIL_NULL;
+                if (!api.mix_pair(fstates, nst, fq, 1, fmsg, mixed, pair_out(T), T, D, st)) IKF_FAIL_NULL;
                 if (!control(MF, fmsg, *lp, 3, (const float *) l.ffn_norm->data, NF, T, true)) IKF_FAIL_NULL;
             }
         }
@@ -1469,25 +5547,51 @@ struct llama_inkling_fast::impl {
             const auto dy = maxdiff(pc_y, Y, (size_t) T * D);
             const auto da = maxdiff(pc_a, msg ? MF : NF, (size_t) T * D);
             const auto db = msg ? maxdiff(pc_b, PAIR, (size_t) T * 2 * D) : std::make_pair(0.0f, (size_t) 0);
-            const auto dc = maxdiff(pc_csp, conv_all, (size_t) n_seq * conv_seq);
+            const auto dc = maxdiff(pc_csp, conv_dev, (size_t) n_seq * cseq);
             if (n_cmp++ < 24)
                 LLAMA_LOG_WARN("IKF_WO_PMA_CHECK slot %d T %d msg %d: Y %.3g@%zu | %s %.3g@%zu | PAIR %.3g@%zu | conv %.3g@%zu\n",
                                slot, T, msg ? 1 : 0, dy.first, dy.second, msg ? "MF" : "NF", da.first, da.second,
                                db.first, db.second, dc.first, dc.second);
         }
+        // IKF_WIRE_EMU all: MoE block input (router and experts)
+        if (wire_all && !wire_rt(NF, T, D, D)) IKF_FAIL_NULL;
         const int k = l.k, F = l.F;
         if (slot == dump_slot()) { dump("Y", 0, 0, Y, T); dump("NF", 0, 0, NF, T); }
         // decode path with 16 < T <= cap: the T <= 16 router (per-expert-wave kernel) in 16-token chunks; every chunk
         // writes its own rows of RL / RIDS / W / GUP_PTR / DNP_PTR (row stride n_expert or k). IKF_ROUTER_T32=1: one chunk.
         const int rchunk = (dchunk && !router_t32) ? 16 : T;
-        for (int t0 = 0; t0 < T; t0 += rchunk) {
+        // IKF_TP=2: a layer whose experts are not split runs its MoE whole on device 0; device 1 contributes zeros
+        const bool tp2_skip = tp2 && view == 1 && !tp2_split[slot];
+        for (int t0 = 0; t0 < T && !tp2_skip; t0 += rchunk) {
             const int tc = std::min(rchunk, T - t0);
+            diff_stage("NF", NF, T, (size_t) D, false);
             if (!api.router(NF + (size_t) t0 * D, (const float *) l.gate_inp.t->data, RL + (size_t) t0 * n_expert,
                             l.exp_bias ? (const float *) l.exp_bias->data : nullptr,
                             n_expert, k, w_scale, RIDS + (size_t) t0 * k, W + (size_t) t0 * k, (const uint8_t *) l.gu->data,
                             (int64_t) l.gu->nb[2], (const uint8_t *) l.dn->data, (int64_t) l.dn->nb[2],
                             GUP_PTR + (size_t) t0 * k, DNP_PTR + (size_t) t0 * k, tc, D, st)) {
                 IKF_FAIL_NULL;
+            }
+        }
+        // the router outputs of all chunks, and the expert ids its pointer tables hold (expert = (pointer - base) / stride)
+        diff_stage("RL", RL, T, (size_t) n_expert, false);
+        diff_stage("RIDS", RIDS, T, (size_t) k, true);
+        diff_stage("W", W, T, (size_t) k, false);
+        if (stage_on) {
+            const size_t np = (size_t) T * k;
+            std::vector<uint64_t> gp(np), dp(np);
+            const bool ok = api.memcpy(gp.data(), GUP_PTR, np * sizeof(uint64_t), 1, st) == 0 &&
+                            api.memcpy(dp.data(), DNP_PTR, np * sizeof(uint64_t), 1, st) == 0;
+            if (ok) {
+                std::vector<float> rec(2 * np);
+                const uint64_t gb = (uint64_t) (uintptr_t) l.gu->data, db = (uint64_t) (uintptr_t) l.dn->data;
+                for (size_t i = 0; i < np; ++i) {
+                    const int32_t ge = (int32_t) ((gp[i] - gb) / (uint64_t) l.gu->nb[2]);
+                    const int32_t de = (int32_t) ((dp[i] - db) / (uint64_t) l.dn->nb[2]);
+                    std::memcpy(&rec[i], &ge, sizeof(float));
+                    std::memcpy(&rec[np + i], &de, sizeof(float));
+                }
+                stage_rec.push_back(StageRec { "EXID", true, std::move(rec) });
             }
         }
         // IKF_ROUTE_DUMP (eager dumped batch, see run_chunk): this visit's top-8 per row, read back before the MoE
@@ -1544,12 +5648,32 @@ struct llama_inkling_fast::impl {
         // IKF_FOLD_COMBINE=1: the combine of a single WMMA MoE whose output is the deferred ffn post conv (pend.x = MO)
         // is left to the post mix that consumes it (rfp_moe_take_fold). Not with recorded steps (they read MO here), dumps.
         static const bool fold_comb = [] { const char * e = std::getenv("IKF_FOLD_COMBINE"); return e && std::atoi(e) == 1; }();
-        const bool defer_mo = fold_comb && f1 && api.moe_defer && api.moe_flush && (!rec_steps || conv_fold) && slot != dump_slot();
-        if (dchunk && !route_old && api.moe_wmma && moe_wmma_t > 0 && T >= moe_wmma_t && T * k <= 256) {
+        // two cards: the last device-0 MoE (visit pipe_S - 1) is never deferred: its consumer runs on device 1
+        // IKF_EXPERT_SPLIT: decode-size WMMA visits run their experts on both devices (xs_moe); other sizes stay on device 0
+        const bool xs_now = xs_on && api.moe_wmma_x && moe_wmma_t > 0 && T >= moe_wmma_t && T <= XS_TMAX && T * k <= XS_PMAX && !route_old;
+        // IKF_TP=1 (P8a): decode-size WMMA visits of split layers run their pairs on both slices of the F split (tp_moe);
+        // unsplit layers (tp_F0 == 0) and other sizes take the normal path
+        const bool tp_now = tp_on && tp_F0[slot] > 0 && api.moe_wmma && moe_wmma_t > 0 && T >= moe_wmma_t && T <= XS_TMAX && T * k <= XS_PMAX && !route_old;
+        const bool defer_mo = fold_comb && f1 && !wire_all && !sp_full && api.moe_defer && api.moe_flush && (!rec_steps || conv_fold) && slot != dump_slot() &&
+                              !(two_card && cur_visit == pipe_S - 1) && !xs_now && !tp_now && !tp2;
+        // IKF_TP_STREAM=3: only device 0 streams (its MoE emits units as chunks finish); device 1 runs the chunk-major v2 exchange
+        const bool tp2_streamed = tp2 && tp2_stream && !tp2_skip && (tp2_stream_mode != 3 || view == 0);
+        if (tp2_streamed && !tp2_stream_arm(T)) IKF_FAIL_NULL;
+        // IKF_TP=2: the MoE combine is left pending and folded into the MoE exchange's encode (IKF_TP_FOLD=0: off)
+        static const bool tp2_fold_env = [] { const char * e = std::getenv("IKF_TP_FOLD"); return !e || std::atoi(e) != 0; }();
+        const bool tp2_fold = tp2 && !tp2_streamed && !tp2_skip && tp2_fold_env && api.tp_xchg_moe && api.moe_defer;
+        const bool defer_any = defer_mo || tp2_fold;
+        if (tp2_skip) {
+            if (api.memset(MO, 0, (size_t) T * D * sizeof(float), st) != 0) IKF_FAIL_NULL;
+        } else if (tp_now) {
+            if (!tp_moe(slot, NF, W, RIDS, MO, T, st)) IKF_FAIL_NULL;
+        } else if (xs_now) {
+            if (!xs_moe(slot, NF, W, RIDS, GUP_PTR, DNP_PTR, MO, T, st)) IKF_FAIL_NULL;
+        } else if (dchunk && !route_old && api.moe_wmma && moe_wmma_t > 0 && T >= moe_wmma_t && T * k <= 256) {
             // decode path with 16 < T <= cap: one expert-grouped WMMA MoE over all T tokens (each routed expert read once)
-            if (defer_mo) api.moe_defer(1);
+            if (defer_any) api.moe_defer(1);
             const bool ok_mo = api.moe_wmma(l.etype, GUP_PTR, DNP_PTR, NF, W, k, D, F, situ_beta, situ_lb, MO, 0, T, st);
-            if (defer_mo) api.moe_defer(0);
+            if (defer_any) api.moe_defer(0);
             if (!ok_mo) IKF_FAIL_NULL;
         } else if (dchunk) {
             // decode path with 16 < T <= cap: the T <= 16 MoE kernels, one 16-token chunk at a time (tables, activations,
@@ -1572,9 +5696,9 @@ struct llama_inkling_fast::impl {
             if (!dedup_announced) { dedup_announced = true; fprintf(stderr, "IKF_MOE_DEDUP active\n"); }
             if (!api.moe_dedup(l.etype, GUP_PTR, DNP_PTR, NF, W, k, D, F, situ_beta, situ_lb, H, MO, 0, T, st)) IKF_FAIL_NULL;
         } else if (T <= 16 && api.moe_wmma && moe_wmma_t > 0 && T >= moe_wmma_t) {
-            if (defer_mo) api.moe_defer(1);
+            if (defer_any) api.moe_defer(1);
             const bool ok_mo = api.moe_wmma(l.etype, GUP_PTR, DNP_PTR, NF, W, k, D, F, situ_beta, situ_lb, MO, 0, T, st);
-            if (defer_mo) api.moe_defer(0);
+            if (defer_any) api.moe_defer(0);
             if (!ok_mo) IKF_FAIL_NULL;
         } else if (T <= 16 && moe_grp_t > 0 && T >= moe_grp_t) {
             if (!api.moe_grouped(l.etype, GUP_PTR, DNP_PTR, NF, W, k, D, F, situ_beta, situ_lb, H, MO, 0, T, st)) IKF_FAIL_NULL;
@@ -1585,24 +5709,32 @@ struct llama_inkling_fast::impl {
             IKF_FAIL_NULL;
         }
 
+        // IKF_TP=2: partial MoE output (this card's F slice, or zeros / the whole MoE for unsplit layers) -> the sum
+        if (tp2 && !(tp2_streamed ? tp2_recv(MO, T) : tp2_xchg(1, MO, T))) IKF_FAIL_NULL;
+        // IKF_WIRE_EMU all: MoE block output before the residual (post conv) add
+        if (wire_all && !wire_rt(MO, T, D, D)) IKF_FAIL_NULL;
         if (slot == dump_slot()) dump("MO", 0, 0, MO, T);
         // IKF_PREFETCH: fork the prefetch of the next visit's predicted experts (joined before that visit's MoE)
         if (pf_on && !pf_fork_next(T)) IKF_FAIL_NULL;
         // IKF_CONV_FOLD: the MO steps are written by the deferred post mix (pend.cs); flush_pend records them otherwise
         const bool fold_mo = rec_steps && conv_fold && f1;
         if (rec_steps && !fold_mo && !rec_conv(slot, MO, D, D, 2 * nk + D, lconv, T)) IKF_FAIL_NULL;
-        if (f1) {
+        if (f1 && !no_fuse_post) {
             // ffn post conv (+residual Y) is deferred: fused into the next visit's mix or the head
-            pend.on = true; pend.x = MO; pend.w = (const float *) l.ffn_post_conv->data; pend.st = lconv;
+            pend.on = true; pend.cseq = cseq; pend.x = MO; pend.w = (const float *) l.ffn_post_conv->data; pend.st = lconv;
             pend.ch_off = 2 * nk + D; pend.L = nconv; pend.res = Y; pend.out = Z; pend.T = T;
-            pend.cs = fold_mo ? steps_all + (size_t) slot * conv_elems : nullptr;
-            pend.cs_seq = (size_t) n_tok * conv_seq; pend.cs_step = conv_seq;
+            pend.cs = fold_mo ? steps_at(slot) : nullptr;
+            pend.cs_seq = (size_t) n_tok * cseq; pend.cs_step = cseq;
             return Z;
         }
-        if (!api.post_conv(MO, (const float *) l.ffn_post_conv->data, lconv, 2 * nk + D, nsconv, nconv, Y, Z, ms, conv_seq,
+        diff_stage("GUP", GUP, T, (size_t) k * 2 * F, false);   // gate/up output per pair
+        diff_stage("DN", DN, T, (size_t) k * D, false);         // down output per pair, before the combine
+        diff_stage("MO", MO, T, (size_t) D, false);
+        if (!api.post_conv(MO, (const float *) l.ffn_post_conv->data, lconv, 2 * nk + D, nsconv, nconv, Y, Z, ms, cseq,
                            T, D, st)) {
             IKF_FAIL_NULL;
         }
+        diff_stage("Z", Z, T, (size_t) D, false);
         return Z;
     }
 
@@ -1615,32 +5747,81 @@ struct llama_inkling_fast::impl {
         return T <= mt_max1 ? 1 : 4;
     }
 
+    // IKF_VR_WSMOE: the MoE workspace (both GEMMs, both MT values, both weight types) fits the H region (T * k_max * F * 4 bytes)
+    // for every row count 1..T_max; the prefill sub-chunk views use the same H rows, so every call they make is covered
+    bool wsmoe_alias_fits(int T_max, int F) {
+        for (int t = 1; t <= T_max; ++t) {
+            const size_t hb = (size_t) t * k_max * F * sizeof(float);
+            for (int mt : { 1, 4 }) {
+                const size_t m = std::max({ api.radiance_ws(n_expert, k_max, t, 2 * F, D, mt), api.radiance_ws(n_expert, k_max, t, D, F, mt),
+                                            api.ml8_ws(n_expert, k_max, t, 2 * F, D, mt), api.ml8_ws(n_expert, k_max, t, D, F, mt) });
+                if (m > hb) return false;
+            }
+        }
+        return true;
+    }
+
     // Prefill MoE (T > 16): radiance grouped GEMMs, SITU with the route weight, top-k combine.
     bool moe_prefill(const Layer & l, int k, int F, int T) {
         const bool nv = l.etype != 1;   // NVFP4 (C1 or W16 order: the radiance kernels read RDNA4_NVFP4_W16 themselves)
         const int mt  = mt_pick(T);
-        const size_t ws_gu = nv ? api.radiance_ws(n_expert, k, T, 2 * F, D, mt) : api.ml8_ws(n_expert, k, T, 2 * F, D, mt);
-        const size_t ws_dn = nv ? api.radiance_ws(n_expert, k, T, D, F, mt) : api.ml8_ws(n_expert, k, T, D, F, mt);
-        if (ws_gu == 0 || ws_dn == 0 || std::max(ws_gu, ws_dn) > ws_moe_bytes) {
+        size_t ws_gu = nv ? api.radiance_ws(n_expert, k, T, 2 * F, D, mt) : api.ml8_ws(n_expert, k, T, 2 * F, D, mt);
+        size_t ws_dn = nv ? api.radiance_ws(n_expert, k, T, D, F, mt) : api.ml8_ws(n_expert, k, T, D, F, mt);
+    // IKF_VR_WSMOE (no ws_moe buffer, ws_moe == nullptr): gate-up workspace = H (written by SITU after the gate-up GEMM),
+        // down workspace = GUP (dead after SITU). The fused SITU down call reads GUP as its input, so it takes H instead.
+        static const bool situ_fold = [] { const char * e = std::getenv("IKF_MOE_SITU_FOLD"); return !e || std::atoi(e) != 0; }();
+        // large T: the LDS-tiled prefill kernels (port of r9700-stack r9k_moe_4bit_prefill; same blobs and tables)
+        static const int pf_min = [] { const char * e = std::getenv("IKF_MOE_PF_T"); return e ? std::atoi(e) : 128; }();
+        const bool pf = pf_min >= 0 && T > pf_min;
+        // IKF_VR_WSMOE2 (create, default on; 0 = off): the prefill kernels take the prefill layout bytes (gate-up: x broadcast, n_tok rows)
+        static const bool vr_wsmoe2 = [] { const char * e = std::getenv("IKF_VR_WSMOE2"); return !e || std::atoi(e) != 0; }();
+        if (vr_wsmoe2 && pf && api.pf_ws && api.radiance_moe_pf && api.ml8_moe_pf) {
+            ws_gu = api.pf_ws(n_expert, k, T, D, 1);
+            ws_dn = api.pf_ws(n_expert, k, T, F, 0);
+        }
+        const bool pf_fold = nv && pf && situ_fold && api.radiance_moe_pf_situ;
+        // alias only when create() / alloc_scratch_on() left ws_moe unallocated (the fit check passed there)
+        static const bool vr_wsmoe = [] { const char * e = std::getenv("IKF_VR_WSMOE"); return e && std::atoi(e) != 0; }();
+        const bool wsa = vr_wsmoe && !ws_moe && ws_moe_bytes;
+        const size_t hb = (size_t) T * k * F * sizeof(float), gb = (size_t) T * k * 2 * F * sizeof(float);
+        void * wgu_p = ws_moe, * wdn_p = ws_moe;
+        size_t wgu_b = ws_moe_bytes, wdn_b = ws_moe_bytes;
+        if (wsa) {
+            if (std::max(ws_gu, ws_dn) > hb) {
+                LLAMA_LOG_ERROR("%s: IKF_VR_WSMOE: MoE workspace %zu > H region %zu (T=%d)\n", __func__, std::max(ws_gu, ws_dn), hb, T);
+                return false;
+            }
+            wgu_p = H; wgu_b = hb;
+            wdn_p = pf_fold ? (void *) H : (void *) GUP; wdn_b = pf_fold ? hb : gb;
+        }
+        if (ws_gu == 0 || ws_dn == 0 || std::max(ws_gu, ws_dn) > (wsa ? std::min(wgu_b, wdn_b) : ws_moe_bytes)) {
             LLAMA_LOG_ERROR("%s: MoE GEMM workspace unavailable for T=%d\n", __func__, T);
             return false;
         }
         const int64_t gu_stride = (int64_t) l.gu->nb[2], dn_stride = (int64_t) l.dn->nb[2];
-        // large T: the LDS-tiled prefill kernels (port of r9700-stack r9k_moe_4bit_prefill; same blobs and tables)
-        static const int pf_min = [] { const char * e = std::getenv("IKF_MOE_PF_T"); return e ? std::atoi(e) : 128; }();
-        const bool pf = pf_min >= 0 && T > pf_min;
         auto MOE_NV = (pf && api.radiance_moe_pf) ? api.radiance_moe_pf : api.radiance_moe;
         auto MOE_ML = (pf && api.ml8_moe_pf) ? api.ml8_moe_pf : api.ml8_moe;
         const bool ok1 = nv
-            ? MOE_NV(NF, D * 4, D * 4, true, RIDS, n_expert, k, T, l.gu->data, gu_stride, nullptr, GUP, 2 * F, D, ws_moe, ws_moe_bytes, st)
-            : MOE_ML(NF, D * 4, D * 4, true, RIDS, n_expert, k, T, l.gu->data, gu_stride, nullptr, GUP, 2 * F, D, ws_moe, ws_moe_bytes, st);
-        if (!ok1) return false;
-        if (!api.situ(GUP, W, H, (int64_t) T * k, F, situ_beta, situ_lb, st)) return false;
+            ? MOE_NV(NF, D * 4, D * 4, true, RIDS, n_expert, k, T, l.gu->data, gu_stride, nullptr, GUP, 2 * F, D, wgu_p, wgu_b, st)
+            : MOE_ML(NF, D * 4, D * 4, true, RIDS, n_expert, k, T, l.gu->data, gu_stride, nullptr, GUP, 2 * F, D, wgu_p, wgu_b, st);
+        if (!ok1) { LLAMA_LOG_ERROR("%s: gate/up GEMM refused (etype %d, T %d, NF %p GUP %p ws %p %zu)\n", __func__, l.etype, T, (void *) NF, (void *) GUP, wgu_p, wgu_b); return false; }
+        // IKF_MOE_SITU_FOLD (default 1): the activation is computed inside the down GEMM's f16 activation quant (no ikf_situ
+        // launch, no H round trip; same arithmetic). Falls back when the f16 prefill path is not the active one.
+        bool ok2 = false, done2 = false;
+        if (pf_fold) {
+            done2 = api.radiance_moe_pf_situ(GUP, W, situ_beta, situ_lb, RIDS, n_expert, k, T, l.dn->data, (int64_t) l.dn->nb[2], DN, D,
+                                             F, wdn_p, wdn_b, st);
+            ok2 = done2;
+        }
+        if (!done2 && !api.situ(GUP, W, H, (int64_t) T * k, F, situ_beta, situ_lb, st)) { LLAMA_LOG_ERROR("%s: situ refused (etype %d T %d)\n", __func__, l.etype, T); return false; }
         const int64_t row_slot = (int64_t) F * 4, row_tok = (int64_t) k * F * 4;
-        const bool ok2 = nv
-            ? MOE_NV(H, row_slot, row_tok, false, RIDS, n_expert, k, T, l.dn->data, dn_stride, nullptr, DN, D, F, ws_moe, ws_moe_bytes, st)
-            : MOE_ML(H, row_slot, row_tok, false, RIDS, n_expert, k, T, l.dn->data, dn_stride, nullptr, DN, D, F, ws_moe, ws_moe_bytes, st);
-        if (!ok2) return false;
+        if (!done2) ok2 = nv
+            ? MOE_NV(H, row_slot, row_tok, false, RIDS, n_expert, k, T, l.dn->data, dn_stride, nullptr, DN, D, F, wdn_p, wdn_b, st)
+            : MOE_ML(H, row_slot, row_tok, false, RIDS, n_expert, k, T, l.dn->data, dn_stride, nullptr, DN, D, F, wdn_p, wdn_b, st);
+        if (!ok2) { LLAMA_LOG_ERROR("%s: down GEMM refused (etype %d, T %d, done2 %d, H %p DN %p)\n", __func__, l.etype, T, (int) done2, (void *) H, (void *) DN); return false; }
+        // IKF_TP=2 overlap: the MoE exchange's encode sums the slot outputs (pp_fold_dn), MO is written by the decode
+        static const bool fold = [] { const char * e = std::getenv("IKF_TP2_PP_FOLD"); return !e || std::atoi(e) != 0; }();
+        if (pp_on && tp2 && fold) { pp_fold_dn = DN; pp_fold_k = k; return true; }
         return api.moe_combine(DN, MO, T, k, D, 0, st);
     }
 
@@ -1777,6 +5958,14 @@ struct llama_inkling_fast::impl {
 
     // Embedding + all visits. Returns the stream buffer that holds the final stream state.
     float * enqueue_layers(int T) {
+        if (!set_view(0)) IKF_FAIL_NULL;
+        if (two_card) {   // the eager split's entry state: device 0 current and st the device-0 stream (logged when not)
+            const int cur_dev = api.rt_get_device ? api.rt_get_device() : -2;
+            if (cur_dev != arenas[0].ord || st != arenas[0].st || split_cap != 0 || view != 0) {
+                LLAMA_LOG_WARN("%s: entry state T=%d: device %d (want %d), st ok %d, split_cap %d, view %d, split_graphs %d\n",
+                               __func__, T, cur_dev, arenas[0].ord, st == arenas[0].st ? 1 : 0, split_cap, view, split_graphs ? 1 : 0);
+            }
+        }
         dchunk = T > 16 && T <= ikf_t_fast();
         nb = 0;
         lk.v = 0;
@@ -1791,16 +5980,70 @@ struct llama_inkling_fast::impl {
                             (const float *) model->tok_norm->data, A, T, D, eps, st)) {
             IKF_FAIL_NULL;
         }
+        if (tp2) return tp2_enqueue(T);
+        return run_visits(T);
+    }
+
+    // IKF_TP=2, device 0's part of a batch (inside body(), capturable): this step's exchange seq base, then the visits.
+    // Device 1's part (tp2_dev1_body) is enqueued before body() by run_chunk / run_graphed.
+    float * tp2_enqueue(int T) {
+        if (api.tp_seq_bump(tp2_base[0], 128u, st) != 0) IKF_FAIL_NULL;
+        return run_visits_tp2(T);
+    }
+    // IKF_TP=2, device 1's part of a batch (view 1 current, no device switch inside: capturable on its stream): seq base,
+    // embedding of the step's tokens from its own staging (same rows as device 0's), all visits, the last deferred ffn post
+    // conv (conv state). Device 1 has no head.
+    bool tp2_dev1_body(int T) {
+        if (view != 1) { IKF_FALSE_AT(); return false; }
+        if (!tp2_side_cap && api.tp_seq_bump(tp2_base[1], 128u, st) != 0) { IKF_FALSE_AT(); return false; }
+        dchunk = T > 16 && T <= ikf_t_fast();
+        nb = 0;
+        lk.v = 0;
+        lk.have = false;
+        pf_pending = false;
+        N1 = N0 + (size_t) T * D; N2 = N0 + (size_t) 2 * T * D;
+        M1 = M0 + (size_t) T * D; M2 = M0 + (size_t) 2 * T * D;
+        if (!api.embed_norm(tp2_emb1, tp2_iota1, (const float *) tp2_toknorm1->data, A, T, D, eps, st)) { IKF_FALSE_AT(); return false; }
+        if (!run_visits_tp2(T) || !flush_pend()) { IKF_FALSE_AT(); return false; }
+        if (tp2_stream && tp2_stream_mode == 2 && !tp2_side_cap &&
+            (!api.ev_record(tp2_evj1, tp2_side1) || !api.ev_wait(tp2_evj1, st))) {
+            IKF_FALSE_AT(); return false;   // the push agents of this step are joined into device 1's stream (graph)
+        }
+        return true;
+    }
+    // eager: device 1's part on its stream, then back to view 0
+    bool tp2_dev1_part(int T) {
+        if (!set_view(1)) { IKF_FALSE_AT(); return false; }
+        const bool ok = tp2_dev1_body(T);
+        return set_view(0) && ok;
+    }
+
+    // all visits of one forward pass on the current view, from the embedded stream A
+    float * run_visits(int T) {
         float * cur = A;
         auto other = [&](float * p) { return p == A ? B : A; };
         dump("embd", -1, -1, cur, T);
         int visit = 0;
+        bool cut_done = false;
+        const float * qs[64] = {};                 // pass loop messages: query tensors of the core layers
+        const float * snap[IKF_MAX_STATES] = {};   // jit pass bank copies (device of the current view)
+        int nsnap = 0;
+        bool msg_on = false, jit_on = false;       // the current pass has MSG (non-jit) or BANKS (jit) messages
+        // P6b-3: the first visit of device 1 hands the stream over (once per call; cur is rebound)
+        auto at_visit = [&](int v) -> bool {
+            cur_visit = v;
+            if (!two_card || cut_done || v != pipe_S) return true;
+            cut_done = true;
+            return cut_to_dev1(cur, T, qs, snap, nsnap, msg_on, jit_on);
+        };
 
         // the last prelude visit writes PRE: every pass restarts from it (no copy); the visits never write PRE again
         for (int il = 0; il < start; ++il) {
+            if (!at_visit(visit)) IKF_FAIL_NULL;
             cur = layer(il, il, cur, il == start - 1 ? PRE : other(cur), T, nullptr, nullptr, tap_at(visit));
             if (!cur) IKF_FAIL_NULL;
             dump("l_out", visit++, il, cur, T);
+            diff_visit(visit - 1, cur, T);
             gc_point(il, cur, T);
         }
         const int np = nb;
@@ -1809,9 +6052,15 @@ struct llama_inkling_fast::impl {
         // prefill (T > IKF_MS_T): messages per core layer from a snapshot of the bank, right before that layer
         const bool jit_msg = T > IKF_MS_T;
         for (int pass = 0; pass < n_passes; ++pass) {
-            const float * qs[64] = {};
-            const float * snap[IKF_MAX_STATES] = {};
-            int nsnap = 0;
+            if (pass > 0) {
+                if (!at_visit(visit)) IKF_FAIL_NULL;
+                bank_out = cur;   // the bank output is cur at a restart (also after a cut at this restart)
+            }
+            // per-pass message state: a cut in this pass hands it over (see cut_to_dev1)
+            for (auto & p : snap) p = nullptr;
+            nsnap = 0;
+            msg_on = false;
+            jit_on = false;
             if (pass > 0) {
                 // messages of this pass from the previous pass bank: its blocks after the first core block, then its output
                 const float * bank[IKF_MAX_STATES];
@@ -1822,19 +6071,23 @@ struct llama_inkling_fast::impl {
                 if (!flush_pend()) IKF_FAIL_NULL;   // bank_out may be a pending post conv
                 if (jit_msg) {
                     // the bank entries are overwritten by this pass: keep a device copy of each
+                    if (nbk > bank_n) IKF_FAIL_NULL;
                     for (int i = 0; i < nbk; ++i) {
                         float * dst = BANKS + (size_t) i * chunk * D;
                         if (api.memcpy(dst, bank[i], (size_t) T * D * sizeof(float), 2, st) != 0) IKF_FAIL_NULL;
                         snap[i] = dst;
                     }
                     nsnap = nbk;
+                    jit_on = true;
                 } else {
                     if (!api.loop_messages(bank, nbk, qs, len, MSG, T, D, st)) IKF_FAIL_NULL;
+                    msg_on = true;
                 }
                 nb = np;
                 cur = PRE;
             }
             for (int ip = start; ip < end; ++ip) {
+                if (!at_visit(visit)) IKF_FAIL_NULL;
                 const int slot = pass == 0 ? ip : n_phys + (pass - 1) * len + (ip - start);
                 const float * msg = nullptr;
                 if (pass > 0 && jit_msg) {
@@ -1848,14 +6101,17 @@ struct llama_inkling_fast::impl {
                 cur = layer(slot, ip, cur, other(cur), T, msg, pass > 0 ? &loops[ip - start] : nullptr, tap_at(visit));
                 if (!cur) IKF_FAIL_NULL;
                 dump("l_out", visit++, slot, cur, T);
+                diff_visit(visit - 1, cur, T);
                 gc_point(slot, cur, T);
             }
             bank_out = cur;
         }
         for (int il = end; il < n_phys; ++il) {
+            if (!at_visit(visit)) IKF_FAIL_NULL;
             cur = layer(il, il, cur, other(cur), T, nullptr, nullptr, tap_at(visit));
             if (!cur) IKF_FAIL_NULL;
             dump("l_out", visit++, il, cur, T);
+            diff_visit(visit - 1, cur, T);
             gc_point(il, cur, T);
         }
         return cur;
@@ -1868,8 +6124,10 @@ struct llama_inkling_fast::impl {
         for (int i = 0; i < nb; ++i) states[ns++] = BS[i];
         states[ns++] = cur;
         float * normed[1] = { HN };
-        const float * nw[1] = { (const float *) model->output_norm->data };
-        const float * q = (const float *) model->output_res_query->data;
+        const ggml_tensor * hnorm = view == 1 ? wdev1.head.output_norm : model->output_norm;
+        const ggml_tensor * hres = view == 1 ? wdev1.head.output_res_query : model->output_res_query;
+        const float * nw[1] = { (const float *) hnorm->data };
+        const float * q = (const float *) hres->data;
         if (T <= ikf_t_fast() && pend.on && pend.out == cur && pend.T == T) {
             return post_mix_pend(states, ns, q, 1, nullptr, nullptr, nullptr, normed, nw, nullptr);
         }
@@ -1883,7 +6141,7 @@ struct llama_inkling_fast::impl {
             for (int r0 = 0; r0 < n; r0 += IKF_MS_T) {
                 const int rows = std::min(IKF_MS_T, n - r0);
                 float * y = LOG + (size_t) r0 * V;
-                ikf_seg hs = seg(wt(model->output), V, D, x + (size_t) r0 * D, D, y, V);
+                ikf_seg hs = seg(wt(head_out()), V, D, x + (size_t) r0 * D, D, y, V);
                 hs.W = head_ml8;
                 hs.wtype = IKF_W_ML8;
                 if (!dense(&hs, 1, rows)) return false;
@@ -1891,7 +6149,7 @@ struct llama_inkling_fast::impl {
             }
             return true;
         }
-        ikf_seg s = seg(wt(model->output), V, D, x, D, LOG, V);
+        ikf_seg s = seg(wt(head_out()), V, D, x, D, LOG, V);
         if (head_ml8 && n <= IKF_MS_T) {   // decode / verify: the ML8 copy (prefill groups keep the bf16 head)
             s.W = head_ml8;
             s.wtype = IKF_W_ML8;
@@ -1908,13 +6166,14 @@ struct llama_inkling_fast::impl {
     }
 
     // One decode token (T = 1) over the staged TOK/POS; the graph body.
-    bool step_t1(bool with_head) {
+    bool step_t1(bool with_head, bool hn_for_groups) {
         float * cur = enqueue_layers(1);
         if (!cur) return false;
-        // the final normed hidden (tap n_layer) is every row's HN, with or without outputs
-        if (with_head || tap_hn >= 0) {
+        // the final normed hidden (tap n_layer) is every row's HN, with or without outputs. hn_for_groups: the eager head
+        // groups of run_chunk gather their rows from HN, so it is needed even without a tap (split: head on device 1)
+        if (with_head || tap_hn >= 0 || hn_for_groups) {
             if (!head_prepare(cur, 1)) return false;
-            if (tap_hn >= 0 && api.memcpy(tap_buf(tap_hn), HN, (size_t) D * sizeof(float), 2, st) != 0) return false;
+            if (tap_hn >= 0 && !tap_push(tap_buf(tap_hn), HN, (size_t) D * sizeof(float))) return false;
         }
         if (with_head) {
             return head_logits(HN, 1);   // HN is row 0 (T = 1): no gather
@@ -1927,13 +6186,14 @@ struct llama_inkling_fast::impl {
     // positions from POS, so it is capturable. Host bookkeeping (n_past, hist, snapshots) stays in run_chunk.
     bool body(int Tc, int n_out, bool head_inside) {
         if (Tc == 1) {
-            return step_t1(n_out == 1);
+            // eager chunks (head_inside false) take their head from run_chunk's head groups: one head pass, not two
+            return step_t1(head_inside && n_out == 1, !head_inside && n_out > 0);
         }
         float * cur = enqueue_layers(Tc);
         if (!cur) return false;
         if ((n_out > 0 || tap_hn >= 0) && !head_prepare(cur, Tc)) return false;
         if (!flush_pend()) return false;   // no head: the last visit's deferred ffn post conv (conv state) still runs
-        if (tap_hn >= 0 && api.memcpy(tap_buf(tap_hn), HN, (size_t) Tc * D * sizeof(float), 2, st) != 0) return false;
+        if (tap_hn >= 0 && !tap_push(tap_buf(tap_hn), HN, (size_t) Tc * D * sizeof(float))) return false;
         if (head_inside && n_out > 0) return head_group(n_out, IDX);
         return true;
     }
@@ -1945,13 +6205,13 @@ struct llama_inkling_fast::impl {
         if (!(api.seg_rec_begin && api.seg_replay_begin && api.seg_flush && api.seg_rec_end && api.seg_replay_end &&
               api.seg_list_free && api.light_launch && api.seg_pre && api.seg_post && api.graph_begin)) {
             LLAMA_LOG_ERROR("%s: IKF_RUNNER=2 needs the segmented runner entry points\n", __func__);
-            return false;
+            { IKF_FALSE_AT(); return false; }
         }
-        const int key = (Tc * IKF_GRAPH_KEY_T + n_out) * 8 + key_mode();
-        if (!api.seg_pre(st)) return false;
+        const int key = (Tc * IKF_GRAPH_KEY_T + n_out) * 16 + key_mode();
+        if (!api.seg_pre(st)) { IKF_FALSE_AT(); return false; }
         auto lit = seglists.find(key);
         if (lit == seglists.end()) {
-            if (!api.seg_rec_begin(api.light_launch)) return false;
+            if (!api.seg_rec_begin(api.light_launch)) { IKF_FALSE_AT(); return false; }
             const bool ok = body(Tc, n_out, true);
             const bool fok = api.seg_flush(st);
             void * list = api.seg_rec_end();
@@ -1959,7 +6219,7 @@ struct llama_inkling_fast::impl {
             if (!ok || !fok || !list) {
                 if (list) api.seg_list_free(list);
                 LLAMA_LOG_ERROR("%s: segmented recording failed (T=%d, outputs=%d)\n", __func__, Tc, n_out);
-                return false;
+                { IKF_FALSE_AT(); return false; }
             }
             seglists.emplace(key, list);
             LLAMA_LOG_DEBUG("%s: recorded segmented program T=%d outputs=%d\n", __func__, Tc, n_out);
@@ -1968,7 +6228,7 @@ struct llama_inkling_fast::impl {
         void * list = lit->second;
         // one step of the segments: the light phases are dropped (REPLAY) and each segment launches as it ends
         auto replay = [&]() -> bool {
-            if (!api.seg_replay_begin(list, api.light_launch)) return false;
+            if (!api.seg_replay_begin(list, api.light_launch)) { IKF_FALSE_AT(); return false; }
             bool ok = body(Tc, n_out, true);
             ok = api.seg_flush(st) && ok;
             return api.seg_replay_end() && ok;
@@ -1985,7 +6245,7 @@ struct llama_inkling_fast::impl {
             if (!okc) {
                 if (exec) api.graph_free(exec);
                 LLAMA_LOG_ERROR("%s: segmented graph capture failed (T=%d, outputs=%d)\n", __func__, Tc, n_out);
-                return false;
+                { IKF_FALSE_AT(); return false; }
             }
             git = seggraphs.emplace(key, exec).first;
             if (!exec) {
@@ -2019,16 +6279,16 @@ struct llama_inkling_fast::impl {
     bool gc_ensure() {
         if (!gc_ck[0].empty()) return true;
         const int nv = start + n_passes * (end - start) + (n_phys - end);
-        if (nv <= 0) return false;
+        if (nv <= 0) { IKF_FALSE_AT(); return false; }
         for (int p = 0; p < 2; ++p) {
             gc_ck[p].assign(nv, nullptr);
             for (auto & x : gc_ck[p]) {
                 x = fa((int64_t) IKF_MS_T * D);
-                if (!x) return false;
+                if (!x) { IKF_FALSE_AT(); return false; }
             }
         }
         gc_slot.assign(nv, -1);
-        gc_conv0 = fa((int64_t) n_seq * (int64_t) conv_seq);
+        gc_conv0 = fa((int64_t) n_seq * (int64_t) arenas[0].conv_seq);
         return gc_conv0 != nullptr;
     }
 
@@ -2041,18 +6301,18 @@ struct llama_inkling_fast::impl {
         return m;
     }
 
-    // Graph pass (fresh capture) then eager pass from the same conv state. Leaves the eager result in LOG and conv_all.
+    // Graph pass (fresh capture) then eager pass from the same conv state. Leaves the eager result in LOG and arena 0 conv.
     bool gc_check(int Tc, int n_out) {
         if (!gc_ensure()) {
             fprintf(stderr, "IKF_GRAPH_CHECK: buffers unavailable, batch not checked\n");
             return run_graphed(Tc, n_out);
         }
-        const int key = ((Tc * IKF_GRAPH_KEY_T + n_out) * 8 + key_mode()) * 2 + (LOG == LOG1 && LOG1 ? 1 : 0);
-        const size_t cn = (size_t) n_seq * conv_seq;
+        const int key = ((Tc * IKF_GRAPH_KEY_T + n_out) * 16 + key_mode()) * 2 + (LOG == LOG1 && LOG1 ? 1 : 0);
+        const size_t cn = (size_t) n_seq * arenas[0].conv_seq;
         const size_t lg_n = (size_t) n_out * V;
         const size_t row = (size_t) Tc * D;
-        if (api.stream_sync(st) != 0) return false;
-        if (api.memcpy(gc_conv0, conv_all, cn * sizeof(float), 2, st) != 0) return false;
+        if (api.stream_sync(st) != 0) { IKF_FALSE_AT(); return false; }
+        if (api.memcpy(gc_conv0, arenas[0].conv, cn * sizeof(float), 2, st) != 0) { IKF_FALSE_AT(); return false; }
 
         // pass 0: fresh graph (drop the cached one so the capture includes the checkpoint copies)
         auto drop = [&]() {
@@ -2067,23 +6327,23 @@ struct llama_inkling_fast::impl {
         const bool ok_g = run_graphed(Tc, n_out);
         gc_on = false;
         drop();
-        if (!ok_g || api.stream_sync(st) != 0) return false;
+        if (!ok_g || api.stream_sync(st) != 0) { IKF_FALSE_AT(); return false; }
         const int nv = gc_vis;
         std::vector<float> lg_g(lg_n), cv_g(cn);
-        if (lg_n && api.memcpy(lg_g.data(), LOG, lg_n * sizeof(float), 1, st) != 0) return false;
-        if (api.memcpy(cv_g.data(), conv_all, cn * sizeof(float), 1, st) != 0) return false;
-        if (api.stream_sync(st) != 0) return false;
+        if (lg_n && api.memcpy(lg_g.data(), LOG, lg_n * sizeof(float), 1, st) != 0) { IKF_FALSE_AT(); return false; }
+        if (api.memcpy(cv_g.data(), arenas[0].conv, cn * sizeof(float), 1, st) != 0) { IKF_FALSE_AT(); return false; }
+        if (api.stream_sync(st) != 0) { IKF_FALSE_AT(); return false; }
 
         // pass 1: eager body from the snapshot (same inputs, same key)
-        if (api.memcpy(conv_all, gc_conv0, cn * sizeof(float), 2, st) != 0) return false;
+        if (api.memcpy(arenas[0].conv, gc_conv0, cn * sizeof(float), 2, st) != 0) { IKF_FALSE_AT(); return false; }
         gc_pass = 1; gc_vis = 0; gc_on = true;
         const bool ok_e = body(Tc, n_out, true);
         gc_on = false;
-        if (!ok_e || api.stream_sync(st) != 0) return false;
+        if (!ok_e || api.stream_sync(st) != 0) { IKF_FALSE_AT(); return false; }
         std::vector<float> lg_e(lg_n), cv_e(cn);
-        if (lg_n && api.memcpy(lg_e.data(), LOG, lg_n * sizeof(float), 1, st) != 0) return false;
-        if (api.memcpy(cv_e.data(), conv_all, cn * sizeof(float), 1, st) != 0) return false;
-        if (api.stream_sync(st) != 0) return false;
+        if (lg_n && api.memcpy(lg_e.data(), LOG, lg_n * sizeof(float), 1, st) != 0) { IKF_FALSE_AT(); return false; }
+        if (api.memcpy(cv_e.data(), arenas[0].conv, cn * sizeof(float), 1, st) != 0) { IKF_FALSE_AT(); return false; }
+        if (api.stream_sync(st) != 0) { IKF_FALSE_AT(); return false; }
 
         // report
         std::vector<float> a(row), b(row);
@@ -2091,9 +6351,9 @@ struct llama_inkling_fast::impl {
         double first_d = 0.0, worst_d = 0.0;
         int worst_v = -1;
         for (int v = 0; v < nv; ++v) {
-            if (api.memcpy(a.data(), gc_ck[0][v], row * sizeof(float), 1, st) != 0) return false;
-            if (api.memcpy(b.data(), gc_ck[1][v], row * sizeof(float), 1, st) != 0) return false;
-            if (api.stream_sync(st) != 0) return false;
+            if (api.memcpy(a.data(), gc_ck[0][v], row * sizeof(float), 1, st) != 0) { IKF_FALSE_AT(); return false; }
+            if (api.memcpy(b.data(), gc_ck[1][v], row * sizeof(float), 1, st) != 0) { IKF_FALSE_AT(); return false; }
+            if (api.stream_sync(st) != 0) { IKF_FALSE_AT(); return false; }
             const double d = gc_maxabs(a.data(), b.data(), row);
             if (d > 0.0) {
                 ++n_bad;
@@ -2115,23 +6375,92 @@ struct llama_inkling_fast::impl {
 
     // Runs body(Tc, n_out) through its graph, captured on first use. Capture records without executing, so a graph
     // that cannot be instantiated runs the body eagerly (and that key stays eager).
+    // two-card batch: capture (device 0 segment on st, device 1 segment after the cut's switch) on the first call of a key,
+    // then replay G0 on device 0, an event on device 0's stream, and G1 on device 1 after the wait. A failed capture runs the
+    // batch eagerly (once logged) and routes the later batches eagerly.
+    bool run_split_graphed(int Tc, int n_out, int key) {
+        if (!graphs0.count(key) || !graphs1.count(key)) {
+            if (!set_view(0) || api.graph_begin(st) != 0) return split_fallback(Tc, n_out);
+            split_cap = 1;
+            const bool okc = body(Tc, n_out, true);
+            const bool cap1 = split_cap == 2;
+            split_cap = 0;
+            if (!okc) split_diag("body", Tc, n_out);   // the captures are still open here: their status is read
+            void * e1 = nullptr;
+            if (cap1) {
+                e1 = api.graph_end(arenas[1].st);   // device 1 is current: the cut switched to it
+            } else {
+                void * x = api.graph_end(st);       // the device-0 capture is still open: close it (device 0 is current)
+                if (x) api.graph_free(x);
+            }
+            if (!okc || !cap1 || !e1 || !cap_exec0) {
+                if (e1) api.graph_free(e1);
+                if (cap_exec0) api.graph_free(cap_exec0);
+                cap_exec0 = nullptr;
+                return split_fallback(Tc, n_out);
+            }
+            graphs0[key] = cap_exec0;
+            graphs1[key] = e1;
+            cap_exec0 = nullptr;
+        }
+        if (!set_view(0)) return split_fail("view 0", __LINE__);
+        tok_wait(0, st);
+        if (api.graph_launch(graphs0[key], st) != 0) return split_fail("graph launch G0", __LINE__);
+        tok_record(0, st);
+        if (!api.ev_record(ev_xfer, st)) return split_fail("event record", __LINE__);
+        if (!set_view(1)) return split_fail("view 1", __LINE__);
+        if (!api.ev_wait(ev_xfer, arenas[1].st)) return split_fail("event wait", __LINE__);
+        tok_wait(1, arenas[1].st);
+        if (api.graph_launch(graphs1[key], arenas[1].st) != 0) return split_fail("graph launch G1", __LINE__);
+        tok_record(1, arenas[1].st);
+        return true;   // the view stays on device 1 for the outputs' copies
+    }
+    // two-card: a failed call logs its line and the sticky error name (single-card: silent, the same false as before)
+    bool split_fail(const char * what, int line) {
+        if (!two_card) { IKF_FALSE_AT(); return false; }
+        const int ec = api.rt_take_last_error ? api.rt_take_last_error() : -1;
+        LLAMA_LOG_ERROR("llama-inkling-fast.cpp:%d two-card %s failed: last error %d (%s)\n", line, what, ec,
+                        ec > 0 && api.rt_error_name ? api.rt_error_name(ec) : "none");
+        { IKF_FALSE_AT(); return false; }
+    }
+    // logs the sticky error (cleared by the read) and the capture status of both streams
+    void split_diag(const char * what, int Tc, int n_out) {
+        const int ec = api.rt_take_last_error ? api.rt_take_last_error() : -1;
+        const int c0 = api.rt_stream_capture_status ? api.rt_stream_capture_status(arenas[0].st) : -1;
+        const int c1 = api.rt_stream_capture_status ? api.rt_stream_capture_status(arenas[1].st) : -1;
+        LLAMA_LOG_ERROR("%s: two-card graph %s failed (T=%d outputs=%d): last error %d (%s), capture status dev0 %d dev1 %d\n",
+                        __func__, what, Tc, n_out, ec, ec && api.rt_error_name ? api.rt_error_name(ec) : "none", c0, c1);
+    }
+    // the eager run of a batch whose split capture failed; the failed attempt's deferred state is dropped first. The split
+    // graphs are disabled for the rest of the process after this (and the sticky error is cleared before the eager run).
+    bool split_fallback(int Tc, int n_out) {
+        LLAMA_LOG_WARN("%s: two-card graph capture failed (T=%d, outputs=%d): batches run eagerly from now on\n", __func__, Tc, n_out);
+        g_split_graphs_failed = true;
+        split_graphs = false;
+        if (api.rt_take_last_error) (void) api.rt_take_last_error();
+        split_cap = 0;
+        pend.on = false;
+        nb = 0;
+        if (!set_view(0)) { IKF_FALSE_AT(); return false; }
+        return body(Tc, n_out, true);
+    }
     bool run_graphed(int Tc, int n_out) {
         static const int runner_mode = [] { const char * e = std::getenv("IKF_RUNNER"); return e ? std::atoi(e) : 0; }();
         if (runner_mode == 2 && !rd_on) return run_segmented(Tc, n_out);
         if (runner_mode == 1 && !rd_on && api.rec_begin && api.prog_launch) {
-            const int key = (Tc * IKF_GRAPH_KEY_T + n_out) * 8 + key_mode();
+            const int key = (Tc * IKF_GRAPH_KEY_T + n_out) * 16 + key_mode();
             auto it = progs.find(key);
             static const bool trace = std::getenv("IKF_RUNNER_TRACE") != nullptr;
             if (it == progs.end()) {
                 if (trace) fprintf(stderr, "IKF_RUNNER: recording T=%d out=%d\n", Tc, n_out);
-                if (!api.rec_begin()) return false;
+                if (!api.rec_begin()) { IKF_FALSE_AT(); return false; }
                 const bool ok = body(Tc, n_out, true);
                 void * prog = api.rec_end();
                 if (trace) fprintf(stderr, "IKF_RUNNER: recorded ok=%d prog=%p\n", (int) ok, prog);
                 if (!ok || !prog) {
                     if (prog) api.prog_free(prog);
                     LLAMA_LOG_ERROR("%s: runner program recording failed (T=%d, outputs=%d)\n", __func__, Tc, n_out);
-                    return false;
+                    { IKF_FALSE_AT(); return false; }
                 }
                 it = progs.emplace(key, prog).first;
                 LLAMA_LOG_DEBUG("%s: recorded runner program T=%d outputs=%d\n", __func__, Tc, n_out);
@@ -2143,8 +6472,69 @@ struct llama_inkling_fast::impl {
         }
         // the sequence mix is device data (MS), but a multi-sequence batch takes the per-token attention kernel.
         // The LOG row parity (IKF_PIPE: LOG1 for odd positions) is part of the key: the head writes LOG at capture.
-        const int key = ((Tc * IKF_GRAPH_KEY_T + n_out) * 8 + key_mode()) * 2 + (LOG == LOG1 && LOG1 ? 1 : 0);
+        const int key = ((Tc * IKF_GRAPH_KEY_T + n_out) * 16 + key_mode()) * 2 + (LOG == LOG1 && LOG1 ? 1 : 0);
+        if (two_card) return run_split_graphed(Tc, n_out, key);
+        if (tp2) {   // IKF_TP=2: device 1's graph (its part of the batch) on its stream, then device 0's below
+            auto g1 = graphs1.find(key);
+            if (g1 == graphs1.end()) {
+                if (!set_view(1)) { IKF_FALSE_AT(); return false; }
+                void * exec1 = nullptr;
+                bool ok1 = false;
+                const bool side = tp2_stream && tp2_stream_mode == 2;
+                tp2_side_cap = side;
+                tp2_side_rec.clear();
+                if (api.graph_begin(st) == 0) {
+                    ok1 = tp2_dev1_body(Tc);
+                    exec1 = api.graph_end(st);
+                }
+                tp2_side_cap = false;
+                void * execs = nullptr;
+                if (ok1 && exec1 && side) {   // the push agents of this batch shape, in visit order, on the side stream
+                    ok1 = false;
+                    if (api.graph_begin(tp2_side1) == 0) {
+                        bool oks = true;
+                        for (const Tp2Push & r : tp2_side_rec) {
+                            oks = oks && api.tp_push_agent(r.units, r.dst, r.nu, tp2_base[1], r.e, tp2_err[1], 2, tp2_side1) == 0;
+                        }
+                        execs = api.graph_end(tp2_side1);
+                        ok1 = oks && execs;
+                    }
+                }
+                if (!set_view(0)) { IKF_FALSE_AT(); return false; }
+                if (!ok1 || !exec1) {
+                    if (exec1) api.graph_free(exec1);
+                    if (execs) api.graph_free(execs);
+                    LLAMA_LOG_ERROR("%s: IKF_TP=2: device-1 graph capture failed (T=%d, outputs=%d)\n", __func__, Tc, n_out);
+                    { IKF_FALSE_AT(); return false; }
+                }
+                g1 = graphs1.emplace(key, exec1).first;
+                if (execs) graphs1s[key] = execs;
+            }
+            if (!set_view(1)) { IKF_FALSE_AT(); return false; }
+            int r1 = 0;
+            const auto tl0 = std::chrono::steady_clock::now();
+            auto gs = graphs1s.find(key);
+            if (gs != graphs1s.end()) {   // bump, fork the agents, device 1's graph, join
+                const bool okf = api.tp_seq_bump(tp2_base[1], 128u, st) == 0 && api.ev_record(tp2_evf1, st) &&
+                                 api.ev_wait(tp2_evf1, tp2_side1) && api.graph_launch(gs->second, tp2_side1) == 0;
+                r1 = okf ? api.graph_launch(g1->second, st) : -1;
+                if (r1 == 0 && (!api.ev_record(tp2_evj1, tp2_side1) || !api.ev_wait(tp2_evj1, st))) r1 = -1;
+            } else {
+                r1 = api.graph_launch(g1->second, st);
+            }
+            {   // host time of device 1's launches (bump + fork + side graph + graph + join): a stall here holds device 0
+                const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tl0).count();
+                if (ms > 20.0) LLAMA_LOG_WARN("%s: IKF_TP=2: device-1 launch took %.1f ms on the host (T=%d)\n", __func__, ms, Tc);
+            }
+            tp2_t_l1 = std::chrono::steady_clock::now();
+            if (!set_view(0) || r1 != 0) { IKF_FALSE_AT(); return false; }
+        }
         auto it = graphs.find(key);
+        const auto tc0 = std::chrono::steady_clock::now();
+        if (tp2) {   // host gap between device 1's launch and the start of device 0's capture / launch
+            const double ms = std::chrono::duration<double, std::milli>(tc0 - tp2_t_l1).count();
+            if (ms > 20.0) LLAMA_LOG_WARN("%s: IKF_TP=2: %.1f ms between device-1 launch and device-0 (T=%d)\n", __func__, ms, Tc);
+        }
         if (it == graphs.end()) {
             if (api.graph_begin(st) != 0) {
                 return body(Tc, n_out, true);
@@ -2154,9 +6544,13 @@ struct llama_inkling_fast::impl {
             if (!okc) {
                 if (exec) api.graph_free(exec);
                 LLAMA_LOG_ERROR("%s: graph capture failed (T=%d, outputs=%d)\n", __func__, Tc, n_out);
-                return false;
+                { IKF_FALSE_AT(); return false; }
             }
             it = graphs.emplace(key, exec).first;
+            if (tp2) {
+                const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tc0).count();
+                if (ms > 20.0) LLAMA_LOG_WARN("%s: IKF_TP=2: device-0 capture took %.1f ms (T=%d, device 1 already launched)\n", __func__, ms, Tc);
+            }
             if (!exec) {
                 LLAMA_LOG_WARN("%s: graph instantiation failed (T=%d, outputs=%d); eager\n", __func__, Tc, n_out);
                 return body(Tc, n_out, true);
@@ -2166,7 +6560,205 @@ struct llama_inkling_fast::impl {
         if (!it->second) {
             return body(Tc, n_out, true);
         }
-        return api.graph_launch(it->second, st) == 0;
+        const auto tg0 = std::chrono::steady_clock::now();
+        const bool okg = api.graph_launch(it->second, st) == 0;
+        if (tp2) {
+            const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tg0).count();
+            if (ms > 20.0) LLAMA_LOG_WARN("%s: IKF_TP=2: device-0 launch took %.1f ms on the host (T=%d)\n", __func__, ms, Tc);
+        }
+        return okg;
+    }
+
+    // ---- IKF_PIPE_MB (two cards) ----
+    // Allocates set 1 (host stage, device MS | TOK | POS and IDX on both devices, handoff slots) and records set 0 from the
+    // members. Called by create() after the device-1 scratch exists.
+    bool mb_setup() {
+        if (!two_card || !scr[1].MS || !scr[1].IDX) { IKF_FALSE_AT(); return false; }
+        MbSet & a = mb_set[0];
+        a.stage = stage;
+        a.MS = MS;
+        a.IDX = IDX;
+        a.MS1 = scr[1].MS;
+        a.IDX1 = scr[1].IDX;
+        a.xslot = xslot;
+        a.xslot_m = xslot_m;
+        a.xslot_b = xslot_b;
+        a.xerr = xerr;
+        a.xerr_h = xerr_h;
+
+        MbSet & b = mb_set[1];
+        int32_t * sa = (int32_t *) api.rt_host_malloc((size_t) (3 * IKF_MS_T + 3 * IKF_MAX_CHUNK) * sizeof(int32_t));
+        if (!sa) { IKF_FALSE_AT(); return false; }
+        allocs.push_back({ sa, true });
+        std::memset(sa, 0, (size_t) 3 * IKF_MS_T * sizeof(int32_t));
+        b.stage = sa + 3 * IKF_MS_T;
+        const size_t nms = (size_t) (3 * IKF_MS_T + 2 * IKF_MAX_CHUNK) * sizeof(int32_t);
+        const size_t nidx = (size_t) chunk * sizeof(int32_t);
+        b.MS = (int32_t *) dalloc_on(0, nms);
+        b.IDX = (int32_t *) dalloc_on(0, nidx);
+        b.MS1 = (int32_t *) dalloc_on(1, nms);
+        b.IDX1 = (int32_t *) dalloc_on(1, nidx);
+        const size_t xb = api.xdev_slot_bytes(IKF_MAX_STATES + 1, chunk, D);
+        const size_t xbm = api.xdev_slot_bytes(1, len * 4 * IKF_MS_T, D);
+        const size_t xbb = api.xdev_slot_bytes(IKF_MAX_STATES, chunk, D);
+        b.xslot = xb ? api.xdev_alloc_slot(xb) : nullptr;
+        b.xerr = (unsigned *) api.xdev_alloc_slot(6 * sizeof(unsigned));
+        b.xslot_m = xbm ? api.xdev_alloc_slot(xbm) : nullptr;
+        b.xslot_b = xbb ? api.xdev_alloc_slot(xbb) : nullptr;
+        b.xerr_h = (unsigned *) api.rt_host_malloc(6 * sizeof(unsigned));
+        if (!b.MS || !b.IDX || !b.MS1 || !b.IDX1 || !b.xslot || !b.xerr || !b.xslot_m || !b.xslot_b || !b.xerr_h) { IKF_FALSE_AT(); return false; }
+        allocs.push_back({ b.xerr_h, true });
+        return true;
+    }
+    // Makes set k the members' tables and handoff slots. Called with view 0 (the device-1 scratch pointers are updated too).
+    void use_mb_set(int k) {
+        const MbSet & m = mb_set[k];
+        stage = m.stage;
+        MS = m.MS;
+        TOK = MS + 3 * IKF_MS_T;
+        POS = TOK + IKF_MAX_CHUNK;
+        IDX = m.IDX;
+        scr[0].MS = MS;
+        scr[0].TOK = TOK;
+        scr[0].POS = POS;
+        scr[0].IDX = IDX;
+        scr[1].MS = m.MS1;
+        scr[1].TOK = m.MS1 + 3 * IKF_MS_T;
+        scr[1].POS = scr[1].TOK + IKF_MAX_CHUNK;
+        scr[1].IDX = m.IDX1;
+        xslot = m.xslot;
+        xslot_m = m.xslot_m;
+        xslot_b = m.xslot_b;
+        xerr = m.xerr;
+        xerr_h = m.xerr_h;
+    }
+    // A batch is split when IKF_PIPE_MB is on, it holds >= 2 sequence segments, and rel (its output rows) is strictly
+    // ascending so each micro-batch owns a contiguous run of logits rows. The debug traces, the lookahead and the route dump
+    // keep the whole batch.
+    bool mb_applicable(const int32_t * tseq, int Tc, const std::vector<int32_t> & rel) const {
+        if (!mb_on || mb_sub || diff_on || lk.on || route_dump_file() != nullptr) return false;
+        int nseg = 0;
+        for (int t = 0; t < Tc; ++t) nseg += (t == 0 || tseq[t] != tseq[t - 1]) ? 1 : 0;
+        if (nseg < 2) return false;
+        for (size_t k = 0; k < rel.size(); ++k) {
+            if (rel[k] < 0 || rel[k] >= Tc || (k > 0 && rel[k] <= rel[k - 1])) return false;
+        }
+        return true;
+    }
+    // One batch as two micro-batches, A (the first segments) then B, run one after the other through run_chunk (mb_sub).
+    // A uses set 0 and tap rows [0, TA); B uses set 1 and tap rows [TA, Tc). Each has its own segments, positions, head rows
+    // (rel rebased to its start; logits rows row0 and row0 + nA) and device tables. Bookkeeping runs once per sequence here,
+    // after both; a batch split this way records no steps (step_len 0: no fast rewind across it).
+    bool run_chunk_mb(const int32_t * tok, const int32_t * tseq, int Tc, const std::vector<int32_t> & rel, float * logits,
+                      int64_t n_vocab, int64_t row0, const llama_inkling_taps * taps, const int64_t * rows) {
+        std::vector<int> seg0;
+        for (int t = 0; t < Tc; ++t) {
+            if (t == 0 || tseq[t] != tseq[t - 1]) seg0.push_back(t);
+        }
+        const int nseg = (int) seg0.size();
+        seg0.push_back(Tc);
+        int h = 1;   // the segment boundary nearest the middle of the batch
+        for (int g = 2; g < nseg; ++g) {
+            if (std::abs(2 * seg0[g] - Tc) < std::abs(2 * seg0[h] - Tc)) h = g;
+        }
+        const int TA = seg0[h], TB = Tc - TA;
+        int nA = 0;
+        while (nA < (int) rel.size() && rel[nA] < TA) ++nA;
+        const std::vector<int32_t> relA(rel.begin(), rel.begin() + nA);
+        std::vector<int32_t> relB;
+        for (size_t k = (size_t) nA; k < rel.size(); ++k) relB.push_back(rel[k] - TA);
+
+        struct MbReset {   // the members go back to set 0 and tap row 0 whatever the outcome
+            impl * p;
+            ~MbReset() {
+                p->mb_sub = false;
+                p->tap_row0 = 0;
+                p->use_mb_set(0);
+            }
+        } mb_reset{ this };
+        if (!set_view(0)) { IKF_FALSE_AT(); return false; }
+        mb_sub = true;
+        use_mb_set(0);
+        tap_row0 = 0;
+        if (!run_chunk(tok, tseq, TA, relA, logits, n_vocab, row0, taps, rows)) { IKF_FALSE_AT(); return false; }
+        use_mb_set(1);
+        tap_row0 = TA;
+        if (!run_chunk(tok + TA, tseq + TA, TB, relB, logits, n_vocab, row0 + nA, taps, rows ? rows + TA : nullptr)) { IKF_FALSE_AT(); return false; }
+        for (int g = 0; g < nseg; ++g) {   // per sequence, as run_chunk: positions, history, batch end, snapshot
+            Seq & q = sq[tseq[seg0[g]]];
+            const int n = seg0[g + 1] - seg0[g];
+            q.step_start = q.n_past;
+            q.step_len = 0;
+            q.n_past += n;
+            q.hist.insert(q.hist.end(), tok + seg0[g], tok + seg0[g + 1]);
+            if (q.ends.empty() || q.ends.back() != q.n_past) q.ends.push_back(q.n_past);
+            save_snap(tseq[seg0[g]], n > 1);
+        }
+        return true;
+    }
+
+    // rows of one sequence's SWA ring with IKF_VR_SWASTAGE on (the ring holds the last cap rows of the sequence)
+    int swa_seq_cap() const { return n_swa + IKF_SWA_SLACK; }
+    // IKF_MEM line: per-sequence SWA ring, staging ring and MiB saved, per device (K and V)
+    void swa_stage_log() const {
+        if (!swa_stage_on) return;
+        const double MiB = 1024.0 * 1024.0;
+        for (int d = 0; d < (int) arenas.size(); ++d) {
+            const std::vector<Layer> & tab = tp2 ? (d == 1 ? wdev1.L : L) : L;
+            double seq_b = 0, stg_b = 0, old_b = 0;
+            for (int il = 0; il < n_slot; ++il) {
+                if (!tp2 && owner_dev[il] != d) continue;
+                const Layer & l = tab[(size_t) il];
+                if (!l.swa || !l.stg_k) continue;
+                const double rb = (double) kv_row_bytes(l);
+                seq_b += 2.0 * l.cap * rb;
+                stg_b += 2.0 * l.cap_st * rb;
+                old_b += 2.0 * (n_swa + chunk) * rb;
+            }
+            const double saved_b = (double) n_seq * (old_b - seq_b) - stg_b;
+            LLAMA_LOG_WARN("IKF_MEM SWASTAGE dev%d: per-seq ring %.1f MiB (%d rows, was %d) | staging %.1f MiB (%d rows) | "
+                           "saved %.1f MiB (n_seq %d)\n", d, seq_b / MiB, swa_seq_cap(), n_swa + chunk, stg_b / MiB, n_swa + chunk,
+                           saved_b / MiB, n_seq);
+        }
+    }
+    // IKF_VR_SWASTAGE: moves the SWA rows of sequence s at positions [a, b) between its ring (slot p % cap) and the staging
+    // ring (slot p % cap_st) of every SWA visit, on each card's stream. in: ring -> staging; else staging -> ring.
+    bool swa_stage_move(int s, int32_t a, int32_t b, bool in) {
+        if (b <= a) return true;
+        auto move_layer = [&](const Layer & l, int d) -> bool {
+            if (!l.swa || !l.stg_k || !l.stg_v || !l.kc || !l.vc) return true;
+            const size_t rb = kv_row_bytes(l);
+            if (!dev_enter(d)) return false;
+            void * const sd = arenas[d].st;
+            char * const rk = (char *) l.kc + (size_t) s * l.cap * rb;
+            char * const rv = (char *) l.vc + (size_t) s * l.cap * rb;
+            for (int32_t p = a; p < b; ) {
+                const int32_t ri = p % l.cap, gi = p % l.cap_st;
+                const int32_t n = std::min<int32_t>({ b - p, l.cap - ri, l.cap_st - gi });
+                const size_t nb = (size_t) n * rb;
+                char * const gk = (char *) l.stg_k + (size_t) gi * rb;
+                char * const gv = (char *) l.stg_v + (size_t) gi * rb;
+                char * const sk = rk + (size_t) ri * rb;
+                char * const sv = rv + (size_t) ri * rb;
+                if (in) {
+                    if (api.memcpy(gk, sk, nb, 2, sd) != 0 || api.memcpy(gv, sv, nb, 2, sd) != 0) return false;
+                } else {
+                    if (api.memcpy(sk, gk, nb, 2, sd) != 0 || api.memcpy(sv, gv, nb, 2, sd) != 0) return false;
+                }
+                p += n;
+            }
+            return true;
+        };
+        bool ok = true;
+        for (int il = 0; ok && il < n_slot; ++il) {
+            if (!L[il].swa) continue;
+            if (tp2) {   // both cards hold their own shard of every SWA visit
+                ok = move_layer(L[il], 0) && move_layer(wdev1.L[(size_t) il], 1);
+            } else {
+                ok = move_layer(L[il], owner_dev[il]);
+            }
+        }
+        return dev_enter(view) && ok;
     }
 
     // ---- one batch (T <= IKF_MAX_CHUNK) ----
@@ -2178,13 +6770,41 @@ struct llama_inkling_fast::impl {
     // sequences replays alone, which can differ in the last bits of the T-dependent kernels).
     bool run_chunk(const int32_t * tok, const int32_t * tseq, int Tc, const std::vector<int32_t> & rel, float * logits,
                    int64_t n_vocab, int64_t row0, const llama_inkling_taps * taps = nullptr, const int64_t * rows = nullptr) {
+        pp_host_entry = std::chrono::steady_clock::now();   // IKF_TP2_HOSTT: host time outside the engine / engine prep
         const int n_out = (int) rel.size();
         // the SWA ring (cap = n_swa + chunk) and the chunk buffers hold at most chunk rows per batch
         if (Tc > chunk) {
             LLAMA_LOG_ERROR("%s: batch of %d tokens exceeds the chunk size %d (IKF_CHUNK)\n", __func__, Tc, chunk);
-            return false;
+            { IKF_FALSE_AT(); return false; }
         }
+        w16_host_chunk_begin(Tc);   // IKF_W16_HOST: the request order is recorded over one prefill chunk
+        if (mb_applicable(tseq, Tc, rel)) return run_chunk_mb(tok, tseq, Tc, rel, logits, n_vocab, row0, taps, rows);
         const auto t_chunk0 = std::chrono::steady_clock::now();   // DSPARK_STEP_TIMING
+        diag_chunk_begin(tok, tseq, Tc, rel.size());
+        // two-card split: the batch starts and ends on device 0 (set_view); the guard restores it on every return
+        struct ViewReset {
+            impl * p;
+            ~ViewReset() { p->set_view(0); }
+        } view_reset{ this };
+        if (!set_view(0)) { IKF_FALSE_AT(); return false; }
+        tok_wait(0, arenas[0].st);
+        diff_active = diff_on && !diff_done && (diff_target < 0 ? Tc > 1 : diff_calls == diff_target);
+        diff_calls++;
+        if (diff_active) {
+            uint64_t hsh = 1469598103934665603ull;
+            for (int t = 0; t < Tc; ++t) {
+                const uint64_t parts[3] = { (uint64_t) (uint32_t) tok[t], (uint64_t) (uint32_t) tseq[t],
+                                            (uint64_t) (uint32_t) sq[tseq[t]].n_past };
+                for (uint64_t x : parts) {
+                    hsh ^= x;
+                    hsh *= 1099511628211ull;
+                }
+            }
+            diff_hash = hsh;
+            diff_tc = Tc;
+            diff_nout = (int) rel.size();
+            stage_rec.clear();
+        }
         // segments
         int seg0[IKF_MS_T + 1];
         int nseg = 0;
@@ -2192,7 +6812,7 @@ struct llama_inkling_fast::impl {
             if (t == 0 || tseq[t] != tseq[t - 1]) {
                 if (nseg == IKF_MS_T) {
                     LLAMA_LOG_ERROR("%s: too many sequence segments in one batch\n", __func__);
-                    return false;
+                    { IKF_FALSE_AT(); return false; }
                 }
                 seg0[nseg++] = t;
             }
@@ -2200,23 +6820,33 @@ struct llama_inkling_fast::impl {
         seg0[nseg] = Tc;
         if (nseg > 1 && Tc > ikf_t_fast()) {
             LLAMA_LOG_ERROR("%s: a multi-sequence batch is limited to %d tokens\n", __func__, ikf_t_fast());
-            return false;
+            { IKF_FALSE_AT(); return false; }
         }
         for (int g = 0; g < nseg; ++g) {
             for (int h = 0; h < g; ++h) {
                 if (tseq[seg0[h]] == tseq[seg0[g]]) {
                     LLAMA_LOG_ERROR("%s: sequence %d is not contiguous in the batch\n", __func__, tseq[seg0[g]]);
-                    return false;
+                    { IKF_FALSE_AT(); return false; }
                 }
             }
             const int q = tseq[seg0[g]];
             if (q < 0 || q >= n_seq || sq[q].n_past + (seg0[g + 1] - seg0[g]) > n_ctx) {
                 LLAMA_LOG_ERROR("%s: sequence %d out of range or its context of %d tokens exceeded\n", __func__, q, n_ctx);
-                return false;
+                { IKF_FALSE_AT(); return false; }
             }
         }
         cur_seq = tseq[0];
         cur_multi = nseg > 1;
+        cur_stage = swa_stage_on && !cur_multi && Tc > IKF_MS_T;
+        struct StageReset {   // the staging flag is per batch
+            impl * p;
+            ~StageReset() { p->cur_stage = false; }
+        } stage_reset{ this };
+        // IKF_KV_SPILL (B5): the batch runs the spill split when a sequence reaches past spill_c1 (rows >= spill_c1 are in dev0)
+        cur_spill = false;
+        for (int g = 0; g < nseg && spill_c1 > 0; ++g) {
+            if (sq[tseq[seg0[g]]].n_past + (seg0[g + 1] - seg0[g]) > spill_c1) cur_spill = true;
+        }
         {
             // IKF_ATT_FUSE: the segment WMMA kernel covers a segment when GQA * len <= 16 (GQA = 3)
             static const bool fuse_on = [] { const char * e = std::getenv("IKF_ATT_FUSE"); return e && std::atoi(e) != 0; }();
@@ -2238,8 +6868,9 @@ struct llama_inkling_fast::impl {
 
         // IKF_GPU_ARGMAX leaves uploads in flight after this call: the staging is rewritten below, so its last upload
         // must have run. The logits of the previous graphed batch of this decode call are copied before LOG is reused.
-        if (gpu_argmax && ev_h2d[0] && api.ev_sync(ev_h2d[0]) != 0) return false;
-        if (lazy_on && !materialize()) return false;
+        if (gpu_argmax && ev_h2d[0] && api.ev_sync(ev_h2d[0]) != 0) { IKF_FALSE_AT(); return false; }
+        if (gpu_argmax && (two_card || tp2) && ev_h2d_d1 && api.ev_sync(ev_h2d_d1) != 0) return split_fail("staging wait (device 1)", __LINE__);
+        if (lazy_on && !materialize()) { IKF_FALSE_AT(); return false; }
         LOG = LOG0;
 
         int32_t * sms = stage - 3 * IKF_MS_T;   // MS table, right before TOK in the stage (and on the device)
@@ -2264,7 +6895,13 @@ struct llama_inkling_fast::impl {
             }
         }
         // MS, TOK and POS are one device block (MS | TOK | POS): one upload
-        api.memcpy(MS, sms, (size_t) (3 * IKF_MS_T + IKF_MAX_CHUNK + Tc) * sizeof(int32_t), 0, st);
+        if (api.memcpy(MS, sms, (size_t) (3 * IKF_MS_T + IKF_MAX_CHUNK + Tc) * sizeof(int32_t), 0, st) != 0) { IKF_FALSE_AT(); return false; }
+        if (two_card || tp2) {   // device 1 reads the same MS | TOK | POS block from its own copy
+            const size_t nms = (size_t) (3 * IKF_MS_T + IKF_MAX_CHUNK + Tc) * sizeof(int32_t);
+            if (!set_view(1) || api.memcpy(MS, sms, nms, 0, st) != 0) { IKF_FALSE_AT(); return false; }
+            if (gpu_argmax && ev_h2d_d1 && !api.ev_record(ev_h2d_d1, st)) return split_fail("staging guard (MS, device 1)", __LINE__);
+            if (!set_view(0)) { IKF_FALSE_AT(); return false; }
+        }
         if (emb_host && !emb_dev) {
             const size_t row = (size_t) D * sizeof(uint16_t);
             const char * base = (const char *) model->tok_embd->data;
@@ -2272,38 +6909,51 @@ struct llama_inkling_fast::impl {
                 std::memcpy((char *) emb_stage + t * row, base + (size_t) tok[t] * model->tok_embd->nb[1], row);
             }
             api.memcpy(EMB, emb_stage, (size_t) Tc * row, 0, st);
+            if (tp2) {   // IKF_TP=2: device 1 embeds the same rows (its staging guard covers this copy too)
+                if (!set_view(1) || api.memcpy(tp2_emb1, emb_stage, (size_t) Tc * row, 0, st) != 0) { IKF_FALSE_AT(); return false; }
+                if (gpu_argmax && ev_h2d_d1 && !api.ev_record(ev_h2d_d1, st)) { IKF_FALSE_AT(); return false; }
+                if (!set_view(0)) { IKF_FALSE_AT(); return false; }
+            }
         }
         if (gpu_argmax) {
-            if (!api.ev_record(ev_h2d[0], st)) return false;   // staging reuse guard (see above)
+            if (!api.ev_record(ev_h2d[0], st)) { IKF_FALSE_AT(); return false; }   // staging reuse guard (see above)
         }
+
+        // IKF_VR_SWASTAGE: the window rows before this chunk (the query at p0 reads [p0 - n_swa + 1, p0)) go to the staging rings
+        // (positions from the same stage table the kernels read; the copies are queued before any visit of this batch)
+        const int32_t p0 = stage[IKF_MAX_CHUNK];
+        if (cur_stage && !swa_stage_move(cur_seq, std::max<int32_t>(0, p0 - (n_swa - 1)), p0, true)) { IKF_FALSE_AT(); return false; }
 
         // graphed: decode (T = 1) always; verify-size batches (2..ikf_graph_t_max()) unless IKF_GRAPH_MULTI=0 or a debug
         // dump (host reads inside the body) is on. Graphed batches gather their head rows on device (IDX, uploaded
         // before the launch) and return LOG rows 0..n_out-1 to the caller.
         static const bool multi_on = [] { const char * e = std::getenv("IKF_GRAPH_MULTI"); return !e || std::strcmp(e, "0") != 0; }();
         static const bool dbg_on = std::getenv("IKF_DUMP") != nullptr || std::getenv("IKF_KV_DUMP_DIR") != nullptr;
-        const bool graphed = !lk.on && !rd_on && (Tc == 1 || (multi_on && !dbg_on && Tc <= std::min(ikf_graph_t_max(), ikf_t_fast())));   // graphs bake the MS-table form: decode path only
+        // two cards: graphs for verify-size batches only (Tc > 1); single-token batches run eagerly
+        const bool graphed = !xs_on && !tp_on && !(tp2 && !tp2_graph) && !(tp_side & 0x1) && !mb_sub && (!two_card || (split_graphs && n_out <= IKF_HEAD_GROUP && Tc > 1)) && !diff_on && !lk.on && !rd_on && !ikf_wire_eager() && (Tc == 1 || (multi_on && !dbg_on && Tc <= std::min(ikf_graph_t_max(), ikf_t_fast())));   // graphs bake the MS-table form: decode path only
         if (graphed) {
             if (Tc > 1 && n_out > 0) {
                 for (int g = 0; g < n_out; ++g) {
                     stage[2 * IKF_MAX_CHUNK + g] = rel[g];
                 }
-                if (api.memcpy(IDX, stage + 2 * IKF_MAX_CHUNK, (size_t) n_out * sizeof(int32_t), 0, st) != 0) return false;
+                if (two_card && !set_view(1)) return split_fail("view 1 (IDX)", __LINE__);
+                if (api.memcpy(IDX, stage + 2 * IKF_MAX_CHUNK, (size_t) n_out * sizeof(int32_t), 0, st) != 0) return split_fail("IDX upload", __LINE__);
                 // the IDX upload reads stage too: re-record the staging guard behind it (the next call waits on it
                 // before rewriting stage; the guard recorded after the MS upload does not cover this copy)
-                if (gpu_argmax && !api.ev_record(ev_h2d[0], st)) return false;
+                if (gpu_argmax && two_card && !api.ev_record(ev_h2d_d1, st)) return split_fail("staging guard (IDX, device 1)", __LINE__);
+                if (gpu_argmax && !two_card && !api.ev_record(ev_h2d[0], st)) { IKF_FALSE_AT(); return false; }
             }
             static const bool gc_env = [] { const char * e = std::getenv("IKF_GRAPH_CHECK"); return e && std::atoi(e) == 1; }();
             const bool gc_here = gc_env && Tc > IKF_GRAPH_T_MAX;
-            if (!(gc_here ? gc_check(Tc, n_out) : run_graphed(Tc, n_out))) return false;
+            if (!(gc_here ? gc_check(Tc, n_out) : run_graphed(Tc, n_out))) return two_card ? split_fail("graph batch", __LINE__) : false;
             if (gpu_argmax && n_out > 0) {
                 // greedy ids of these rows: async D2H behind the batch, no sync. The logits are not copied here: they
                 // are copied when llama_get_logits* asks (materialize), or when the next batch needs LOG.
                 const int64_t off = row0 - dec_row0;
                 if (ids_ok && off >= 0 && off + n_out <= IKF_MAX_CHUNK) {
-                    if (!api.argmax_rows(LOG, n_out, (int) n_vocab, IDS, nullptr, st)) return false;
-                    if (api.memcpy(ids_ring + off, IDS, (size_t) n_out * sizeof(int32_t), 3, st) != 0) return false;
-                    if (!api.ev_record(ev_ids[0], st)) return false;
+                    if (!api.argmax_rows(LOG, n_out, (int) n_vocab, IDS, nullptr, st)) return split_fail("argmax", __LINE__);
+                    if (api.memcpy(ids_ring + off, IDS, (size_t) n_out * sizeof(int32_t), 3, st) != 0) return split_fail("ids copy", __LINE__);
+                    if (!api.ev_record(ev_ids[0], st)) return split_fail("ids event", __LINE__);
                     ids_half = 0;
                     ids_row0 = dec_row0;
                     ids_n    = (int) (off + n_out);
@@ -2311,46 +6961,78 @@ struct llama_inkling_fast::impl {
                     ids_ok = false;
                     ids_n  = 0;
                 }
-                lazy_src = LOG;
-                lazy_dst = logits + row0 * n_vocab;
-                lazy_n   = n_out;
-                lazy_on  = true;
+                if (two_card) {   // split: the head rows are on device 1 and are copied now (a lazy copy would run later, on
+                    // device 0's view, from device-1 memory)
+                    if (api.memcpy(logits + row0 * n_vocab, LOG, (size_t) n_out * n_vocab * sizeof(float), 1, st) != 0) {
+                        return split_fail("logits copy", __LINE__);
+                    }
+                } else {
+                    lazy_src = LOG;
+                    lazy_dst = logits + row0 * n_vocab;
+                    lazy_n   = n_out;
+                    lazy_on  = true;
+                }
             } else if (n_out > 0 && api.memcpy(logits + row0 * n_vocab, LOG, (size_t) n_out * n_vocab * sizeof(float), 1, st) != 0) {
-                return false;
+                return split_fail("logits copy", __LINE__);
             }
         } else {
             // eager head groups: greedy ids per group on device; one group's logits stay on device (lazy) as well
             const int64_t off = row0 - dec_row0;
             const bool ids_here = gpu_argmax && ids_ok && n_out > 0 && off >= 0 && off + n_out <= IKF_MAX_CHUNK;
-            const bool lazy_here = ids_here && n_out <= IKF_HEAD_GROUP;
+            const bool lazy_here = ids_here && n_out <= IKF_HEAD_GROUP && !two_card;
             if (n_out > 0 && !ids_here) {
                 ids_ok = false;   // the ids of this decode call would have a gap: no ids from here on
                 ids_n  = 0;
             }
-            if (!body(Tc, n_out, false)) return false;
+            const auto th0 = std::chrono::steady_clock::now();
+            if (tp2 && Tc > 32) {
+                pp_host_prep += std::chrono::duration<double, std::milli>(th0 - pp_host_entry).count();
+                if (pp_host_last_done.time_since_epoch().count() != 0) {   // within a request only (gaps between requests > 500 ms)
+                    const double o = std::chrono::duration<double, std::milli>(pp_host_entry - pp_host_last_done).count();
+                    if (o < 500.0) pp_host_outside += o;
+                }
+            }
+            if (tp2 && !tp2_dev1_part(Tc)) { IKF_FALSE_AT(); return false; }
+            const auto th1 = std::chrono::steady_clock::now();
+            if (!body(Tc, n_out, false)) { IKF_FALSE_AT(); return false; }
+            if (tp2 && Tc > 32) {   // host enqueue time of the eager TP2 prefill batch (pp_stamp_take / IKF_TP2_HOSTT)
+                const auto th2 = std::chrono::steady_clock::now();
+                pp_host[0] += std::chrono::duration<double, std::milli>(th1 - th0).count();
+                pp_host[1] += std::chrono::duration<double, std::milli>(th2 - th1).count();
+                pp_host_t0 = th0;
+                pp_host_have = true;
+            }
             // LM head for the chunk outputs, in groups (eager: T > ikf_graph_t_max() or graphs off)
             for (int g0 = 0; n_out > 0 && g0 < n_out; g0 += IKF_HEAD_GROUP) {
                 const int n = std::min(IKF_HEAD_GROUP, n_out - g0);
                 // a later group rewrites stage while the previous group's IDX upload may still be queued: drain first
-                if (g0 > 0 && api.stream_sync(st) != 0) return false;
+                if (g0 > 0 && api.stream_sync(st) != 0) { IKF_FALSE_AT(); return false; }
                 for (int g = 0; g < n; ++g) {
                     stage[2 * IKF_MAX_CHUNK + g] = rel[g0 + g];
                 }
-                if (api.memcpy(IDX, stage + 2 * IKF_MAX_CHUNK, (size_t) n * sizeof(int32_t), 0, st) != 0) return false;
-                if (!head_group(n, IDX)) return false;
+                if (api.memcpy(IDX, stage + 2 * IKF_MAX_CHUNK, (size_t) n * sizeof(int32_t), 0, st) != 0) { IKF_FALSE_AT(); return false; }
+                if (!head_group(n, IDX)) { IKF_FALSE_AT(); return false; }
+                if (diff_active) {   // the head rows of the traced chunk: LOG and HX (first row each) against the copied logits
+                    std::vector<float> lg((size_t) n_vocab), hx((size_t) D);
+                    if (api.memcpy(lg.data(), LOG, lg.size() * sizeof(float), 1, st) == 0 &&
+                        api.memcpy(hx.data(), HX, hx.size() * sizeof(float), 1, st) == 0) {
+                        diff_stage_vec("LOG", std::move(lg));
+                        diff_stage_vec("HX", std::move(hx));
+                    }
+                }
                 if (ids_here) {
-                    if (!api.argmax_rows(LOG, n, (int) n_vocab, IDS, nullptr, st)) return false;
-                    if (api.memcpy(ids_ring + off + g0, IDS, (size_t) n * sizeof(int32_t), 3, st) != 0) return false;
+                    if (!api.argmax_rows(LOG, n, (int) n_vocab, IDS, nullptr, st)) { IKF_FALSE_AT(); return false; }
+                    if (api.memcpy(ids_ring + off + g0, IDS, (size_t) n * sizeof(int32_t), 3, st) != 0) { IKF_FALSE_AT(); return false; }
                 }
                 if (!lazy_here) {
                     const int64_t row = row0 + g0;
                     if (api.memcpy(logits + row * n_vocab, LOG, (size_t) n * n_vocab * sizeof(float), 1, st) != 0) {
-                        return false;
+                        { IKF_FALSE_AT(); return false; }
                     }
                 }
             }
             if (ids_here) {
-                if (!api.ev_record(ev_ids[0], st)) return false;
+                if (!api.ev_record(ev_ids[0], st)) { IKF_FALSE_AT(); return false; }
                 ids_half = 0;
                 ids_row0 = dec_row0;
                 ids_n    = (int) (off + n_out);
@@ -2362,22 +7044,140 @@ struct llama_inkling_fast::impl {
                 lazy_on  = true;
             }
         }
+        // IKF_VR_SWASTAGE: the rows the sequence ring keeps after this chunk, queued behind its visits on each card's stream
+        if (cur_stage) {
+            const int32_t p1 = p0 + Tc;
+            if (!swa_stage_move(cur_seq, std::max<int32_t>({ 0, p1 - swa_seq_cap(), p0 - (n_swa - 1) }), p1, false)) { IKF_FALSE_AT(); return false; }
+        }
+        tok_record(two_card ? 1 : 0, two_card ? arenas[1].st : arenas[0].st);   // the batch's last device segment
         static const bool tap_fused = [] { const char * e = std::getenv("IKF_TAP_FUSED_SYNC"); return !e || std::atoi(e) != 0; }();
         static const bool step_timing = [] { const char * e = std::getenv("DSPARK_STEP_TIMING"); return e && std::atoi(e) != 0; }();
         const bool have_taps = taps && !taps->ids.empty() && rows;
         const auto t_sync0 = step_timing ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point();
         bool taps_staged = false;
-        if (have_taps && tap_fused) {
+        if (have_taps && tap_fused && !two_card) {
             // tap export copies ride in the same stream segment as the logits readback: one sync for both
-            if (!issue_taps(*taps, rows, Tc, taps_staged)) return false;
+            if (!issue_taps(*taps, rows, Tc, taps_staged)) { IKF_FALSE_AT(); return false; }
         }
         // IKF_GPU_ARGMAX, graphed batch, no taps: nothing host-side is read here (ids and logits are copied by event or
         // on request), so the batch is not drained; every later host read of device data is stream-ordered.
-        const bool no_drain = gpu_argmax && graphed && n_out > 0 && !have_taps;
-        if (!no_drain && api.stream_sync(st) != 0) return false;
+        const bool no_drain = gpu_argmax && graphed && n_out > 0 && !have_taps && !two_card;
+        // several engines: the MoE fused-queue abort words of this batch are copied before the drain and read after it
+        // (a timed-out queue wait leaves the batch's MoE output invalid; the batch fails with a log line)
+        bool moe_chk = false;
+        {
+            std::lock_guard<std::mutex> lock(g_segtok.mu);
+            moe_chk = g_segtok.engines >= 2 && api.moe_abort_async && api.moe_abort_read;
+        }
+        if (moe_chk) {
+            if (!api.moe_abort_async(arenas[0].st)) { IKF_FALSE_AT(); return false; }
+            if (two_card && !api.moe_abort_async(arenas[1].st)) { IKF_FALSE_AT(); return false; }
+        }
+        if ((!no_drain || moe_chk) && api.stream_sync(st) != 0) { IKF_FALSE_AT(); return false; }
+        if (moe_chk) {
+            if (api.stream_sync(arenas[0].st) != 0 || (two_card && api.stream_sync(arenas[1].st) != 0)) { IKF_FALSE_AT(); return false; }
+            for (int dv = 0; dv < (two_card ? 2 : 1); ++dv) {
+                unsigned int g = 0, n = 0, ntp = 0, to = 0;
+                if (api.moe_abort_read(arenas[dv].st, &g, &n, &ntp, &to)) {
+                    // to: the MoE queue waits of this batch that timed out (2 s each); the batch's MoE output is invalid
+                    if (to > 0) {
+                        LLAMA_LOG_WARN("%s: MoE fused queue wait timeouts this batch: %u (device %d, last: group %u, %u/%u gate/up tiles)\n",
+                                       __func__, to, arenas[dv].ord, g, n, ntp);
+                    }
+                    LLAMA_LOG_ERROR("%s: MoE fused queue timeout (group %u, %u/%u gate/up tiles done) on device %d: batch failed\n",
+                                    __func__, g, n, ntp, arenas[dv].ord);
+                    { IKF_FALSE_AT(); return false; }
+                }
+            }
+        }
+        if (tp2) {   // IKF_TP=2: both cards' exchange error words (async copies into pinned memory, one sync each; a timed-out wait fails the batch)
+            if (!dev_enter(1) || api.memcpy(tp2_errh + 2, tp2_err[1], 2 * sizeof(unsigned), 3, arenas[1].st) != 0 ||
+                !dev_enter(0) || api.memcpy(tp2_errh, tp2_err[0], 2 * sizeof(unsigned), 3, arenas[0].st) != 0 ||
+                api.stream_sync(arenas[0].st) != 0 || !dev_enter(1) || api.stream_sync(arenas[1].st) != 0 || !dev_enter(0)) {
+                LLAMA_LOG_ERROR("%s: IKF_TP=2: device drain / error word read failed\n", __func__);
+                { IKF_FALSE_AT(); return false; }
+            }
+            if (tp2_errh[0] != 0 || tp2_errh[2] != 0) {
+                LLAMA_LOG_ERROR("%s: IKF_TP=2: exchange wait timed out (device 0: code %u seq %u, device 1: code %u seq %u)\n",
+                                __func__, tp2_errh[0], tp2_errh[1], tp2_errh[2], tp2_errh[3]);
+                {   // diagnostics: device 1's full error words (push agent: stuck unit, its seq, base, units) and both MoE queues
+                    unsigned w[16] = {};
+                    if (dev_enter(1) && api.memcpy(w, tp2_err[1], sizeof(w), 3, arenas[1].st) == 0 && api.stream_sync(arenas[1].st) == 0) {
+                        LLAMA_LOG_ERROR("%s: IKF_TP=2: device 1 err words: code %u seq %u unit %u held-seq %u base %u units %u (T %d)\n",
+                                        __func__, w[0], w[1], w[2], w[3], w[4], w[5], Tc);
+                        LLAMA_LOG_ERROR("%s: IKF_TP=2: device 1 units at timeout: current %u previous-step %u other %u, first missing %u, last current %u\n",
+                                        __func__, w[6], w[7], w[8], w[9], w[10]);
+                        LLAMA_LOG_ERROR("%s: IKF_TP=2: device 1 units 0.5 s later: current %u, first missing %u\n", __func__, w[11], w[12]);
+                    }
+                    for (int dv = 0; dv < 2 && api.moe_abort_async && api.moe_abort_read; ++dv) {
+                        unsigned int g = 0, n = 0, ntp = 0, to = 0;
+                        if (!dev_enter(dv) || !api.moe_abort_async(arenas[dv].st) || api.stream_sync(arenas[dv].st) != 0) continue;
+                        const int r = api.moe_abort_read(arenas[dv].st, &g, &n, &ntp, &to);
+                        LLAMA_LOG_ERROR("%s: IKF_TP=2: device %d MoE queue: abort %d timeouts %u (group %u, %u/%u)\n",
+                                        __func__, dv, r, to, g, n, ntp);
+                    }
+                    (void) dev_enter(0);
+                }
+                { IKF_FALSE_AT(); return false; }
+            }
+            if (tp2_xph[0]) tp2_xph_take(Tc);
+            if (pp_ran && pp_xs[0] && pp_xs[1]) pp_stamp_take(Tc);
+            if (Tc > 32) pp_host_take(Tc);
+            pp_ran = false;
+            // IKF_TP_PK=1 (packed wire, 8-bit seq = step mod 256): before every 64th step both exchange buffers (device-0
+            // memory) are set to a byte no step of the next 127 uses, so a unit untouched for 256 steps cannot alias. Both
+            // cards are drained here (the error-word read above), so no exchange is in flight.
+            static const bool pk = [] {   // must match ik-xdev.cu (packed wire default on, IKF_TP_PK=0 off, off when streaming)
+                const char * a = std::getenv("IKF_TP_PK"), * b = std::getenv("IKF_TP_STREAM");
+                return !(a && std::atoi(a) == 0) && !(b && std::atoi(b) != 0);
+            }();
+            if (pk && (++tp2_pk_steps % 64) == 63) {
+                unsigned b0 = 0;
+                if (!dev_enter(0) || api.memcpy(&b0, tp2_base[0], sizeof(unsigned), 1, arenas[0].st) != 0 ||
+                    api.stream_sync(arenas[0].st) != 0) { IKF_FALSE_AT(); return false; }
+                const int v = (int) ((((b0 >> 7) + 1u) + 128u) & 0xffu);   // next step's seq8 + 128
+                if (api.memset(tp2_S0, v, tp2_xall, arenas[0].st) != 0 || api.memset(tp2_M1, v, tp2_xall, arenas[0].st) != 0 ||
+                    api.stream_sync(arenas[0].st) != 0) { IKF_FALSE_AT(); return false; }
+                // IKF_TP2_PP_DMA: device 1's receive slots are seq-polled too
+                if (pp_R0f && (!dev_enter(1) || api.memset(pp_R0f, v, pp_slot * (size_t) (pp_ring > 0 ? pp_ring : 2 * n_slot), arenas[1].st) != 0 ||
+                               api.stream_sync(arenas[1].st) != 0)) { IKF_FALSE_AT(); return false; }
+                if (!dev_enter(view)) { IKF_FALSE_AT(); return false; }
+            }
+        }
         const auto t_sync1 = step_timing ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point();
+        if (two_card) {   // handoff flags: async copy into pinned memory on device 0 (no sync here)
+            if (!set_view(0) || api.memcpy(xerr_h, xerr, 6 * sizeof(unsigned), 3, st) != 0) { IKF_FALSE_AT(); return false; }
+        }
         if (have_taps) {
-            if (tap_fused ? !finish_taps(*taps, rows, Tc, taps_staged) : !write_taps(*taps, rows, Tc)) return false;
+            if (two_card && !set_view(0)) { IKF_FALSE_AT(); return false; }   // device-0 tap buffers, after both streams drained
+            if (two_card) {   // one export after the drain: all tap rows staged, one sync (write_taps syncs per slot)
+                bool staged = false;
+                if (!issue_taps(*taps, rows, Tc, staged) || api.stream_sync(st) != 0 || !finish_taps(*taps, rows, Tc, staged)) {
+                    { IKF_FALSE_AT(); return false; }
+                }
+            } else if (tap_fused ? !finish_taps(*taps, rows, Tc, taps_staged) : !write_taps(*taps, rows, Tc)) {
+                { IKF_FALSE_AT(); return false; }
+            }
+        }
+        if (two_card) {   // the flag copy (issued above) is complete once device 0 has drained: the taps sync covered it
+            if (!have_taps && api.stream_sync(st) != 0) { IKF_FALSE_AT(); return false; }
+            for (int k = 0; k < 3; ++k) {
+                if (xerr_h[2 * k] != 0) {
+                    LLAMA_LOG_ERROR("%s: two-card handoff %d timed out (seq %u)\n", __func__, k, xerr_h[2 * k + 1]);
+                    { IKF_FALSE_AT(); return false; }
+                }
+            }
+        }
+        if (diff_active && have_taps && rows) {   // what the drafter reads: the first delivered row of each host tap
+            for (size_t j = 0; j < taps->host.size() && j < taps->ids.size(); ++j) {
+                std::vector<float> row((size_t) D, 0.0f);
+                if (taps->host[j]) std::memcpy(row.data(), taps->host[j] + (size_t) rows[0] * D, row.size() * sizeof(float));
+                stage_rec.push_back(StageRec { "DRAFT" + std::to_string(taps->ids[j]), false, std::move(row) });
+            }
+        }
+        if (diff_active) {
+            diff_finish(logits, n_out, n_vocab);
+            diff_active = false;
         }
         if (step_timing) {
             const auto t_end = std::chrono::steady_clock::now();
@@ -2389,7 +7189,8 @@ struct llama_inkling_fast::impl {
                     ms(t_chunk0, t_sync1), ms(t_sync0, t_sync1), ms(t_sync1, t_end));
         }
 
-        for (int g = 0; g < nseg; ++g) {
+        diag_chunk_end(logits, n_out, n_vocab, row0, dec_row0);
+        for (int g = 0; !mb_sub && g < nseg; ++g) {   // a micro-batch leaves the bookkeeping to run_chunk_mb
             Seq & q = sq[tseq[seg0[g]]];
             const int n = seg0[g + 1] - seg0[g];
             q.step_start = q.n_past;
@@ -2398,6 +7199,9 @@ struct llama_inkling_fast::impl {
             q.hist.insert(q.hist.end(), tok + seg0[g], tok + seg0[g + 1]);
             if (q.ends.empty() || q.ends.back() != q.n_past) q.ends.push_back(q.n_past);
             save_snap(tseq[seg0[g]], n > 1);
+        }
+        if (diff_on) {
+            for (int g = 0; g < nseg; ++g) diag_digest(tseq[seg0[g]], "end");
         }
         return true;
     }
@@ -2416,7 +7220,7 @@ struct llama_inkling_fast::impl {
     // the state before the lookahead was enqueued (which is the state at n_past).
     void pipe_undo() {
         if (!pipe_pend) return;
-        api.memcpy(conv_of(0), conv_pre, conv_seq * sizeof(float), 2, st);
+        api.memcpy(conv_seq_ptr(0, 0), conv_pre, arenas[0].conv_seq * sizeof(float), 2, st);
         pipe_pend = false;
     }
 
@@ -2428,23 +7232,23 @@ struct llama_inkling_fast::impl {
         const int par = pos & 1;
         const size_t slot_n = (size_t) 3 * IKF_MS_T + 2 * IKF_MAX_CHUNK;   // MS | TOK | POS: the device block's layout
         int32_t * sl = pipe_stage + (size_t) par * slot_n;
-        if (ev_h2d[par] && api.ev_sync(ev_h2d[par]) != 0) return false;   // this slot's previous upload has run
+        if (ev_h2d[par] && api.ev_sync(ev_h2d[par]) != 0) { IKF_FALSE_AT(); return false; }   // this slot's previous upload has run
         if (!fed) {
             sl[0] = 0; sl[IKF_MS_T] = 0; sl[2 * IKF_MS_T] = 1;           // one segment of one token, sequence 0
             sl[3 * IKF_MS_T] = tok;
         }
         sl[3 * IKF_MS_T + IKF_MAX_CHUNK] = pos;
         if (fed) {
-            if (api.memcpy(POS, sl + 3 * IKF_MS_T + IKF_MAX_CHUNK, sizeof(int32_t), 0, st) != 0) return false;
+            if (api.memcpy(POS, sl + 3 * IKF_MS_T + IKF_MAX_CHUNK, sizeof(int32_t), 0, st) != 0) { IKF_FALSE_AT(); return false; }
         } else {
-            if (api.memcpy(MS, sl, (3 * IKF_MS_T + IKF_MAX_CHUNK + 1) * sizeof(int32_t), 0, st) != 0) return false;
+            if (api.memcpy(MS, sl, (3 * IKF_MS_T + IKF_MAX_CHUNK + 1) * sizeof(int32_t), 0, st) != 0) { IKF_FALSE_AT(); return false; }
         }
-        if (!api.ev_record(ev_h2d[par], st)) return false;
+        if (!api.ev_record(ev_h2d[par], st)) { IKF_FALSE_AT(); return false; }
         LOG = par ? LOG1 : LOG0;
-        if (!run_graphed(1, 1)) return false;
+        if (!(ikf_wire_eager() ? body(1, 1, true) : run_graphed(1, 1))) { IKF_FALSE_AT(); return false; }
         // greedy id of the row, and the device feed of the next step (TOK[0]: the graph has already read its input)
-        if (!api.argmax_rows(LOG, 1, V, IDS, TOK, st)) return false;
-        if (api.memcpy(ids_ring + (size_t) par * IKF_MAX_CHUNK, IDS, sizeof(int32_t), 3, st) != 0) return false;
+        if (!api.argmax_rows(LOG, 1, V, IDS, TOK, st)) { IKF_FALSE_AT(); return false; }
+        if (api.memcpy(ids_ring + (size_t) par * IKF_MAX_CHUNK, IDS, sizeof(int32_t), 3, st) != 0) { IKF_FALSE_AT(); return false; }
         return api.ev_record(ev_ids[par], st);
     }
 
@@ -2456,7 +7260,7 @@ struct llama_inkling_fast::impl {
         bool fed = false;
         if (pipe_pend) {
             const int hp = (pos - 1) & 1;   // the committed step (pos - 1)
-            if (api.ev_sync(ev_ids[hp]) != 0) return false;
+            if (api.ev_sync(ev_ids[hp]) != 0) { IKF_FALSE_AT(); return false; }
             const int32_t prev = ids_ring[(size_t) hp * IKF_MAX_CHUNK];
             if (prev == x) {
                 fed = true;
@@ -2475,7 +7279,7 @@ struct llama_inkling_fast::impl {
         cur_multi = false;
         cur_segall = false;
         rec_steps = false;
-        if (!fed && !t1_launch(pos, x, false)) return false;
+        if (!fed && !t1_launch(pos, x, false)) { IKF_FALSE_AT(); return false; }
         // commit the step at pos (its input is x)
         Seq & q = sq[0];
         q.step_start = q.n_past;
@@ -2496,8 +7300,8 @@ struct llama_inkling_fast::impl {
         lazy_on  = true;
         // lookahead: the conv state before it is the state now (after pos); its input is the device argmax of pos
         if (pipe_on && pos + 1 < n_ctx) {
-            if (api.memcpy(conv_pre, conv_of(0), conv_seq * sizeof(float), 2, st) != 0) return false;
-            if (!t1_launch(pos + 1, 0, true)) return false;
+            if (api.memcpy(conv_pre, conv_seq_ptr(0, 0), arenas[0].conv_seq * sizeof(float), 2, st) != 0) { IKF_FALSE_AT(); return false; }
+            if (!t1_launch(pos + 1, 0, true)) { IKF_FALSE_AT(); return false; }
             pipe_pend = true;
         }
         return true;
@@ -2506,48 +7310,62 @@ struct llama_inkling_fast::impl {
     // Conv history snapshot of sequence s at its current length. Decode-step ends go to the SN_DEC ring, prefill-chunk
     // ends to the SN_CHK ring (a 512-token chunk end is otherwise evicted by the next 16 decode steps).
     void save_snap(int s, bool is_chunk) {
+        DevScope dscope{ this };
         Seq & q = sq[s];
         int idx;
         if (is_chunk) {
-            idx = SN_DEC + q.chk_next;
+            idx = sn_dec + q.chk_next;
             q.chk_next = (q.chk_next + 1) % SN_CHK;
         } else {
             idx = q.dec_next;
-            q.dec_next = (q.dec_next + 1) % SN_DEC;
+            q.dec_next = (q.dec_next + 1) % sn_dec;
         }
         q.snap_pos[idx] = q.n_past;
-        api.memcpy(snap_of(s, idx), conv_of(s), conv_seq * sizeof(float), 2, st);
+        for (int dv = 0; dv < (int) arenas.size(); ++dv) {
+            dev_enter(dv);
+            api.memcpy(snap_seq_ptr(dv, s, idx), conv_seq_ptr(dv, s), arenas[dv].conv_seq * sizeof(float), 2, arenas[dv].st);
+        }
     }
 
     void reset_seq(int s) {
+        diag_op("reset_seq", s, 0);
+        DevScope dscope{ this };
         Seq & q = sq[s];
         q.n_past = 0;
         q.hist.clear();
         q.ends.clear();
-        for (int i = 0; i < SN_DEC + SN_CHK; ++i) q.snap_pos[i] = -1;
+        for (int i = 0; i < sn_tot(); ++i) q.snap_pos[i] = -1;
         q.step_len = 0;
-        if (conv_all) api.memset(conv_of(s), 0, conv_seq * sizeof(float), st);
+        for (int dv = 0; dv < (int) arenas.size(); ++dv) {
+            dev_enter(dv);
+            if (arenas[dv].conv) api.memset(conv_seq_ptr(dv, s), 0, arenas[dv].conv_seq * sizeof(float), arenas[dv].st);
+        }
     }
 
     void reset_state() {
+        diag_op("reset_state", 0, 0);
         pipe_pend = false;   // the reset below rewrites the conv state; the lookahead is dropped with it
         lazy_on   = false;
         ids_n     = 0;
         for (int s = 0; s < n_seq; ++s) reset_seq(s);
-        api.stream_sync(st);
+        for (int dv = 0; dv < (int) arenas.size(); ++dv) {
+            dev_enter(dv);
+            api.stream_sync(arenas[dv].st);
+        }
+        dev_enter(view);
     }
 
     // Records the conv history after each token of the batch for one conv site of visit slot (T <= n_tok, ms table).
     // Called before the op that updates that site's history; x is the site's input [T][ld].
     // K and V sites of one visit (same C, slot) in one launch (IKF_CONV_STEPS1=1).
     bool rec_conv2(int slot, const float * x0, const float * x1, int C, const float * lconv, int T) {
-        return api.conv_steps2(x0, x1, C, C, nconv, lconv, conv_seq, steps_all + (size_t) slot * conv_elems,
-                               (size_t) n_tok * conv_seq, conv_seq, MS, T, st);
+        const size_t cs = cseq_of(slot);
+        return api.conv_steps2(x0, x1, C, C, nconv, lconv, cs, steps_at(slot), (size_t) n_tok * cs, cs, MS, T, st);
     }
 
     bool rec_conv(int slot, const float * x, int ld, int C, int ch_off, const float * lconv, int T) {
-        return api.conv_steps(x, ld, C, ch_off, nconv, lconv, conv_seq, steps_all + (size_t) slot * conv_elems,
-                              (size_t) n_tok * conv_seq, conv_seq, MS, T, st);
+        const size_t cs = cseq_of(slot);
+        return api.conv_steps(x, ld, C, ch_off, nconv, lconv, cs, steps_at(slot), (size_t) n_tok * cs, cs, MS, T, st);
     }
 
     // Fast path: p inside the last recorded batch of s, and the SWA rings still hold [p - n_swa + 1, p) (the same
@@ -2560,21 +7378,30 @@ struct llama_inkling_fast::impl {
 
     // Conv state after p tokens of the last batch of s: one copy of the recorded step. No replay, no KV work.
     bool rewind_fast(int s, int32_t p) {
+        diag_digest(s, "before-rewind_fast");
+        diag_op("rewind_fast", s, p);
+        DevScope dscope{ this };
         Seq & q = sq[s];
         static const bool step_timing = [] { const char * e = std::getenv("DSPARK_STEP_TIMING"); return e && std::atoi(e) != 0; }();
         const auto t0 = std::chrono::steady_clock::now();
         const int32_t N = q.n_past;
-        if (api.memcpy(conv_of(s), step_of(s, p - q.step_start), conv_seq * sizeof(float), 2, st) != 0) return false;
+        for (int dv = 0; dv < (int) arenas.size(); ++dv) {
+            dev_enter(dv);
+            if (api.memcpy(conv_seq_ptr(dv, s), step_seq_ptr(dv, s, p - q.step_start), arenas[dv].conv_seq * sizeof(float), 2,
+                           arenas[dv].st) != 0) {
+                { IKF_FALSE_AT(); return false; }
+            }
+        }
         q.n_past = p;
         q.hist.resize(p);
         while (!q.ends.empty() && q.ends.back() > p) q.ends.pop_back();
         if (q.ends.empty() || q.ends.back() != p) q.ends.push_back(p);
-        for (int i = 0; i < SN_DEC + SN_CHK; ++i) {
+        for (int i = 0; i < sn_tot(); ++i) {
             if (q.snap_pos[i] > p) q.snap_pos[i] = -1;
         }
         save_snap(s, false);
         if (step_timing) {
-            if (api.stream_sync(st) != 0) return false;
+            if (api.stream_sync(st) != 0) { IKF_FALSE_AT(); return false; }
             const double dt = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
             fprintf(stderr, "DSPARK_STEP_TIMING engine rewind_fast seq=%d %d->%d dt=%.3f\n", s, (int) N, (int) p, dt);
         }
@@ -2584,37 +7411,39 @@ struct llama_inkling_fast::impl {
     // IKF_REWIND_CHECK: runs the fast path and the replay from the same state, prints how far their conv states differ,
     // and keeps the replay result (the reference behaviour).
     bool rewind_checked(int s, int32_t p) {
-        const size_t cb = conv_seq * sizeof(float);
+        const size_t cb = arenas[0].conv_seq * sizeof(float);
         const Seq saved = sq[s];
-        if (api.memcpy(chk_conv, conv_of(s), cb, 2, st) != 0 ||
-            api.memcpy(chk_snap, snap_of(s, 0), (SN_DEC + SN_CHK) * cb, 2, st) != 0) {
-            return false;
+        if (api.memcpy(chk_conv, conv_seq_ptr(0, s), cb, 2, st) != 0 ||
+            api.memcpy(chk_snap, snap_seq_ptr(0, s, 0), sn_tot() * cb, 2, st) != 0) {
+            { IKF_FALSE_AT(); return false; }
         }
-        if (!rewind_fast(s, p)) return false;
-        if (api.memcpy(chk_fast, conv_of(s), cb, 2, st) != 0) return false;
+        if (!rewind_fast(s, p)) { IKF_FALSE_AT(); return false; }
+        if (api.memcpy(chk_fast, conv_seq_ptr(0, s), cb, 2, st) != 0) { IKF_FALSE_AT(); return false; }
         sq[s] = saved;
-        if (api.memcpy(conv_of(s), chk_conv, cb, 2, st) != 0 ||
-            api.memcpy(snap_of(s, 0), chk_snap, (SN_DEC + SN_CHK) * cb, 2, st) != 0) {
-            return false;
+        if (api.memcpy(conv_seq_ptr(0, s), chk_conv, cb, 2, st) != 0 ||
+            api.memcpy(snap_seq_ptr(0, s, 0), chk_snap, sn_tot() * cb, 2, st) != 0) {
+            { IKF_FALSE_AT(); return false; }
         }
         const bool ok = rewind_replay(s, p);
-        std::vector<float> hf(conv_seq), hr(conv_seq);
+        std::vector<float> hf(arenas[0].conv_seq), hr(arenas[0].conv_seq);
         if (api.stream_sync(st) != 0 || api.memcpy(hf.data(), chk_fast, cb, 1, st) != 0 ||
-            api.memcpy(hr.data(), conv_of(s), cb, 1, st) != 0 || api.stream_sync(st) != 0) {
-            return false;
+            api.memcpy(hr.data(), conv_seq_ptr(0, s), cb, 1, st) != 0 || api.stream_sync(st) != 0) {
+            { IKF_FALSE_AT(); return false; }
         }
         double max_abs = 0.0;
         size_t n_bit = 0;
-        for (size_t i = 0; i < conv_seq; ++i) {
+        for (size_t i = 0; i < arenas[0].conv_seq; ++i) {
             if (std::memcmp(&hf[i], &hr[i], sizeof(float)) != 0) n_bit++;
             max_abs = std::max(max_abs, (double) std::fabs(hf[i] - hr[i]));
         }
         fprintf(stderr, "IKF_REWIND_CHECK seq=%d %d->%d step=%d max_abs_diff=%.9g bit_diff=%zu of %zu\n", s, (int) saved.n_past,
-                (int) p, (int) (p - saved.step_start), max_abs, n_bit, conv_seq);
+                (int) p, (int) (p - saved.step_start), max_abs, n_bit, arenas[0].conv_seq);
         return ok;
     }
 
     bool rewind(int s, int32_t p) {
+        diag_digest(s, "before-rewind");
+        diag_op("rewind", s, p);
         pipe_undo();   // IKF_PIPE: a pending lookahead step is not part of the committed state
         if (p >= 0 && p < sq[s].n_past && fast_ok(s, p)) {
             return fast_chk ? rewind_checked(s, p) : rewind_fast(s, p);
@@ -2626,14 +7455,15 @@ struct llama_inkling_fast::impl {
     // cover (n_past - q <= swa_slack; q = 0 is the zero state and always valid), restores its conv history, and replays
     // the recorded batch boundaries in (q, p] with the same kernel path and T as the original run.
     bool rewind_replay(int s, int32_t p) {
+        DevScope dscope{ this };
         Seq & sqs = sq[s];
         const int32_t N = sqs.n_past;
-        if (p < 0 || p > N) return false;
+        if (p < 0 || p > N) { IKF_FALSE_AT(); return false; }
         if (p == N) return true;
 
         int32_t q = 0;
         int qi = -1;
-        for (int i = 0; i < SN_DEC + SN_CHK; ++i) {
+        for (int i = 0; i < sn_tot(); ++i) {
             const int32_t c = sqs.snap_pos[i];
             if (c > 0 && c <= p && c > q && (int64_t) N - c <= swa_slack) {
                 q = c;
@@ -2641,9 +7471,15 @@ struct llama_inkling_fast::impl {
             }
         }
         if (qi >= 0) {
-            api.memcpy(conv_of(s), snap_of(s, qi), conv_seq * sizeof(float), 2, st);
+            for (int dv = 0; dv < (int) arenas.size(); ++dv) {
+                dev_enter(dv);
+                api.memcpy(conv_seq_ptr(dv, s), snap_seq_ptr(dv, s, qi), arenas[dv].conv_seq * sizeof(float), 2, arenas[dv].st);
+            }
         } else {
-            api.memset(conv_of(s), 0, conv_seq * sizeof(float), st);
+            for (int dv = 0; dv < (int) arenas.size(); ++dv) {
+                dev_enter(dv);
+                api.memset(conv_seq_ptr(dv, s), 0, arenas[dv].conv_seq * sizeof(float), arenas[dv].st);
+            }
         }
         if (p > 0 && qi >= 0) {
             LLAMA_LOG_DEBUG("%s: inkling fast rewind seq %d %d -> %d: conv snapshot at %d, replaying %d tokens\n", __func__, s, N, p, q, p - q);
@@ -2658,7 +7494,7 @@ struct llama_inkling_fast::impl {
             if (e > q && e < p) bnd.push_back(e);
         }
         bnd.push_back(p);
-        for (int i = 0; i < SN_DEC + SN_CHK; ++i) {
+        for (int i = 0; i < sn_tot(); ++i) {
             if (sqs.snap_pos[i] > q) sqs.snap_pos[i] = -1;
         }
         sqs.hist.resize(q);
@@ -2670,7 +7506,7 @@ struct llama_inkling_fast::impl {
         for (int32_t e : bnd) {
             while (start < e) {
                 const int Tc = std::min<int>(chunk, e - start);
-                if (!run_chunk(tail.data() + (start - q), tseq.data(), Tc, {}, nullptr, 0, 0)) return false;
+                if (!run_chunk(tail.data() + (start - q), tseq.data(), Tc, {}, nullptr, 0, 0)) { IKF_FALSE_AT(); return false; }
                 start += Tc;
             }
         }
@@ -2678,8 +7514,8 @@ struct llama_inkling_fast::impl {
     }
 
     // ---- state blob ----
-    bool host_get(void * dst_host, const void * src_dev, size_t n) {
-        return api.memcpy(dst_host, src_dev, n, 1, st) == 0 && api.stream_sync(st) == 0;
+    bool host_get(void * dst_host, const void * src_dev, size_t n, int dv = 0) {
+        return dev_enter(dv) && api.memcpy(dst_host, src_dev, n, 1, arenas[dv].st) == 0 && api.stream_sync(arenas[dv].st) == 0;
     }
 };
 
@@ -2695,8 +7531,20 @@ std::unique_ptr<llama_inkling_fast> llama_inkling_fast::create(const llama_model
     if (model.arch != LLM_ARCH_INKLING2_LOOP) {
         return nullptr;   // e.g. the DSpark drafter context: not an error
     }
+    std::unique_ptr<llama_inkling_fast> self(new llama_inkling_fast());
+    self->p.reset(new impl());
     auto fail = [&](const char * why) {
         LLAMA_LOG_ERROR("%s: inkling fast path disabled: %s\n", __func__, why);
+        if (self->p && self->p->exps_released) {   // the expert buffer is gone: the generic graph would read freed weights
+            GGML_ABORT("%s: %s (IKF_TP2_OWNBUF: the expert buffer was already released)", __func__, why);
+        }
+        if (self->p && self->p->dense_released) {   // IKF_VR_DENSEBUF: same for the dense attention buffer
+            GGML_ABORT("%s: %s (IKF_VR_DENSEBUF: the dense attention buffer was already released)", __func__, why);
+        }
+        if (std::getenv("IKF_PIPE_SPLIT")) {   // the split is an explicit request: no silent fallback to the generic path
+            LLAMA_LOG_ERROR("%s: IKF_PIPE_SPLIT is set: aborting\n", __func__);
+            std::abort();
+        }
         return std::unique_ptr<llama_inkling_fast>();
     };
 
@@ -2728,8 +7576,6 @@ std::unique_ptr<llama_inkling_fast> llama_inkling_fast::create(const llama_model
         return fail("no backend registry for the weight device");
     }
 
-    std::unique_ptr<llama_inkling_fast> self(new llama_inkling_fast());
-    self->p.reset(new impl());
     impl & s = *self->p;
     s.model = &model;
     s.reg = reg;
@@ -2773,6 +7619,9 @@ std::unique_ptr<llama_inkling_fast> llama_inkling_fast::create(const llama_model
     if (void * fp = get("ikf_ml8_to_bf16")) s.api.ml8_to_bf16 = sym<bool (*)(const void *, int, int, uint16_t *, void *)>(fp);
     if (void * fp = get("ikf_ml8_quantize_bf16")) s.api.ml8_quantize = sym<bool (*)(const void *, int, int, void *, void *)>(fp);
     if (void * fp = get("ikf_gemm_bf16_x16")) s.api.gemm_bf16_x16 = sym<bool (*)(const void *, int, int, const uint16_t *, int, float *, int, int, int, void *)>(fp);
+    if (void * fp = get("ikf_ctrl_gfo")) s.api.ctrl_gfo = sym<bool (*)(const uint16_t *, int, const uint16_t * const *, const uint16_t * const *, int, const float *, const float *, float *,
+                     const float *, const float *, const float *, float *, float, int, int, int, int, void *)>(fp);
+    if (void * fp = get("ikf_gemm_bf16_x16_o16")) s.api.gemm_bf16_x16_o16 = sym<bool (*)(const void *, int, int, const uint16_t *, int, uint16_t *, int, int, void *)>(fp);
     IKF_BIND(gemm_ws, size_t (*)(int, int, int), "ikf_gemm_ws_bytes");
     IKF_BIND(mix_rms, bool (*)(const float * const *, int, const float *, int, float * const *, float * const *, const float * const *, float, int, int, void *), "ikf_mix_rms");
     IKF_BIND(loop_messages, bool (*)(const float * const *, int, const float * const *, int, float *, int, int, void *), "ikf_loop_messages");
@@ -2794,6 +7643,13 @@ std::unique_ptr<llama_inkling_fast> llama_inkling_fast::create(const llama_model
     IKF_BIND(softcap, bool (*)(float *, int, int, float, int, void *), "ikf_softcap");
     IKF_BIND(attn, bool (*)(const ikf_attn_args *, int, int, void *), "ikf_attn");
     IKF_BIND(attn_ws, size_t (*)(int, int, int, int), "ikf_attn_ws_bytes");
+    // IKF_KV_SPILL (optional here; create refuses IKF_KV_SPILL_C1 when one is missing)
+    if (void * fp = get("ikf_attn_part1")) s.api.attn_part1 = sym<bool (*)(const ikf_attn_args *, int, int, void *)>(fp);
+    if (void * fp = get("ikf_attn_part2")) s.api.attn_part2 = sym<bool (*)(const ikf_attn_args *, int, int, void *)>(fp);
+    if (void * fp = get("ikf_attn_partial")) s.api.attn_partial = sym<bool (*)(const ikf_attn_args *, int, int, float *, float *, void *)>(fp);
+    if (void * fp = get("ikf_attn_ws_bytes_part")) s.api.attn_ws_part = sym<size_t (*)(int, int, int, int)>(fp);
+    if (void * fp = get("ikf_spill_signal")) s.api.spill_signal = sym<int (*)(unsigned *, const unsigned *, unsigned, void *)>(fp);
+    if (void * fp = get("ikf_spill_wait")) s.api.spill_wait = sym<int (*)(const unsigned *, const unsigned *, unsigned, unsigned *, void *)>(fp);
     IKF_BIND(kv_init, bool (*)(int, int, int, int), "ikf_kv_init");
     IKF_BIND(kv_lut, const uint8_t * (*)(int, int), "ikf_kv_lut");
     IKF_BIND(moe_gate_up, bool (*)(int, const uint8_t * const *, const float *, const float *, int, int, int, float, float, float *, int, void *), "ikf_moe_gate_up");
@@ -2825,7 +7681,82 @@ std::unique_ptr<llama_inkling_fast> llama_inkling_fast::create(const llama_model
     IKF_BIND(moe_combine, bool (*)(const float *, float *, int, int, int, int, void *), "ikf_moe_combine");
     if (void * fp = get("rfp_moe_defer_next")) s.api.moe_defer = sym<bool (*)(int)>(fp);
     if (void * fp = get("rfp_moe_flush_combine")) s.api.moe_flush = sym<bool (*)(void)>(fp);
+    if (void * fp = get("rfp_moe_check_abort_async")) s.api.moe_abort_async = sym<int (*)(void *)>(fp);
+    if (void * fp = get("rfp_moe_check_abort_read")) s.api.moe_abort_read = sym<int (*)(void *, unsigned int *, unsigned int *, unsigned int *, unsigned int *)>(fp);
+    if (void * fp = get("rfp_tok_wait")) s.api.tok_wait = sym<void (*)(int, void *)>(fp);
+    if (void * fp = get("rfp_tok_record")) s.api.tok_record = sym<void (*)(int, void *)>(fp);
+    if (void * fp = get("rfp_tok_batch_lock")) s.api.tok_batch_lock = sym<void (*)(void)>(fp);
+    if (void * fp = get("rfp_tok_batch_unlock")) s.api.tok_batch_unlock = sym<void (*)(void)>(fp);
+    if (void * fp = get("rfp_tok_engines")) {
+        s.api.tok_engines = sym<void (*)(int)>(fp);
+        s.api.tok_engines(1);
+        s.tok_counted = true;
+    }
+    if (void * fp = get("rfp_moe_per_stream_ctr")) {
+        // more than one engine in this process (this one included): the fused MoE queue counters become per stream
+        auto f = sym<void (*)(int)>(fp);
+        std::lock_guard<std::mutex> lock(g_segtok.mu);
+        if (f && g_segtok.engines >= 2) f(1);
+    }
     IKF_BIND(rt_malloc, void * (*)(size_t), "ikf_rt_malloc");
+    if (void * fp = get("ikf_rt_set_device")) s.api.rt_set_device = sym<int (*)(int)>(fp);
+    if (void * fp = get("ikf_rt_get_device")) s.api.rt_get_device = sym<int (*)(void)>(fp);
+    if (void * fp = get("ikf_xdev_slot_bytes")) s.api.xdev_slot_bytes = sym<size_t (*)(int, int, int)>(fp);
+    if (void * fp = get("ikf_xdev_alloc_slot")) s.api.xdev_alloc_slot = sym<void * (*)(size_t)>(fp);
+    if (void * fp = get("ikf_xdev_send")) {
+        s.api.xdev_send = sym<int (*)(const float * const *, int, int, int, void *, unsigned, void *)>(fp);
+    }
+    if (void * fp = get("ikf_xdev_recv")) {
+        s.api.xdev_recv = sym<int (*)(float * const *, int, int, int, const void *, unsigned, unsigned *, void *)>(fp);
+    }
+    if (void * fp = get("ikf_xdev_copy_peer")) s.api.xdev_copy_peer = sym<int (*)(void *, const void *, size_t, void *)>(fp);
+    if (void * fp = get("ikf_moe_wmma_x")) {
+        s.api.moe_wmma_x = sym<bool (*)(int, const uint8_t * const *, const uint8_t * const *, const float *, const float *, int,
+                                        int, int, float, float, float *, int, int, void *, int, const int32_t *, int, int)>(fp);
+    }
+    if (void * fp = get("ikf_xsplit_dev1")) {
+        s.api.xs_dev1 = sym<int (*)(const int32_t *, const float *, const float *, float *, float *, int, size_t, const uint8_t *,
+                                    const uint8_t *, size_t, size_t, int, const uint8_t **, const uint8_t **, void *)>(fp);
+    }
+    if (void * fp = get("ikf_xdev_pull")) s.api.xdev_pull = sym<int (*)(float * const *, int, int, int, const void *, void *)>(fp);
+    if (void * fp = get("ikf_tp_tables")) {
+        s.api.tp_tables = sym<int (*)(const int32_t *, const float *, float *, const uint8_t *, const uint8_t *, size_t, size_t,
+                                      int, int, const uint8_t **, const uint8_t **, void *)>(fp);
+    }
+    if (void * fp = get("ikf_tp_encode")) s.api.tp_encode = sym<int (*)(const float *, int, int, void *, unsigned, void *)>(fp);
+    if (void * fp = get("ikf_tp_xchg_units")) s.api.tp_xchg_units = sym<size_t (*)(int, int)>(fp);
+    if (void * fp = get("ikf_tp_seq_bump")) s.api.tp_seq_bump = sym<int (*)(unsigned *, unsigned, void *)>(fp);
+    if (void * fp = get("rfp_moe_tp_stream_next")) s.api.moe_tp_stream = sym<bool (*)(void *, void *, const unsigned *, unsigned, unsigned)>(fp);
+    if (void * fp = get("ikf_tp_push_agent")) s.api.tp_push_agent = sym<int (*)(const void *, void *, unsigned, const unsigned *, unsigned, unsigned *, int, void *)>(fp);
+    if (void * fp = get("ikf_tp_recv")) s.api.tp_recv = sym<int (*)(int, const void *, const void *, void *, float *, int, int, const unsigned *, unsigned, unsigned *, int, unsigned long long *, void *)>(fp);
+    if (void * fp = get("ikf_tp_xchg")) s.api.tp_xchg = sym<int (*)(int, const float *, void *, void *, const void *, void *, float *, float *, float *, int, int, const unsigned *, unsigned, unsigned *, int, unsigned long long *, void *)>(fp);
+    {
+        const char * kn[6] = { "ikf_kst_set_small", "ikf_kst_set_attn", "ikf_kst_set_gemv", "ikf_kst_set_xdev", "rfp_kst_set_moe", "rfp_kst_set_gemv" };
+        for (int i = 0; i < 6; ++i) if (void * fp = get(kn[i])) s.api.kst_set[i] = sym<int (*)(void *)>(fp);
+    }
+    if (void * fp = get("ikf_tp_clk_src")) s.api.tp_clk_src = sym<int (*)(void *, unsigned long long, void *)>(fp);
+    if (void * fp = get("ikf_tp_clk_probe")) s.api.tp_clk_probe = sym<int (*)(void *, unsigned long long, int, long long *, void *)>(fp);
+    if (void * fp = get("ikf_tp_xchg_moe")) s.api.tp_xchg_moe = sym<int (*)(int, const float *, void *, void *, const void *, void *, float *, float *, float *, int, int, const unsigned *, unsigned, unsigned *, int, unsigned long long *, void *)>(fp);
+    if (void * fp = get("ikf_rt_stream_create_hi")) s.api.stream_create_hi = sym<void * (*)(int *)>(fp);
+    if (void * fp = get("ikf_dma_init")) s.api.dma_init = sym<int (*)(void)>(fp);
+    if (void * fp = get("ikf_dma_pool")) s.api.dma_pool = sym<int (*)(int)>(fp);
+    if (void * fp = get("ikf_dma_reset")) s.api.dma_reset = sym<void (*)(void)>(fp);
+    if (void * fp = get("ikf_dma_release")) s.api.dma_release = sym<int (*)(int, void *)>(fp);
+    if (void * fp = get("ikf_dma_copy")) s.api.dma_copy = sym<int (*)(void *, const void *, size_t, int, int, int)>(fp);
+    if (void * fp = get("ikf_dma_alloc_fine")) s.api.dma_alloc_fine = sym<void * (*)(int, size_t)>(fp);
+    if (void * fp = get("ikf_dma_prof")) s.api.dma_prof = sym<int (*)(int, unsigned long long *)>(fp);
+    if (void * fp = get("ikf_dma_copy_time")) s.api.dma_copy_time = sym<int (*)(int, unsigned long long *, unsigned long long *)>(fp);
+    if (void * fp = get("ikf_tp_pp_enc")) s.api.tp_pp_enc = sym<int (*)(const float *, void *, int, int, const unsigned *, const float *, int, int, int, unsigned long long *, unsigned, void *)>(fp);
+    if (void * fp = get("ikf_tp_pp_enc_rel")) s.api.tp_pp_enc_rel = sym<int (*)(const float *, void *, int, int, const unsigned *, const float *, int, int, int, unsigned long long *, int, unsigned, void *)>(fp);
+    if (void * fp = get("ikf_tp_pp_xfer")) s.api.tp_pp_xfer = sym<int (*)(const void *, void *, const void *, void *, int, int, const unsigned *, unsigned *, int, unsigned long long *, void *)>(fp);
+    if (void * fp = get("ikf_tp_pp_dec")) s.api.tp_pp_dec = sym<int (*)(const void *, const void *, float *, int, int, const unsigned *, unsigned *, int, unsigned long long *, unsigned, void *)>(fp);
+    if (void * fp = get("ikf_tp_decode_add")) s.api.tp_decode_add = sym<int (*)(const void *, float *, int, int, void *)>(fp);
+    if (void * fp = get("ikf_rt_enable_peer")) s.api.rt_enable_peer = sym<int (*)(int)>(fp);
+    if (void * fp = get("ikf_rt_ptr_device")) s.api.rt_ptr_device = sym<int (*)(const void *)>(fp);
+    if (void * fp = get("ikf_rt_take_last_error")) s.api.rt_take_last_error = sym<int (*)(void)>(fp);
+    g_ikf_rt_last_err = s.api.rt_take_last_error;
+    if (void * fp = get("ikf_rt_stream_capture_status")) s.api.rt_stream_capture_status = sym<int (*)(void *)>(fp);
+    if (void * fp = get("ikf_rt_error_name")) s.api.rt_error_name = sym<const char * (*)(int)>(fp);
     if (void * fp = get("ikf_rt_mem_info")) s.api.mem_info = sym<void (*)(size_t *, size_t *)>(fp);
     IKF_BIND(rt_free, void (*)(void *), "ikf_rt_free");
     IKF_BIND(rt_host_malloc, void * (*)(size_t), "ikf_rt_host_malloc");
@@ -2844,8 +7775,15 @@ std::unique_ptr<llama_inkling_fast> llama_inkling_fast::create(const llama_model
     IKF_BIND(radiance_ws, size_t (*)(int, int, int, int, int, int), "rdna4_nvfp4_radiance_moe_ws_bytes");
     IKF_BIND(ml8_moe, bool (*)(const float *, int64_t, int64_t, bool, const int *, int, int, int, const void *, int64_t, const float *, float *, int, int, void *, size_t, void *), "rdna4_gemm_ml8fp8_moe");
     // optional: LDS-tiled prefill MoE kernels (used for T > IKF_MOE_PF_T, default 128)
+    if (void * fp = get("rdna4_gemm_nvfp4_radiance_moe_prefill_situ")) s.api.radiance_moe_pf_situ = sym<bool (*)(const float *, const float *, float, float, const int *, int, int, int, const void *, int64_t, float *, int, int, void *, size_t, void *)>(fp);
     if (void * fp = get("rdna4_gemm_nvfp4_radiance_moe_prefill")) s.api.radiance_moe_pf = sym<bool (*)(const float *, int64_t, int64_t, bool, const int *, int, int, int, const void *, int64_t, const float *, float *, int, int, void *, size_t, void *)>(fp);
+    if (void * fp = get("rdna4_nvfp4_radiance_pf_ws_bytes")) s.api.pf_ws = sym<size_t (*)(int, int, int, int, int)>(fp);
     if (void * fp = get("rdna4_gemm_ml8fp8_moe_prefill")) s.api.ml8_moe_pf = sym<bool (*)(const float *, int64_t, int64_t, bool, const int *, int, int, int, const void *, int64_t, const float *, float *, int, int, void *, size_t, void *)>(fp);
+    if (void * fp = get("ikf_wire_roundtrip")) s.api.wire_rt = sym<bool (*)(float *, int, int64_t, int, int, void *)>(fp);
+    if (ikf_wire_codec() < 0 || ikf_wire_scope() < 0 || ikf_wire_phase() < 0) {
+        return fail("IKF_WIRE_EMU must be none|ml8_4|ml8_6|ml8_8|q8_0|ml16_12|bf16|fp16, IKF_WIRE_EMU_SCOPE attn|all, IKF_WIRE_EMU_PHASE prefill|decode|both");
+    }
+    if (ikf_wire_codec() > 0 && !s.api.wire_rt) return fail("IKF_WIRE_EMU needs ikf_wire_roundtrip");
     IKF_BIND(ml8_ws, size_t (*)(int, int, int, int, int, int), "rdna4_ml8fp8_moe_ws_bytes");
 #undef IKF_BIND
 
@@ -2862,14 +7800,14 @@ std::unique_ptr<llama_inkling_fast> llama_inkling_fast::create(const llama_model
     auto need_f32 = [&](const ggml_tensor * t, const char * what, int il) {
         if (!t || t->type != GGML_TYPE_F32) {
             LLAMA_LOG_ERROR("%s: inkling fast path needs F32 %s (layer %d)\n", __func__, what, il);
-            return false;
+            { IKF_FALSE_AT(); return false; }
         }
         return true;
     };
     auto need_dense = [&](const ggml_tensor * t, const char * what, int il) {
         if (!t || (t->type != GGML_TYPE_BF16 && t->type != GGML_TYPE_F32 && t->type != GGML_TYPE_ML8_FP8)) {
             LLAMA_LOG_ERROR("%s: inkling fast path needs BF16/F32 %s (layer %d)\n", __func__, what, il);
-            return false;
+            { IKF_FALSE_AT(); return false; }
         }
         return true;
     };
@@ -2911,13 +7849,86 @@ std::unique_ptr<llama_inkling_fast> llama_inkling_fast::create(const llama_model
     if (s.nconv < 2 || s.block <= 0 || s.n_swa <= 0 || s.n_ctx <= 0 || s.D <= 0) {
         return fail("unsupported model dimensions");
     }
+    // VRAM (IKF_VR_BS, default on; IKF_VR_BANKS, default on, =0 off: measured no prefill regression). A batch pushes once per physical
+    // layer il with il % block == 0: the prelude (il < start), each pass (ip in [start, end)) and the tail (il >= end). A
+    // pass restart resets nb to the prelude count, so the peak nb is the total over the physical layers, which is
+    // #{il < n_phys : il % block == 0} (24 layers, block 6: 4). One spare slot keeps the push guard (nb < bs_n - 1) as before.
+    // (The count used to come from n_slot, i.e. visits, which overstated it.) BANKS: a pass's jit bank holds the pushes of one
+    // core loop (+ bank_out when none), so it needs max(1, pushes in [start, end)) slots. Off: IKF_MAX_STATES as before.
+    {
+        static const bool vr_bs = [] { const char * e = std::getenv("IKF_VR_BS"); return !e || std::atoi(e) != 0; }();
+        static const bool vr_bk = [] { const char * e = std::getenv("IKF_VR_BANKS"); return !e || std::atoi(e) != 0; }();
+        if (vr_bs) {
+            int P = 0;
+            for (int il = 0; il < s.n_phys; ++il) if (il % s.block == 0) ++P;
+            s.bs_n = std::min(IKF_MAX_STATES, std::max(2, P + 1));
+        }
+        if (vr_bk) {
+            int P = 0;
+            for (int ip = s.start; ip < s.end; ++ip) if (ip % s.block == 0) ++P;
+            s.bank_n = std::min(IKF_MAX_STATES, std::max(1, P));
+        }
+    }
 
     // IKF_CHUNK=n: prefill chunk (clamped to 64..IKF_MAX_CHUNK, rounded down to a multiple of 32). Unset = IKF_MAX_CHUNK.
     if (const char * e_ck = std::getenv("IKF_CHUNK")) {
         s.chunk = std::min(std::max(std::atoi(e_ck), 64), IKF_MAX_CHUNK) / 32 * 32;
         LLAMA_LOG_INFO("%s: IKF_CHUNK=%d\n", __func__, s.chunk);
     }
+    // IKF_TP=2 (P8 G3): shared-residual tensor parallel; every batch runs on the decode-size kernels (chunks <= IKF_MS_T rows)
+    s.tp2 = [] { const char * e = std::getenv("IKF_TP"); return e && std::atoi(e) == 2; }();
+    if (s.tp2) {
+        // IKF_TP2_PF=1: prefill chunks run TP2 at full size (IKF_CHUNK) on the prefill kernels; else every batch on the
+        // decode-size kernels (chunks <= IKF_MS_T rows)
+        static const bool tp2_pf = [] { const char * e = std::getenv("IKF_TP2_PF"); return e && std::atoi(e) == 1; }();
+        if (!tp2_pf) s.chunk = std::min(s.chunk, IKF_MS_T);
+        LLAMA_LOG_INFO("%s: IKF_TP=2: chunk %d%s\n", __func__, s.chunk, tp2_pf ? " (IKF_TP2_PF: prefill TP)" : "");
+    }
+    // IKF_VR_SWASTAGE (default 1): per-sequence SWA rings hold n_swa + IKF_SWA_SLACK rows; single-sequence prefill chunks
+    // (T > IKF_MS_T) run on one staging ring of n_swa + chunk rows per SWA visit. Off (or chunk <= IKF_MS_T): the old layout.
+    {
+        const char * e_ss = std::getenv("IKF_VR_SWASTAGE");
+        s.swa_stage_on = (!e_ss || std::atoi(e_ss) != 0) && s.chunk > IKF_MS_T;
+    }
+    // IKF_SN_DEC (default 8, was 16): decode-end conv snapshots per sequence. A rewind of k <= n-max + 1 tokens needs at most
+    // k + 1 of them (one per batch end in the last k tokens, plus the one before); deeper rewinds replay from older state.
+    {
+        const char * e_sn = std::getenv("IKF_SN_DEC");
+        if (e_sn) s.sn_dec = std::min(std::max(std::atoi(e_sn), 1), impl::SN_DEC);
+    }
 
+    // IKF_KV_SPILL_C1 (B1): device 1's full-layer rows p >= C1 live in device 0 memory (tp2 only; off when out of range)
+    if (const char * e_sp = std::getenv("IKF_KV_SPILL_C1"); e_sp && std::atoi(e_sp) > 0) {
+        const int c1 = std::atoi(e_sp) / 4096 * 4096;
+        if (!s.tp2) {
+            LLAMA_LOG_WARN("%s: IKF_KV_SPILL_C1 needs IKF_TP=2: feature off\n", __func__);
+        } else if (c1 <= 0 || c1 >= s.n_ctx) {
+            LLAMA_LOG_WARN("%s: IKF_KV_SPILL_C1=%s: 0 < C1 < n_ctx (%d) not met after rounding to 4096: feature off\n", __func__,
+                           e_sp, s.n_ctx);
+        } else {
+            const char * e_run = std::getenv("IKF_RUNNER");
+            if (!s.api.attn_part1 || !s.api.attn_part2 || !s.api.attn_partial || !s.api.spill_signal || !s.api.spill_wait ||
+                !s.api.xdev_copy_peer) {
+                return fail("IKF_KV_SPILL_C1: kernels missing (ikf_attn_part1 / ikf_attn_part2 / ikf_attn_partial, ikf_spill_signal / "
+                            "ikf_spill_wait, ikf_xdev_copy_peer)");
+            }
+            // IKF_RUNNER records the visit ops in a runner program; the split kernels and the peer / flag launches of a spill
+            // visit are not recorded there. IKF_WIRE_EMU rounds Qo / ATT per remote head on each card; that emulation does not
+            // model the spill copy / merge, so its output would not be comparable.
+            if ((e_run && std::atoi(e_run) != 0) || ikf_wire_codec() != 0) {
+                return fail("IKF_KV_SPILL_C1 is not supported with IKF_RUNNER or IKF_WIRE_EMU");
+            }
+            s.spill_c1 = c1;
+            LLAMA_LOG_WARN("%s: IKF_KV_SPILL_C1: C1 %d (requested %s), device 1 full layers keep %d rows, the rest on device 0\n",
+                           __func__, c1, e_sp, c1);
+        }
+    }
+
+    s.ppshare_decide();   // IKF_VR_PPSHARE: before any scratch is sized (create and tp2_build1)
+    {   // IKF_CTRL_SERIAL (default off; off under IKF_RUNNER): before any scratch is sized
+        const char * e_cs = std::getenv("IKF_CTRL_SERIAL"), * e_rn = std::getenv("IKF_RUNNER");
+        s.ctrl_serial = (!e_cs || std::atoi(e_cs) != 0) && !(e_rn && std::atoi(e_rn) != 0);
+    }
     s.loops.assign(m.loop_layers.begin(), m.loop_layers.end());
     s.L.resize(s.n_slot);
     for (int il = 0; il < s.n_slot; ++il) {
@@ -2985,7 +7996,13 @@ std::unique_ptr<llama_inkling_fast> llama_inkling_fast::create(const llama_model
         l.gu = gu;
         l.dn = dn;
 
-        l.cap = l.swa ? s.n_swa + s.chunk : s.n_ctx;
+        if (s.tp2) {   // per-card head shard: q heads [0, nh/2) and kv heads [0, nkv/2) on device 0, the rest on device 1
+            if (l.n_head % 2 != 0 || l.n_head_kv % 2 != 0 || l.n_head % l.n_head_kv != 0) return fail("IKF_TP=2: head counts not splittable");
+            l.n_head /= 2;
+            l.n_head_kv /= 2;
+            l.nk = l.hd * l.n_head_kv;
+        }
+        l.cap = l.swa ? (s.swa_stage_on ? s.swa_seq_cap() : s.n_swa + s.chunk) : s.n_ctx;
         s.nh_max  = std::max(s.nh_max, l.n_head);
         s.hd_max  = std::max(s.hd_max, l.hd);
         s.nkv_max = std::max(s.nkv_max, l.n_head_kv);
@@ -2995,6 +8012,7 @@ std::unique_ptr<llama_inkling_fast> llama_inkling_fast::create(const llama_model
         s.F_max   = std::max(s.F_max, l.F);
     }
 
+    if (s.tp2) s.nsconv = 2 * s.nk_max + 2 * s.D;   // conv channels of a shard: its K and V channels, then the two post convs
     for (int c = 0; c < s.len; ++c) {
         if (!need_f32(s.loops[c].msg_query, "loop msg_query", s.start + c)) return fail("unsupported loop tensor type");
     }
@@ -3016,51 +8034,166 @@ std::unique_ptr<llama_inkling_fast> llama_inkling_fast::create(const llama_model
     }
 
     // ---- stream, scratch, state ----
+    // the current device is whatever the backend init of the last visible device left: pin the main device (0, or the
+    // first IKF_PIPE_DEVS ordinal) before any stream or buffer of the engine is created
+    {
+        int d_main = 0;
+        if (const char * e = std::getenv("IKF_PIPE_DEVS"); e && *e) std::sscanf(e, "%d", &d_main);
+        if (s.api.rt_set_device) {
+            if (const char * e = std::getenv("IKF_TP_DEBUG"); e && *e) {
+                LLAMA_LOG_WARN("%s: current device %d before pinning main device %d\n", __func__,
+                               s.api.rt_get_device ? s.api.rt_get_device() : -2, d_main);
+            }
+            if (s.api.rt_set_device(d_main) != 0) return fail("main device selection failed");
+        }
+    }
     s.st = s.api.stream_create();
     if (!s.st) return fail("stream creation failed");
+    // IKF_MEM_LOG: free VRAM on the current device at create() checkpoints (G113 bisect of untracked device-0 memory)
+    auto memck = [&](const char * tag) {
+        if (!ikf_mem_log() || !s.api.mem_info) return;
+        size_t fr = 0, tt = 0;
+        s.api.mem_info(&fr, &tt);
+        LLAMA_LOG_WARN("IKF_MEMCK %-28s free %.1f MiB (current device)\n", tag, fr / 1048576.0);
+    };
+    memck("after stream");
+    // G105: IKF_TP=2 compacts device 0's expert slices before any device-0 allocation, so the dead tails are reused
+    if (s.tp2 && !std::getenv("IKF_PIPE_DEVS")) {
+        static const bool pool_on = [] { const char * e = std::getenv("IKF_TP2_POOL"); return !e || std::atoi(e) != 0; }();
+        static const bool inplace_on = [] { const char * e = std::getenv("IKF_TP2_INPLACE"); return !e || std::atoi(e) != 0; }();
+        static const bool moe_split = [] { const char * e = std::getenv("IKF_TP2_MOE"); return !e || std::atoi(e) != 0; }();
+        // IKF_TP2_OWNBUF: the experts are in their own device-0 buffer (ROCm0_EXPS, llama-model-loader.cpp): once every
+        // expert layer is split and copied out, that buffer is freed (instead of keeping 6.8 GB of compacted-out tails)
+        const ggml_tensor * own_any = nullptr;   // a tensor of the expert buffer (the first split layer's gate|up)
+        for (int il = 0; il < s.n_slot && !own_any; ++il) {
+            if (s.tp_f0_slot(il, moe_split) > 0) own_any = s.L[il].gu;
+        }
+        s.exps_own = own_any && own_any->buffer &&
+                     std::strcmp(ggml_backend_buft_name(ggml_backend_buffer_get_type(own_any->buffer)), "ROCm0_EXPS") == 0;
+        if (pool_on && inplace_on && !s.tp_compact_early(moe_split)) return fail("IKF_TP2_POOL: early expert compaction failed");
+        if (s.exps_own) {
+            bool all_split = pool_on && inplace_on && !s.tp_done.empty();   // every expert tensor was copied out by tp_compact_early
+            for (int il = 0; il < s.n_slot && all_split; ++il) {
+                all_split = s.tp_f0_slot(il, moe_split) > 0;
+            }
+            if (!all_split) {
+                if (!(pool_on && inplace_on)) {
+                    LLAMA_LOG_WARN("%s: IKF_TP2_OWNBUF: expert compaction not run (IKF_TP2_POOL / IKF_TP2_INPLACE off), buffer kept\n", __func__);
+                } else {
+                    LLAMA_LOG_WARN("%s: IKF_TP2_OWNBUF: not all expert layers split, buffer kept\n", __func__);
+                }
+            } else {
+                s.exps_freed_bytes = ggml_backend_buffer_get_size(own_any->buffer);
+                if (!llama_model_release_tensor_buffer(*s.model, own_any)) {
+                    return fail("IKF_TP2_OWNBUF: expert buffer release refused");
+                }
+                s.exps_released = true;
+                LLAMA_LOG_WARN("%s: IKF_TP2_OWNBUF: expert buffer freed (%.0f MiB)\n", __func__, s.exps_freed_bytes / 1048576.0);
+            }
+        }
+    }
 
     const int T = s.chunk, D = s.D;
     const int nh = s.nh_max, hd = s.hd_max, kv = s.nk_max, rk = s.gate_rank, nexp = s.n_expert;
     const int kk = s.k_max, F = s.F_max;
+    const int TS = s.vr_ppshare ? s.ppshare_rows : T;   // IKF_VR_PPSHARE: rows of the shared stage temporaries
 
+    memck("after early compaction");
     s.A = s.fa((int64_t) T * D); s.B = s.fa((int64_t) T * D); s.Y = s.fa((int64_t) T * D);
     s.PRE = s.fa((int64_t) T * D);
     // messages: decode / verify size; prefill (T > IKF_MS_T) computes them one core layer at a time (see the pass loop)
     s.MSG = s.fa((int64_t) std::max(1, s.len) * 4 * std::min(T, IKF_MS_T) * D);
     if (T > IKF_MS_T) {
+        // IKF_VR_MSG1 (default on, =0 off): one MSG1 buffer, MSG1[1] aliases it (saves one 4*T*D float buffer per device)
+        static const bool vr_msg1 = [] { const char * e = std::getenv("IKF_VR_MSG1"); return !e || std::atoi(e) != 0; }();
         s.MSG1[0] = s.fa((int64_t) 4 * T * D);
-        s.MSG1[1] = s.fa((int64_t) 4 * T * D);
-        s.BANKS = s.fa((int64_t) IKF_MAX_STATES * T * D);
+        s.MSG1[1] = vr_msg1 ? s.MSG1[0] : s.fa((int64_t) 4 * T * D);
+        s.BANKS = s.fa((int64_t) s.bank_n * T * D);
+        if (vr_msg1 && ikf_mem_log()) {
+            LLAMA_LOG_WARN("IKF_MEM IKF_VR_MSG1: one MSG1 buffer, %.1f MiB saved per device\n",
+                           4.0 * T * D * sizeof(float) / (1024.0 * 1024.0));
+        }
     }
     // q/k/v blocks stacked as [3][T][D] so one row-wise launch covers all three controllers (see control_qkv)
-    float * N3 = s.fa((int64_t) 3 * T * D), * MX = s.fa((int64_t) 3 * T * D);
-    s.N0 = N3; s.N1 = N3 + (size_t) T * D; s.N2 = N3 + (size_t) 2 * T * D;
-    s.M0 = MX; s.M1 = MX + (size_t) T * D; s.M2 = MX + (size_t) 2 * T * D;
-    s.C = s.fa((int64_t) 3 * T * D);
-    s.Qr = s.fa((int64_t) T * nh * hd); s.Qo = s.fa((int64_t) T * nh * hd); s.G = s.fa((int64_t) T * nh * hd);
-    s.ATT = s.fa((int64_t) T * nh * hd);
-    s.Kr = s.fa((int64_t) T * s.nk_max); s.Vr = s.fa((int64_t) T * s.nk_max);
-    s.KD = s.fa((int64_t) T * s.nconv * s.nkv_max); s.VD = s.fa((int64_t) T * s.nconv * s.nkv_max);
-    s.Rr = s.fa((int64_t) T * s.nrel_max * nh); s.Ro = s.fa((int64_t) T * s.nrel_max * nh);
-    s.SK = s.fa((int64_t) T * nh);
-    s.WO = s.fa((int64_t) T * D);
+    // G107 IKF_SCRATCH_ALIAS flags first: they decide which members exist when the attention arena is planned below
+    static const int scr_alias = [] { const char * e = std::getenv("IKF_SCRATCH_ALIAS"); return e ? std::atoi(e) : 0; }();
+    const bool al_att = (scr_alias & 1) && (int64_t) 4 * nh * hd <= (int64_t) kk * 2 * F;
+    const bool al_pair = (scr_alias & 2) && (int64_t) 3 * 2 * D <= (int64_t) kk * D;
+    // IKF_VR_WSATT_ALIAS (default off): ws_att and the dead stage temporaries (N, M, C, PAIR, GA, GF, GUP, H, DN; see
+    // arena_members_bytes) share one arena, members carved in order at 256-B offsets. ws_att is the arena base.
+    s.ws_att_bytes = s.att_need_bytes();
+    const size_t arena_sz = s.wsatt_arena_bytes(TS, al_att, al_pair);
+    float * arena = nullptr;
+    size_t arena_cur = 0;
+    if (arena_sz) {
+        arena = (float *) s.dalloc(arena_sz);
+        if (!arena) return fail("IKF_VR_WSATT_ALIAS: arena allocation");
+        s.ws_att = arena;
+    }
+    auto dead_fa = [&](int64_t n) -> float * {
+        if (!arena) return s.fa(n);
+        float * p = arena + arena_cur / sizeof(float);
+        arena_cur += s.arena_al((size_t) n * sizeof(float));
+        return p;
+    };
+    float * N3 = dead_fa((int64_t) s.ctrl_rows(TS) * D), * MX = dead_fa((int64_t) s.ctrl_rows(TS) * D);
+    s.N0 = N3; s.N1 = s.ctrl_serial ? N3 : N3 + (size_t) TS * D; s.N2 = s.ctrl_serial ? N3 : N3 + (size_t) 2 * TS * D;
+    s.M0 = MX; s.M1 = s.ctrl_serial ? MX : MX + (size_t) TS * D; s.M2 = s.ctrl_serial ? MX : MX + (size_t) 2 * TS * D;
+    s.C = dead_fa((int64_t) s.ctrl_rows(TS) * D);
+    // G107 (IKF_SCRATCH_ALIAS, default on): the attention temporaries (Qr, Qo, G, ATT) live inside GUP and the controller pair
+    // rows inside DN (set below, after GUP / DN). A visit's attention and controllers finish before its MoE writes GUP / DN,
+    // the MoE's outputs are consumed (encode / combine) before the next visit's controllers; decode never writes GUP / DN.
+    // bit 0: attention temporaries in GUP, bit 1: pair rows in DN (G107: p128k md5 differs with both -> default OFF while bisected)
+    if (!al_att) {
+        s.Qr = s.fa((int64_t) TS * nh * hd); s.Qo = s.fa((int64_t) TS * nh * hd); s.G = s.fa((int64_t) TS * nh * hd);
+        s.ATT = s.fa((int64_t) TS * nh * hd);
+    }
+    s.Kr = s.fa((int64_t) TS * s.nk_max); s.Vr = s.fa((int64_t) TS * s.nk_max);
+    s.KD = s.fa((int64_t) TS * s.nconv * s.nkv_max); s.VD = s.fa((int64_t) TS * s.nconv * s.nkv_max);
+    s.Rr = s.fa((int64_t) TS * s.nrel_max * nh); s.Ro = s.fa((int64_t) TS * s.nrel_max * nh);
+    s.SK = s.fa((int64_t) TS * nh);
+    s.WO = s.fa((int64_t) TS * D);
     // controller scratch: 3 stacked controllers (attention q/k/v); the FFN controller uses the first T rows
-    s.PAIR = s.fa((int64_t) 3 * T * 2 * D); s.GT = s.fa((int64_t) 3 * T * rk); s.GA = s.fa((int64_t) 3 * T * D);
-    s.GF = s.fa((int64_t) 3 * T * D);
-    s.RL = s.fa((int64_t) T * nexp); s.NF = s.fa((int64_t) T * D); s.MF = s.fa((int64_t) T * D);
-    s.W = s.fa((int64_t) T * kk); s.GUP = s.fa((int64_t) T * kk * 2 * F); s.H = s.fa((int64_t) T * kk * F);
-    s.DN = s.fa((int64_t) T * kk * D); s.MO = s.fa((int64_t) T * D);
+    if (!al_pair) s.PAIR = dead_fa((int64_t) s.ctrl_rows(TS) * 2 * D);
+    s.GT = s.fa((int64_t) s.ctrl_rows(TS) * rk); s.GA = dead_fa((int64_t) s.ctrl_rows(TS) * D);
+    s.GF = dead_fa((int64_t) s.ctrl_rows(TS) * D);
+    if (s.ctrl_serial && ikf_mem_log()) {
+        const double saved = (3.0 * TS - s.ctrl_rows(TS)) * (7.0 * D + rk) * sizeof(float) / (1024.0 * 1024.0);
+        LLAMA_LOG_WARN("IKF_MEM IKF_CTRL_SERIAL: device 0 controller scratch %d rows (3 x %d), %.1f MiB saved per device\n",
+                       s.ctrl_rows(TS), TS, saved);
+    }
+    s.RL = s.fa((int64_t) TS * nexp); s.NF = s.fa((int64_t) TS * D); s.MF = s.fa((int64_t) TS * D);
+    s.W = s.fa((int64_t) TS * kk);
+    s.GUP = al_att ? s.fa((int64_t) TS * kk * 2 * F) : dead_fa((int64_t) TS * kk * 2 * F);   // GUP holds ATT under al_att: live
+    s.H = dead_fa((int64_t) TS * kk * F);
+    s.DN = dead_fa((int64_t) TS * kk * D); s.MO = s.fa((int64_t) TS * D);
+    if (al_att && s.GUP) {
+        const size_t q = (size_t) TS * nh * hd;
+        s.Qr = s.GUP; s.Qo = s.GUP + q; s.G = s.GUP + 2 * q; s.ATT = s.GUP + 3 * q;
+    }
+    if (al_pair && s.DN) s.PAIR = s.DN;
+    if (s.vr_ppshare && ikf_mem_log()) {
+        LLAMA_LOG_WARN("IKF_MEM IKF_VR_PPSHARE: device 0 stage temporaries %d rows (chunk %d), %.1f MiB saved per device\n",
+                       TS, T, s.ppshare_saved_mib(al_att, al_pair));
+    }
     s.HN = s.fa((int64_t) T * D); s.HX = s.fa((int64_t) IKF_HEAD_GROUP * D);
     s.LOG = s.fa((int64_t) IKF_HEAD_GROUP * s.V);
-    for (int i = 0; i < IKF_MAX_STATES; ++i) s.BS[i] = s.fa((int64_t) T * D);
+    for (int i = 0; i < s.bs_n; ++i) s.BS[i] = s.fa((int64_t) T * D);
+    if (ikf_mem_log()) {
+        const double MiB = 1024.0 * 1024.0;
+        const double bs_saved = (double) (IKF_MAX_STATES - s.bs_n) * T * D * sizeof(float);
+        const double bk_saved = s.BANKS ? (double) (IKF_MAX_STATES - s.bank_n) * T * D * sizeof(float) : 0.0;
+        LLAMA_LOG_WARN("IKF_MEM IKF_VR_BS: BS slots %d -> %d, %.1f MiB saved per device (IKF_VR_BANKS: BANKS slots %d -> %d, %.1f MiB per device)\n",
+                       IKF_MAX_STATES, s.bs_n, bs_saved / MiB, IKF_MAX_STATES, s.bank_n, bk_saved / MiB);
+    }
     s.MS = (int32_t *) s.dalloc((size_t) (3 * IKF_MS_T + 2 * IKF_MAX_CHUNK) * sizeof(int32_t));   // MS | TOK | POS, one upload
     s.TOK = s.MS ? s.MS + 3 * IKF_MS_T : nullptr;
     s.POS = s.TOK ? s.TOK + IKF_MAX_CHUNK : nullptr;
     s.IDX = (int32_t *) s.dalloc((size_t) T * sizeof(int32_t));
     s.IDX0 = (int32_t *) s.dalloc(sizeof(int32_t));
-    s.RIDS = (int32_t *) s.dalloc((size_t) T * kk * sizeof(int32_t));
-    s.GUP_PTR = (const uint8_t **) s.dalloc((size_t) T * kk * sizeof(void *));
-    s.DNP_PTR = (const uint8_t **) s.dalloc((size_t) T * kk * sizeof(void *));
+    s.RIDS = (int32_t *) s.dalloc((size_t) TS * kk * sizeof(int32_t));
+    s.GUP_PTR = (const uint8_t **) s.dalloc((size_t) TS * kk * sizeof(void *));
+    s.DNP_PTR = (const uint8_t **) s.dalloc((size_t) TS * kk * sizeof(void *));
     // IKF_ROUTE_LOOKAHEAD=1 (stats; graphs and the runner off), IKF_PREFETCH=N (expert prefetch on a side stream, joined
     // before the next visit's MoE) and IKF_PREFETCH_ORACLE=1 (actual routed experts prefetched on the main stream).
     // Read once here, so graph capture sees a fixed structure.
@@ -3081,6 +8214,9 @@ std::unique_ptr<llama_inkling_fast> llama_inkling_fast::create(const llama_model
             oracle = false;
         }
         for (int il = 0; (pf || oracle) && il < s.n_slot; ++il) {
+            if (s.exps_released) {   // the expert buffer is gone: data is the sentinel (llama_model_release_tensor_buffer)
+                break;
+            }
             const impl::Layer & l = s.L[il];
             if (l.gu->nb[2] % 16 != 0 || l.dn->nb[2] % 16 != 0 || ((uintptr_t) l.gu->data) % 16 != 0 ||
                 ((uintptr_t) l.dn->data) % 16 != 0) {
@@ -3171,20 +8307,65 @@ std::unique_ptr<llama_inkling_fast> llama_inkling_fast::create(const llama_model
         }
     }
     if (s.ws_gemm_bytes) s.ws_gemm = s.dalloc(s.ws_gemm_bytes);
-    {
-        // SWA layers pass their ring cap as n_kv_max; the decode/verify plan (T <= 16) uses many more splits per token
-        // than the prefill plan, so size for the worst T, not just the chunk size
-        const int nkv = std::max(s.n_ctx, s.n_swa + s.chunk);
-        s.ws_att_bytes = 0;
-        for (int tt : { 1, 2, 4, 8, 16, 24, IKF_MS_T, T }) s.ws_att_bytes = std::max(s.ws_att_bytes, s.api.attn_ws(tt, nh, hd, nkv));
+    // ws_att: sized by att_need_bytes() above; its own allocation unless the IKF_VR_WSATT_ALIAS arena holds it
+    if (s.ws_att_bytes && !arena) s.ws_att = s.dalloc(s.ws_att_bytes);
+    if (arena) {
+        const double MiB = 1024.0 * 1024.0;
+        const size_t mem = s.arena_members_bytes(TS, al_att, al_pair);
+        LLAMA_LOG_WARN("%s: IKF_VR_WSATT_ALIAS: device 0 ws_att %.1f MiB in an arena of %.1f MiB (dead stage members %.1f MiB), "
+                       "%.1f MiB saved per device\n", __func__, s.ws_att_bytes / MiB, arena_sz / MiB, mem / MiB,
+                       ((double) mem + (double) s.ws_att_bytes - (double) arena_sz) / MiB);
     }
-    if (s.ws_att_bytes) s.ws_att = s.dalloc(s.ws_att_bytes);
     for (int mt : { 1, 4 }) {
         const size_t a1 = s.api.radiance_ws(nexp, kk, T, 2 * F, D, mt), a2 = s.api.radiance_ws(nexp, kk, T, D, F, mt);
         const size_t b1 = s.api.ml8_ws(nexp, kk, T, 2 * F, D, mt), b2 = s.api.ml8_ws(nexp, kk, T, D, F, mt);
         s.ws_moe_bytes = std::max({ s.ws_moe_bytes, a1, a2, b1, b2 });
     }
-    if (s.ws_moe_bytes) s.ws_moe = s.dalloc(s.ws_moe_bytes);
+    // IKF_VR_WSMOE2 (default on; 0 = off): size ws_moe by the real need of each call. Calls run at most TS rows (ppshare_rows with
+    // IKF_VR_PPSHARE, else T). With the prefill kernels (pf path, T > IKF_MOE_PF_T) the gate-up broadcasts x (activation
+    // rows = TS, not TS * k) and the down GEMM needs TS * k rows of K = F, both from rdna4_nvfp4_radiance_pf_ws_bytes;
+    // the decode-style layout is only used for T <= IKF_MOE_PF_T.
+    {
+        static const bool vr_wsmoe2 = [] { const char * e = std::getenv("IKF_VR_WSMOE2"); return !e || std::atoi(e) != 0; }();
+        static const int pf_min_env = [] { const char * e = std::getenv("IKF_MOE_PF_T"); return e ? std::atoi(e) : 128; }();
+        const bool pf_sz = vr_wsmoe2 && pf_min_env >= 0 && s.api.pf_ws && s.api.radiance_moe_pf && s.api.ml8_moe_pf;
+        if (pf_sz) {
+            const int TS_mo = s.vr_ppshare ? s.ppshare_rows : T;
+            const int TD = std::min(TS_mo, pf_min_env);
+            size_t old_ws = 0;
+            for (int mt : { 1, 4 }) {
+                old_ws = std::max({ old_ws, s.api.radiance_ws(nexp, kk, T, 2 * F, D, mt), s.api.radiance_ws(nexp, kk, T, D, F, mt),
+                                    s.api.ml8_ws(nexp, kk, T, 2 * F, D, mt), s.api.ml8_ws(nexp, kk, T, D, F, mt) });
+            }
+            size_t nw = 0;
+            for (int mt : { 1, 4 }) {
+                nw = std::max({ nw, s.api.radiance_ws(nexp, kk, TD, 2 * F, D, mt), s.api.radiance_ws(nexp, kk, TD, D, F, mt),
+                                s.api.ml8_ws(nexp, kk, TD, 2 * F, D, mt), s.api.ml8_ws(nexp, kk, TD, D, F, mt) });
+            }
+            nw = std::max({ nw, s.api.pf_ws(nexp, kk, TS_mo, D, 1), s.api.pf_ws(nexp, kk, TS_mo, F, 0) });
+            if (nw == 0) return fail("IKF_VR_WSMOE2: MoE workspace size 0");
+            if (ikf_mem_log()) {
+                LLAMA_LOG_WARN("IKF_MEM IKF_VR_WSMOE2: ws_moe %.1f -> %.1f MiB (rows %d, decode rows %d), %.1f MiB saved per device\n",
+                               old_ws / 1048576.0, nw / 1048576.0, TS_mo, TD, ((double) old_ws - (double) nw) / 1048576.0);
+            }
+            s.ws_moe_bytes = nw;
+        }
+    }
+    // IKF_VR_WSMOE=1 (default off): no ws_moe buffer; moe_prefill runs the MoE workspace in H (gate-up) and GUP (down).
+    // Aliased only when the workspace fits the H region for every row count T <= chunk (prefill sub-chunk views included);
+    // otherwise the separate allocation is made.
+    static const bool vr_wsmoe = [] { const char * e = std::getenv("IKF_VR_WSMOE"); return e && std::atoi(e) != 0; }();
+    const bool wsmoe_alias = vr_wsmoe && s.ws_moe_bytes && s.wsmoe_alias_fits(TS, F);
+    if (wsmoe_alias) {
+        if (ikf_mem_log()) {
+            LLAMA_LOG_WARN("IKF_MEM IKF_VR_WSMOE: ws_moe %.1f MiB not allocated per device\n", s.ws_moe_bytes / 1048576.0);
+        }
+    } else if (s.ws_moe_bytes) {
+        if (vr_wsmoe) {
+            LLAMA_LOG_WARN("%s: IKF_VR_WSMOE: workspace does not fit the H region for every T, separate ws_moe allocation\n", __func__);
+        }
+        s.ws_moe = s.dalloc(s.ws_moe_bytes);
+    }
 
     // ml8_4 KV: LUT registry (fingerprint arch inkling2_loop, n_layer = visit slots) and the f32 prep scratch.
     // Layout per visit: [cap][4] blocks x ikf_ml8_blk(kv_sc) B for K, then the same for V (656 B per position for kv_sc 2,
@@ -3199,17 +8380,269 @@ std::unique_ptr<llama_inkling_fast> llama_inkling_fast::create(const llama_model
         if (!s.api.kv_init(s.n_slot, s.D, 128, s.nkv_max)) {
             return fail("ml8_4 KV LUT registry unavailable (IKF_KV=bf16 selects bf16 KV)");
         }
-        s.kvtmp = s.fa((int64_t) s.chunk * 2 * s.nk_max);
+        s.kvtmp = s.fa((int64_t) TS * 2 * s.nk_max);
         if (!s.kvtmp) return fail("KV scratch allocation failed");
     }
 
-    // conv history arena (one block for all visit slots) and its snapshot ring
+    // two-card slot map (P6b-1). Visits: prelude [0, start), passes (visit = start + p*len + k; slot = ip for pass 0,
+    // n_phys + (p-1)*len + k after), tail (visit = start + n_passes*len + (il - end)). Visits < S run on dev 0.
     s.conv_elems = (size_t) (s.nconv - 1) * s.nsconv;
-    s.conv_seq = (size_t) s.n_slot * s.conv_elems;
-    s.conv_all = s.fa((int64_t) s.n_seq * (int64_t) s.conv_seq);
-    s.snap_arena = s.fa((int64_t) s.n_seq * (impl::SN_DEC + impl::SN_CHK) * (int64_t) s.conv_seq);
+    {
+        std::vector<int> visit_of((size_t) s.n_slot, -1);
+        for (int il = 0; il < s.start; ++il) visit_of[il] = il;
+        for (int p = 0; p < s.n_passes; ++p) {
+            for (int k = 0; k < s.len; ++k) {
+                visit_of[p == 0 ? s.start + k : s.n_phys + (p - 1) * s.len + k] = s.start + p * s.len + k;
+            }
+        }
+        for (int il = s.end; il < s.n_phys; ++il) visit_of[il] = s.start + s.n_passes * s.len + (il - s.end);
+        for (int v : visit_of) {
+            if (v < 0 || v >= s.n_slot) return fail("visit slot map is inconsistent");
+        }
+        int S = s.n_slot;
+        if (const char * e = std::getenv("IKF_PIPE_SPLIT"); e && *e) {
+            S = std::atoi(e);
+            if (S <= 0 || S > s.n_slot) return fail("IKF_PIPE_SPLIT must be in 1..n_slot");
+        }
+        int ords[2] = { 0, 1 };
+        if (const char * e = std::getenv("IKF_PIPE_DEVS"); e && *e && std::sscanf(e, "%d,%d", &ords[0], &ords[1]) != 2) {
+            return fail("IKF_PIPE_DEVS must be D0,D1");
+        }
+        s.pipe_S = S;
+        s.pipe_chk = [] { const char * e = std::getenv("IKF_PIPE_CHECK"); return e && std::atoi(e) == 1; }();
+        const int ndev = (S < s.n_slot || s.tp2) ? 2 : 1;
+        if (s.tp2 && S < s.n_slot) return fail("IKF_TP=2 and IKF_PIPE_SPLIT are exclusive");
+        s.owner_dev.assign((size_t) s.n_slot, 0);
+        s.loc.assign((size_t) s.n_slot, 0);
+        memck("after scratch / before arenas");
+        s.arenas.assign((size_t) ndev, impl::DevArena());
+        for (int il = 0; il < s.n_slot; ++il) {
+            const int dv = visit_of[il] < S ? 0 : 1;
+            s.owner_dev[il] = dv;
+            s.loc[il] = s.arenas[dv].n_loc++;
+            if (s.tp2) s.arenas[1].n_loc++;   // IKF_TP=2: both cards hold every slot (same local index)
+        }
+        for (int dv = 0; dv < ndev; ++dv) {
+            s.arenas[dv].ord = ords[dv];
+            s.arenas[dv].conv_seq = (size_t) s.arenas[dv].n_loc * s.conv_elems;
+        }
+        s.arenas[0].st = s.st;
+        s.two_card = ndev == 2 && !s.tp2;
+        if (!s.tp2 && s.two_card != (s.arenas.size() == 2)) return fail("two-card layout: arena count does not match the split");
+        for (int il = 0; il < s.n_slot; ++il) {
+            if (s.owner_dev[il] != 0 && !s.two_card) return fail("visit slot owned by device 1 without a two-card layout");
+        }
+        if (s.two_card) {
+            if (!s.api.xdev_slot_bytes || !s.api.xdev_alloc_slot || !s.api.xdev_send || !s.api.xdev_recv ||
+                !s.api.xdev_copy_peer) {
+                return fail("IKF_PIPE_SPLIT needs the ikf_xdev_* entries (ggml-cuda inkling ik-xdev.cu)");
+            }
+            // a pass restart at or after the cut reads PRE, which device 0 wrote when the cut is past the prelude
+            bool restart1 = false;
+            for (int p = 1; p < s.n_passes; ++p) restart1 = restart1 || s.start + p * s.len >= S;
+            s.pre_send = restart1 && S >= s.start;
+            const size_t xb = s.api.xdev_slot_bytes(IKF_MAX_STATES + 1, s.chunk, s.D);
+            s.xslot = xb ? s.api.xdev_alloc_slot(xb) : nullptr;
+            s.xerr = (unsigned *) s.api.xdev_alloc_slot(6 * sizeof(unsigned));   // three handoffs: main, MSG, BANKS
+            const size_t xbm = s.api.xdev_slot_bytes(1, s.len * 4 * IKF_MS_T, s.D);
+            const size_t xbb = s.api.xdev_slot_bytes(IKF_MAX_STATES, s.chunk, s.D);
+            s.xslot_m = xbm ? s.api.xdev_alloc_slot(xbm) : nullptr;
+            s.xslot_b = xbb ? s.api.xdev_alloc_slot(xbb) : nullptr;
+            if (!s.xslot || !s.xerr || !s.xslot_m || !s.xslot_b) return fail("two-card handoff buffer allocation failed");
+            s.xerr_h = (unsigned *) s.api.rt_host_malloc(6 * sizeof(unsigned));
+            if (!s.xerr_h) return fail("two-card handoff flag buffer allocation failed");
+            s.allocs.push_back({ s.xerr_h, true });
+            // every weight the engine reads through a device pointer must sit on device arenas[0].ord. The loader splits the
+            // layers over the visible devices unless told not to (--split-mode none --main-gpu 0).
+            if (!s.api.rt_ptr_device) return fail("IKF_PIPE_SPLIT needs ikf_rt_ptr_device (ik-engine-misc.cu)");
+            {
+                const int d0 = s.arenas[0].ord;
+                const ggml_tensor * bad_t = nullptr;
+                int bad_dev = -1;
+                auto chk = [&](const ggml_tensor * t) {
+                    if (bad_t || !t) return;
+                    const int d = s.api.rt_ptr_device(t->data);
+                    if (d != d0) {
+                        bad_t = t;
+                        bad_dev = d;
+                    }
+                };
+                for (const impl::Layer & l : s.L) {
+                    for (const impl::Wt * w : { &l.wq, &l.wk, &l.wv, &l.wo, &l.wqkv_gate, &l.attn_rel, &l.attn_sink_proj,
+                                                &l.attn_k_conv_proj, &l.attn_v_conv_proj, &l.gate_inp }) {
+                        chk(w->t);
+                    }
+                    if (!s.exps_released) {   // released expert tensors point at the sentinel buffer: not checked
+                        chk(l.gu);
+                        chk(l.dn);
+                    }
+                    chk(l.attn_norm);
+                    chk(l.ffn_norm);
+                    chk(l.attn_res_query);
+                    chk(l.ffn_res_query);
+                    chk(l.exp_bias);
+                    chk(l.ffn_post_conv);
+                    chk(l.attn_post_conv);
+                }
+                for (const impl::loop_layer & lp : s.loops) {
+                    chk(lp.msg_query);
+                    for (const ggml_tensor * c : lp.ctrl_down) chk(c);
+                    for (const ggml_tensor * c : lp.ctrl_gain) chk(c);
+                    for (const ggml_tensor * c : lp.ctrl_forget) chk(c);
+                }
+                chk(model.output_norm);
+                chk(model.output_res_query);
+                chk(model.tok_norm);
+                if (!host_head) chk(model.output);
+                if (model.tok_embd && model.tok_embd->buffer && !ggml_backend_buffer_is_host(model.tok_embd->buffer)) {
+                    chk(model.tok_embd);
+                }
+                if (bad_t) {
+                    LLAMA_LOG_ERROR("%s: tensor '%s' (data %p) is on device %d, the two-card split needs device %d: the loader "
+                                    "split the model over the visible devices; start the server with --split-mode none --main-gpu 0\n",
+                                    __func__, bad_t->name, (const void *) bad_t->data, bad_dev, d0);
+                    return fail("model weights are not all on the split's device 0");
+                }
+            }
+            // device 1 reads device-0 memory (handoff slot, loader weights, query copies): peer access 1 -> 0 is required
+            if (!s.api.rt_enable_peer || !s.dev_enter(1)) return fail("IKF_PIPE_SPLIT needs ikf_rt_enable_peer and set_device");
+            const int peer10 = s.api.rt_enable_peer(s.arenas[0].ord);
+            if (!s.dev_enter(0)) return fail("device switch failed");
+            if (peer10 < 0) return fail("peer access device 1 -> device 0 refused by the runtime");
+            const int peer01 = s.api.rt_enable_peer(s.arenas[1].ord);   // informational: device 0 -> 1 is not needed
+            LLAMA_LOG_WARN("%s: peer access 1 -> 0 enabled (%s); 0 -> 1 %s\n", __func__, peer10 == 1 ? "already" : "new",
+                           peer01 == 0 ? "enabled" : peer01 == 1 ? "already enabled" : "refused");
+            if (s.lk.on || s.pf_on || s.oracle_on) {
+                LLAMA_LOG_WARN("%s: IKF_PIPE_SPLIT: IKF_PREFETCH, IKF_PREFETCH_ORACLE and lookahead off\n", __func__);
+            }
+            s.lk.on = false;
+            s.pf_on = false;
+            s.oracle_on = false;
+            LLAMA_LOG_WARN("%s: IKF_PIPE_SPLIT=%d: device 0 runs visits [0, %d), device 1 [%d, %d); eager, no graphs\n",
+                           __func__, S, S, S, s.n_slot);
+        }
+        // IKF_EXPERT_SPLIT=<f> (P7a): the experts [n_expert - round(f * n_expert), n_expert) of every MoE layer run on device 1
+        // (xs_build copies them, xs_moe runs them). Device 0 keeps every expert. Eager only; exclusive with IKF_PIPE_SPLIT.
+        if (const char * e = std::getenv("IKF_EXPERT_SPLIT"); e && *e) {
+            const double f = std::atof(e);
+            const int n1 = (int) (f * s.n_expert + 0.5);
+            if (s.two_card) return fail("IKF_EXPERT_SPLIT and IKF_PIPE_SPLIT are exclusive");
+            if (!(f > 0.0) || f >= 1.0 || n1 < 1 || n1 >= s.n_expert) {
+                return fail("IKF_EXPERT_SPLIT must be a fraction in (0, 1) that leaves at least one expert on each device");
+            }
+            if (!s.api.moe_wmma_x || !s.api.xs_dev1 || !s.api.moe_flush || !s.api.ev_new || !s.api.ev_record || !s.api.ev_wait ||
+                !s.api.rt_set_device || !s.api.rt_enable_peer || !s.api.stream_create || !s.api.memcpy) {
+                return fail("IKF_EXPERT_SPLIT needs ikf_xsplit_dev1 and ikf_moe_wmma_x (ggml-cuda inkling), rfp_moe_flush_combine, and the event, device and peer calls");
+            }
+            s.xs_ord0 = s.arenas[0].ord;
+            s.xs_ord1 = ords[1];
+            s.xs_lo1 = s.n_expert - n1;
+            s.xs_on = true;
+            // device 1 reads device-0 memory (activations, stage): peer access 1 -> 0 is required
+            if (!s.xs_enter(1)) return fail("IKF_EXPERT_SPLIT: device switch failed");
+            const int peer10 = s.api.rt_enable_peer(s.xs_ord0);
+            if (!s.xs_enter(0)) return fail("IKF_EXPERT_SPLIT: device switch failed");
+            if (peer10 < 0) return fail("IKF_EXPERT_SPLIT: peer access device 1 -> device 0 refused by the runtime");
+            if (s.lk.on || s.pf_on || s.oracle_on) {
+                LLAMA_LOG_WARN("%s: IKF_EXPERT_SPLIT: IKF_PREFETCH, IKF_PREFETCH_ORACLE and lookahead off\n", __func__);
+            }
+            s.lk.on = false;
+            s.pf_on = false;
+            s.oracle_on = false;
+            LLAMA_LOG_WARN("%s: IKF_EXPERT_SPLIT=%s: device %d holds experts [%d, %d) of every MoE layer; eager, no graphs\n",
+                           __func__, e, s.xs_ord1, s.xs_lo1, s.n_expert);
+        }
+        // IKF_TP=1 (P8a): MoE F-split across both cards (tp_build repacks the experts; tp_moe runs every routed pair on both
+        // slices and exchanges the partial as ml16_12). Split layers: NVFP4 (default or 16-byte order); other layers stay
+        // unsplit on device 0. Exclusive with the two-card pipeline and P7a. No eligible layer: IKF_TP is left off (warning).
+        if (const char * e = std::getenv("IKF_TP"); e && *e && std::atoi(e) == 1) {
+            if (s.two_card) return fail("IKF_TP and IKF_PIPE_SPLIT are exclusive");
+            if (s.xs_on) return fail("IKF_TP and IKF_EXPERT_SPLIT are exclusive");
+            if (!s.api.moe_wmma || !s.api.tp_tables || !s.api.tp_encode || !s.api.tp_decode_add || !s.api.xdev_send ||
+                !s.api.xdev_pull || !s.api.xdev_alloc_slot || !s.api.xdev_slot_bytes || !s.api.ev_new || !s.api.ev_record ||
+                !s.api.ev_wait || !s.api.rt_set_device || !s.api.rt_enable_peer || !s.api.stream_create || !s.api.memcpy ||
+                !s.api.stream_sync) {
+                return fail("IKF_TP needs ikf_tp_* and ikf_xdev_* (ggml-cuda inkling), ikf_moe_wmma, and the event, device and peer calls");
+            }
+            int n_split = 0;
+            for (int il = 0; il < s.n_slot; ++il) {
+                n_split += impl::tp_layer_ok(s.L[il]) ? 1 : 0;
+            }
+            if (n_split == 0) {
+                LLAMA_LOG_WARN("%s: IKF_TP: no MoE layer is splittable (NVFP4 with F a multiple of 128, F >= 256): off\n", __func__);
+            } else {
+            LLAMA_LOG_WARN("%s: IKF_TP: %d of %d MoE layers split (the others run unsplit on device 0)\n", __func__, n_split, s.n_slot);
+            s.xs_ord0 = s.arenas[0].ord;   // device-ordinal pair for xs_enter (the same two devices as IKF_EXPERT_SPLIT)
+            s.xs_ord1 = ords[1];
+            s.tp_on = true;
+            // device 1 reads device-0 memory (activations, route ids and weights): peer access 1 -> 0 is required
+            if (!s.xs_enter(1)) return fail("IKF_TP: device switch failed");
+            const int peer10 = s.api.rt_enable_peer(s.xs_ord0);
+            if (!s.xs_enter(0)) return fail("IKF_TP: device switch failed");
+            if (peer10 < 0) return fail("IKF_TP: peer access device 1 -> device 0 refused by the runtime");
+            if (s.lk.on || s.pf_on || s.oracle_on) {
+                LLAMA_LOG_WARN("%s: IKF_TP: IKF_PREFETCH, IKF_PREFETCH_ORACLE and lookahead off\n", __func__);
+            }
+            s.lk.on = false;
+            s.pf_on = false;
+            s.oracle_on = false;
+            LLAMA_LOG_WARN("%s: IKF_TP=%s: MoE F-split over devices %d (columns [0, F0)) and %d (the rest); eager, no graphs\n",
+                           __func__, e, s.xs_ord0, s.xs_ord1);
+            }
+        }
+        if (s.tp2) {
+            if (s.xs_on) return fail("IKF_TP=2 and IKF_EXPERT_SPLIT are exclusive");
+            if (!s.api.tp_xchg || !s.api.tp_xchg_units || !s.api.xdev_send || !s.api.xdev_pull || !s.api.xdev_alloc_slot ||
+                !s.api.ev_new || !s.api.ev_record || !s.api.ev_wait || !s.api.rt_enable_peer || !s.api.ml8_repack ||
+                !s.api.memset || !s.api.rt_host_malloc) {
+                return fail("IKF_TP=2 needs ikf_tp_xchg and the ikf_xdev_* / event / peer calls (ggml-cuda inkling)");
+            }
+            if (!s.dev_enter(1)) return fail("IKF_TP=2: device switch failed");
+            const int peer10 = s.api.rt_enable_peer(s.arenas[0].ord);
+            if (!s.dev_enter(0)) return fail("IKF_TP=2: device switch failed");
+            if (peer10 < 0) return fail("IKF_TP=2: peer access device 1 -> device 0 refused by the runtime");
+            s.lk.on = false;
+            s.pf_on = false;
+            s.oracle_on = false;
+            LLAMA_LOG_WARN("%s: IKF_TP=2: eager, chunk %d, lookahead / prefetch off\n", __func__, s.chunk);
+        }
+        // IKF_TP_SIDE=<mask> (debug, bisect): TP's side effects with no visit using TP. Bits: 0x1 graphs off, 0x2 lookahead and
+        // prefetch off, 0x4 peer access 1 -> 0, 0x8 TP streams, events and slots, 0x10 also the expert slices, 0x20 no prefill pp.
+        if (const char * e = std::getenv("IKF_TP_SIDE"); e && *e) {
+            const unsigned mask = (unsigned) std::strtoul(e, nullptr, 0);
+            if (mask & ~0x3Fu) return fail("IKF_TP_SIDE: unknown bit");
+            if (s.two_card) return fail("IKF_TP_SIDE and IKF_PIPE_SPLIT are exclusive");
+            s.tp_side = mask;
+            s.xs_ord0 = s.arenas[0].ord;
+            s.xs_ord1 = ords[1];
+            if (mask & 0x2) {
+                s.lk.on = false;
+                s.pf_on = false;
+                s.oracle_on = false;
+            }
+            if (mask & 0x4) {
+                if (!s.xs_enter(1)) return fail("IKF_TP_SIDE: device switch failed");
+                const int peer10 = s.api.rt_enable_peer(s.xs_ord0);
+                if (!s.xs_enter(0)) return fail("IKF_TP_SIDE: device switch failed");
+                if (peer10 < 0) return fail("IKF_TP_SIDE: peer access device 1 -> device 0 refused by the runtime");
+            }
+            LLAMA_LOG_WARN("%s: IKF_TP_SIDE=0x%x: TP side effects applied, no visit uses TP\n", __func__, mask);
+        }
+    }
+    // conv history arena (one block per device, all of its visit slots) and its snapshot ring
+    for (int dv = 0; dv < (int) s.arenas.size(); ++dv) {
+        impl::DevArena & a = s.arenas[dv];
+        if (dv > 0) {
+            if (!s.dev_enter(dv)) return fail("device switch failed");
+            a.st = s.api.stream_create();
+            if (!a.st) return fail("stream creation failed");
+        }
+        a.conv  = (float *) s.dalloc_on(dv, (size_t) s.n_seq * a.conv_seq * sizeof(float));
+        a.snap  = (float *) s.dalloc_on(dv, (size_t) s.n_seq * s.sn_tot() * a.conv_seq * sizeof(float));
+        if (!a.conv || !a.snap) return fail("conv state allocation failed");
+    }
+    if (!s.dev_enter(0)) return fail("device switch failed");
     s.sq.assign((size_t) s.n_seq, impl::Seq());
-    if (!s.conv_all || !s.snap_arena) return fail("conv state allocation failed");
 
     // fast rewind (IKF_REWIND_FAST, default off): step arena of n_tok conv histories per sequence. The four conv sites
     // (K and V of attn prep, attn post conv, ffn post conv) must cover every channel of a visit.
@@ -3245,33 +8678,36 @@ std::unique_ptr<llama_inkling_fast> llama_inkling_fast::create(const llama_model
         const int rs = e_rs ? std::min(std::max(std::atoi(e_rs), 2), ikf_t_fast()) : ikf_t_fast();
         if (s.fast_rw) {
             s.n_tok = rs;
-            s.steps_all = s.fa((int64_t) s.n_seq * s.n_tok * (int64_t) s.conv_seq);
-            s.fast_rw = s.steps_all != nullptr;
+            for (int dv = 0; dv < (int) s.arenas.size(); ++dv) {
+                impl::DevArena & a = s.arenas[dv];
+                a.steps = (float *) s.dalloc_on(dv, (size_t) s.n_seq * s.n_tok * a.conv_seq * sizeof(float));
+            }
+            s.fast_rw = s.arenas[0].steps != nullptr;
         }
         if (e_rs) {
             LLAMA_LOG_INFO("%s: IKF_REWIND_STEPS=%d (steps arena %.1f MiB)\n", __func__, rs,
-                           s.fast_rw ? (double) s.n_seq * rs * s.conv_seq * sizeof(float) / (1024.0 * 1024.0) : 0.0);
+                           s.fast_rw ? (double) s.n_seq * rs * s.arenas[0].conv_seq * sizeof(float) / (1024.0 * 1024.0) : 0.0);
         }
         {
             const char * e_fold = std::getenv("IKF_CONV_FOLD");   // WO / MO conv steps from the post conv + mix
             s.conv_fold = e_fold && std::atoi(e_fold) == 1 && s.fast_rw && s.api.post_mix_cs != nullptr;
             const char * e_wo = std::getenv("IKF_WO_PMA");   // WO GEMV + post conv + mix in one launch pair
-            s.wo_pma = e_wo && std::atoi(e_wo) == 1 && s.fast_rw && s.api.wo_post_mix != nullptr;
+            s.wo_pma = e_wo && std::atoi(e_wo) == 1 && s.fast_rw && s.api.wo_post_mix != nullptr && !s.tp2;   // TP: WO partial exchanged first
         }
         {
             const char * e_ckv = std::getenv("IKF_CSFOLD");   // K / V conv steps from the attention prep
             s.conv_kv = e_ckv && std::atoi(e_ckv) == 1 && s.fast_rw;
         }
-        s.fast_chk = s.fast_rw && e_chk && std::atoi(e_chk) != 0;
+        s.fast_chk = s.fast_rw && e_chk && std::atoi(e_chk) != 0 && !s.two_card;
         if (s.fast_chk) {
-            s.chk_conv = s.fa((int64_t) s.conv_seq);
-            s.chk_fast = s.fa((int64_t) s.conv_seq);
-            s.chk_snap = s.fa((int64_t) (impl::SN_DEC + impl::SN_CHK) * (int64_t) s.conv_seq);
+            s.chk_conv = s.fa((int64_t) s.arenas[0].conv_seq);
+            s.chk_fast = s.fa((int64_t) s.arenas[0].conv_seq);
+            s.chk_snap = s.fa((int64_t) s.sn_tot() * (int64_t) s.arenas[0].conv_seq);
             s.fast_chk = s.chk_conv && s.chk_fast && s.chk_snap;
         }
         if (e_fast && std::atoi(e_fast) != 0) {
             LLAMA_LOG_INFO("%s: inkling fast rewind %s (steps %zu MiB, check %d)\n", __func__, s.fast_rw ? "on" : "off",
-                           s.fast_rw ? (size_t) s.n_seq * s.n_tok * s.conv_seq * sizeof(float) >> 20 : (size_t) 0,
+                           s.fast_rw ? (size_t) s.n_seq * s.n_tok * s.arenas[0].conv_seq * sizeof(float) >> 20 : (size_t) 0,
                            (int) s.fast_chk);
         }
     }
@@ -3287,32 +8723,53 @@ std::unique_ptr<llama_inkling_fast> llama_inkling_fast::create(const llama_model
         const bool ml8 = s.kv_fmt == IKF_KV_ML8_4;
         const size_t kvb = (size_t) s.n_seq * l.cap * s.kv_row_bytes(l);   // [n_seq][cap] rows
         (void) ml8;
-        l.kc = s.dalloc(kvb);
-        l.vc = s.dalloc(kvb);
-        l.conv = s.conv_all + (size_t) il * s.conv_elems;
+        const int dv = s.owner_dev[il];
+        l.kc = s.dalloc_on(dv, kvb);
+        l.vc = s.dalloc_on(dv, kvb);
+        l.conv = s.conv_slot(0, il);
         if (!l.kc || !l.vc) {
             return fail("KV or conv state allocation failed");
         }
+        if (l.swa && s.swa_stage_on) {   // IKF_VR_SWASTAGE: one-sequence staging ring of this SWA visit
+            l.cap_st = s.n_swa + s.chunk;
+            const size_t sb = (size_t) l.cap_st * s.kv_row_bytes(l);
+            l.stg_k = s.dalloc_on(dv, sb);
+            l.stg_v = s.dalloc_on(dv, sb);
+            if (!l.stg_k || !l.stg_v) return fail("SWA staging ring allocation failed");
+        }
         if (ml8) {
+            if (!s.dev_enter(dv)) return fail("device switch failed");
             l.lutk = s.api.kv_lut(il, 0);
             l.lutv = s.api.kv_lut(il, 1);
             if (!l.lutk || !l.lutv) return fail("ml8_4 KV LUT missing for a visit slot");
+            if (!s.dev_enter(0)) return fail("device switch failed");
         }
         if (l.swa && l.attn_res_query) {
-            l.qq = s.fa((int64_t) 3 * D);
+            l.qq = (float *) s.dalloc_on(dv, (size_t) 3 * D * sizeof(float));
             if (!l.qq) return fail("query replication allocation failed");
+            // the query row is read on device 0 and written on device dv through the host (no cross-device copy)
+            std::vector<float> qrow((size_t) D);
+            if (!s.dev_enter(0) ||
+                s.api.memcpy(qrow.data(), l.attn_res_query->data, (size_t) D * sizeof(float), 1, s.arenas[0].st) != 0) {
+                return fail("query replication failed");
+            }
+            if (!s.dev_enter(dv)) return fail("device switch failed");
             for (int j = 0; j < 3; ++j) {
-                if (s.api.memcpy(l.qq + (size_t) j * D, l.attn_res_query->data, (size_t) D * sizeof(float), 2, s.st) != 0) {
+                if (s.api.memcpy(l.qq + (size_t) j * D, qrow.data(), (size_t) D * sizeof(float), 0, s.arenas[dv].st) != 0) {
                     return fail("query replication failed");
                 }
             }
+            if (s.api.stream_sync(s.arenas[dv].st) != 0 || !s.dev_enter(0)) return fail("query replication failed");
         }
     }
+    if (!s.dev_enter(0)) return fail("device switch failed");
     if (s.api.stream_sync(s.st) != 0) return fail("state init failed");
 
     // ML8_FP8 dense weights (ml8-8): repacked in place once per tensor into the IKF_W_ML8 layout (same bytes; the
     // ggml path cannot read them afterwards, so a process uses them through the fast path only). Loop passes share
     // the physical layer's tensors, hence the process-wide set.
+    if (!s.dev_enter(0)) return fail("device switch failed");   // the repacks are device-0 work (the two-card block left it)
+    if (s.tp2 && !s.tp2_cut()) return fail("IKF_TP=2: weight shards failed");
     {
         static std::mutex mu;
         static std::set<const void *> done;
@@ -3342,6 +8799,7 @@ std::unique_ptr<llama_inkling_fast> llama_inkling_fast::create(const llama_model
             if (!tmp) return fail("ML8 repack scratch allocation failed");
             if (ikf_mem_log()) {
                 LLAMA_LOG_WARN("IKF_MEM repack tmp %zu bytes\n", max_bytes);
+                memck("before ML8 repack");
             }
             int n_new = 0;
             for (const ggml_tensor * t : ml8) {
@@ -3352,6 +8810,11 @@ std::unique_ptr<llama_inkling_fast> llama_inkling_fast::create(const llama_model
                 if (done.count(t->data)) continue;
                 if (!s.api.ml8_repack(t->data, (int) t->ne[1], (int) t->ne[0], tmp, s.st)) {
                     s.api.rt_free(tmp);
+                    LLAMA_LOG_ERROR("%s: ML8 repack of '%s' failed: buffer %s, data %p, %lld bytes, rows %lld, K %lld, current device %d, "
+                                    "pointer device %d\n", __func__, t->name, t->buffer ? ggml_backend_buffer_name(t->buffer) : "none",
+                                    (const void *) t->data, (long long) ggml_nbytes(t), (long long) t->ne[1], (long long) t->ne[0],
+                                    s.api.rt_get_device ? s.api.rt_get_device() : -1,
+                                    s.api.rt_ptr_device ? s.api.rt_ptr_device(t->data) : -2);
                     return fail("ML8 repack failed");
                 }
                 done.insert(t->data);
@@ -3378,17 +8841,31 @@ std::unique_ptr<llama_inkling_fast> llama_inkling_fast::create(const llama_model
         } else {
             const int K = (int) ho->ne[0];
             const size_t bytes = (size_t) s.V * K + (size_t) s.V * (K / 32) * sizeof(uint16_t);
+            memck("before head");
             s.head_ml8 = s.dalloc(bytes);
             if (!s.head_ml8 || !s.api.ml8_quantize) {
                 return fail("IKF_HEAD_ML8: ML8 head copy failed");
             }
             if (s.head_host) {
-                // host head: stage the bf16 rows on the device, quantize from there, then free the staging copy
-                const size_t hb = ggml_nbytes(ho);
-                void * tmp = s.api.rt_malloc(hb);
+                // host head (G114): staged and quantized in row chunks through one small device temporary (was the whole
+                // 883 MB bf16 head staged at once; the HIP runtime kept that freed block, so it stayed resident). ML8
+                // blocks are per 32 values of a row, so chunked quantization writes the same bytes: each chunk's e4m3
+                // rows and fp16 scale rows are copied to their places in the [V][K] e4m3 | [V][K/32] fp16 layout.
+                const int CR = 8192;
+                const size_t chb = (size_t) CR * K * sizeof(uint16_t), chq = (size_t) CR * K + (size_t) CR * (K / 32) * sizeof(uint16_t);
+                char * tmp = (char *) s.api.rt_malloc(chb + chq);
                 if (!tmp) return fail("IKF_HEAD_ML8: host head staging allocation failed");
-                const bool ok = s.api.memcpy(tmp, ho->data, hb, 0, s.st) == 0 &&
-                                s.api.ml8_quantize(tmp, s.V, K, s.head_ml8, s.st);
+                bool ok = true;
+                for (int r0 = 0; ok && r0 < s.V; r0 += CR) {
+                    const int cr = std::min(CR, s.V - r0);
+                    char * qd = tmp + chb;
+                    uint8_t * hq = (uint8_t *) s.head_ml8;
+                    ok = s.api.memcpy(tmp, (const char *) ho->data + (size_t) r0 * ho->nb[1], (size_t) cr * K * sizeof(uint16_t), 0, s.st) == 0 &&
+                         s.api.ml8_quantize(tmp, cr, K, qd, s.st) &&
+                         s.api.memcpy(hq + (size_t) r0 * K, qd, (size_t) cr * K, 2, s.st) == 0 &&
+                         s.api.memcpy(hq + (size_t) s.V * K + (size_t) r0 * (K / 32) * sizeof(uint16_t), qd + (size_t) cr * K,
+                                      (size_t) cr * (K / 32) * sizeof(uint16_t), 2, s.st) == 0;
+                }
                 const int rc = s.api.stream_sync(s.st);
                 s.api.rt_free(tmp);
                 if (!ok || rc != 0) {
@@ -3401,6 +8878,24 @@ std::unique_ptr<llama_inkling_fast> llama_inkling_fast::create(const llama_model
         }
     }
 
+    {
+        const char * e_d = std::getenv("IKF_PIPE_DIFF");
+        s.diff_on = e_d && std::atoi(e_d) != 0;
+        const char * e_o = std::getenv("IKF_PIPE_DIFF_OUT");
+        s.diff_out = e_o && *e_o ? e_o : "ikf_pipe_diff.bin";
+        const char * e_r = std::getenv("IKF_PIPE_DIFF_REF");
+        if (e_r && *e_r) s.diff_ref = e_r;
+        const char * e_c = std::getenv("IKF_PIPE_DIFF_CHUNK");
+        if (e_c && *e_c) s.diff_target = std::atoi(e_c);
+        const char * e_v = std::getenv("IKF_PIPE_DIFF_VISIT");   // the traced visit (both runs must use the same value)
+        if (e_v && *e_v) s.diff_visit_id = std::atoi(e_v);
+        const char * e_nf = std::getenv("IKF_NO_FUSE_POST");
+        s.no_fuse_post = e_nf && std::atoi(e_nf) != 0;
+        if (s.diff_on) {
+            LLAMA_LOG_WARN("%s: IKF_PIPE_DIFF: eager on both sides (no graphs, no lookahead)%s\n", __func__,
+                           s.no_fuse_post ? "" : "; set IKF_NO_FUSE_POST=1 on both sides for an exact trace");
+        }
+    }
     // IKF_GPU_ARGMAX / IKF_PIPE (off unless the flag is set and the kernels are present; the logits path is the fallback).
     // IKF_PIPE adds the one-step lookahead for a single sequence; its token_embd copy lets the lookup run on device.
     s.LOG0 = s.LOG;
@@ -3409,7 +8904,8 @@ std::unique_ptr<llama_inkling_fast> llama_inkling_fast::create(const llama_model
         const char * e_pp = std::getenv("IKF_PIPE");
         const char * e_rn = std::getenv("IKF_RUNNER");
         const bool want_am = e_am && std::atoi(e_am) != 0;
-        const bool want_pp = e_pp && std::atoi(e_pp) != 0;
+        const bool want_pp = e_pp && std::atoi(e_pp) != 0 && !s.two_card && !s.diff_on && !s.xs_on && !s.tp_on && !(s.tp_side & 0x20) && !s.tp2;
+        if (s.two_card && e_pp && std::atoi(e_pp) != 0) LLAMA_LOG_WARN("%s: IKF_PIPE is off under IKF_PIPE_SPLIT\n", __func__);
         const bool runner  = e_rn && std::atoi(e_rn) != 0;
         const bool am_ok   = s.api.argmax_rows && s.api.ev_sync && s.api.ev_new && s.api.ev_record && s.api.ev_free &&
                              !runner && !s.lk.on && !s.pf_on && !s.oracle_on;
@@ -3422,9 +8918,17 @@ std::unique_ptr<llama_inkling_fast> llama_inkling_fast::create(const llama_model
             s.allocs.push_back({ s.ids_ring, true });
             std::memset(s.ids_ring, 0, (size_t) 2 * IKF_MAX_CHUNK * sizeof(int32_t));
             for (int h = 0; h < 2; ++h) {
+                s.dev_enter(s.two_card ? 1 : 0);   // the ids event is recorded on the device-1 stream under the split
                 s.ev_ids[h] = s.api.ev_new();
+                s.dev_enter(0);
                 s.ev_h2d[h] = s.api.ev_new();
                 if (!s.ev_ids[h] || !s.ev_h2d[h]) return fail("argmax event allocation failed");
+            }
+            if (s.two_card || s.tp2) {   // device 1's staging guard: the event lives on device 1 (recorded on its stream)
+                s.dev_enter(1);
+                s.ev_h2d_d1 = s.api.ev_new();
+                s.dev_enter(0);
+                if (!s.ev_h2d_d1) return fail("argmax event allocation failed");
             }
             s.gpu_argmax = true;
             LLAMA_LOG_INFO("%s: IKF_GPU_ARGMAX=1: greedy ids on device, logits copied on request\n", __func__);
@@ -3434,7 +8938,7 @@ std::unique_ptr<llama_inkling_fast> llama_inkling_fast::create(const llama_model
                 } else {
                     const size_t slot_n = (size_t) 3 * IKF_MS_T + 2 * IKF_MAX_CHUNK;
                     s.LOG1      = s.fa((int64_t) s.V);
-                    s.conv_pre  = s.fa((int64_t) s.conv_seq);
+                    s.conv_pre  = s.fa((int64_t) s.arenas[0].conv_seq);
                     s.pipe_stage = (int32_t *) s.api.rt_host_malloc(2 * slot_n * sizeof(int32_t));
                     if (!s.LOG1 || !s.conv_pre || !s.pipe_stage) return fail("pipe buffer allocation failed");
                     s.allocs.push_back({ s.pipe_stage, true });
@@ -3457,6 +8961,61 @@ std::unique_ptr<llama_inkling_fast> llama_inkling_fast::create(const llama_model
         }
     }
 
+    // P6b-2b: device-1 weights and scratch (split only; the default path skips this block). Device-0 buffers are final here:
+    // the ML8 repacks and the head copy above are synced on the device-0 stream.
+    if (s.two_card) {
+        const char * e_eg = std::getenv("IKF_PIPE_EAGER");
+        s.split_graphs = !(e_eg && std::atoi(e_eg) == 1) && !g_split_graphs_failed && !s.diff_on && s.api.ev_new && s.api.ev_record && s.api.ev_wait &&
+                         s.api.graph_begin && s.api.graph_end && s.api.graph_launch && s.api.graph_free;
+        if (s.split_graphs) {
+            s.ev_xfer = s.api.ev_new();
+            if (!s.ev_xfer) s.split_graphs = false;
+        }
+        LLAMA_LOG_WARN("%s: two-card batch graphs %s\n", __func__, s.split_graphs ? "on (device 0 segment, device 1 segment)" : "off (eager)");
+        s.ev_send = s.api.ev_new();
+        if (!s.ev_send) return fail("two-card handoff event allocation failed");
+        s.xdev_spin = [] { const char * e = std::getenv("IKF_XDEV_SPIN"); return e && std::atoi(e) == 1; }();
+        if (!s.api.xdev_pull) {
+            LLAMA_LOG_WARN("%s: ikf_xdev_pull missing: the bounded poll is used\n", __func__);
+            s.xdev_spin = true;
+        }
+    }
+    if (s.pipe_S < s.n_slot && s.arenas.size() == 2) {
+        if (!s.build_dev1_weights()) return fail("device 1 weight copy failed");
+        if (!s.alloc_scratch_on(1, s.scr[1])) return fail("device 1 scratch allocation failed");
+        s.scr[0] = s.dev0_scratch();
+        if (!s.dev_enter(0)) return fail("device switch failed");
+        if (ikf_mem_log()) s.log_devices();
+    }
+
+    if (s.tp2) {
+        memck("before tp2_build1");
+        if (!s.tp2_build1()) return fail("IKF_TP=2: device-1 weights, state or exchange buffers failed");
+        if (!s.dev_enter(0)) return fail("device switch failed");
+        if (s.tp2_dense_release()) memck("after dense buffer release");   // IKF_VR_DENSEBUF (no-op when off)
+        memck("after tp2_build1 (dev0)");
+        if (!s.dev_enter(0)) return fail("device switch failed");
+        if (ikf_mem_log()) s.log_devices();
+    }
+    if (ikf_mem_log()) s.swa_stage_log();
+    if (s.xs_on && !s.xs_build()) return fail("IKF_EXPERT_SPLIT: device-1 expert copies or buffers failed");
+    if (s.tp_on && !s.tp_build(true)) return fail("IKF_TP: slice buffers, slots or expert copies failed");
+    if (!s.tp_on && (s.tp_side & 0x18) && !s.tp_build((s.tp_side & 0x10) != 0)) return fail("IKF_TP_SIDE: TP buffers failed");
+
+    if (s.two_card) {   // IKF_PIPE_MB=1: second micro-batch set (set 0 is the create() set)
+        const char * e_mb = std::getenv("IKF_PIPE_MB");
+        s.mb_on = e_mb && std::atoi(e_mb) == 1;
+        if (s.mb_on && !s.mb_setup()) return fail("IKF_PIPE_MB: micro-batch buffer allocation failed");
+        if (s.mb_on) LLAMA_LOG_WARN("%s: IKF_PIPE_MB=1: batches of >= 2 sequences run as two micro-batches (eager)\n", __func__);
+    }
+
+    if (s.two_card && s.api.rt_take_last_error) {   // a sticky error left by create() would fail the first launch: log and clear it
+        const int ec = s.api.rt_take_last_error();
+        if (ec != 0) {
+            LLAMA_LOG_WARN("%s: create() left HIP error %d (%s): cleared\n", __func__, ec,
+                           s.api.rt_error_name ? s.api.rt_error_name(ec) : "?");
+        }
+    }
     if (ikf_mem_log()) {
         size_t fr = 0, dt = 0;
         if (s.api.mem_info) s.api.mem_info(&fr, &dt);
@@ -3470,9 +9029,21 @@ std::unique_ptr<llama_inkling_fast> llama_inkling_fast::create(const llama_model
         std::sort(rows.begin(), rows.end(), [](const auto & a, const auto & b) { return a.first > b.first; });
         for (const auto & r : rows) {
             const auto & e = s.mem_by_line.at(r.second);
-            LLAMA_LOG_WARN("IKF_MEM line %d: %.1f MiB in %d allocs\n", r.second, (double) e.first / (1024.0 * 1024.0), e.second);
+            const int key = r.second, ln = key / 16, dvk = key % 8, pooled = (key % 16) >= 8;
+            LLAMA_LOG_WARN("IKF_MEM line %d dev %s%s: %.1f MiB in %d allocs\n", ln, dvk == 2 ? "?" : (dvk == 0 ? "0" : "1"),
+                           pooled ? " (pooled)" : "", (double) e.first / (1024.0 * 1024.0), e.second);
         }
         LLAMA_LOG_WARN("IKF_MEM engine total %.1f MiB\n", (double) tot / (1024.0 * 1024.0));
+        if (s.exps_released) {
+            LLAMA_LOG_WARN("IKF_MEM expert buffer (ROCm0_EXPS) freed: %.1f MiB\n", (double) s.exps_freed_bytes / (1024.0 * 1024.0));
+        }
+        {
+            size_t by[3] = {}, pooled = 0;
+            for (const auto & kv : s.mem_by_line) { if ((kv.first % 16) >= 8) pooled += kv.second.first; else by[kv.first % 8 < 3 ? kv.first % 8 : 2] += kv.second.first; }
+            LLAMA_LOG_WARN("IKF_MEM by device: dev0 hipMalloc %.1f MiB | dev1 hipMalloc %.1f MiB | view-relative %.1f MiB | dev0 pooled %.1f MiB "
+                           "(pool %.1f of %.1f MiB used)\n", by[0] / 1048576.0, by[1] / 1048576.0, by[2] / 1048576.0, pooled / 1048576.0,
+                           s.pool0_used / 1048576.0, s.pool0_total / 1048576.0);
+        }
         if (s.api.mem_info) {
             size_t fr2 = 0, dt2 = 0;
             s.api.mem_info(&fr2, &dt2);
@@ -3507,10 +9078,12 @@ void llama_inkling_fast::begin_decode() {
 }
 
 bool llama_inkling_fast::materialize_logits() {
+    impl::batch_scope bscope(*p);   // two or more engines: the whole call is one enqueue block (IKF_TOK_TRACE)
     return p->materialize();
 }
 
 bool llama_inkling_fast::sync() {
+    impl::batch_scope bscope(*p);   // two or more engines: the whole call is one enqueue block (IKF_TOK_TRACE)
     if (p->ids_n <= 0) {
         return true;
     }
@@ -3519,11 +9092,12 @@ bool llama_inkling_fast::sync() {
 
 bool llama_inkling_fast::argmax_row(int64_t row, int32_t * id) {
     impl & s = *p;
+    impl::batch_scope bscope(s);   // two or more engines: the whole call is one enqueue block (IKF_TOK_TRACE)
     if (!s.gpu_argmax || s.ids_n <= 0 || row < s.ids_row0 || row >= s.ids_row0 + s.ids_n) {
         return false;
     }
     if (s.api.ev_sync(s.ev_ids[s.ids_half]) != 0) {
-        return false;
+        { IKF_FALSE_AT(); return false; }
     }
     *id = s.ids_ring[(size_t) s.ids_half * IKF_MAX_CHUNK + (size_t) (row - s.ids_row0)];
     return true;
@@ -3544,17 +9118,23 @@ llama_pos llama_inkling_fast::n_past(llama_seq_id seq) const {
 
 bool llama_inkling_fast::sync_to(llama_seq_id seq, llama_pos q) {
     impl & s = *p;
+    impl::batch_scope bscope(s);   // two or more engines: the whole call is one enqueue block (IKF_TOK_TRACE)
+    s.diag_digest(seq, "before-sync_to");
+    s.diag_op("sync_to", seq, q);
     s.pipe_undo();
-    if (seq < 0 || seq >= s.n_seq) return false;
-    if (q < 0 || q > s.sq[seq].n_past) return false;
+    if (seq < 0 || seq >= s.n_seq) { IKF_FALSE_AT(); return false; }
+    if (q < 0 || q > s.sq[seq].n_past) { IKF_FALSE_AT(); return false; }
     if (q == s.sq[seq].n_past) return true;
     return s.rewind(seq, q);
 }
 
 bool llama_inkling_fast::seq_cp(llama_seq_id src, llama_seq_id dst) {
     impl & s = *p;
+    impl::batch_scope bscope(s);   // two or more engines: the whole call is one enqueue block (IKF_TOK_TRACE)
+    s.diag_op("seq_cp", src, dst);
+    impl::DevScope dscope{ &s };
     s.pipe_undo();
-    if (src < 0 || src >= s.n_seq || dst < 0 || dst >= s.n_seq) return false;
+    if (src < 0 || src >= s.n_seq || dst < 0 || dst >= s.n_seq) { IKF_FALSE_AT(); return false; }
     if (src == dst) return true;
     const impl::Seq & a = s.sq[src];
     // KV rows: full slots hold positions [0, n_past), SWA rings the first min(n_past, cap) slots
@@ -3564,16 +9144,49 @@ bool llama_inkling_fast::seq_cp(llama_seq_id src, llama_seq_id dst) {
         const size_t nrows = l.swa ? (size_t) std::min<int64_t>(a.n_past, l.cap) : (size_t) a.n_past;
         if (nrows == 0) continue;
         const size_t so = (size_t) src * l.cap * rb, d = (size_t) dst * l.cap * rb;
-        if (s.api.memcpy((char *) l.kc + d, (const char *) l.kc + so, nrows * rb, 2, s.st) != 0 ||
-            s.api.memcpy((char *) l.vc + d, (const char *) l.vc + so, nrows * rb, 2, s.st) != 0) {
-            return false;
+        const int od = s.owner_dev[il];
+        s.dev_enter(od);
+        if (s.api.memcpy((char *) l.kc + d, (const char *) l.kc + so, nrows * rb, 2, s.arenas[od].st) != 0 ||
+            s.api.memcpy((char *) l.vc + d, (const char *) l.vc + so, nrows * rb, 2, s.arenas[od].st) != 0) {
+            { IKF_FALSE_AT(); return false; }
         }
     }
-    if (s.api.memcpy(s.conv_of(dst), s.conv_of(src), s.conv_seq * sizeof(float), 2, s.st) != 0 ||
-        s.api.memcpy(s.snap_of(dst, 0), s.snap_of(src, 0), (size_t) (impl::SN_DEC + impl::SN_CHK) * s.conv_seq * sizeof(float),
-                     2, s.st) != 0 ||
-        s.api.stream_sync(s.st) != 0) {
-        return false;
+    if (s.tp2) {   // IKF_TP=2: device 1's KV shards (its Layer table is wdev1.L while view 0 is current)
+        if (s.view != 0 && !s.set_view(0)) { IKF_FALSE_AT(); return false; }
+        for (int il = 0; il < s.n_slot; ++il) {
+            const impl::Layer & l = s.wdev1.L[il];
+            const size_t rb = s.kv_row_bytes(l);
+            // IKF_KV_SPILL: device 1 holds cap = spill_c1 rows of a full layer (the rest is on device 0, copied below)
+            const size_t nrows = l.swa || s.spill_c1 > 0 ? (size_t) std::min<int64_t>(a.n_past, l.cap) : (size_t) a.n_past;
+            if (nrows == 0) continue;
+            const size_t so = (size_t) src * l.cap * rb, d = (size_t) dst * l.cap * rb;
+            s.dev_enter(1);
+            if (s.api.memcpy((char *) l.kc + d, (const char *) l.kc + so, nrows * rb, 2, s.arenas[1].st) != 0 ||
+                s.api.memcpy((char *) l.vc + d, (const char *) l.vc + so, nrows * rb, 2, s.arenas[1].st) != 0) {
+                { IKF_FALSE_AT(); return false; }
+            }
+            if (s.spill_c1 > 0 && !l.swa && a.n_past > s.spill_c1) {   // rows [spill_c1, n_past) in device 0 (biased pointers)
+                const size_t hn = (size_t) (a.n_past - s.spill_c1) * rb;
+                const size_t hs = (size_t) src * l.cap_hi * rb + (size_t) s.spill_c1 * rb;
+                const size_t hd = (size_t) dst * l.cap_hi * rb + (size_t) s.spill_c1 * rb;
+                s.dev_enter(0);
+                if (s.api.memcpy((char *) l.kc_hi + hd, (const char *) l.kc_hi + hs, hn, 2, s.arenas[0].st) != 0 ||
+                    s.api.memcpy((char *) l.vc_hi + hd, (const char *) l.vc_hi + hs, hn, 2, s.arenas[0].st) != 0 ||
+                    s.api.stream_sync(s.arenas[0].st) != 0) {
+                    { IKF_FALSE_AT(); return false; }
+                }
+            }
+        }
+    }
+    for (int dv = 0; dv < (int) s.arenas.size(); ++dv) {
+        s.dev_enter(dv);
+        const size_t cb = s.arenas[dv].conv_seq * sizeof(float);
+        if (s.api.memcpy(s.conv_seq_ptr(dv, dst), s.conv_seq_ptr(dv, src), cb, 2, s.arenas[dv].st) != 0 ||
+            s.api.memcpy(s.snap_seq_ptr(dv, dst, 0), s.snap_seq_ptr(dv, src, 0), (size_t) s.sn_tot() * cb,
+                         2, s.arenas[dv].st) != 0 ||
+            s.api.stream_sync(s.arenas[dv].st) != 0) {
+            { IKF_FALSE_AT(); return false; }
+        }
     }
     s.sq[dst] = a;
     s.sq[dst].step_len = 0;   // the steps of src are not copied
@@ -3583,6 +9196,7 @@ bool llama_inkling_fast::seq_cp(llama_seq_id src, llama_seq_id dst) {
 bool llama_inkling_fast::decode(const llama_ubatch & ub, const std::vector<uint32_t> & out_tokens, float * logits,
                                 int64_t n_vocab, int64_t out_row0, const llama_inkling_taps * taps) {
     impl & s = *p;
+    impl::batch_scope bscope(s);   // two or more engines: the whole call is one enqueue block (IKF_TOK_TRACE)
     // DSPARK_STEP_TIMING: phase clock for the pre-chunk work of this call (the per-chunk engine line is in run_chunk)
     static const bool step_timing_dec = [] { const char * e = std::getenv("DSPARK_STEP_TIMING"); return e && std::atoi(e) != 0; }();
     auto dec_ms = [](std::chrono::steady_clock::time_point a) {
@@ -3591,13 +9205,22 @@ bool llama_inkling_fast::decode(const llama_ubatch & ub, const std::vector<uint3
     const auto t_dec0 = std::chrono::steady_clock::now();
     if (!ub.token || ub.n_tokens == 0) {
         LLAMA_LOG_ERROR("%s: inkling fast path needs token input\n", __func__);
-        return false;
+        { IKF_FALSE_AT(); return false; }
     }
     if (n_vocab != s.V) {
         LLAMA_LOG_ERROR("%s: vocabulary size mismatch\n", __func__);
-        return false;
+        { IKF_FALSE_AT(); return false; }
     }
     const int Tall = (int) ub.n_tokens;
+    // single device (no split): every decode call starts on the main device, as create() pinned it
+    if (!s.two_card && s.api.rt_set_device && s.api.rt_set_device(s.arenas[0].ord) != 0) {
+        LLAMA_LOG_ERROR("%s: main device selection failed\n", __func__);
+        { IKF_FALSE_AT(); return false; }
+    }
+    if (s.tp_on && std::getenv("IKF_TP_DEBUG")) {
+        LLAMA_LOG_WARN("%s: IKF_TP_DEBUG: %d tokens, current device %d\n", __func__, Tall,
+                       s.api.rt_get_device ? s.api.rt_get_device() : -2);
+    }
 
     // IKF_GPU_ARGMAX / IKF_PIPE: this call starts a new set of outputs (the previous ids and lazy logits are not
     // readable any more: the context calls begin_decode per llama_decode, the engine per ubatch). A pending lookahead
@@ -3618,14 +9241,14 @@ bool llama_inkling_fast::decode(const llama_ubatch & ub, const std::vector<uint3
         const llama_seq_id q = ub.seq_id ? ub.seq_id[i][0] : 0;
         if ((ub.n_seq_id && ub.n_seq_id[i] != 1) || q < 0 || q >= s.n_seq) {
             LLAMA_LOG_ERROR("%s: token %d: the fast path needs exactly one sequence in [0, %d) per token\n", __func__, i, s.n_seq);
-            return false;
+            { IKF_FALSE_AT(); return false; }
         }
         tseq[i] = q;
         if (i == 0 || q != tseq[i - 1]) {
             segs.push_back(i);
         } else if (ub.pos[i] != ub.pos[i - 1] + 1) {
             LLAMA_LOG_ERROR("%s: non-contiguous positions in ubatch\n", __func__);
-            return false;
+            { IKF_FALSE_AT(); return false; }
         }
     }
     segs.push_back(Tall);
@@ -3634,13 +9257,13 @@ bool llama_inkling_fast::decode(const llama_ubatch & ub, const std::vector<uint3
         for (size_t h = 0; h < g; ++h) {
             if (tseq[segs[h]] == q) {
                 LLAMA_LOG_ERROR("%s: sequence %d is split in the ubatch\n", __func__, q);
-                return false;
+                { IKF_FALSE_AT(); return false; }
             }
         }
         const llama_pos p0 = ub.pos[i0];
         if (p0 < 0) {
             LLAMA_LOG_ERROR("%s: negative position\n", __func__);
-            return false;
+            { IKF_FALSE_AT(); return false; }
         }
         // a start below n_past is a rewind (exact, see impl::rewind); pos 0 is the reset case of the same mechanism
         if (p0 < s.sq[q].n_past) {
@@ -3652,16 +9275,16 @@ bool llama_inkling_fast::decode(const llama_ubatch & ub, const std::vector<uint3
             }
             if (!rw_ok) {
                 LLAMA_LOG_ERROR("%s: rewind of sequence %d to %d failed\n", __func__, q, (int) p0);
-                return false;
+                { IKF_FALSE_AT(); return false; }
             }
         }
         if (p0 != s.sq[q].n_past) {
             LLAMA_LOG_ERROR("%s: sequence %d positions must continue at %d (got %d)\n", __func__, q, s.sq[q].n_past, (int) p0);
-            return false;
+            { IKF_FALSE_AT(); return false; }
         }
         if (s.sq[q].n_past + n > s.n_ctx) {
             LLAMA_LOG_ERROR("%s: sequence %d: per-sequence context of %d tokens exceeded\n", __func__, q, s.n_ctx);
-            return false;
+            { IKF_FALSE_AT(); return false; }
         }
     }
 
@@ -3673,14 +9296,14 @@ bool llama_inkling_fast::decode(const llama_ubatch & ub, const std::vector<uint3
     if (use_taps) {
         if (taps->rows.size() < ub.n_tokens || (!taps->dev && taps->host.size() != taps->ids.size())) {
             LLAMA_LOG_ERROR("%s: tap destinations do not match the ubatch\n", __func__);
-            return false;
+            { IKF_FALSE_AT(); return false; }
         }
         if (!s.configure_taps(taps)) {
             LLAMA_LOG_ERROR("%s: tap configuration rejected\n", __func__);
-            return false;
+            { IKF_FALSE_AT(); return false; }
         }
     } else if (!s.configure_taps(nullptr)) {
-        return false;
+        { IKF_FALSE_AT(); return false; }
     }
     if (step_timing_dec) {
         fprintf(stderr, "DSPARK_STEP_TIMING engine configure_taps taps=%d dt=%.3f\n", use_taps ? (int) taps->ids.size() : 0, dec_ms(t_cfg0));
@@ -3719,7 +9342,7 @@ bool llama_inkling_fast::decode(const llama_ubatch & ub, const std::vector<uint3
 
         if (!s.run_chunk(ub.token + c0, tseq.data() + c0, Tc, rel, logits, n_vocab, out_row0 + (int64_t) next_out,
                          use_taps ? taps : nullptr, use_taps ? taps->rows.data() + c0 : nullptr)) {
-            return false;
+            { IKF_FALSE_AT(); return false; }
         }
         next_out = k1;
     }
@@ -3750,6 +9373,9 @@ struct ikf_state_slot {
 
 bool llama_inkling_fast::state_write(llama_io_write_i & io, bool dry, llama_seq_id seq) {
     impl & s = *p;
+    if (s.tp2) { LLAMA_LOG_WARN("%s: IKF_TP=2: sequence state I/O is not supported (device 1 KV shards)\n", __func__); return false; }
+    impl::batch_scope bscope(s);   // two or more engines: the whole call is one enqueue block (IKF_TOK_TRACE)
+    impl::DevScope dscope{ &s };
     s.pipe_undo();
     const bool ml8 = s.kv_fmt == IKF_KV_ML8_4;
     if (seq < 0 || seq >= s.n_seq) {
@@ -3783,14 +9409,14 @@ bool llama_inkling_fast::state_write(llama_io_write_i & io, bool dry, llama_seq_
     if (q.n_past > 0) io.write(q.hist.data(), (size_t) q.n_past * sizeof(int32_t));
     if (!q.ends.empty()) io.write(q.ends.data(), q.ends.size() * sizeof(int32_t));
 
-    auto put = [&](const void * dev, size_t n) -> bool {
+    auto put = [&](int dv, const void * dev, size_t n) -> bool {
         if (n == 0) return true;
         if (dry) {
             io.write(nullptr, n);
             return true;
         }
         s.host_stage.resize(n);
-        if (!s.host_get(s.host_stage.data(), dev, n)) return false;
+        if (!s.host_get(s.host_stage.data(), dev, n, dv)) return false;
         io.write(s.host_stage.data(), n);
         return true;
     };
@@ -3798,8 +9424,8 @@ bool llama_inkling_fast::state_write(llama_io_write_i & io, bool dry, llama_seq_
         const impl::Layer & l = s.L[il];
         const size_t nb = (size_t) sl[il].nrows * sl[il].rowbytes;
         const size_t ko = (size_t) seq * l.cap * sl[il].rowbytes;
-        if (!put((const char *) l.kc + ko, nb) || !put((const char *) l.vc + ko, nb) ||
-            !put(l.conv + (size_t) seq * s.conv_seq, s.conv_elems * sizeof(float))) {
+        if (!put(s.owner_dev[il], (const char *) l.kc + ko, nb) || !put(s.owner_dev[il], (const char *) l.vc + ko, nb) ||
+            !put(s.owner_dev[il], l.conv + (size_t) seq * s.cseq_of(il), s.conv_elems * sizeof(float))) {
             LLAMA_LOG_ERROR("%s: device-to-host copy failed while writing state\n", __func__);
             return false;
         }
@@ -3809,6 +9435,9 @@ bool llama_inkling_fast::state_write(llama_io_write_i & io, bool dry, llama_seq_
 
 bool llama_inkling_fast::state_read(llama_io_read_i & io, llama_seq_id seq, llama_pos * n_out) {
     impl & s = *p;
+    if (s.tp2) { LLAMA_LOG_WARN("%s: IKF_TP=2: sequence state I/O is not supported (device 1 KV shards)\n", __func__); return false; }
+    impl::batch_scope bscope(s);   // two or more engines: the whole call is one enqueue block (IKF_TOK_TRACE)
+    impl::DevScope dscope{ &s };
     s.pipe_undo();
     if (seq < 0 || seq >= s.n_seq) {
         LLAMA_LOG_ERROR("%s: sequence %d out of range\n", __func__, seq);
@@ -3871,8 +9500,10 @@ bool llama_inkling_fast::state_read(llama_io_read_i & io, llama_seq_id seq, llam
                 io.read(s.host_stage.data(), n);
                 const size_t ko = (size_t) seq * l.cap * sl[il].rowbytes;
                 void * dev = which == 0 ? (void *) ((char *) l.kc + ko) : which == 1 ? (void *) ((char *) l.vc + ko)
-                                        : (void *) (l.conv + (size_t) seq * s.conv_seq);
-                if (s.api.memcpy(dev, s.host_stage.data(), n, 0, s.st) != 0 || s.api.stream_sync(s.st) != 0) {
+                                        : (void *) (l.conv + (size_t) seq * s.cseq_of(il));
+                const int dvi = s.owner_dev[il];
+                if (!s.dev_enter(dvi) || s.api.memcpy(dev, s.host_stage.data(), n, 0, s.arenas[dvi].st) != 0 ||
+                    s.api.stream_sync(s.arenas[dvi].st) != 0) {
                     throw std::runtime_error("host-to-device copy failed");
                 }
             }
@@ -3900,6 +9531,7 @@ bool llama_inkling_fast::sync_memory(llama_memory_i * mem, const llama_vocab & v
 bool llama_inkling_fast::sync_memory_len(llama_memory_i * mem, const llama_vocab & vocab, uint32_t n_batch,
                                          uint32_t n_ubatch, uint32_t n_pos_per_embd, llama_seq_id seq, llama_pos len) {
     impl & s = *p;
+    impl::batch_scope bscope(s);   // two or more engines: the whole call is one enqueue block (IKF_TOK_TRACE)
     if (!mem) return len == 0;
     if (seq < 0 || seq >= s.n_seq) return false;
     if (len < 0 || len > s.sq[seq].n_past) return false;

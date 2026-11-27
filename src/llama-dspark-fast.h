@@ -38,6 +38,10 @@ bool llama_dspark_fast_draft(llama_context * ctx_dft, const llama_context * ctx_
 // cells ggml allocated. DSPARK_FAST_INJ_CHECK=1: the graph runs in full and llama_dspark_fast_inject compares instead
 // of writing (max abs / rel error of K, V and the ring rows, logged).
 bool llama_dspark_fast_inj_enabled();
+// process-wide: turns the injection fast path off for the rest of the run (graph and driver both read it)
+void llama_dspark_fast_inj_force_off();
+// most rows one injection ubatch may hold on the fast path
+int32_t llama_dspark_fast_inj_max_rows();
 bool llama_dspark_fast_inj_check_enabled();
 // deterministic (model + shape only), shared by the graph builder and the driver so they always agree
 bool llama_dspark_fast_inj_applies(const llama_model * dm, int32_t n_tokens);

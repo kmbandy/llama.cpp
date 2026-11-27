@@ -478,14 +478,28 @@ double time_graph_ms(ggml_cgraph * gr, int iters) {
     return median3(rep[0], rep[1], rep[2]);
 }
 
+// FNV-1a 64 over raw bytes (PERF_HASH=1: bit-identity check of the radiance output across builds)
+uint64_t fnv1a64(const unsigned char * p, size_t n) {
+    uint64_t h = 14695981039346656037ULL;
+    for (size_t i = 0; i < n; ++i) { h ^= p[i]; h *= 1099511628211ULL; }
+    return h;
+}
+
 void perf_mmid(const nv_fixture & fx, int64_t n_used, int64_t n_tok, bool bcast) {
     mmid_run g;
     if (!build_run(g, fx, n_used, n_tok, bcast, routing::uniform)) { printf("| alloc failed\n"); return; }
     const int iters = n_tok >= 512 ? 3 : 10;
     const double ts = time_graph_ms(g.gs, iters);
     const double tf = time_graph_ms(g.gf, iters);
-    printf("| N=%-5d K=%-5d n_as=%d n_used=%lld n_tok=%-5lld ne1=%-6s | stock %9.3f ms | radiance %9.3f ms | speedup %5.2fx\n",
+    printf("| N=%-5d K=%-5d n_as=%d n_used=%lld n_tok=%-5lld ne1=%-6s | stock %9.3f ms | radiance %9.3f ms | speedup %5.2fx",
            fx.N, fx.K, fx.n_as, (long long) n_used, (long long) n_tok, bcast ? "1" : "n_used", ts, tf, ts / tf);
+    const char * hs = std::getenv("PERF_HASH");
+    if (hs && hs[0] == '1') {
+        std::vector<unsigned char> yb(ggml_nbytes(g.Yf));
+        ggml_backend_tensor_get(g.Yf, yb.data(), 0, yb.size());
+        printf(" hash %016llx", (unsigned long long) fnv1a64(yb.data(), yb.size()));
+    }
+    printf("\n");
     fflush(stdout);
 }
 

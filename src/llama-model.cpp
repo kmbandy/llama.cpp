@@ -53,6 +53,79 @@
 #include <string>
 #include <vector>
 
+#if defined(GGML_USE_HIP) || defined(GGML_USE_CUDA)
+#include "ggml-cuda.h"
+#define LLAMA_EXPS_ALIAS 1
+#endif
+
+// IKF_TP=2 expert buffer type: the "<device>_EXPS" alias of a GPU's default buffer type (ROCm0_EXPS). It is a real CUDA
+// buffer type on the same device (same iface, same device), so the device accepts its buffers; its buffers report the alias.
+ggml_backend_buffer_type_t llama_exps_buft_wrap(ggml_backend_buffer_type_t inner) {
+#ifdef LLAMA_EXPS_ALIAS
+    if (inner == nullptr) {
+        return nullptr;
+    }
+    for (int i = 0; i < ggml_backend_cuda_get_device_count(); ++i) {
+        if (inner == ggml_backend_cuda_buffer_type(i)) {
+            return ggml_backend_cuda_buffer_type_exps_alias(i);
+        }
+    }
+#endif
+    return inner;   // not a CUDA/HIP default buffer type: no alias
+}
+
+// true when the name of buft ends with suffix
+static bool llama_buft_name_has_suffix(ggml_backend_buffer_type_t buft, const char * suffix) {
+    const std::string name = ggml_backend_buft_name(buft);
+    const std::string sfx  = suffix;
+    return name.size() >= sfx.size() && name.compare(name.size() - sfx.size(), sfx.size(), sfx) == 0;
+}
+
+// the device's default buffer type for an "_EXPS" or "_DENSE" wrapper (both are the default buffer type's device), buft otherwise
+ggml_backend_buffer_type_t llama_exps_buft_inner(ggml_backend_buffer_type_t buft) {
+    if (buft == nullptr) {
+        return nullptr;
+    }
+    if (!llama_buft_name_has_suffix(buft, "_EXPS") && !llama_buft_name_has_suffix(buft, "_DENSE")) {
+        return buft;
+    }
+    ggml_backend_dev_t dev = ggml_backend_buft_get_device(buft);
+    return dev != nullptr ? ggml_backend_dev_buffer_type(dev) : buft;
+}
+
+bool llama_exps_tensor_name(const char * name) {
+    static const std::regex re(R"(^blk\.[0-9]+\.ffn_(gate_up|down)_exps\.weight$)");
+    return name != nullptr && std::regex_match(name, re);
+}
+
+// IKF_VR_DENSEBUF: the "<device>_DENSE" alias of a GPU's default buffer type (ROCm0_DENSE), same construction as _EXPS
+ggml_backend_buffer_type_t llama_dense_buft_wrap(ggml_backend_buffer_type_t inner) {
+#ifdef LLAMA_EXPS_ALIAS
+    if (inner == nullptr) {
+        return nullptr;
+    }
+    for (int i = 0; i < ggml_backend_cuda_get_device_count(); ++i) {
+        if (inner == ggml_backend_cuda_buffer_type(i)) {
+            return ggml_backend_cuda_buffer_type_dense_alias(i);
+        }
+    }
+#endif
+    return inner;
+}
+
+bool llama_dense_buft(ggml_backend_buffer_type_t buft) {
+    return buft != nullptr && llama_buft_name_has_suffix(buft, "_DENSE");
+}
+
+// the dense attention tensors of an inkling2 layer that the TP2 cut splits (llama-inkling-fast.cpp tp2_cut / tp2_cols):
+// wq, wk, wv, wo, wqkv_gate, attn_rel, attn_sink_proj, attn_{k,v}_conv_proj, attn_{q,rel}_clip, attn_{k,v}_conv.
+// attn_rel_bias and attn_post_conv are not split and stay in the default buffer.
+bool llama_dense_tensor_name(const char * name) {
+    static const std::regex re(
+        R"(^blk\.[0-9]+\.attn_(q|k|v|output|gate|rel|sink_proj|k_conv_proj|v_conv_proj|q_clip|rel_clip|k_conv|v_conv)\.weight$)");
+    return name != nullptr && std::regex_match(name, re);
+}
+
 // Weight paging: minimum tensor size to bother paging. Tiny per-layer weights
 // (norm/RMS scales, hyper-connection scale/base vectors, attention sinks,
 // expert-prob biases) stay resident — paging a few-byte tensor is pointless and
@@ -4404,9 +4477,72 @@ bool llama_model::no_alloc() const {
     return params.no_alloc;
 }
 
+bool llama_model_release_tensor_buffer(const llama_model & model, const ggml_tensor * any_tensor_in_it) {
+    if (!any_tensor_in_it || !any_tensor_in_it->buffer) {
+        return false;
+    }
+    // pimpl is a unique_ptr: operator-> gives the mutable impl through a const model (only this release path writes it)
+    const ggml_backend_buffer_t target = any_tensor_in_it->buffer;
+    for (auto & [ctx_ptr, bufs] : model.pimpl->ctxs_bufs) {
+        bool hit = false;
+        for (const auto & buf : bufs) {
+            hit = hit || buf.get() == target;
+        }
+        if (!hit) {
+            continue;
+        }
+        const ggml_backend_buffer_type_t target_buft = ggml_backend_buffer_get_type(target);
+        if (llama_exps_buft_inner(target_buft) == target_buft) {
+            LLAMA_LOG_WARN("%s: refusing to release %s: not an expert buffer\n", __func__, ggml_backend_buffer_name(target));
+            return false;
+        }
+        // IKF_VR_DENSEBUF: a "_DENSE" buffer holds the dense attention tensors (llama_dense_tensor_name), an "_EXPS" one the experts
+        const bool dense = llama_dense_buft(target_buft);
+        const char * what = dense ? "dense" : "expert";
+        ggml_context * ctx = ctx_ptr.get();
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            const bool name_ok = dense ? llama_dense_tensor_name(ggml_get_name(t)) : llama_exps_tensor_name(ggml_get_name(t));
+            if (!name_ok) {
+                LLAMA_LOG_WARN("%s: refusing to release %s: tensor %s is not %s %s tensor\n", __func__,
+                        ggml_backend_buffer_name(target), ggml_get_name(t), dense ? "a" : "an", what);
+                return false;
+            }
+        }
+        size_t freed = 0;
+        for (const auto & buf : bufs) {
+            freed += ggml_backend_buffer_get_size(buf.get());
+        }
+        const std::string name = ggml_backend_buft_name(ggml_backend_buffer_get_type(target));
+
+        // sentinel: graph reserve (llama_context::sched_reserve) runs after the engine's create(). The expert tensors must keep
+        // a non-null data pointer on a device buffer, or ggml-alloc would reserve them again (13.6 GB) or re-home them. Nothing
+        // reads the sentinel: once the engine owns the experts, these tensors are not read.
+        llama_model & mmodel = const_cast<llama_model &>(model);   // the sentinel is model state, mutated only here
+        ggml_backend_buffer_ptr placeholder(ggml_backend_buft_alloc_buffer(ggml_backend_buffer_get_type(target), 256));
+        if (!placeholder || ggml_backend_buffer_get_base(placeholder.get()) == nullptr) {
+            LLAMA_LOG_WARN("%s: refusing to release %s: no sentinel buffer\n", __func__, name.c_str());
+            return false;
+        }
+        void * const sentinel = ggml_backend_buffer_get_base(placeholder.get());
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            t->buffer = placeholder.get();
+            t->data   = sentinel;
+        }
+        mmodel.exps_placeholder_bufs.push_back(std::move(placeholder));
+
+        bufs.clear();   // ggml_backend_buffer_ptr frees the expert buffer here; the entry is empty, so the iterators skip it
+        LLAMA_LOG_WARN("%s: released %s %s buffer: %.0f MiB freed\n", __func__, name.c_str(), what, freed / 1048576.0);
+        return true;
+    }
+    return false;
+}
+
 std::map<ggml_backend_buffer_type_t, size_t> llama_model::memory_breakdown() const {
     std::map<ggml_backend_buffer_type_t, size_t> ret;
     for (const auto & [ctx, bufs] : pimpl->ctxs_bufs) {
+        if (bufs.empty()) {
+            continue;   // released by llama_model_release_tensor_buffer
+        }
         if (no_alloc()) {
             GGML_ASSERT(bufs.size() == 1);
             ggml_backend_buffer_t buf = bufs[0].get();

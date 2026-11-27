@@ -51,7 +51,7 @@ __global__ void __launch_bounds__(1024) ml8fp8r_decode_kernel(
     const uint8_t* __restrict__ A_hi, const uint8_t* __restrict__ A_lo, const float* __restrict__ As,
     const unsigned char* __restrict__ packed, int64_t estride, const float* __restrict__ topk_w,
     float* __restrict__ C, const int* __restrict__ sorted_ids, const int* __restrict__ expert_ids,
-    const int* __restrict__ ntpp, int a_row_div, int K, int N, int numel, int WV, int SK) {
+    const int* __restrict__ ntpp, int a_row_div, int K, int N, int numel, int WV, int SK, bool s16) {
   // One workgroup row = one routing block of BLK sorted rows. Early exits are block-uniform.
   constexpr int BLK = 16 * MT;
   constexpr int KG = 32;                            // ML8 scale group = 32 K (two 16-wide k-steps)
@@ -63,7 +63,7 @@ __global__ void __launch_bounds__(1024) ml8fp8r_decode_kernel(
   // Blob addressing (contract M1): W bytes at +0 (WMMA B-fragment order), fp32 scales at off_s = N*K.
   const unsigned char* const blob = packed + (size_t)e * (size_t)estride;
   const v2i* __restrict__ Wp = (const v2i*)blob;
-  const float* __restrict__ Ws = (const float*)(blob + ml8fp8m_off_s(N, K));
+  const unsigned char* __restrict__ Ws = blob + ml8fp8m_off_s(N, K);   // fp32 or fp16 scales (s16), see below
 
   extern __shared__ float red[];
   const int tid = threadIdx.x, wave = tid / WAVE32, lane = tid % WAVE32;
@@ -98,7 +98,7 @@ __global__ void __launch_bounds__(1024) ml8fp8r_decode_kernel(
     const int wt = t < ntmax ? t : ntmax;
     // 16x16 e4m3 tile = 32 lanes x 8 B = 256 B; lane's 8 B for k-step s at ((wt*ksteps + s)*32 + lane)*8.
     woff[j] = ((unsigned)wt * (unsigned)ksteps * WAVE32 + lane) * 8u;
-    soff[j] = (unsigned)(wt * 16 + nlane) * 4u;     // fp32 scale column n, byte offset within group 0
+    soff[j] = (unsigned)(wt * 16 + nlane) * (s16 ? 2u : 4u);   // scale column n, byte offset within group 0
   }
 
   // Per-group step (macro, not lambda: same reason as gemm_nvfp4_radiance.hip:119-122). Both 16-wide k-steps of
@@ -106,10 +106,12 @@ __global__ void __launch_bounds__(1024) ml8fp8r_decode_kernel(
   // then the temp is scaled by S[g*N+n] (one fp32 per lane) into acc with 8 FMAs per lane.
 #define ML8_GROUP(KGV, AF, AFL, WVV)                                                                                  \
   {                                                                                                                   \
-    const unsigned gso_ = (unsigned)((KGV) / KG) * (unsigned)N * 4u;   /* byte offset of group g in S */           \
+    const unsigned gso_ = (unsigned)((KGV) / KG) * (unsigned)N * (s16 ? 2u : 4u);   /* byte offset of group g in S */ \
     _Pragma("unroll")                                                                                               \
     for (int j = 0; j < NPW; j++) {                                                                                 \
-      const float sc = ld_nt_u32off<(MT == 1)>(Ws, gso_ + soff[j]);                                                 \
+      /* widen to fp32 at load: fp16 bits -> ml8fp8m_h2f (exact), fp32 -> as stored */                              \
+      const float sc = s16 ? ml8fp8m_h2f(*(const uint16_t*)(Ws + gso_ + soff[j]))                                   \
+                           : ld_nt_u32off<(MT == 1)>((const float*)Ws, gso_ + soff[j]);                             \
       v8f t[MT];                                                                                                    \
       _Pragma("unroll")                                                                                             \
       for (int i = 0; i < MT; i++) t[i] = (v8f)(0.f);                                                               \
@@ -196,11 +198,12 @@ bool rdna4_ml8fp8_moe_gemm_decode(const int* sorted_ids, const int* expert_ids, 
   const size_t smem = (size_t)ncols * SK * 256 * sizeof(float);
   if (smem > 64 * 1024) return false;
   const dim3 grid((N / 16 + ncols - 1) / ncols, max_blocks), block(WV * SK * WAVE32);
+  const bool s16 = ml8fp8m_s16_env();   // fixed per process: the blob's scale width (ml8fp8_moe_layout.h)
 
 #define ML8FP8R_LAUNCH(MTv, NPv)                                                                                   \
   hipLaunchKernelGGL((ml8fp8r_decode_kernel<MTv, NPv>), grid, block, smem, stream,                                 \
       A_hi, A_lo, a_scale, packed, estride, topk_w, dst, sorted_ids, expert_ids, ntpp, a_row_div, K, N, numel,    \
-      WV, SK)
+      WV, SK, s16)
 #define ML8FP8R_NPW(MTv)                                                                                           \
   switch (NPW) {                                                                                                   \
     case 1: ML8FP8R_LAUNCH(MTv, 1); break;                                                                         \
@@ -361,7 +364,7 @@ bool rdna4_gemm_ml8fp8_moe(const float* x, int64_t x_nb1, int64_t x_nb2, bool bc
                            const float* topk_w, float* dst, int N, int K, void* ws, size_t ws_bytes,
                            hipStream_t stream) {
     if (!x || !ids || !packed || !dst || !ws) return false;
-    if (estride < (int64_t)ml8fp8m_packed_bytes(N, K)) return false;  // 0 if !shape_ok
+    if (estride < (int64_t)ml8fp8m_packed_bytes(N, K, ml8fp8m_s16_env())) return false;  // 0 if !shape_ok
 
     const int MT = pick_mt(n_tok);
     const int blk = 16 * MT;

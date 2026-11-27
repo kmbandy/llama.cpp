@@ -89,6 +89,28 @@ struct rfp_moe_desc {
     const float * w;                 // routing weight per pair [T*k] (applied to h: exact by linearity of down)
     float * y; int y_ld;             // [T][D] output
     int accumulate;                  // 1: y += sum, 0: y = sum
+    int skip_null;                   // 1 (expert split): pairs with a null gate_ptr form no group and add nothing to y
+    const int32_t * drop_ids;        // expert split (device 0): pair p is dropped when drop_ids[p] >= drop_ge (null: none)
+    int drop_ge;
+    // fused-queue counters (device memory, RW_CTR_N words, see rfp-moe-body.cuh): null = the module's own counters.
+    // rfp_moe_per_stream_ctr(1) gives each stream its own block (set by the engine when more than one engine exists).
+    unsigned int * ctr;
+    // MoE workspace (scratch + counter block, see rw_ws in rfp-moe-body.cuh): null = the module's own. Set per stream when
+    // more than one engine runs (rfp_moe_per_stream_ctr); a recorded launch keeps null.
+    void * ws;
+    // IKF_TP=2 streamed exchange (rfp_moe_tp_stream_next; null tp_units = off): the fused queue runs the down tiles in
+    // 192-column chunks and the last wave of each chunk writes that chunk's combined partial as ml16_12 units (seq =
+    // tp_base[0] + tp_e + 1) at tp_units (job t * D/192 + chunk, 25 units each) and, when tp_push is set, also into
+    // tp_push (the peer's mailbox slot); y is not written and no combine runs.
+    void * tp_units;
+    void * tp_push;
+    const unsigned int * tp_base;
+    unsigned int tp_e;
+    unsigned int tp_flags;   // bit 0: agent-scope fence after the emit (units read on this device, e.g. by a push agent)
+    // Layout flags, set by rfp_moe_wmma_v from the process env (never by callers): s16 = ML8 scales are fp16
+    // (RDNA4_ML8FP8_MOE_S16), gs = NVFP4 G is one scalar per expert (RDNA4_NVFP4_G_SCALAR). Both 0 = default layout.
+    int s16;
+    int gs;
 };
 #define RFP_MOE_MAX_D 8192
 #define RFP_MOE_MAX_F 4096
@@ -105,7 +127,21 @@ bool rfp_moe_wmma_v(const struct rfp_moe_desc * d, hipStream_t st, int variant);
 // the combine pending. The consumer either folds it into its own read (rfp_moe_take_fold, the post mix) or runs it
 // (rfp_moe_flush_combine). Any other reader of y must call rfp_moe_flush_combine first.
 bool rfp_moe_defer_next(int on);
+// IKF_TP=2: the next rfp_moe_wmma call streams its partial as ml16_12 units (rfp_moe_desc.tp_*); units null = off
+bool rfp_moe_tp_stream_next(void * units, void * push, const unsigned int * base, unsigned int e, unsigned int flags);
 bool rfp_moe_flush_combine(void);
+// >0 engines in the process: the fused MoE queue counters are per stream (0 = module globals, the single-engine default)
+void rfp_moe_per_stream_ctr(int on);
+// MoE abort check (per stream, several engines only; 0 = nothing to check): _async enqueues the copy and clears the abort word
+// on the stream; the caller syncs; _read returns 1 when that copy shows an abort (group, its gate/up count, tile total).
+int rfp_moe_check_abort_async(hipStream_t st);
+int rfp_moe_check_abort_read(hipStream_t st, unsigned int * grp, unsigned int * seen, unsigned int * ntp, unsigned int * timeouts);
+// device-segment token (shared by the engines and the DSpark drafter, see rfp-moe.cu): wait / record take the table's mutex
+void rfp_tok_engines(int delta);
+void rfp_tok_wait(int dev, hipStream_t st);
+void rfp_tok_record(int dev, hipStream_t st);
+void rfp_tok_batch_lock(void);
+void rfp_tok_batch_unlock(void);
 // Pending combine of y ([T][D] rows, stride D): true and the down outputs (rows [T*k][D], pair p = t*k + s) and k when y
 // is the deferred output. Clears the pending combine.
 bool rfp_moe_take_fold(const float * y, int D, const float ** dn, int * k);

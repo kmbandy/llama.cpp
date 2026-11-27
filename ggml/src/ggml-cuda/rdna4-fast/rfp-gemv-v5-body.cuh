@@ -27,7 +27,7 @@ __device__ __forceinline__ uint4 ik_v5_ldw(const uint8_t * p) {
 
 template <bool ML8, int NT, bool PF, bool NTL>
 __device__ __forceinline__ void ik_wm_tile_v5(const rfp_seg & sg, int bt, int T_, int tid,
-                                              float * s_red, int kk, int ks, int part0, int ctr_id, int & s_last) {
+                                              float * s_red, int kk, int ks, int part0, int ctr_id, int & s_last, float * wm_part, unsigned int * wm_ctr) {
     constexpr int TOKW = 16 * NT;                      // tokens of the block
     constexpr int SR   = 16 + 1;                       // s_red row stride (one 16-token tile, padded)
     const int wave = tid >> 5, lane = tid & 31;
@@ -193,7 +193,7 @@ __device__ __forceinline__ void ik_wm_tile_v5(const rfp_seg & sg, int bt, int T_
     // D: lane holds token r of each N tile n (column r), rows 8h + i of each row tile j. Same reduction as
     // ik_wm_tile_old: the N tiles one at a time through s_red, each output summed over the 8 waves in wave order.
     constexpr int NO = IK_WM_RT * 16 * TOKW;           // outputs of the block: row x token
-    float * pp = ks > 1 ? ik_wm_part + ((size_t) part0 + kk) * NO : nullptr;   // this K range's partial (ks > 1)
+    float * pp = ks > 1 ? wm_part + ((size_t) part0 + kk) * NO : nullptr;   // this K range's partial (ks > 1)
     #pragma unroll
     for (int n = 0; n < NT; ++n) {
         if (n > 0) __syncthreads();                    // tile n-1 fully read before s_red is overwritten
@@ -224,7 +224,7 @@ __device__ __forceinline__ void ik_wm_tile_v5(const rfp_seg & sg, int bt, int T_
         __threadfence();
         __syncthreads();
         if (tid == 0) {
-            const unsigned int prev = atomicAdd(&ik_wm_ctr[ctr_id], 1u);
+            const unsigned int prev = atomicAdd(&wm_ctr[ctr_id], 1u);
             s_last = prev + 1u == (unsigned int) ks;
         }
         __syncthreads();
@@ -235,18 +235,20 @@ __device__ __forceinline__ void ik_wm_tile_v5(const rfp_seg & sg, int bt, int T_
             const int grow = bt * IK_WM_RT * 16 + orow;
             if (tok < T_ && grow < sg.rows) {
                 float v = 0.0f;
-                for (int q = 0; q < ks; ++q) v += ((const volatile float *) ik_wm_part)[((size_t) part0 + q) * NO + o];
+                for (int q = 0; q < ks; ++q) v += ((const volatile float *) wm_part)[((size_t) part0 + q) * NO + o];
                 float * yp = sg.y + (size_t) tok * sg.y_ld + grow;
                 if (sg.accumulate) *yp += v; else *yp = v;
             }
         }
-        if (tid == 0) ik_wm_ctr[ctr_id] = 0u;
+        if (tid == 0) wm_ctr[ctr_id] = 0u;
     }
 }
 
 // block -> (segment, row tile, K range), as rfp_gemv_wmma_body_nt; one tile body (no MODE dispatch)
 template <int NT, bool PF, bool NTL, class L>
 __device__ __forceinline__ void rfp_gemv_wmma_v5_body(const RfpWmmaArgs a, int T, const rfp_vb & vb, L & s) {
+    float * const wm_part = a.wm_part ? a.wm_part : ik_wm_part;
+    unsigned int * const wm_ctr = a.wm_ctr ? a.wm_ctr : ik_wm_ctr;
     const int blk = vb.x;
     if (blk >= a.n_tiles) return;
     int seg_i = 0;
@@ -260,8 +262,8 @@ __device__ __forceinline__ void rfp_gemv_wmma_v5_body(const RfpWmmaArgs a, int T
         if (i == seg_i) { sg = a.seg[i]; b0 = a.tile_start[i]; ks = a.ks[i]; part0 = a.part0[i]; ctr0 = a.ctr0[i]; }
     const int local = blk - b0, bt = local / ks, kk = local % ks;
     const int pb = part0 + bt * ks, cb = ctr0 + bt;
-    if (sg.wtype == RFP_W_ML8) ik_wm_tile_v5<true, NT, PF, NTL>(sg, bt, T, threadIdx.x, s.s_red, kk, ks, pb, cb, s.s_last);
-    else                       ik_wm_tile_v5<false, NT, PF, NTL>(sg, bt, T, threadIdx.x, s.s_red, kk, ks, pb, cb, s.s_last);
+    if (sg.wtype == RFP_W_ML8) ik_wm_tile_v5<true, NT, PF, NTL>(sg, bt, T, threadIdx.x, s.s_red, kk, ks, pb, cb, s.s_last, wm_part, wm_ctr);
+    else                       ik_wm_tile_v5<false, NT, PF, NTL>(sg, bt, T, threadIdx.x, s.s_red, kk, ks, pb, cb, s.s_last, wm_part, wm_ctr);
 }
 
 template <int NT, bool PF, bool NTL>

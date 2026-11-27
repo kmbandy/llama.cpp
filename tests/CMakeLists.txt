@@ -452,6 +452,10 @@ if (GGML_HIP)
     # not registered with ctest: run it by hand with HIP_VISIBLE_DEVICES selecting the R9700.
     llama_build(test-mxfp4-radiance.cpp LINK ggml)
     llama_build(test-nvfp4-radiance.cpp LINK ggml)
+    # prefill MoE GEMM microbench (entry via the backend registry, HIP runtime for buffers/timing). Needs the GPU: not a ctest.
+    llama_build(test-nvfp4-pf-bench.cpp LINK ggml)
+    find_package(hip REQUIRED)
+    target_link_libraries(test-nvfp4-pf-bench PRIVATE hip::host)
     llama_build(test-ml8fp8-moe.cpp LINK ggml)
 endif()
 if (GGML_HIP)
@@ -1146,6 +1150,80 @@ if (GGML_HIP)
     llama_build(test-ikf-attn-bench.cpp LINK ggml ggml-hip)
     set_source_files_properties(test-ikf-attn-bench.cpp PROPERTIES LANGUAGE HIP)
     set_target_properties(test-ikf-attn-bench PROPERTIES HIP_ARCHITECTURES "${AMDGPU_TARGETS}")
+    llama_build(test-ikf-attn-pf-nkv.cpp LINK ggml ggml-hip)
+    set_source_files_properties(test-ikf-attn-pf-nkv.cpp PROPERTIES LANGUAGE HIP)
+    set_target_properties(test-ikf-attn-pf-nkv PROPERTIES HIP_ARCHITECTURES "${AMDGPU_TARGETS}")
+
+    # KV spill (ikf_attn_part1 / part2 / partial, prep c1 routing) vs ikf_attn. NOT a ctest test: run by hand.
+    llama_build(test-ikf-attn-spill.cpp LINK ggml ggml-hip)
+    set_source_files_properties(test-ikf-attn-spill.cpp PROPERTIES LANGUAGE HIP)
+    set_target_properties(test-ikf-attn-spill PROPERTIES HIP_ARCHITECTURES "${AMDGPU_TARGETS}")
+
+    # cross-device split decode attention (phase 1): two-GPU microbench of ikf_attn_splits / ikf_attn_combine_only. NOT a ctest test.
+    llama_build(test-ikf-xdev-attn-bench.cpp LINK ggml ggml-hip)
+    set_source_files_properties(test-ikf-xdev-attn-bench.cpp PROPERTIES LANGUAGE HIP)
+    set_target_properties(test-ikf-xdev-attn-bench PROPERTIES HIP_ARCHITECTURES "${AMDGPU_TARGETS}")
+
+    # cross-device head-split decode attention (two kv-head groups, wire codecs on the q pull / output push). NOT a ctest test.
+    llama_build(test-ikf-xdev-head-bench.cpp LINK ggml ggml-hip)
+    set_source_files_properties(test-ikf-xdev-head-bench.cpp PROPERTIES LANGUAGE HIP)
+    set_target_properties(test-ikf-xdev-head-bench PROPERTIES HIP_ARCHITECTURES "${AMDGPU_TARGETS}")
+
+    # cross-device expert-split MoE (rfp_moe_wmma_v, fused variant): two-GPU microbench of one decode MoE layer. NOT a ctest test.
+    llama_build(test-xdev-moe-bench.cpp LINK ggml ggml-hip)
+    set_source_files_properties(test-xdev-moe-bench.cpp PROPERTIES LANGUAGE HIP)
+    set_target_properties(test-xdev-moe-bench PROPERTIES HIP_ARCHITECTURES "${AMDGPU_TARGETS}")
+
+    # P8 TP gate G1: fused decode MoE time vs expert F slice width (single device). NOT a ctest test.
+    llama_build(test-tp-fslice-bench.cpp LINK ggml ggml-hip)
+    set_source_files_properties(test-tp-fslice-bench.cpp PROPERTIES LANGUAGE HIP)
+    set_target_properties(test-tp-fslice-bench PROPERTIES HIP_ARCHITECTURES "${AMDGPU_TARGETS}")
+
+    # per-launch / per-block overhead (fence, atomics) on one device: 9070 (TB3) vs R9700. NOT a ctest test.
+    llama_build(test-xdev-ovh-bench.cpp LINK ggml ggml-hip)
+    set_source_files_properties(test-xdev-ovh-bench.cpp PROPERTIES LANGUAGE HIP)
+    set_target_properties(test-xdev-ovh-bench PROPERTIES HIP_ARCHITECTURES "${AMDGPU_TARGETS}")
+
+    # copy-engine peer transfers at IKF_TP=2 exchange sizes (dev0 <-> dev1). NOT a ctest test.
+    llama_build(test-xdev-dma-bench.cpp LINK ggml ggml-hip hsa-runtime64::hsa-runtime64)
+    # IKF_TP2_PP copy-engine path (ik-xdma.cu): dependency ordering, cross-card producer, overlap with compute. NOT a ctest test.
+    llama_build(test-xdev-sdma-dep.cpp LINK ggml ggml-hip)
+    set_source_files_properties(test-xdev-sdma-dep.cpp PROPERTIES LANGUAGE HIP)
+    # unprofiled per-kernel speed of the engine's small prefill kernels on each card. NOT a ctest test.
+    llama_build(test-xdev-kspeed.cpp LINK ggml ggml-hip)
+    llama_build(test-ml8-gemm.cpp LINK ggml ggml-hip)
+    set_source_files_properties(test-ml8-gemm.cpp PROPERTIES LANGUAGE HIP)
+    set_target_properties(test-ml8-gemm PROPERTIES HIP_ARCHITECTURES "${AMDGPU_TARGETS}")
+    set_source_files_properties(test-xdev-kspeed.cpp PROPERTIES LANGUAGE HIP)
+    set_target_properties(test-xdev-kspeed PROPERTIES HIP_ARCHITECTURES "${AMDGPU_TARGETS}")
+    set_source_files_properties(test-xdev-sdma-dep.cpp PROPERTIES LANGUAGE HIP)
+    set_target_properties(test-xdev-sdma-dep PROPERTIES HIP_ARCHITECTURES "${AMDGPU_TARGETS}")
+    set_source_files_properties(test-xdev-dma-bench.cpp PROPERTIES LANGUAGE HIP)
+    set_target_properties(test-xdev-dma-bench PROPERTIES HIP_ARCHITECTURES "${AMDGPU_TARGETS}")
+    llama_build(test-xdev-link-bench.cpp LINK ggml ggml-hip)
+    set_source_files_properties(test-xdev-link-bench.cpp PROPERTIES LANGUAGE HIP)
+    set_target_properties(test-xdev-link-bench PROPERTIES HIP_ARCHITECTURES "${AMDGPU_TARGETS}")
+
+    # cross-device handoff transport microbench (flag-in-data mailboxes, device-1 persistent worker). NOT a ctest test.
+    llama_build(test-xdev-mailbox-bench.cpp LINK ggml ggml-hip)
+    set_source_files_properties(test-xdev-mailbox-bench.cpp PROPERTIES LANGUAGE HIP)
+    set_target_properties(test-xdev-mailbox-bench PROPERTIES HIP_ARCHITECTURES "${AMDGPU_TARGETS}")
+
+    # two-GPU decode layer-pass bench (4/4 KV-head split, ml16_12 exchanges, Inkling 2 Mini shapes). NOT a ctest test.
+    llama_build(test-ikf-xdev-layer-bench.cpp LINK ggml ggml-hip)
+    set_source_files_properties(test-ikf-xdev-layer-bench.cpp PROPERTIES LANGUAGE HIP)
+    set_target_properties(test-ikf-xdev-layer-bench PROPERTIES HIP_ARCHITECTURES "${AMDGPU_TARGETS}")
+
+    # two-card handoff (inkling/ik-xdev.cu): dev0 sends f32 blocks through the mailbox, dev1 receives; bit-exact + timing.
+    # NOT a ctest test.
+    llama_build(test-ikf-xdev-handoff.cpp LINK ggml ggml-hip)
+    set_source_files_properties(test-ikf-xdev-handoff.cpp PROPERTIES LANGUAGE HIP)
+    set_target_properties(test-ikf-xdev-handoff PROPERTIES HIP_ARCHITECTURES "${AMDGPU_TARGETS}")
+
+    # ml16_12 wire codec (inkling/ik-wire.cuh): device encode/decode vs host reference, bit-exact. NOT a ctest test.
+    llama_build(test-ik-wire.cpp LINK ggml ggml-hip)
+    set_source_files_properties(test-ik-wire.cpp PROPERTIES LANGUAGE HIP)
+    set_target_properties(test-ik-wire PROPERTIES HIP_ARCHITECTURES "${AMDGPU_TARGETS}")
 endif()
 
 # MAD-137: mt:: tier primitive unit tests

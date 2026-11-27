@@ -46,8 +46,8 @@
 // Blob for one expert (all offsets bytes):
 //   off_W = 0                              N*K/2                  fragment-order codes (above)
 //   off_S = N*K/2                          (K/16)*N               e4m3 scales, index g*N + n
-//   off_G = al256(off_S + (K/16)*N)        4*N                    fp32 G[n] = scale2
-//   P     = al256(off_G + 4*N)             per-expert stride (nb[2] of the tensor)
+//   off_G = al256(off_S + (K/16)*N)        4*N (4 if G_SCALAR)    fp32 G[n] = scale2 (G_SCALAR: one fp32 = scale2)
+//   P     = al256(off_G + 4*N)             per-expert stride (nb[2] of the tensor; 4 instead of 4*N if G_SCALAR)
 //
 // Checks (section 2.2): (N=2304,K=2304): off_S=2,654,208 off_G=2,985,984 P=2,995,200.
 //                       (N=2304,K=1152): off_S=1,327,104 off_G=1,492,992 P=1,502,208.
@@ -72,9 +72,13 @@ constexpr size_t nvfp4r_off_g(int N, int K) {
     return nvfp4r_shape_ok(N, K) ? nvfp4r_al256(nvfp4r_off_s(N, K) + (size_t)(K / 16) * N) : 0;
 }
 
+// G region element count: gs = false -> one fp32 per row (N); gs = true (RDNA4_NVFP4_G_SCALAR=1) -> one fp32 per
+// expert matrix. The repack writes the same scale2 to every row, so the scalar holds exactly the same value.
+constexpr size_t nvfp4r_g_count(int N, bool gs) { return gs ? 1 : (size_t)N; }
+
 // Per-expert blob size = per-expert stride P (bytes). Returns 0 if !shape_ok.
-constexpr size_t nvfp4r_packed_bytes(int N, int K) {
-    return nvfp4r_shape_ok(N, K) ? nvfp4r_al256(nvfp4r_off_g(N, K) + 4 * (size_t)N) : 0;
+constexpr size_t nvfp4r_packed_bytes(int N, int K, bool gs = false) {
+    return nvfp4r_shape_ok(N, K) ? nvfp4r_al256(nvfp4r_off_g(N, K) + 4 * nvfp4r_g_count(N, gs)) : 0;
 }
 
 // ---- host-side index helpers (used by the reference repack/unpack and by the device kernels' comments) ----
@@ -94,8 +98,8 @@ constexpr int nvfp4r_w_shift(int kk) { return 4 * (kk % 8); }
 // Byte index into the S region for row n, group g.
 constexpr size_t nvfp4r_s_index(int N, int g, int n) { return (size_t)g * N + n; }
 
-// Index (in fp32 elements) into the G region for row n.
-constexpr size_t nvfp4r_g_index(int n) { return (size_t)n; }
+// Index (in fp32 elements) into the G region for row n. With the scalar G (gs) every row reads element 0.
+constexpr size_t nvfp4r_g_index(int n, bool gs) { return gs ? 0 : (size_t)n; }
 
 // ---- 16-byte lane layout (W16) ----
 // Same blob regions, sizes and fp32 G region as above; only the W and S byte orders inside their regions change.
@@ -117,6 +121,13 @@ constexpr size_t nvfp4r_w16_s_index(int K, int g, int n) {
 #include <cstdlib>
 inline bool nvfp4r_w16_env() {
     static const bool on = [] { const char* e = std::getenv("RDNA4_NVFP4_W16"); return e && e[0] == '1'; }();
+    return on;
+}
+
+// Host: RDNA4_NVFP4_G_SCALAR unset = one fp32 G per expert matrix (default on); RDNA4_NVFP4_G_SCALAR=0 = one per row.
+// Every consumer reads element nvfp4r_g_index(n, gs). Fixed per process, same as RDNA4_NVFP4_W16.
+inline bool nvfp4r_gs_env() {
+    static const bool on = [] { const char* e = std::getenv("RDNA4_NVFP4_G_SCALAR"); return !e || e[0] != '0'; }();
     return on;
 }
 

@@ -13,6 +13,7 @@ struct rfp_prog {
     char *      d_args   = nullptr;
     int         n        = 0;
     size_t      lds      = 0;
+    int         dev      = -1;   // rfp_dev_slot() at build time
 };
 
 struct rfp_seglist {
@@ -160,9 +161,12 @@ rfp_prog * build_prog(rec_state & r) {
                      g_seg.mode == SEG_RECORD ? " (segment)" : "");
     }
 
+    const int dev = rfp_dev_slot();
+    if (dev < 0) return nullptr;
     rfp_prog * p = new rfp_prog();
     p->n = (int) r.phases.size();
     p->lds = r.lds;
+    p->dev = dev;
     if (hipMalloc(&p->d_args, r.arena.size() ? r.arena.size() : 16) != hipSuccess ||
         hipMalloc(&p->d_phases, r.phases.size() * sizeof(rfp_phase)) != hipSuccess) {
         rfp_prog_free(p);
@@ -267,6 +271,15 @@ extern "C" void rfp_seglist_free(rfp_seglist * list) {
 }
 
 extern "C" const void * rfp_prog_phases(const rfp_prog * p) { return p ? p->d_phases : nullptr; }
+
+extern "C" int rfp_prog_device(const rfp_prog * p) { return p ? p->dev : -1; }
+
+extern "C" int rfp_dev_slot(void) {
+    int dev = -1;
+    if (hipGetDevice(&dev) != hipSuccess || dev < 0 || dev >= RFP_DEV_SLOTS) return -1;
+    return dev;
+}
+
 extern "C" int rfp_prog_n_phases(const rfp_prog * p) { return p ? p->n : 0; }
 extern "C" size_t rfp_prog_lds(const rfp_prog * p) { return p ? p->lds : 0; }
 extern "C" void rfp_prog_free(rfp_prog * p) {

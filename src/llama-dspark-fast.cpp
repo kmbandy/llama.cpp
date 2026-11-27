@@ -17,6 +17,7 @@
 #endif
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -215,39 +216,38 @@ static bool llama_dspark_fast_draft_impl(llama_context * ctx_dft, const llama_co
     }
     const int32_t n_blk = st.n_blk, W = st.W, T = n_blk * W;
 
-    uint32_t cap_u = 0;
-    for (int k = 0; k < 2; ++k) {
-        cap_u = std::max<uint32_t>(cap_u, kvs[k]->dspark_fast_cell_count());
-    }
-    const int32_t cap = (int32_t) cap_u;
-    if (cap <= 0) {
+    // the cache capacity is only checked here, not used as a size: the host lists scale with the live cells
+    if (kvs[0]->dspark_fast_cell_count() == 0 && kvs[1]->dspark_fast_cell_count() == 0) {
         { DSF_REJECT(); }
     }
 
-    // per-kind (base, SWA) committed cell lists per block. Collected at the sub-cache capacity stride, then packed to
-    // the largest real count so the per-step upload is a few KB, not n_blk * capacity (thread_local: no per-step alloc)
+    // per-kind (base, SWA) committed cell lists per block, packed at the largest live count of the kind
+    // (thread_local: no per-step alloc). DSPARK_VR_CELLS=0: one shared stride for both kinds (legacy)
     thread_local std::vector<int32_t> cells[2], cpos[2], cnt[2];
-    int32_t cap_eff = 1;
+    static const bool vr_cells = [] { const char * e = std::getenv("DSPARK_VR_CELLS"); return e == nullptr || std::atoi(e) != 0; }();
+    int32_t cap_eff[2] = { 1, 1 };
     for (int k = 0; k < 2; ++k) {
-        if (cells[k].size() < (size_t) n_blk * cap) {
-            cells[k].resize((size_t) n_blk * cap);
-            cpos[k].resize((size_t) n_blk * cap);
-        }
         cnt[k].assign((size_t) n_blk, 0);
         for (int32_t b = 0; b < n_blk; ++b) {
-            const int32_t n = kvs[k]->dspark_fast_cells(st.seq[b], st.n_ctx[b], cap,
-                    cells[k].data() + (size_t) b * cap, cpos[k].data() + (size_t) b * cap);
-            if (n < 0) {
-                { DSF_REJECT(); }
-            }
+            const int32_t n = kvs[k]->dspark_fast_cells_count(st.seq[b], st.n_ctx[b]);
             cnt[k][b] = n;
-            cap_eff = std::max(cap_eff, n);
+            cap_eff[k] = std::max(cap_eff[k], n);
         }
     }
+    if (!vr_cells) {
+        cap_eff[0] = cap_eff[1] = std::max(cap_eff[0], cap_eff[1]);
+    }
     for (int k = 0; k < 2; ++k) {
-        for (int32_t b = 1; b < n_blk; ++b) {   // b * cap_eff <= b * cap: moving forward in place is safe
-            std::memmove(cells[k].data() + (size_t) b * cap_eff, cells[k].data() + (size_t) b * cap, sizeof(int32_t) * cnt[k][b]);
-            std::memmove(cpos[k].data()  + (size_t) b * cap_eff, cpos[k].data()  + (size_t) b * cap, sizeof(int32_t) * cnt[k][b]);
+        if (cells[k].size() < (size_t) n_blk * cap_eff[k]) {
+            cells[k].resize((size_t) n_blk * cap_eff[k]);
+            cpos[k].resize((size_t) n_blk * cap_eff[k]);
+        }
+        for (int32_t b = 0; b < n_blk; ++b) {
+            const int32_t n = kvs[k]->dspark_fast_cells(st.seq[b], st.n_ctx[b], cap_eff[k],
+                    cells[k].data() + (size_t) b * cap_eff[k], cpos[k].data() + (size_t) b * cap_eff[k]);
+            if (n != cnt[k][b]) {
+                { DSF_REJECT(); }
+            }
         }
     }
 
@@ -265,7 +265,9 @@ static bool llama_dspark_fast_draft_impl(llama_context * ctx_dft, const llama_co
     a.N     = (int32_t) n_sl;
     a.n_vocab = (int32_t) n_vocab;
     a.n_swa = (int32_t) hp.n_swa;
-    a.cap   = cap_eff;   // packed stride of the cell lists
+    a.cap   = std::max(cap_eff[0], cap_eff[1]);   // packed stride of the cell lists (max over kinds)
+    a.cap_k[0] = cap_eff[0];                      // per-kind packed stride
+    a.cap_k[1] = cap_eff[1];
     a.eps   = hp.f_norm_rms_eps;
     a.rope_base = ctx_dft->get_rope_freq_base();
     a.kq_scale  = hp.f_attention_scale != 0.0f ? hp.f_attention_scale : 1.0f / std::sqrt((float) E_HD);
@@ -501,9 +503,19 @@ bool llama_dspark_fast_draft(llama_context * ctx_dft, const llama_context * ctx_
 
 // ---- DSPARK_FAST_INJ ---------------------------------------------------------------------------------------------
 
+static std::atomic<bool> g_dspark_inj_forced_off{false};
+
 bool llama_dspark_fast_inj_enabled() {
     static const bool v = llama_dspark_fast_env("DSPARK_FAST_INJ");
-    return v;
+    return v && !g_dspark_inj_forced_off.load();
+}
+
+void llama_dspark_fast_inj_force_off() {
+    g_dspark_inj_forced_off.store(true);
+}
+
+int32_t llama_dspark_fast_inj_max_rows() {
+    return DSPARK_INJ_MAX_T;
 }
 
 bool llama_dspark_fast_inj_check_enabled() {

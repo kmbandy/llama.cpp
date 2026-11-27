@@ -6,6 +6,7 @@
 #include "rfp-gemv-body.cuh"
 #include "rfp-gemv-v3-body.cuh"
 #include "rfp-gemv-v5-body.cuh"
+#include "../inkling/ik-kstamp.cuh"
 #include "rfp-gemv-mlp-body.cuh"
 #include "rfp-prog.h"
 #include "rfp-ops.h"
@@ -13,8 +14,14 @@
 
 #include <hip/hip_runtime.h>
 #include <algorithm>
+#include <cstdio>
 #include <cstdint>
 #include <cstdlib>
+
+// Split-K scratch of the calling host thread: the drafter sets its own block around its GEMV calls, so its partials and
+// arrival counters do not share the engine's module globals (ik_wm_part, ik_wm_ctr). Null: the module's globals.
+static thread_local float *        t_wm_part = nullptr;
+static thread_local unsigned int * t_wm_ctr  = nullptr;
 
 namespace {
 
@@ -47,6 +54,7 @@ __global__ void rfp_ml8_to_bf16_kernel(const uint8_t * __restrict__ W, int rows,
 // so each one's VGPR is its own)
 template <int NT, int MODE>
 __global__ void __launch_bounds__(RFP_GEMV_THREADS) rfp_gemv_wmma_kernel(const RfpWmmaArgs a, int T) {
+    IKF_KST_GUARD(IKF_KST_GEMV_WMMA);
     __shared__ rfp_gemv_wmma_lds_nt<NT> s;
     rfp_gemv_wmma_body_nt<NT, MODE>(a, T, rfp_vb_hw(), s);
 }
@@ -389,12 +397,18 @@ extern "C" bool rfp_gemv_v3(const struct rfp_seg * segs, int n_seg, int T, hipSt
     }
 
     static const int bpc = [] { const char * e = getenv("IKF_GEMV_V3_BPC"); return e ? std::max(1, atoi(e)) : 2; }();
-    static const int ncu = [] {
-        int dev = 0, n = 0;
-        if (hipGetDevice(&dev) != hipSuccess || hipDeviceGetAttribute(&n, hipDeviceAttributeMultiprocessorCount, dev) != hipSuccess)
-            return 64;
-        return n > 0 ? n : 64;
-    }();
+    // CU count of the current device (per device table: the plan below is the plan of this device)
+    static int ncu_tab[RFP_DEV_SLOTS] = {};
+    const int dv = rfp_dev_slot();
+    int ncu = 64;
+    if (dv >= 0) {
+        if (!ncu_tab[dv]) {
+            int n = 0;
+            if (hipDeviceGetAttribute(&n, hipDeviceAttributeMultiprocessorCount, dv) != hipSuccess) n = 0;
+            ncu_tab[dv] = n > 0 ? n : 64;
+        }
+        ncu = ncu_tab[dv];
+    }
     const int slots = ncu * bpc;
     auto tiles_of = [&](int rt) {
         int t = 0;
@@ -475,6 +489,9 @@ static int rfp_gemv_wmma_impl(const struct rfp_seg * segs, int n_seg, int T, hip
             RfpWmmaArgs w{};
             w.n_seg = n_seg;
             w.mode = mode;
+            // split-K scratch of this host thread (rfp_gemv_wm_scratch_use); null: the module's ik_wm_part / ik_wm_ctr
+            w.wm_part = t_wm_part;
+            w.wm_ctr = t_wm_ctr;
             // IKF_GEMV_ML8_RT4=1 (with IKF_GEMV_MLP): the MLP kernel runs ML8 segments in blocks of 4 row tiles (64 rows),
             // sharing the activation split over twice the rows. ks stays that of 32-row tiles, so the K ranges and the
             // per-row sums are unchanged (same bits). Only where the MLP kernel will run (mode 0, T 17..32, no f16 / V5 /
@@ -622,14 +639,43 @@ extern "C" int rfp_gemv_wmma_qkvprep(const struct rfp_seg * segs, int n_seg, int
     return rfp_gemv_wmma_impl(segs, n_seg, T, st, nullptr, &q);
 }
 
+// Diagnostics of a failed repack: the error string, the current device and the device / memory type of W and tmp.
+static void rfp_repack_report(const char * what, hipError_t e, const void * W, const void * tmp) {
+    int cur = -1;
+    (void) hipGetDevice(&cur);
+    hipPointerAttribute_t a {};
+    const hipError_t pe = hipPointerGetAttributes(&a, W);
+    if (pe == hipSuccess) {
+        fprintf(stderr, "rfp_ml8_repack: %s failed: %s | W %p device %d type %d | tmp %p | current device %d\n", what,
+                hipGetErrorString(e), W, a.device, (int) a.type, tmp, cur);
+    } else {
+        fprintf(stderr, "rfp_ml8_repack: %s failed: %s | W %p (attributes: %s) | tmp %p | current device %d\n", what,
+                hipGetErrorString(e), W, hipGetErrorString(pe), tmp, cur);
+        (void) hipGetLastError();
+    }
+}
+
 extern "C" bool rfp_ml8_repack(void * W, int rows, int K, void * tmp, hipStream_t st) {
     if (!W || !tmp || rows <= 0 || K <= 0 || K % 32 != 0) return false;
+    const hipError_t stale = hipGetLastError();   // a sticky error from earlier work would fail the check below
+    if (stale != hipSuccess) {
+        fprintf(stderr, "rfp_ml8_repack: stale error before repack: %s\n", hipGetErrorString(stale));
+    }
     const size_t bytes = (size_t) rows * (K / 32) * 34;
-    if (hipMemcpyAsync(tmp, W, bytes, hipMemcpyDeviceToDevice, st) != hipSuccess) return false;
+    hipError_t e = hipMemcpyAsync(tmp, W, bytes, hipMemcpyDeviceToDevice, st);
+    if (e != hipSuccess) {
+        rfp_repack_report("copy", e, W, tmp);
+        return false;
+    }
     const size_t nb = (size_t) rows * (K / 32);
     hipLaunchKernelGGL(rfp_ml8_repack_kernel, dim3((unsigned) ((nb + 255) / 256)), dim3(256), 0, st,
                        static_cast<const uint8_t *>(tmp), static_cast<uint8_t *>(W), rows, K);
-    return hipGetLastError() == hipSuccess;
+    e = hipGetLastError();
+    if (e != hipSuccess) {
+        rfp_repack_report("kernel", e, W, tmp);
+        return false;
+    }
+    return true;
 }
 
 extern "C" bool rfp_ml8_to_bf16(const void * W, int rows, int K, uint16_t * w16, hipStream_t st) {
@@ -639,3 +685,24 @@ extern "C" bool rfp_ml8_to_bf16(const void * W, int rows, int K, uint16_t * w16,
                        static_cast<const uint8_t *>(W), rows, K, w16);
     return hipGetLastError() == hipSuccess;
 }
+
+// Split-K scratch API (ggml-cuda drafter): rfp_gemv_wm_scratch_new allocates one zeroed block (the partials and counters of
+// the module's globals, same sizes) on the current device; rfp_gemv_wm_scratch_use makes it this thread's scratch (null
+// restores the module's globals). Each block must be used by one call at a time.
+extern "C" bool rfp_gemv_wm_scratch_new(void ** part, unsigned int ** ctr) {
+    const size_t np = (size_t) 1 << 22, nc = 8192;
+    const size_t nb = np * sizeof(float) + nc * sizeof(unsigned int);
+    void * p = nullptr;
+    if (hipMalloc(&p, nb) != hipSuccess || !p) { (void) hipGetLastError(); return false; }
+    if (hipMemset(p, 0, nb) != hipSuccess) { (void) hipGetLastError(); (void) hipFree(p); return false; }
+    *part = p;
+    *ctr = (unsigned int *) ((char *) p + np * sizeof(float));
+    return true;
+}
+
+extern "C" void rfp_gemv_wm_scratch_use(void * part, unsigned int * ctr) {
+    t_wm_part = (float *) part;
+    t_wm_ctr = ctr;
+}
+
+IKF_KST_SETTER(rfp_kst_set_gemv)

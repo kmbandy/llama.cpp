@@ -35,7 +35,7 @@ template <int SC> struct ikf_ml8_layout {
 extern "C" {
 #endif
 
-#define IKF_MAX_CHUNK 2048  // prefill chunk; SWA ring capacity = window + IKF_MAX_CHUNK
+#define IKF_MAX_CHUNK 4096  // prefill chunk; SWA ring capacity = window + IKF_MAX_CHUNK (2048 -> 4096 for TP2 prefill sub-chunks of 2048)
 #define IKF_MAX_SEG   8     // segments per multi-GEMV launch
 #define IKF_MAX_STATES 8    // attention-residual states mixed at once (blocks + cur)
 
@@ -60,6 +60,8 @@ extern "C" {
 // Element e of block b, scale index = (e % 256) / (256 / SC). One position = 8 kv heads x 128 = 1024 elements = 4
 // blocks: row = 4 * BLK bytes (656 B for SC = 2, 648 B for SC = 1), K and V separately. No row padding; every block
 // starts at a multiple of 2 bytes (BLK is even), 4 bytes for SC = 2.
+// HPB = 1 (split slabs, ikf_attn_args::kv_hpb, SC = 2 only): one block per kv head of 88 B: [0..63] index nibbles |
+// [64..79] sign bytes | [80..81] fp16 scale | [82..87] pad (88 = 8-byte multiple: 8-byte row loads). Same index, sign and scale per element as the 2-head block.
 #define IKF_ML8_BLOCK_BYTES_1S 162
 #define IKF_ML8_ROW_BYTES_1S   648
 #define IKF_ML8_BLOCK_BYTES_2S 164
@@ -94,6 +96,13 @@ size_t ikf_gemm_ws_bytes(int rows, int K, int T_max);
 bool ikf_cvt_bf16(const float * x, int x_ld, int T, int K, uint16_t * x16, hipStream_t st);
 bool ikf_gemm_bf16_x16(const void * W, int rows, int K, const uint16_t * x16, int x16_ld, float * y, int y_ld, int T,
                        int accumulate, hipStream_t st);
+bool ikf_ctrl_gfo(const uint16_t * gt16, int gt_ld, const uint16_t * const * wg, const uint16_t * const * wf, int nc,
+                  const float * cur, const float * msg, float * o, const float * nw0, const float * nw1, const float * nw2,
+                  float * normed, float eps, int rows, int rows_per_w, int rows_per_j, int D, hipStream_t st);
+bool ikf_gemm_ml8_x16(const void * W, int rows, int K, const uint16_t * x16, int x_ld, void * y, int y_ld, int T, int accumulate,
+                      int out16, hipStream_t st);
+bool ikf_gemm_bf16_x16_o16(const void * W, int rows, int K, const uint16_t * x16, int x16_ld, uint16_t * y16, int y_ld,
+                           int T, hipStream_t st);
 // ML8 weights. ikf_ml8_repack rewrites a GGML_TYPE_ML8_FP8 tensor ([rows][K/32] blocks of fp16 scale + 32 e4m3) in
 // place into the IKF_W_ML8 layout above; tmp: device scratch of rows*K*34/32 bytes. Not idempotent: call once per tensor.
 // ikf_ml8_to_bf16 dequantizes a repacked weight into w16 [rows][K] bf16 (prefill: then ikf_gemm_bf16_x16).
@@ -190,6 +199,10 @@ struct ikf_attn_prep_args {
     size_t conv_seq;         // floats between the conv histories of consecutive sequences (ms != null)
     float * cs;              // IKF_CSFOLD: K / V conv steps of this visit (ikf_conv_steps layout), null: none
     size_t cs_seq, cs_step;  // cs: floats between sequences / between steps (step j at (j-1) * cs_step)
+    int c1;                  // > 0: full-layer rows with p >= c1 go to the *_hi buffers (ml8_4 only; KV spill)
+    void * k_hi_cache;       // pre-biased (KS - c1 * ROW), may be peer-mapped dev0 memory
+    void * v_hi_cache;
+    int cap_hi;              // rows per seq of the hi buffer (n_ctx - c1)
 };
 bool ikf_attn_prep(const struct ikf_attn_prep_args * a, int T, hipStream_t st);
 
@@ -246,12 +259,46 @@ struct ikf_attn_args {
     int seg_all;                       // host: 1 = every segment has GQA * len <= 16 (IKF_ATT_FUSE: no SKIPFIT launch)
     const struct ikf_attn_prep_args * prep;   // IKF_ATT_PREPFOLD: this visit's prep (folded into the seg kernel, or run
                                        // by ikf_attn before it); null: none
+    int kv_hpb;                        // split entry points only: kv heads per ml8 block, 0 or 2 = the block layout of
+                                       // the KV format comment, 1 = one 88 B block per head (SC = 2, n_head_kv 3 or 5)
+    int kv_split_mult;                 // kv_hpb 1 only: key-split multiplier, 0 = auto (1), 1..8 explicit
+    int k_lo;                          // first key position considered (0 = today); full layers only
+    int k_hi;                          // one past last key position considered; <= 0 = unbounded (today)
+    const float * x_acc;               // optional extra partial for the combine: [T][n_head][hd] f32, null = none
+    const float * x_ml;                // its (m, l): [T][n_head][2] f32 (m = -inf, l = 0 => contributes nothing)
 };
 bool ikf_attn(const struct ikf_attn_args * a, int T, int n_kv_max /*host upper bound on keys*/, hipStream_t st);
 // ws layout: ns_ws * T * n_head * (hd + 2) floats, ns_ws = split count planned for n_kv_max (see ik-attn.cu
 // ikf_attn_plan): ns = min(ceil(n_kv / 256), 128) decode (T<=16), min(ceil(n_kv / 1024), 16) prefill (T>16).
 // Bounded: <= 128 splits per kv head at decode, <= 16 at prefill; keys per split grow with n_kv instead.
 size_t ikf_attn_ws_bytes(int T, int n_head, int hd, int n_kv_max);
+// Cross-device split entry points (phase 1): single sequence, ML8_4, T 1..4, non-fused decode path. The split plan is
+// the full-attention one (SWA n_eff is applied by the two calls below, not here).
+//   ikf_attn_split_plan: ns splits of kps keys each, as ikf_attn plans them for n_kv_max.
+//   ikf_attn_splits: runs splits [s_lo, s_hi) only and writes their partials to a->ws at their normal offsets (a->ws may
+//     be a peer pointer). No combine. Empty range: true, no launch.
+//   ikf_attn_combine_only: the combine over all ns splits of a->ws into a->out (sink, gate), as ikf_attn does.
+bool ikf_attn_split_plan(int T, int n_kv_max, int * ns, int * kps);
+bool ikf_attn_splits(const struct ikf_attn_args * a, int T, int n_kv_max, int s_lo, int s_hi, hipStream_t st);
+bool ikf_attn_combine_only(const struct ikf_attn_args * a, int T, int n_kv_max, hipStream_t st);
+// KV spill (full layers, ml8_4, single sequence or ms table, T 1..IKF_MAX_CHUNK; no fused variants, prep = null):
+//   ikf_attn_part1: the non-fused split kernels of ikf_attn over a->k_lo..a->k_hi into a->ws (ws = ikf_attn_ws_bytes).
+//   ikf_attn_part2: the combine of part1's ws (+ a->x_acc / x_ml as one more split), sink, gate -> a->out.
+//     part1 and part2 must get the same n_kv_max (it fixes the ws layout). With x_acc null, part1 + part2 == ikf_attn
+//     non-fused (bit-identical).
+//   ikf_attn_partial: part1, then one merge into acc_out [T][n_head][hd] (relative to merged m) and ml_out [T][n_head][2]
+//     (m, l). No sink, no gate. Output may be peer memory. Empty (m = -inf) rows write (acc 0, m -inf, l 0).
+bool ikf_attn_part1(const struct ikf_attn_args * a, int T, int n_kv_max, hipStream_t st);
+bool ikf_attn_part2(const struct ikf_attn_args * a, int T, int n_kv_max, hipStream_t st);
+bool ikf_attn_partial(const struct ikf_attn_args * a, int T, int n_kv_max, float * acc_out, float * ml_out, hipStream_t st);
+// KV spill handshake (ik-xdev.cu): one-thread kernels, graph capturable. signal: *flag = *base + ofs (system fence).
+// wait: spins until (int)(*flag - (*base + ofs)) >= 0; spin limit sets *err = 1 (err may be null) and returns.
+// Returns 0 on launch success, -1 on bad args or launch failure.
+int ikf_spill_signal(unsigned * flag, const unsigned * base, unsigned ofs, hipStream_t st);
+int ikf_spill_wait(const unsigned * flag, const unsigned * base, unsigned ofs, unsigned * err, hipStream_t st);
+// kv_hpb 1 sizing: ws bytes of the split entry points (fixed xs stride), and their split plan (ns, kps) for these args.
+size_t ikf_attn_ws_bytes_xs(int T, int n_head, int hd, int n_kv_max);
+bool ikf_attn_split_plan_xs(const struct ikf_attn_args * a, int T, int n_kv_max, int * ns, int * kps);
 
 // W14 situ for prefill row counts: same math as ikf_situ (ik-engine-misc.cu), float4 lanes. Needs F % 4 == 0,
 // n_flat <= 65535, 16-byte aligned gu and h; returns false otherwise (caller falls back to ikf_situ).
@@ -296,6 +343,10 @@ bool ikf_moe_dedup(int etype, const uint8_t * const * gu_ptr, const uint8_t * co
 bool ikf_moe_wmma(int etype, const uint8_t * const * gu_ptr, const uint8_t * const * dn_ptr, const float * x,
                   const float * w, int k, int D, int F, float beta, float lb, float * y, int accumulate, int T,
                   hipStream_t st);
+// ikf_moe_wmma with skip_null (IKF_EXPERT_SPLIT): null gate pointers are not computed and add nothing (rfp-moe.cu).
+bool ikf_moe_wmma_x(int etype, const uint8_t * const * gu_ptr, const uint8_t * const * dn_ptr, const float * x,
+                    const float * w, int k, int D, int F, float beta, float lb, float * y, int accumulate, int T,
+                    hipStream_t st, int skip_null, const int32_t * drop_ids, int drop_ge, int defer);
 // Prefill T > 16 uses the existing radiance grouped GEMMs (rdna4_gemm_nvfp4_radiance_moe / ml8fp8 equivalent)
 // with ids from ikf_route; the engine calls those directly.
 

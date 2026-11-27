@@ -450,6 +450,11 @@ if (GGML_HIP_RCCL)
 endif()
 
 target_link_libraries(ggml-hip PRIVATE ggml-base hip::host roc::rocblas roc::hipblas)
+# inkling/ik-xdma.cu (IKF_TP2_PP copy-engine transfers) calls ROCr directly
+if (NOT TARGET hsa-runtime64::hsa-runtime64)
+    find_package(hsa-runtime64 REQUIRED)
+endif()
+target_link_libraries(ggml-hip PRIVATE hsa-runtime64::hsa-runtime64)
 
 # NOTE(fork): our -ffast-math was dropped here in the 2026-07-31 upstream sync.
 # Upstream now sets -funsafe-math-optimizations above instead, deliberately:

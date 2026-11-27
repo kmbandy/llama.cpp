@@ -61,6 +61,7 @@
 // ---------------------------------------------------------------------------------------------------------------
 
 #include "inkling-fast.h"
+#include "ik-kstamp.cuh"
 #include "ik-attn-body.cuh"
 #include "../rdna4-fast/rfp-prog.h"
 #include "ik-ops.h"
@@ -142,9 +143,10 @@ ikf_attn_dec_ml8_kernel(const float * __restrict__ q, const float * __restrict__
                         const uint8_t * __restrict__ lut_k, const uint8_t * __restrict__ lut_v,
                         const int32_t * __restrict__ pos, float * __restrict__ ws_acc, float * __restrict__ ws_ml,
                         int T, int cap, int is_swa, int window, int extent, int n_head, int kps, float scale,
-                        const int32_t * __restrict__ ms) {
+                        const int32_t * __restrict__ ms,
+                        int k_lo, int k_hi) {
     __shared__ ikf_attn_dec_ml8_lds<TT, SC> s;
-    ikf_attn_dec_ml8_body<TT, SC, SKIPFIT>(ikf_attn_dec_ml8_args{q, r, rel_bias, kc, vc, lut_k, lut_v, pos, ws_acc, ws_ml, T, cap, is_swa, window, extent, n_head, kps, scale, ms}, rfp_vb_hw(), s);
+    ikf_attn_dec_ml8_body<TT, SC, SKIPFIT>(ikf_attn_dec_ml8_args{q, r, rel_bias, kc, vc, lut_k, lut_v, pos, ws_acc, ws_ml, T, cap, is_swa, window, extent, n_head, kps, scale, ms, k_lo, k_hi}, rfp_vb_hw(), s);
 }
 
 __global__ void __launch_bounds__(IKF_V2_THREADS)
@@ -161,17 +163,20 @@ ikf_attn_dec1_v2(const float * __restrict__ q, const float * __restrict__ r, con
 __global__ void __launch_bounds__(IKF_CMB_THREADS)
 ikf_attn_combine_kernel(const float * __restrict__ ws_acc, const float * __restrict__ ws_ml,
                         const float * __restrict__ sink, const float * __restrict__ gate,
-                        float * __restrict__ out, int T, int n_head, int ns, int skipz) {
+                        float * __restrict__ out, int T, int n_head, int ns, int skipz,
+                        const float * __restrict__ x_acc, const float * __restrict__ x_ml) {
+    IKF_KST_GUARD(IKF_KST_ATTN_COMBINE);
     __shared__ ikf_attn_combine_lds s;
-    ikf_attn_combine_body(ikf_attn_combine_args{ws_acc, ws_ml, sink, gate, out, T, n_head, ns, skipz}, rfp_vb_hw(), s);
+    ikf_attn_combine_body(ikf_attn_combine_args{ws_acc, ws_ml, sink, gate, out, T, n_head, ns, skipz, x_acc, x_ml}, rfp_vb_hw(), s);
 }
 
 __global__ void __launch_bounds__(IKF_CMBP_WAVES * 32)
 ikf_attn_combine_pf_kernel(const float * __restrict__ ws_acc, const float * __restrict__ ws_ml,
                            const float * __restrict__ sink, const float * __restrict__ gate,
-                           float * __restrict__ out, int T, int n_head, int ns) {
+                           float * __restrict__ out, int T, int n_head, int ns,
+                           const float * __restrict__ x_acc, const float * __restrict__ x_ml) {
     __shared__ ikf_attn_combine_pf_lds s;
-    ikf_attn_combine_pf_body(ikf_attn_combine_pf_args{ws_acc, ws_ml, sink, gate, out, T, n_head, ns}, rfp_vb_hw(), s);
+    ikf_attn_combine_pf_body(ikf_attn_combine_pf_args{ws_acc, ws_ml, sink, gate, out, T, n_head, ns, x_acc, x_ml}, rfp_vb_hw(), s);
 }
 
 
@@ -181,9 +186,10 @@ ikf_attn_prefill_kernel(const float * __restrict__ q, const float * __restrict__
                         const void * __restrict__ kc, const void * __restrict__ vc,
                         const uint8_t * __restrict__ lut_k, const uint8_t * __restrict__ lut_v, int ml8,
                         const int32_t * __restrict__ pos, float * __restrict__ ws_acc, float * __restrict__ ws_ml,
-                        int T, int cap, int is_swa, int window, int extent, int n_head, int kps, float scale) {
+                        int T, int cap, int is_swa, int window, int extent, int n_head, int kps, float scale,
+                        int k_lo, int k_hi) {
     __shared__ ikf_attn_prefill_lds s;
-    ikf_attn_prefill_body<SC>(ikf_attn_prefill_args{q, r, rel_bias, kc, vc, lut_k, lut_v, ml8, pos, ws_acc, ws_ml, T, cap, is_swa, window, extent, n_head, kps, scale}, rfp_vb_hw(), s);
+    ikf_attn_prefill_body<SC>(ikf_attn_prefill_args{q, r, rel_bias, kc, vc, lut_k, lut_v, ml8, pos, ws_acc, ws_ml, T, cap, is_swa, window, extent, n_head, kps, scale, k_lo, k_hi}, rfp_vb_hw(), s);
 }
 
 
@@ -194,9 +200,10 @@ ikf_attn_dec_wmma_kernel(const float * __restrict__ q, const float * __restrict_
                          const uint8_t * __restrict__ lut_k, const uint8_t * __restrict__ lut_v,
                          const int32_t * __restrict__ pos, float * __restrict__ ws_acc, float * __restrict__ ws_ml,
                          int T, int cap, int is_swa, int window, int extent, int n_head, int kps, float scale,
-                         const int32_t * __restrict__ ms) {
+                         const int32_t * __restrict__ ms,
+                        int k_lo, int k_hi) {
     __shared__ ikf_attn_dec_wmma_lds<SC> s;
-    ikf_attn_dec_wmma_body<NT, SC>(ikf_attn_dec_wmma_args{q, r, rel_bias, kc, vc, lut_k, lut_v, pos, ws_acc, ws_ml, T, cap, is_swa, window, extent, n_head, kps, scale, ms}, rfp_vb_hw(), s);
+    ikf_attn_dec_wmma_body<NT, SC>(ikf_attn_dec_wmma_args{q, r, rel_bias, kc, vc, lut_k, lut_v, pos, ws_acc, ws_ml, T, cap, is_swa, window, extent, n_head, kps, scale, ms, k_lo, k_hi}, rfp_vb_hw(), s);
 }
 
 // FUSE key range of a segment (tokens g0 .. g0+gn-1): keys per split from the device positions, ns = splits (gridDim.x).
@@ -228,15 +235,98 @@ ikf_attn_seg_wmma_kernel(const float * __restrict__ q, const float * __restrict_
                          const uint8_t * __restrict__ lut_k, const uint8_t * __restrict__ lut_v,
                          const int32_t * __restrict__ pos, float * __restrict__ ws_acc, float * __restrict__ ws_ml,
                          int T, int cap, int is_swa, int window, int extent, int n_head, int kps, float scale,
-                         const int32_t * __restrict__ ms) {
+                         const int32_t * __restrict__ ms,
+                        int k_lo, int k_hi) {
     __shared__ ikf_attn_dec_wmma_lds<SC> s;
     const int t  = blockIdx.y;
     const int g0 = ms[IKF_MS_T + t], gn = ms[2 * IKF_MS_T + t];
     if (g0 != t || gn * IKF_GQA > 16) return;   // block-uniform: no barrier before this point
     const size_t off = (size_t) ms[t] * cap * ikf_ml8_layout<SC>::ROW;
-    ikf_attn_dec_wmma_args ar{q, r, rel_bias, kc, vc, lut_k, lut_v, pos, ws_acc, ws_ml, T, cap, is_swa, window, extent, n_head, kps, scale, ms};
+    ikf_attn_dec_wmma_args ar{q, r, rel_bias, kc, vc, lut_k, lut_v, pos, ws_acc, ws_ml, T, cap, is_swa, window, extent, n_head, kps, scale, ms, k_lo, k_hi};
     if (FUSE) ikf_attn_seg_fuse_kps(ar, pos, g0, gn, is_swa, window, (int) gridDim.x);
     ikf_attn_wmma_seg_body<1, SC>(ar, kc + off, vc + off, g0, gn, rfp_vb_hw(), s);
+}
+
+static bool ikf_slotw();
+static bool ikf_fuse();
+static bool ikf_t1_wmma();
+// IKF_TP=2 (P8 G3): decode kernels of a kv-head SHARD (NKV < 8 kv heads per card, HPB 2: ml8_4 rows of NKV / 2 blocks).
+// Same bodies as the 8-head kernels above, instantiated for NKV, block = 32 * NKV threads (one wave per kv head), and the
+// sequence offset from the shard's row size. ikf_attn_launch picks them by n_head_kv.
+template <int TT, int SC, bool SKIPFIT, int NKV>
+__global__ void __launch_bounds__(32 * NKV)
+ikf_attn_dec_ml8_nkv_kernel(const float * __restrict__ q, const float * __restrict__ r, const float * __restrict__ rel_bias,
+                            const uint8_t * __restrict__ kc, const uint8_t * __restrict__ vc,
+                            const uint8_t * __restrict__ lut_k, const uint8_t * __restrict__ lut_v,
+                            const int32_t * __restrict__ pos, float * __restrict__ ws_acc, float * __restrict__ ws_ml,
+                            int T, int cap, int is_swa, int window, int extent, int n_head, int kps, float scale,
+                            const int32_t * __restrict__ ms,
+                        int k_lo, int k_hi) {
+    __shared__ ikf_attn_dec_ml8_lds<TT, SC, NKV, 2> s;
+    ikf_attn_dec_ml8_body<TT, SC, SKIPFIT, NKV, 2>(ikf_attn_dec_ml8_args{q, r, rel_bias, kc, vc, lut_k, lut_v, pos, ws_acc, ws_ml, T, cap, is_swa, window, extent, n_head, kps, scale, ms, k_lo, k_hi}, rfp_vb_hw(), s);
+}
+
+template <int SC, int NKV>
+__global__ void __launch_bounds__(32 * NKV)
+ikf_attn_dec_wmma_nkv_kernel(const float * __restrict__ q, const float * __restrict__ r, const float * __restrict__ rel_bias,
+                             const uint8_t * __restrict__ kc, const uint8_t * __restrict__ vc,
+                             const uint8_t * __restrict__ lut_k, const uint8_t * __restrict__ lut_v,
+                             const int32_t * __restrict__ pos, float * __restrict__ ws_acc, float * __restrict__ ws_ml,
+                             int T, int cap, int is_swa, int window, int extent, int n_head, int kps, float scale,
+                             const int32_t * __restrict__ ms,
+                        int k_lo, int k_hi) {
+    __shared__ ikf_attn_dec_wmma_lds<SC, NKV, 2> s;
+    ikf_attn_dec_wmma_body<1, SC, NKV, 2>(ikf_attn_dec_wmma_args{q, r, rel_bias, kc, vc, lut_k, lut_v, pos, ws_acc, ws_ml, T, cap, is_swa, window, extent, n_head, kps, scale, ms, k_lo, k_hi}, rfp_vb_hw(), s);
+}
+
+template <int SC, bool FUSE, int NKV>
+__global__ void __launch_bounds__(32 * NKV)
+ikf_attn_seg_wmma_nkv_kernel(const float * __restrict__ q, const float * __restrict__ r, const float * __restrict__ rel_bias,
+                             const uint8_t * __restrict__ kc, const uint8_t * __restrict__ vc,
+                             const uint8_t * __restrict__ lut_k, const uint8_t * __restrict__ lut_v,
+                             const int32_t * __restrict__ pos, float * __restrict__ ws_acc, float * __restrict__ ws_ml,
+                             int T, int cap, int is_swa, int window, int extent, int n_head, int kps, float scale,
+                             const int32_t * __restrict__ ms,
+                        int k_lo, int k_hi) {
+    IKF_KST_GUARD(IKF_KST_ATTN_SEG_NKV);
+    __shared__ ikf_attn_dec_wmma_lds<SC, NKV, 2> s;
+    const int t  = blockIdx.y;
+    const int g0 = ms[IKF_MS_T + t], gn = ms[2 * IKF_MS_T + t];
+    if (g0 != t || gn * IKF_GQA > 16) return;   // block-uniform: no barrier before this point
+    const size_t off = (size_t) ms[t] * cap * ikf_ml8_row<NKV, SC, 2>::ROW;
+    ikf_attn_dec_wmma_args ar{q, r, rel_bias, kc, vc, lut_k, lut_v, pos, ws_acc, ws_ml, T, cap, is_swa, window, extent, n_head, kps, scale, ms, k_lo, k_hi};
+    if (FUSE) ikf_attn_seg_fuse_kps(ar, pos, g0, gn, is_swa, window, (int) gridDim.x);
+    ikf_attn_wmma_seg_body<1, SC, NKV, 2>(ar, kc + off, vc + off, g0, gn, rfp_vb_hw(), s);
+}
+
+// shard launch (ml8_4 KV, decode shapes): the 8-head launch's branches with the NKV kernels (no PREPFOLD / LASTCOMB / T1_V2)
+template <int SC, int NKV>
+static void ikf_attn_launch_nkv(const struct ikf_attn_args * a, int T, int ns, int kps, float * ws_acc, float * ws_ml,
+                                hipStream_t st, bool nf) {
+    const uint8_t * kc = (const uint8_t *) a->k_cache, * vc = (const uint8_t *) a->v_cache;
+    const int is_swa = a->is_swa ? 1 : 0;
+    const dim3 grid(ns, T);
+    if (a->multi && a->ms && ikf_slotw()) {
+        const bool fuse = !nf && ikf_fuse();
+        if (fuse) ikf_attn_seg_wmma_nkv_kernel<SC, true, NKV><<<grid, 32 * NKV, 0, st>>>(a->q, a->r, a->rel_bias, kc, vc,
+                      a->k_lut, a->v_lut, a->pos, ws_acc, ws_ml, T, a->cap, is_swa, a->window, a->extent, a->n_head, kps, a->scale, a->ms, a->k_lo, a->k_hi);
+        else      ikf_attn_seg_wmma_nkv_kernel<SC, false, NKV><<<grid, 32 * NKV, 0, st>>>(a->q, a->r, a->rel_bias, kc, vc,
+                      a->k_lut, a->v_lut, a->pos, ws_acc, ws_ml, T, a->cap, is_swa, a->window, a->extent, a->n_head, kps, a->scale, a->ms, a->k_lo, a->k_hi);
+        if (!(fuse && a->seg_all)) {
+            ikf_attn_dec_ml8_nkv_kernel<1, SC, true, NKV><<<grid, 32 * NKV, 0, st>>>(a->q, a->r, a->rel_bias, kc, vc, a->k_lut,
+                a->v_lut, a->pos, ws_acc, ws_ml, T, a->cap, is_swa, a->window, a->extent, a->n_head, kps, a->scale, a->ms, a->k_lo, a->k_hi);
+        }
+        return;
+    }
+    if (a->multi || (T == 1 && !ikf_t1_wmma()) || IKF_GQA * T > 16) {
+        // one block row per token (per-token sequence through ms)
+        ikf_attn_dec_ml8_nkv_kernel<1, SC, false, NKV><<<grid, 32 * NKV, 0, st>>>(a->q, a->r, a->rel_bias, kc, vc, a->k_lut,
+            a->v_lut, a->pos, ws_acc, ws_ml, T, a->cap, is_swa, a->window, a->extent, a->n_head, kps, a->scale, a->ms, a->k_lo, a->k_hi);
+        return;
+    }
+    // single sequence, GQA * T <= 16: one WMMA tile per kv head
+    ikf_attn_dec_wmma_nkv_kernel<SC, NKV><<<ns, 32 * NKV, 0, st>>>(a->q, a->r, a->rel_bias, kc, vc, a->k_lut, a->v_lut,
+        a->pos, ws_acc, ws_ml, T, a->cap, is_swa, a->window, a->extent, a->n_head, kps, a->scale, a->ms, a->k_lo, a->k_hi);
 }
 
 // LASTCOMB (IKF_ATT_LASTCOMB=1, needs IKF_ATT_FUSE): arrivals per segment leader (token index t, IKF_MS_T entries).
@@ -556,6 +646,12 @@ extern "C" size_t ikf_attn_ws_bytes(int T, int n_head, int hd, int n_kv_max) {
     return (size_t)ns * T * n_head * (hd + 2) * sizeof(float);
 }
 
+// ws bytes of the kv_hpb = 1 split entry points (xs stride IKF_DEC1_MAX_NS for every T)
+extern "C" size_t ikf_attn_ws_bytes_xs(int T, int n_head, int hd, int n_kv_max) {
+    if (T < 1 || T > IKF_MAX_CHUNK || n_head < 1 || hd < 1 || n_kv_max < 1) return 0;
+    return (size_t)IKF_DEC1_MAX_NS * T * n_head * (hd + 2) * sizeof(float);
+}
+
 // IKF_ATT_T1_WMMA=1: decode T=1 through the W12 WMMA verify kernel (NT=1) instead of the W10 kernel
 static bool ikf_t1_wmma() {
     static const bool v = [] { const char * e = getenv("IKF_ATT_T1_WMMA"); return e && atoi(e) != 0; }();
@@ -572,6 +668,11 @@ static bool ikf_fuse() {
     static const bool v = [] { const char * e = getenv("IKF_ATT_FUSE"); return e && atoi(e) != 0; }();
     return v;
 }
+// KV spill args (k_lo / k_hi / x_acc) set: the call takes the non-fused launches (no LASTCOMB / PREPFOLD / LIVEPLAN)
+static bool ikf_spill_args(const struct ikf_attn_args * a) {
+    return a->k_lo > 0 || a->k_hi > 0 || a->x_acc != nullptr;
+}
+
 // IKF_ATT_LASTCOMB=1 (needs IKF_ATT_FUSE=1): the segment kernel combines its segments itself (last split block to arrive),
 // no separate ikf_attn_combine launch. Applies to decode multi-sequence ml8_4 batches with seg_all (every token is in a
 // segment, so no per-token fallback launch). Unset = unchanged.
@@ -581,7 +682,7 @@ static bool ikf_lastcomb_on() {
 }
 static bool ikf_lc_applies(const struct ikf_attn_args * a, int ml8, bool dec) {
     return ikf_lastcomb_on() && ikf_fuse() && ikf_slotw() && ml8 && dec && a->multi && a->ms && a->seg_all &&
-           !rfp_rec_active();
+           !rfp_rec_active() && !ikf_spill_args(a);
 }
 
 // IKF_ATT_PREPFOLD=1 switch, and the conditions of the fold (ikf_attn_launch / ikf_attn)
@@ -592,7 +693,8 @@ static bool ikf_prepfold_on() {
 static bool ikf_pf_applies(const struct ikf_attn_args * a, int ml8, bool dec) {
     const ikf_attn_prep_args * p = a->prep;
     return p && ikf_prepfold_on() && ikf_fuse() && ikf_slotw() && ml8 && dec && a->multi && a->ms && a->seg_all &&
-           !ikf_lastcomb_on() && !rfp_rec_active() && p->kv_fmt == IKF_KV_ML8_4 && p->kv_sc == 2 && p->kv_rot == 0 &&
+           !ikf_lastcomb_on() && !rfp_rec_active() && !ikf_spill_args(a) && p->c1 == 0 &&
+           p->kv_fmt == IKF_KV_ML8_4 && p->kv_sc == 2 && p->kv_rot == 0 &&
            p->hd == IKF_HD && p->n_rel == IKF_NREL && p->n_head == a->n_head && p->n_head_kv == a->n_head_kv &&
            p->L >= 2 && p->L <= 9 && (!a->is_swa || a->cap >= a->window + 5);   // SWA ring: no alias of new rows in range
 }
@@ -618,9 +720,26 @@ static rfp_rw ikf_attn_dec_rw(const struct ikf_attn_args * a, int T) {
     return rw;
 }
 
+// IKF_ATT_LIVEPLAN=1 (default off): full-layer decode / verify (ml8_4) passes kps = -kps and the kernel plans its split
+// length from the live key count (ikf_live_kps). The grid (ns) is unchanged. Single sequence: T <= 16. Multi-sequence
+// (ms table, T <= IKF_MS_T): each token block plans from its own position, a segment kernel from its segment's positions.
+// FUSE segment kernels set kps from the device positions themselves, so the negative value is not read there.
+static bool ikf_liveplan_on() {
+    static const bool v = [] { const char * e = getenv("IKF_ATT_LIVEPLAN"); return e && atoi(e) != 0; }();
+    return v;
+}
+static bool ikf_liveplan_applies(const struct ikf_attn_args * a, int ml8, bool dec, int T) {
+    // a->ms (device MS table) is set on every decode-size batch (llama-inkling-fast.cpp:1236, 1435); the body offsets
+    // kc / vc by ms[0] and the plan does not depend on it, so the table form is allowed (single sequence: multi = 0)
+    const bool t_ok = a->multi ? (a->ms != nullptr && T <= IKF_MS_T) : T <= 16;
+    return ikf_liveplan_on() && ml8 && dec && t_ok && !a->is_swa && !rfp_rec_active() && !ikf_t1_v2() &&
+           !ikf_spill_args(a);
+}
+
+// nf = 1: non-fused launches only (ikf_attn_part1 / spill args): no FUSE, LASTCOMB or PREPFOLD
 template <int SC>
 static void ikf_attn_launch(const struct ikf_attn_args * a, int T, int ns, int kps, float * ws_acc, float * ws_ml,
-                            int ml8, hipStream_t st) {
+                            int ml8, hipStream_t st, bool nf) {
     // decode kernels: T <= 16, or a multi-sequence batch (per-token blocks, any T <= IKF_MS_T); else prefill
     const bool dec = T <= 16 || a->multi;
     rfp_rec_seg_heavy(st);
@@ -630,7 +749,7 @@ static void ikf_attn_launch(const struct ikf_attn_args * a, int T, int ns, int k
         if (T > 16 || !ml8) return;   // not recordable: ikf_attn reports failure
         const ikf_attn_dec_ml8_args w = { a->q, a->r, a->rel_bias, (const uint8_t *) a->k_cache, (const uint8_t *) a->v_cache,
                                           a->k_lut, a->v_lut, a->pos, ws_acc, ws_ml, T, a->cap, a->is_swa ? 1 : 0, a->window,
-                                          a->extent, a->n_head, kps, a->scale, a->ms };
+                                          a->extent, a->n_head, kps, a->scale, a->ms, a->k_lo, a->k_hi };
         const rfp_rw rw = ikf_attn_dec_rw<SC>(a, T);
         if (T > 1 && !a->multi && IKF_GQA * T <= 16) {
             ikf_attn_dec_wmma_args wa;
@@ -644,25 +763,29 @@ static void ikf_attn_launch(const struct ikf_attn_args * a, int T, int ns, int k
         }
         return;
     }
+    if (dec && ml8 && a->n_head_kv != 8) {   // IKF_TP=2 kv-head shard
+        if (a->n_head_kv == 4) ikf_attn_launch_nkv<SC, 4>(a, T, ns, kps, ws_acc, ws_ml, st, nf);
+        return;   // other shard sizes: no kernel (ikf_attn reports the launch error through the combine below)
+    }
     if (!dec) {
         const dim3 pgrid(a->n_head_kv, ns, (T + IKF_PF_TQ - 1) / IKF_PF_TQ);
         ikf_attn_prefill_kernel<SC><<<pgrid, IKF_PF_THREADS, 0, st>>>(a->q, a->r, a->rel_bias, a->k_cache, a->v_cache,
             a->k_lut, a->v_lut, ml8, a->pos, ws_acc, ws_ml, T, a->cap, a->is_swa ? 1 : 0, a->window, a->extent, a->n_head,
-            kps, a->scale);
+            kps, a->scale, a->k_lo, a->k_hi);
     } else if (ml8 && a->multi && a->ms && ikf_slotw()) {
         // IKF_ATT_SLOTW=1: segments with GQA * len <= 16 on the segment WMMA kernel (grid (ns, T), non-leader blocks exit);
         // the per-token kernel runs the other tokens (SKIPFIT skips the segments the WMMA kernel took).
         const dim3 grid(ns, T);
         const uint8_t * kc = (const uint8_t *)a->k_cache, * vc = (const uint8_t *)a->v_cache;
-        const bool fuse = ikf_fuse();
-        if (ikf_pf_applies(a, ml8, dec)) {
+        const bool fuse = !nf && ikf_fuse();
+        if (!nf && ikf_pf_applies(a, ml8, dec)) {
             // IKF_ATT_PREPFOLD: the prep of this visit runs in the seg kernel (ikf_attn does not launch it)
             ikf_attn_seg_pf_args pf;
             pf.p  = *a->prep;
             pf.ar = ikf_attn_dec_wmma_args{ a->q, a->r, a->rel_bias, kc, vc, a->k_lut, a->v_lut, a->pos, ws_acc, ws_ml, T,
-                                            a->cap, a->is_swa ? 1 : 0, a->window, a->extent, a->n_head, kps, a->scale, a->ms };
+                                            a->cap, a->is_swa ? 1 : 0, a->window, a->extent, a->n_head, kps, a->scale, a->ms, a->k_lo, a->k_hi };
             ikf_attn_seg_pf_wmma_kernel<SC><<<grid, 256, 0, st>>>(pf);
-        } else if (ikf_lc_applies(a, ml8, dec)) {
+        } else if (!nf && ikf_lc_applies(a, ml8, dec)) {
             // IKF_ATT_LASTCOMB: the segment kernel also writes ATT (combine by the last split block); skips is the
             // combine's zero-weight skip (IKF_ATT_FUSE, as the separate combine launch)
             ikf_attn_seg_wmma_lc_kernel<SC><<<grid, 256, 0, st>>>(a->q, a->r, a->rel_bias, kc, vc, a->k_lut, a->v_lut,
@@ -670,14 +793,14 @@ static void ikf_attn_launch(const struct ikf_attn_args * a, int T, int ns, int k
                 a->sink, a->gate, a->out, 1);
         } else if (fuse) {
             ikf_attn_seg_wmma_kernel<SC, true><<<grid, 256, 0, st>>>(a->q, a->r, a->rel_bias, kc, vc, a->k_lut, a->v_lut,
-                a->pos, ws_acc, ws_ml, T, a->cap, a->is_swa ? 1 : 0, a->window, a->extent, a->n_head, kps, a->scale, a->ms);
+                a->pos, ws_acc, ws_ml, T, a->cap, a->is_swa ? 1 : 0, a->window, a->extent, a->n_head, kps, a->scale, a->ms, a->k_lo, a->k_hi);
         } else {
             ikf_attn_seg_wmma_kernel<SC><<<grid, 256, 0, st>>>(a->q, a->r, a->rel_bias, kc, vc, a->k_lut, a->v_lut,
-                a->pos, ws_acc, ws_ml, T, a->cap, a->is_swa ? 1 : 0, a->window, a->extent, a->n_head, kps, a->scale, a->ms);
+                a->pos, ws_acc, ws_ml, T, a->cap, a->is_swa ? 1 : 0, a->window, a->extent, a->n_head, kps, a->scale, a->ms, a->k_lo, a->k_hi);
         }
         if (!(fuse && a->seg_all)) {   // seg_all: every token is covered by a segment leader, the fallback has no work
             ikf_attn_dec_ml8_kernel<1, SC, true><<<grid, IKF_DEC_THREADS, 0, st>>>(a->q, a->r, a->rel_bias, kc, vc, a->k_lut, a->v_lut,
-                a->pos, ws_acc, ws_ml, T, a->cap, a->is_swa ? 1 : 0, a->window, a->extent, a->n_head, kps, a->scale, a->ms);
+                a->pos, ws_acc, ws_ml, T, a->cap, a->is_swa ? 1 : 0, a->window, a->extent, a->n_head, kps, a->scale, a->ms, a->k_lo, a->k_hi);
         }
     } else if (ml8 && T == 1 && SC == 2 && a->n_head_kv == 8 && ikf_t1_v2()) {
         // W18: ml8_4 decode T=1, redesigned kernel (env IKF_ATT_T1_V2=1)
@@ -690,20 +813,20 @@ static void ikf_attn_launch(const struct ikf_attn_args * a, int T, int ns, int k
         const dim3 grid(ns, T);
         const uint8_t * kc = (const uint8_t *)a->k_cache, * vc = (const uint8_t *)a->v_cache;
         ikf_attn_dec_ml8_kernel<1, SC><<<grid, IKF_DEC_THREADS, 0, st>>>(a->q, a->r, a->rel_bias, kc, vc, a->k_lut, a->v_lut,
-            a->pos, ws_acc, ws_ml, T, a->cap, a->is_swa ? 1 : 0, a->window, a->extent, a->n_head, kps, a->scale, a->ms);
+            a->pos, ws_acc, ws_ml, T, a->cap, a->is_swa ? 1 : 0, a->window, a->extent, a->n_head, kps, a->scale, a->ms, a->k_lo, a->k_hi);
     } else if (ml8) {
         // ml8_4 verify T = 2..16 (W12 WMMA kernel): one block per key split covers all tokens and kv heads
         const int NT = (IKF_GQA * T + 15) / 16;   // 16-row N tiles per kv head: 1..3
         const uint8_t * kc = (const uint8_t *)a->k_cache, * vc = (const uint8_t *)a->v_cache;
         if (NT == 1)
             ikf_attn_dec_wmma_kernel<1, SC><<<ns, 256, 0, st>>>(a->q, a->r, a->rel_bias, kc, vc, a->k_lut, a->v_lut,
-                a->pos, ws_acc, ws_ml, T, a->cap, a->is_swa ? 1 : 0, a->window, a->extent, a->n_head, kps, a->scale, a->ms);
+                a->pos, ws_acc, ws_ml, T, a->cap, a->is_swa ? 1 : 0, a->window, a->extent, a->n_head, kps, a->scale, a->ms, a->k_lo, a->k_hi);
         else if (NT == 2)
             ikf_attn_dec_wmma_kernel<2, SC><<<ns, 512, 0, st>>>(a->q, a->r, a->rel_bias, kc, vc, a->k_lut, a->v_lut,
-                a->pos, ws_acc, ws_ml, T, a->cap, a->is_swa ? 1 : 0, a->window, a->extent, a->n_head, kps, a->scale, a->ms);
+                a->pos, ws_acc, ws_ml, T, a->cap, a->is_swa ? 1 : 0, a->window, a->extent, a->n_head, kps, a->scale, a->ms, a->k_lo, a->k_hi);
         else
             ikf_attn_dec_wmma_kernel<3, SC><<<ns, 768, 0, st>>>(a->q, a->r, a->rel_bias, kc, vc, a->k_lut, a->v_lut,
-                a->pos, ws_acc, ws_ml, T, a->cap, a->is_swa ? 1 : 0, a->window, a->extent, a->n_head, kps, a->scale, a->ms);
+                a->pos, ws_acc, ws_ml, T, a->cap, a->is_swa ? 1 : 0, a->window, a->extent, a->n_head, kps, a->scale, a->ms, a->k_lo, a->k_hi);
     } else {
         // bf16 decode (unchanged kernel); multi-sequence batches use one token per tile
         const int TT = (T == 1 || a->multi) ? 1 : (T <= 4 ? 4 : 16);
@@ -740,6 +863,9 @@ extern "C" bool ikf_attn(const struct ikf_attn_args * a_in, int T, int n_kv_max,
     const int ml8 = a->kv_fmt == IKF_KV_ML8_4 ? 1 : 0;
     if (a->ms && T > IKF_MS_T) return false;     // multi-sequence tables are decode-size only
     if (a->multi && !a->ms) return false;
+    // KV spill args: ml8_4 non-fused launches only (no W18 T=1 kernel, no recording)
+    const bool spill = ikf_spill_args(a);
+    if (spill && (!ml8 || (T == 1 && ikf_t1_v2()) || rfp_rec_active())) return false;
 
     const size_t need = ikf_attn_ws_bytes(T, a->n_head, a->hd, n_kv_max);
     if (!a->ws || a->ws_bytes < need) return false;
@@ -773,8 +899,10 @@ extern "C" bool ikf_attn(const struct ikf_attn_args * a_in, int T, int n_kv_max,
     if (rfp_rec_active() && !rfp_rec_segmented() && (T > 16 || !ml8)) return false;   // runner programs: decode shapes with ml8_4 KV only
     // IKF_ATT_PREPFOLD: the prep runs here when the fold does not apply (same launches as the host call)
     if (a->prep && !ikf_pf_applies(a, ml8, dec) && !ikf_attn_prep(a->prep, T, st)) return false;
-    if (ml8 && a->kv_sc == 1) ikf_attn_launch<1>(a, T, ns, kps, ws_acc, ws_ml, ml8, st);
-    else                      ikf_attn_launch<2>(a, T, ns, kps, ws_acc, ws_ml, ml8, st);
+    // IKF_ATT_LIVEPLAN: kps passed as -kps (device decodes it: ikf_kps_resolve in ik-attn-body.cuh)
+    const int kps_l = ikf_liveplan_applies(a, ml8, dec, T) ? -kps : kps;
+    if (ml8 && a->kv_sc == 1) ikf_attn_launch<1>(a, T, ns, kps_l, ws_acc, ws_ml, ml8, st, spill);
+    else                      ikf_attn_launch<2>(a, T, ns, kps_l, ws_acc, ws_ml, ml8, st, spill);
 
     rfp_rec_seg_heavy(st);
     if (rfp_rec_active() && !rfp_rec_segmented()) {
@@ -789,10 +917,294 @@ extern "C" bool ikf_attn(const struct ikf_attn_args * a_in, int T, int n_kv_max,
     if (ikf_lc_applies(a, ml8, dec)) return hipGetLastError() == hipSuccess;
     if (!dec) {
         ikf_attn_combine_pf_kernel<<<(T * a->n_head + IKF_CMBP_WAVES - 1) / IKF_CMBP_WAVES, IKF_CMBP_WAVES * 32, 0, st>>>(
-            ws_acc, ws_ml, a->sink, a->gate, a->out, T, a->n_head, ns);
+            ws_acc, ws_ml, a->sink, a->gate, a->out, T, a->n_head, ns, a->x_acc, a->x_ml);
     } else {
         ikf_attn_combine_kernel<<<T * a->n_head, IKF_CMB_THREADS, 0, st>>>(ws_acc, ws_ml, a->sink, a->gate, a->out,
-                                                                            T, a->n_head, ns, ikf_fuse() ? 1 : 0);
+                                                                            T, a->n_head, ns, ikf_fuse() ? 1 : 0, a->x_acc, a->x_ml);
     }
     return hipGetLastError() == hipSuccess;
 }
+
+// ---------------------------------------------------------------------------------------------------------------
+// Cross-device split entry points (phase 1). Single sequence, ml8_4, T 1..4. The decode bodies take their key split
+// from rfp_vb.x: the wrappers below add s_lo to it, so split s of a range launch writes the partials that split s
+// of ikf_attn writes (same body, same ws offsets). Non-fused decode path only (no arrival counters).
+// ---------------------------------------------------------------------------------------------------------------
+// NKV = kv heads of the slab, HPB = kv heads per ml8 block (see ikf_xs_hpb_ok): block = 32 * NKV threads (one wave per kv head)
+template <int SC, int NKV, int HPB>
+__global__ void __launch_bounds__(32 * NKV)
+ikf_attn_xs_ml8_kernel(const ikf_attn_dec_ml8_args ar, int s_lo, int ns_grid) {
+    __shared__ ikf_attn_dec_ml8_lds<1, SC, NKV, HPB> s;
+    rfp_vb vb = rfp_vb_hw();
+    vb.x += s_lo;
+    vb.gx = ns_grid;
+    ikf_attn_dec_ml8_body<1, SC, false, NKV, HPB>(ar, vb, s);
+}
+
+template <int SC, int NKV, int HPB>
+__global__ void __launch_bounds__(32 * NKV)
+ikf_attn_xs_wmma_kernel(const ikf_attn_dec_wmma_args ar, int s_lo, int ns_grid) {
+    __shared__ ikf_attn_dec_wmma_lds<SC, NKV, HPB> s;
+    rfp_vb vb = rfp_vb_hw();
+    vb.x += s_lo;
+    vb.gx = ns_grid;
+    ikf_attn_dec_wmma_body<1, SC, NKV, HPB>(ar, vb, s);
+}
+
+// (n_head_kv, kv_hpb) of the split entry points: HPB = 2 for n_head_kv 2, 4, 6, 8 (kv_hpb 0 or 2); HPB = 1 for n_head_kv 3, 5
+// (kv_hpb 1, SC = 2 only: one 88 B block per head, inkling-fast.h)
+static bool ikf_xs_hpb_ok(const struct ikf_attn_args * a) {
+    if (a->kv_hpb == 1) return a->kv_sc == 2 && (a->n_head_kv == 3 || a->n_head_kv == 5);
+    if (a->kv_hpb != 0 && a->kv_hpb != 2) return false;
+    return a->n_head_kv == 2 || a->n_head_kv == 4 || a->n_head_kv == 6 || a->n_head_kv == 8;
+}
+
+// the single-sequence decode path of ikf_attn, restricted to the cases the split entry points cover
+static bool ikf_xs_args_ok(const struct ikf_attn_args * a, int T, int n_kv_max) {
+    if (!a || T < 1 || T > 4 || n_kv_max < 1) return false;
+    if (a->multi || a->ms || a->prep || rfp_rec_active() || ikf_t1_v2()) return false;
+    if (a->hd != IKF_HD || a->n_rel != IKF_NREL || a->n_head != IKF_GQA * a->n_head_kv) return false;
+    if (!ikf_xs_hpb_ok(a)) return false;
+    if (a->extent < 1 || a->cap < 1 || (a->is_swa && a->window < 1)) return false;
+    if (a->kv_fmt != IKF_KV_ML8_4 || !a->k_lut || !a->v_lut || (a->kv_sc != 1 && a->kv_sc != 2)) return false;
+    if (!a->q || !a->r || !a->rel_bias || !a->k_cache || !a->v_cache || !a->pos) return false;
+    return true;
+}
+
+// split geometry of ikf_attn (decode plan, ws stride); false when ikf_attn would reject the split count
+// kv_hpb = 1 (per-head slabs of NKV < 8 heads): kv_split_mult (>= 1, clamped to 1..8) multiplies the split count, capped at
+// IKF_DEC1_MAX_NS (the combine kernel reads at most that many partials). Auto = 1: the WMMA groups (ikf_grp) already give
+// about the 8-head wave count per block. The xs ws stride is IKF_DEC1_MAX_NS.
+// kv_hpb 0 / 2: mult = 1, the plan and the ws stride are the former ones.
+static int ikf_xs_mult(const struct ikf_attn_args * a) {
+    if (a->kv_hpb != 1) return 1;
+    if (a->kv_split_mult >= 1) return a->kv_split_mult > 8 ? 8 : a->kv_split_mult;
+    return 1;
+}
+
+static void ikf_xs_plan(const struct ikf_attn_args * a, int T, int n_kv_max, int * ns, int * kps) {
+    const int n_eff = a->is_swa ? min(n_kv_max, a->window + T - 1) : n_kv_max;
+    ikf_attn_plan(T, n_eff, true, ns, kps);
+    const int m = ikf_xs_mult(a);
+    if (m > 1) {
+        const int target = min(*ns * m, IKF_DEC1_MAX_NS);
+        int per = (n_eff + target - 1) / target;
+        if (per < IKF_KTILE) per = IKF_KTILE;
+        per = (per + IKF_KTILE - 1) / IKF_KTILE * IKF_KTILE;
+        *kps = per;
+        *ns  = (n_eff + per - 1) / per;
+        if (*ns < 1) *ns = 1;
+    }
+}
+
+static int ikf_xs_ns_ws(const struct ikf_attn_args * a, int T, int n_kv_max) {
+    return a->kv_hpb == 1 ? IKF_DEC1_MAX_NS : ikf_attn_ns_ws(T, n_kv_max, true);
+}
+
+// ws bytes the xs entry points need (kv_hpb 1: the xs stride; else ikf_attn_ws_bytes)
+static size_t ikf_xs_ws_bytes(const struct ikf_attn_args * a, int T, int n_kv_max) {
+    return a->kv_hpb == 1 ? ikf_attn_ws_bytes_xs(T, a->n_head, a->hd, n_kv_max) : ikf_attn_ws_bytes(T, a->n_head, a->hd, n_kv_max);
+}
+
+static bool ikf_xs_geom(const struct ikf_attn_args * a, int T, int n_kv_max, int * ns, int * kps, int * ns_ws) {
+    ikf_xs_plan(a, T, n_kv_max, ns, kps);
+    *ns_ws = ikf_xs_ns_ws(a, T, n_kv_max);
+    return *ns <= *ns_ws && *ns <= IKF_DEC1_MAX_NS;
+}
+
+// the decode split kernel of ikf_attn for one call: T == 1 W10 kernel (unless IKF_ATT_T1_WMMA), else the WMMA NT = 1 kernel
+template <int SC, int NKV, int HPB>
+static void ikf_xs_launch_n(const struct ikf_attn_args * a, int T, int ns, int kps, float * ws_acc, float * ws_ml, int s_lo,
+                            int n_range, hipStream_t st) {
+    const uint8_t * kc = (const uint8_t *) a->k_cache, * vc = (const uint8_t *) a->v_cache;
+    const int is_swa = a->is_swa ? 1 : 0;
+    if (T == 1 && !ikf_t1_wmma()) {
+        const ikf_attn_dec_ml8_args w = { a->q, a->r, a->rel_bias, kc, vc, a->k_lut, a->v_lut, a->pos, ws_acc, ws_ml, T,
+                                          a->cap, is_swa, a->window, a->extent, a->n_head, kps, a->scale, nullptr, a->k_lo, a->k_hi };
+        ikf_attn_xs_ml8_kernel<SC, NKV, HPB><<<dim3(n_range, T), 32 * NKV, 0, st>>>(w, s_lo, ns);
+    } else {
+        const ikf_attn_dec_wmma_args w = { a->q, a->r, a->rel_bias, kc, vc, a->k_lut, a->v_lut, a->pos, ws_acc, ws_ml, T,
+                                           a->cap, is_swa, a->window, a->extent, a->n_head, kps, a->scale, nullptr, a->k_lo, a->k_hi };
+        if constexpr (HPB == 1) {
+            // G groups of NKV waves per block (ikf_grp), one partial per split (groups merged in the block)
+            ikf_attn_xs_grp_kernel<SC, NKV><<<n_range, 32 * NKV * ikf_grp<NKV, 1>::G, 0, st>>>(w, s_lo, ns);
+        } else {
+            ikf_attn_xs_wmma_kernel<SC, NKV, HPB><<<n_range, 32 * NKV, 0, st>>>(w, s_lo, ns);
+        }
+    }
+}
+
+// (n_head_kv, kv_hpb) picks the instantiation (ikf_xs_hpb_ok admits the pairs above only). HPB = 1 exists for SC = 2 only.
+template <int SC>
+static void ikf_xs_launch(const struct ikf_attn_args * a, int T, int ns, int kps, float * ws_acc, float * ws_ml, int s_lo,
+                          int n_range, hipStream_t st) {
+    if constexpr (SC == 2) {
+        if (a->kv_hpb == 1) {
+            if (a->n_head_kv == 3) ikf_xs_launch_n<SC, 3, 1>(a, T, ns, kps, ws_acc, ws_ml, s_lo, n_range, st);
+            else                   ikf_xs_launch_n<SC, 5, 1>(a, T, ns, kps, ws_acc, ws_ml, s_lo, n_range, st);
+            return;
+        }
+    }
+    switch (a->n_head_kv) {
+        case 2:  ikf_xs_launch_n<SC, 2, 2>(a, T, ns, kps, ws_acc, ws_ml, s_lo, n_range, st); break;
+        case 4:  ikf_xs_launch_n<SC, 4, 2>(a, T, ns, kps, ws_acc, ws_ml, s_lo, n_range, st); break;
+        case 6:  ikf_xs_launch_n<SC, 6, 2>(a, T, ns, kps, ws_acc, ws_ml, s_lo, n_range, st); break;
+        default: ikf_xs_launch_n<SC, 8, 2>(a, T, ns, kps, ws_acc, ws_ml, s_lo, n_range, st); break;
+    }
+}
+
+extern "C" bool ikf_attn_split_plan(int T, int n_kv_max, int * ns, int * kps) {
+    if (!ns || !kps || T < 1 || T > 4 || n_kv_max < 1) return false;
+    ikf_attn_plan(T, n_kv_max, true, ns, kps);   // full attention: the n_eff of an SWA layer is not applied here
+    return true;
+}
+
+// split plan of the split entry points for these args (kv_hpb, kv_split_mult, n_head_kv, window): what ikf_attn_splits uses
+extern "C" bool ikf_attn_split_plan_xs(const struct ikf_attn_args * a, int T, int n_kv_max, int * ns, int * kps) {
+    if (!a || !ns || !kps || T < 1 || T > 4 || n_kv_max < 1) return false;
+    ikf_xs_plan(a, T, n_kv_max, ns, kps);
+    return true;
+}
+
+extern "C" bool ikf_attn_splits(const struct ikf_attn_args * a, int T, int n_kv_max, int s_lo, int s_hi, hipStream_t st) {
+    if (!ikf_xs_args_ok(a, T, n_kv_max)) return false;
+    int ns = 1, kps = 1, ns_ws = 1;
+    if (!ikf_xs_geom(a, T, n_kv_max, &ns, &kps, &ns_ws)) return false;
+    if (s_lo < 0 || s_hi > ns || s_lo > s_hi) return false;
+    if (s_lo == s_hi) return true;
+    if (!a->ws || a->ws_bytes < ikf_xs_ws_bytes(a, T, n_kv_max)) return false;
+    float * ws_acc = (float *) a->ws;
+    float * ws_ml  = ws_acc + (size_t) ns_ws * T * a->n_head * IKF_HD;
+    if (a->kv_sc == 1) ikf_xs_launch<1>(a, T, ns, kps, ws_acc, ws_ml, s_lo, s_hi - s_lo, st);
+    else               ikf_xs_launch<2>(a, T, ns, kps, ws_acc, ws_ml, s_lo, s_hi - s_lo, st);
+    return hipGetLastError() == hipSuccess;
+}
+
+extern "C" bool ikf_attn_combine_only(const struct ikf_attn_args * a, int T, int n_kv_max, hipStream_t st) {
+    if (!ikf_xs_args_ok(a, T, n_kv_max) || !a->sink || !a->gate || !a->out) return false;
+    int ns = 1, kps = 1, ns_ws = 1;
+    if (!ikf_xs_geom(a, T, n_kv_max, &ns, &kps, &ns_ws)) return false;
+    if (!a->ws || a->ws_bytes < ikf_xs_ws_bytes(a, T, n_kv_max)) return false;
+    float * ws_acc = (float *) a->ws;
+    float * ws_ml  = ws_acc + (size_t) ns_ws * T * a->n_head * IKF_HD;
+    ikf_attn_combine_kernel<<<T * a->n_head, IKF_CMB_THREADS, 0, st>>>(ws_acc, ws_ml, a->sink, a->gate, a->out,
+                                                                        T, a->n_head, ns, ikf_fuse() ? 1 : 0, a->x_acc, a->x_ml);
+    return hipGetLastError() == hipSuccess;
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// KV spill (ikf_attn_part1 / part2 / partial): full layers, ml8_4, prep = null, non-fused launches (nf = 1). Same
+// plan, launches and ws layout as ikf_attn for the same args, so part1 + part2 == ikf_attn (non-fused), bit for bit.
+// ---------------------------------------------------------------------------------------------------------------
+struct ikf_part_ctx {
+    ikf_attn_args a;      // args copy: ms table with T > 16 sets multi, as ikf_attn does
+    bool dec;
+    int ns, kps, ns_ws;
+    float * ws_acc, * ws_ml;
+};
+
+static bool ikf_part_prepare(const struct ikf_attn_args * a_in, int T, int n_kv_max, ikf_part_ctx & c) {
+    if (!a_in || T < 1 || T > IKF_MAX_CHUNK || n_kv_max < 1) return false;
+    if (a_in->is_swa || a_in->prep || rfp_rec_active() || ikf_t1_v2()) return false;
+    if (a_in->kv_fmt != IKF_KV_ML8_4 || !a_in->k_lut || !a_in->v_lut || (a_in->kv_sc != 1 && a_in->kv_sc != 2)) return false;
+    if (a_in->hd != IKF_HD || a_in->n_rel != IKF_NREL || a_in->n_head_kv < 1 || a_in->n_head != IKF_GQA * a_in->n_head_kv) return false;
+    if (a_in->extent < 1 || a_in->cap < 1) return false;
+    if (!a_in->q || !a_in->r || !a_in->rel_bias || !a_in->k_cache || !a_in->v_cache || !a_in->pos) return false;
+    if (a_in->multi && !a_in->ms) return false;
+    if (a_in->ms && T > IKF_MS_T) return false;
+    c.a = *a_in;
+    if (c.a.ms && T > 16) c.a.multi = 1;
+    const ikf_attn_args * a = &c.a;
+    c.dec = T <= 16 || a->multi;
+    if (c.dec && a->n_head_kv != 8 && a->n_head_kv != 4) return false;   // decode shapes: 8-head or TP2 4-head kernels
+    if (!a->ws || a->ws_bytes < ikf_attn_ws_bytes(T, a->n_head, a->hd, n_kv_max)) return false;
+    c.ns_ws = ikf_attn_ns_ws(T, n_kv_max, c.dec);
+    c.ns = 1;
+    c.kps = 1;
+    ikf_attn_plan(T, n_kv_max, c.dec, &c.ns, &c.kps);
+    if (a->multi) {   // the multi-sequence plan of ikf_attn (IKF_ATT_MS_BLOCKS, default 512)
+        static const int ms_blocks = [] { const char * e = getenv("IKF_ATT_MS_BLOCKS"); return e ? atoi(e) : 512; }();
+        if (ms_blocks > 0) {
+            const int cap = max(1, ms_blocks / T);
+            if (c.ns > cap) {
+                c.kps = (n_kv_max + cap - 1) / cap;
+                c.kps = (c.kps + IKF_KTILE - 1) / IKF_KTILE * IKF_KTILE;
+                c.ns  = (n_kv_max + c.kps - 1) / c.kps;
+            }
+        }
+    }
+    if (c.ns > c.ns_ws || c.ns > IKF_DEC1_MAX_NS) return false;
+    c.ws_acc = (float *) a->ws;
+    c.ws_ml  = c.ws_acc + (size_t) c.ns_ws * T * a->n_head * IKF_HD;
+    return true;
+}
+
+// part1 launches: the non-fused split kernels of ikf_attn (nf = 1), positive kps (no LIVEPLAN)
+static void ikf_part_launch(const ikf_part_ctx & c, int T, hipStream_t st) {
+    if (c.a.kv_sc == 1) ikf_attn_launch<1>(&c.a, T, c.ns, c.kps, c.ws_acc, c.ws_ml, 1, st, true);
+    else                ikf_attn_launch<2>(&c.a, T, c.ns, c.kps, c.ws_acc, c.ws_ml, 1, st, true);
+}
+
+// merge of all ns splits of (t, h) into one partial: acc relative to the merged max M, (M, l). Thread d owns dim d.
+// M = -inf (every split empty) writes acc 0, l 0.
+__global__ void __launch_bounds__(IKF_HD)
+ikf_attn_merge_part_kernel(const float * __restrict__ ws_acc, const float * __restrict__ ws_ml, int T, int n_head, int ns,
+                           float * __restrict__ acc_out, float * __restrict__ ml_out) {
+    const int b = blockIdx.x, d = threadIdx.x;
+    const int t = b / n_head, h = b - (b / n_head) * n_head;
+    const size_t th = (size_t) t * n_head + h;
+    float M = -INFINITY;
+    for (int s = 0; s < ns; ++s) M = fmaxf(M, ws_ml[((size_t) s * T * n_head + th) * 2]);
+    float acc = 0.0f, l = 0.0f;
+    if (M != -INFINITY) {
+        for (int s = 0; s < ns; ++s) {
+            const size_t idx = (size_t) s * T * n_head + th;
+            const float m = ws_ml[idx * 2];
+            if (m == -INFINITY) continue;
+            const float w = expf(m - M);
+            acc += w * ws_acc[idx * IKF_HD + d];
+            l   += w * ws_ml[idx * 2 + 1];
+        }
+    }
+    acc_out[th * IKF_HD + d] = acc;
+    if (d == 0) {
+        ml_out[th * 2]     = M;
+        ml_out[th * 2 + 1] = l;
+    }
+}
+
+extern "C" bool ikf_attn_part1(const struct ikf_attn_args * a, int T, int n_kv_max, hipStream_t st) {
+    ikf_part_ctx c;
+    if (!ikf_part_prepare(a, T, n_kv_max, c)) return false;
+    ikf_part_launch(c, T, st);
+    return hipGetLastError() == hipSuccess;
+}
+
+extern "C" bool ikf_attn_part2(const struct ikf_attn_args * a, int T, int n_kv_max, hipStream_t st) {
+    ikf_part_ctx c;
+    if (!ikf_part_prepare(a, T, n_kv_max, c)) return false;
+    const ikf_attn_args * p = &c.a;
+    if (!p->sink || !p->gate || !p->out) return false;
+    if ((p->x_acc == nullptr) != (p->x_ml == nullptr)) return false;
+    if (c.ns + (p->x_acc ? 1 : 0) > IKF_DEC1_MAX_NS) return false;   // the combine reads one split more
+    if (!c.dec) {
+        ikf_attn_combine_pf_kernel<<<(T * p->n_head + IKF_CMBP_WAVES - 1) / IKF_CMBP_WAVES, IKF_CMBP_WAVES * 32, 0, st>>>(
+            c.ws_acc, c.ws_ml, p->sink, p->gate, p->out, T, p->n_head, c.ns, p->x_acc, p->x_ml);
+    } else {
+        ikf_attn_combine_kernel<<<T * p->n_head, IKF_CMB_THREADS, 0, st>>>(c.ws_acc, c.ws_ml, p->sink, p->gate, p->out,
+                                                                           T, p->n_head, c.ns, 0, p->x_acc, p->x_ml);
+    }
+    return hipGetLastError() == hipSuccess;
+}
+
+extern "C" bool ikf_attn_partial(const struct ikf_attn_args * a, int T, int n_kv_max, float * acc_out, float * ml_out,
+                                 hipStream_t st) {
+    if (!acc_out || !ml_out || (a && a->x_acc)) return false;
+    ikf_part_ctx c;
+    if (!ikf_part_prepare(a, T, n_kv_max, c)) return false;
+    ikf_part_launch(c, T, st);
+    ikf_attn_merge_part_kernel<<<T * c.a.n_head, IKF_HD, 0, st>>>(c.ws_acc, c.ws_ml, T, c.a.n_head, c.ns, acc_out, ml_out);
+    return hipGetLastError() == hipSuccess;
+}
+
+IKF_KST_SETTER(ikf_kst_set_attn)

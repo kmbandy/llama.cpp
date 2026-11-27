@@ -317,6 +317,17 @@ void * ikf_rt_stream_create(void) {
     return hipStreamCreateWithFlags(&s, hipStreamNonBlocking) == hipSuccess ? (void *) s : nullptr;
 }
 
+// stream at the device's greatest priority (hip high-priority streams take a hardware queue of their own, so the stream
+// cannot share a queue with the normal-priority compute streams); prio_out: the priority used
+void * ikf_rt_stream_create_hi(int * prio_out) {
+    int lo = 0, hi = 0;
+    if (hipDeviceGetStreamPriorityRange(&lo, &hi) != hipSuccess) return nullptr;
+    hipStream_t s = nullptr;
+    if (hipStreamCreateWithPriority(&s, hipStreamNonBlocking, hi) != hipSuccess) return nullptr;
+    if (prio_out) *prio_out = hi;
+    return (void *) s;
+}
+
 void ikf_rt_stream_destroy(void * s) {
     if (s) {
         (void) hipStreamDestroy((hipStream_t) s);
@@ -374,6 +385,53 @@ int ikf_rt_memset(void * dst, int v, size_t n, void * s) {
 int ikf_rt_get_device(void) {
     int d = 0;
     return hipGetDevice(&d) == hipSuccess ? d : -1;
+}
+
+// Device ordinal that owns the device pointer p, or -1 (host, unknown, or not device memory). Clears a failed query.
+int ikf_rt_ptr_device(const void * p) {
+    hipPointerAttribute_t a {};
+    if (hipPointerGetAttributes(&a, p) != hipSuccess) {
+        (void) hipGetLastError();
+        return -1;
+    }
+    return a.type == hipMemoryTypeDevice ? a.device : -1;
+}
+
+// Capture / error diagnostics for the two-card graphs: the sticky error (read clears it), the capture status of a stream
+// (hipStreamCaptureStatus), and the name of an error code.
+int ikf_rt_take_last_error(void) {
+    return (int) hipGetLastError();
+}
+int ikf_rt_stream_capture_status(void * s) {
+    hipStreamCaptureStatus c = hipStreamCaptureStatusNone;
+    if (hipStreamIsCapturing((hipStream_t) s, &c) != hipSuccess) {
+        (void) hipGetLastError();
+        return -1;
+    }
+    return (int) c;
+}
+const char * ikf_rt_error_name(int e) {
+    return hipGetErrorString((hipError_t) e);
+}
+
+// Make dev the current device of the calling thread (two-card pipeline). Returns 0 on success.
+int ikf_rt_set_device(int dev) {
+    return hipSetDevice(dev) == hipSuccess ? 0 : -1;
+}
+
+// Enable peer access from the current device to peer (two-card pipeline). 0: enabled, 1: already enabled, -1: refused.
+int ikf_rt_enable_peer(int peer) {
+    const hipError_t e = hipDeviceEnablePeerAccess(peer, 0);
+    if (e != hipSuccess) {
+        (void) hipGetLastError();   // a refused enable is not a sticky error: the next launch check must not see it
+    }
+    if (e == hipSuccess) {
+        return 0;
+    }
+    if (e == hipErrorPeerAccessAlreadyEnabled) {
+        return 1;
+    }
+    return -1;
 }
 
 // Begin stream capture (global mode). Returns 0 on success.
@@ -467,6 +525,63 @@ extern "C" bool ikf_post_mix_cs(const float *, const float *, float *, int, int,
                                 float * const *, const float * const *, float *, float, const int32_t *, size_t, int, int,
                                 float *, size_t, size_t, void *);   // ik-small.cu (IKF_CONV_FOLD)
 
+extern "C" bool ikf_wire_roundtrip(float * x, int rows, int64_t stride, int len, int codec, void * stream);   // ik-wire-emu.cu
+
+extern "C" size_t ikf_xdev_slot_bytes(int n_blocks, int rows, int D);   // ik-xdev.cu
+extern "C" int ikf_kst_set_small(void * ring);   // IKF_KST ring setters (ik-small, ik-attn, ik-gemv, ik-xdev)
+extern "C" int ikf_kst_set_attn(void * ring);
+extern "C" int ikf_kst_set_gemv(void * ring);
+extern "C" int ikf_kst_set_xdev(void * ring);
+extern "C" int ikf_tp_clk_src(void * w, unsigned long long gen, hipStream_t st);                       // ik-xdev.cu
+extern "C" int ikf_tp_clk_probe(void * w, unsigned long long gen, int n, long long * out, hipStream_t st);
+extern "C" void * ikf_xdev_alloc_slot(size_t bytes);                    // ik-xdev.cu (fine-grained, dev0)
+extern "C" int ikf_xdev_send(const float * const * blocks, int n_blocks, int rows, int D, void * slot_dev0, unsigned seq,
+                             hipStream_t s0);   // ik-xdev.cu (dev0)
+extern "C" int ikf_xdev_recv(float * const * out_blocks, int n_blocks, int rows, int D, const void * slot_dev0, unsigned seq,
+                             unsigned * err_dev0, hipStream_t s1);   // ik-xdev.cu (dev1, bounded poll)
+extern "C" int ikf_xdev_pull(float * const * out_blocks, int n_blocks, int rows, int D, const void * slot_dev0, hipStream_t s1);   // ik-xdev.cu (dev1, no poll)
+extern "C" int ikf_xdev_copy_peer(void * dst_dev0, const void * src_dev1, size_t bytes, hipStream_t s1);   // ik-xdev.cu (dev1 -> dev0)
+extern "C" int ikf_spill_signal(unsigned * flag, const unsigned * base, unsigned ofs, hipStream_t st);   // ik-xdev.cu (KV spill)
+extern "C" int ikf_spill_wait(const unsigned * flag, const unsigned * base, unsigned ofs, unsigned * err, hipStream_t st);
+// IKF_EXPERT_SPLIT (ik-xdev.cu): the device-1 prologue of a split visit (peer reads of dev0 ids, weights, activations)
+extern "C" int ikf_xsplit_dev1(const int32_t * rids0, const float * w0, const float * x0, float * x1, float * w1, int P,
+                               size_t TD, const uint8_t * gb1, const uint8_t * db1, size_t gstride, size_t dstride, int lo1,
+                               const uint8_t ** gp1, const uint8_t ** dp1, hipStream_t s1);
+// IKF_TP (P8a, ik-xdev.cu): MoE F-split pair tables, partial encode (dev1 -> dev0 slot), decode + add (dev0)
+extern "C" int ikf_tp_tables(const int32_t * rids, const float * w0, float * w1, const uint8_t * gb, const uint8_t * db,
+                             size_t gstride, size_t dstride, int ne, int P, const uint8_t ** gp, const uint8_t ** dp,
+                             hipStream_t s);
+extern "C" int ikf_tp_encode(const float * src_dev1, int rows, int D, void * slot_dev0, unsigned seq, hipStream_t s1);
+extern "C" int ikf_tp_decode_add(const void * slot_dev0, float * mo, int rows, int D, hipStream_t s0);
+extern "C" size_t ikf_tp_xchg_units(int rows, int D);
+extern "C" int ikf_tp_seq_bump(unsigned * base, unsigned inc, hipStream_t st);
+extern "C" int ikf_tp_push_agent(const void * src, void * dst, unsigned nu, const unsigned * base, unsigned e, unsigned * err, int nblk,
+                                 hipStream_t st);
+extern "C" int ikf_tp_recv(int role, const void * own, const void * peer, void * r0, float * out, int T, int D, const unsigned * base,
+                           unsigned e, unsigned * err, int nblk, unsigned long long * xph, hipStream_t st);
+extern "C" int ikf_tp_xchg(int role, const float * P, void * s_own, void * m_buf, const void * peer_s0, void * r0, float * dA,
+                           float * dB, float * out, int T, int D, const unsigned * base, unsigned e, unsigned * err, int nblk,
+                           unsigned long long * xph, hipStream_t st);
+extern "C" int ikf_tp_xchg_moe(int role, const float * P, void * s_own, void * m_buf, const void * peer_s0, void * r0, float * dA,
+                               float * dB, float * out, int T, int D, const unsigned * base, unsigned e, unsigned * err, int nblk,
+                               unsigned long long * xph, hipStream_t st);   // ik-xdev.cu
+extern "C" int ikf_tp_pp_enc_rel(const float * P, void * S, int T, int D, const unsigned * base, const float * fdn, int fk, int moe,
+                                 int sys, unsigned long long * xs, int rel_sig, unsigned salt, hipStream_t st);
+extern "C" int ikf_tp_pp_enc(const float * P, void * S, int T, int D, const unsigned * base, const float * fdn, int fk, int moe,
+                             int sys, unsigned long long * xs, unsigned salt, hipStream_t st);
+extern "C" int ikf_tp_pp_xfer(const void * S1, void * M0, const void * S0, void * R0, int T, int D, const unsigned * base,
+                              unsigned * err, int nblk, unsigned long long * xs, hipStream_t st);
+extern "C" int ikf_tp_pp_dec(const void * A, const void * B, float * out, int T, int D, const unsigned * base, unsigned * err, int poll,
+                             unsigned long long * xs, unsigned salt, hipStream_t st);   // ik-xdev.cu (IKF_TP2_PP)
+extern "C" int ikf_dma_init(void);   // ik-xdma.cu (IKF_TP2_PP copy engines)
+extern "C" int ikf_dma_pool(int n);
+extern "C" void ikf_dma_reset(void);
+extern "C" int ikf_dma_release(int i, hipStream_t st);
+extern "C" int ikf_dma_copy(void * dst, const void * src, size_t bytes, int dep, int done, int e);
+extern "C" void * ikf_dma_alloc_fine(int dv, size_t bytes);
+extern "C" int ikf_dma_prof(int on, unsigned long long * freq);
+extern "C" int ikf_dma_copy_time(int i, unsigned long long * start, unsigned long long * end);
+
 void * ikf_proc_address(const char * name) {
     // contract kernels (ik-gemv.cu, ik-attn.cu, ik-small.cu, ik-moe.cu)
     IKF_PROC(ikf_gemv_multi)
@@ -474,6 +589,9 @@ void * ikf_proc_address(const char * name) {
     IKF_PROC(ikf_gemm_ws_bytes)
     IKF_PROC(ikf_cvt_bf16)
     IKF_PROC(ikf_gemm_bf16_x16)
+    IKF_PROC(ikf_gemm_bf16_x16_o16)
+    IKF_PROC(ikf_gemm_ml8_x16)
+    IKF_PROC(ikf_ctrl_gfo)
     IKF_PROC(ikf_gemm_f32)
     IKF_PROC(ikf_ml8_repack)
     IKF_PROC(ikf_ml8_to_bf16)
@@ -502,6 +620,11 @@ void * ikf_proc_address(const char * name) {
     IKF_PROC(ikf_softcap)
     IKF_PROC(ikf_attn)
     IKF_PROC(ikf_attn_ws_bytes)
+    IKF_PROC(ikf_attn_part1)
+    IKF_PROC(ikf_attn_part2)
+    IKF_PROC(ikf_attn_partial)
+    IKF_PROC(ikf_spill_signal)
+    IKF_PROC(ikf_spill_wait)
     IKF_PROC(ikf_kv_init)
     IKF_PROC(ikf_kv_lut)
     IKF_PROC(ikf_moe_gate_up)
@@ -509,6 +632,7 @@ void * ikf_proc_address(const char * name) {
     IKF_PROC(ikf_moe_grouped)
     IKF_PROC(ikf_moe_dedup)
     IKF_PROC(ikf_moe_wmma)
+    IKF_PROC(ikf_moe_wmma_x)
     IKF_PROC(ikf_prog_launch)
     IKF_PROC(ikf_light_launch)
     IKF_PROC(ikf_seg_pre)
@@ -532,6 +656,7 @@ void * ikf_proc_address(const char * name) {
     IKF_PROC(ikf_rt_host_malloc)
     IKF_PROC(ikf_rt_host_free)
     IKF_PROC(ikf_rt_stream_create)
+    IKF_PROC(ikf_rt_stream_create_hi)
     IKF_PROC(ikf_rt_stream_destroy)
     IKF_PROC(ikf_rt_stream_sync)
     IKF_PROC(ikf_rt_event_sync)
@@ -540,6 +665,47 @@ void * ikf_proc_address(const char * name) {
     IKF_PROC(ikf_rt_memcpy2d)
     IKF_PROC(ikf_rt_memset)
     IKF_PROC(ikf_rt_get_device)
+    IKF_PROC(ikf_rt_set_device)
+    IKF_PROC(ikf_rt_enable_peer)
+    IKF_PROC(ikf_rt_ptr_device)
+    IKF_PROC(ikf_rt_take_last_error)
+    IKF_PROC(ikf_rt_stream_capture_status)
+    IKF_PROC(ikf_rt_error_name)
+    // two-card handoff (ik-xdev.cu)
+    IKF_PROC(ikf_xdev_slot_bytes)
+    IKF_PROC(ikf_xdev_alloc_slot)
+    IKF_PROC(ikf_tp_clk_src)
+    IKF_PROC(ikf_kst_set_small)
+    IKF_PROC(ikf_kst_set_attn)
+    IKF_PROC(ikf_kst_set_gemv)
+    IKF_PROC(ikf_kst_set_xdev)
+    IKF_PROC(ikf_tp_clk_probe)
+    IKF_PROC(ikf_xdev_send)
+    IKF_PROC(ikf_xdev_recv)
+    IKF_PROC(ikf_xdev_pull)
+    IKF_PROC(ikf_xdev_copy_peer)
+    IKF_PROC(ikf_xsplit_dev1)
+    IKF_PROC(ikf_tp_tables)
+    IKF_PROC(ikf_tp_encode)
+    IKF_PROC(ikf_tp_decode_add)
+    IKF_PROC(ikf_tp_xchg_units)
+    IKF_PROC(ikf_tp_xchg)
+    IKF_PROC(ikf_tp_xchg_moe)
+    IKF_PROC(ikf_tp_pp_enc)
+    IKF_PROC(ikf_tp_pp_enc_rel)
+    IKF_PROC(ikf_tp_pp_xfer)
+    IKF_PROC(ikf_tp_pp_dec)
+    IKF_PROC(ikf_dma_init)
+    IKF_PROC(ikf_dma_pool)
+    IKF_PROC(ikf_dma_reset)
+    IKF_PROC(ikf_dma_release)
+    IKF_PROC(ikf_dma_copy)
+    IKF_PROC(ikf_dma_alloc_fine)
+    IKF_PROC(ikf_dma_prof)
+    IKF_PROC(ikf_dma_copy_time)
+    IKF_PROC(ikf_tp_seq_bump)
+    IKF_PROC(ikf_tp_recv)
+    IKF_PROC(ikf_tp_push_agent)
     IKF_PROC(ikf_rt_graph_begin)
     IKF_PROC(ikf_rt_graph_end)
     IKF_PROC(ikf_rt_graph_launch)
@@ -550,7 +716,10 @@ void * ikf_proc_address(const char * name) {
     IKF_PROC(rdna4_gemm_ml8fp8_moe)
     IKF_PROC(rdna4_ml8fp8_moe_ws_bytes)
     IKF_PROC(rdna4_gemm_nvfp4_radiance_moe_prefill)
+    IKF_PROC(rdna4_gemm_nvfp4_radiance_moe_prefill_situ)
     IKF_PROC(rdna4_gemm_ml8fp8_moe_prefill)
+    // IKF_WIRE_EMU (ik-wire-emu.cu): wire-codec round trip, prefill only
+    IKF_PROC(ikf_wire_roundtrip)
     return nullptr;
 }
 

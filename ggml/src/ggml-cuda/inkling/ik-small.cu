@@ -32,6 +32,7 @@
 //     token routes it with wave 0.
 
 #include "inkling-fast.h"
+#include "ik-kstamp.cuh"
 
 #include <hip/hip_runtime.h>
 #include <hip/hip_fp16.h>
@@ -118,23 +119,27 @@ ikf_ctrl_blend3_k(const float * __restrict__ cur, const float * __restrict__ msg
     ikf_ctrl_blend3_body(a, rfp_vb_hw(), s);
 }
 
-template <int KQ>
+template <int KQ, bool PRE = false>
 __global__ void __launch_bounds__(IKS_NT)
 ikf_ctrl_blend_pf_k(const float * __restrict__ cur, const float * __restrict__ msg, const float * __restrict__ gain,
                     const float * __restrict__ forget, float * __restrict__ out, const float * __restrict__ nw0,
                     const float * __restrict__ nw1, const float * __restrict__ nw2, float * __restrict__ normed,
                     float eps, int D, int rows_per_j) {
+    IKF_KST_GUARD(IKF_KST_CTRL_BLEND_PF);
     __shared__ ikf_ctrl_blend_pf_lds s;
     const ikf_ctrl_blend_pf_args a = {cur, msg, gain, forget, out, nw0, nw1, nw2, normed, eps, D, rows_per_j};
-    ikf_ctrl_blend_pf_body<KQ>(a, rfp_vb_hw(), s);
+    ikf_ctrl_blend_pf_body<KQ, PRE>(a, rfp_vb_hw(), s);
 }
 
 __global__ void __launch_bounds__(IKS_NT) ikf_attn_prep_k(const ikf_attn_prep_args a) {
+    if ((int) blockIdx.x >= a.n_head + a.n_head_kv) return;   // IKF_GRID_PAD padding block
     __shared__ ikf_attn_prep_lds s;
     ikf_attn_prep_body(a, rfp_vb_hw(), s);
 }
 
 __global__ void __launch_bounds__(IKS_NT) ikf_attn_prep_fq_k(const ikf_attn_prep_args a) {
+    IKF_KST_GUARD(IKF_KST_ATTN_PREP_FQ);
+    if ((int) blockIdx.x >= a.n_head + a.n_head_kv) return;   // IKF_GRID_PAD padding block
     __shared__ ikf_attn_prep_lds s;
     ikf_attn_prep_fq_body(a, rfp_vb_hw(), s);
 }
@@ -194,7 +199,14 @@ __global__ void __launch_bounds__(IKS_NT) ikf_post_mix_1blk_k(const ikf_pm_p a, 
     }
 }
 
+// Off-by-default grid-barrier spins (IKF_PM_ONE, IKF_CTRL_FUSED=1) are bounded: a wait longer than IKF_SPIN_TICKS (2 s, wall_clock64
+// at 100 MHz) ends and is counted in ikf_spin_timeouts; the block then runs on with whatever partials it has, so the kernel
+// always returns. The count is not read by the host yet.
+#define IKF_SPIN_TICKS 200000000ull
+__device__ unsigned int ikf_spin_timeouts;
+
 __global__ void __launch_bounds__(IKS_NT) ikf_post_mix_k(const ikf_pm_p a) {
+    IKF_KST_GUARD(IKF_KST_POST_MIX);
     // Two bodies with the spin barrier between them (spin-waits are not allowed inside a body).
     __shared__ ikf_post_mix_a_lds sa;
     __shared__ ikf_post_mix_b_lds sb;
@@ -203,7 +215,12 @@ __global__ void __launch_bounds__(IKS_NT) ikf_post_mix_k(const ikf_pm_p a) {
     // grid barrier: all blocks of the grid have published their partials (ikf_pm_coresident checks co-residency)
     if (threadIdx.x == 0) {
         __hip_atomic_fetch_add(&ikf_pm_arr, 1u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+        const unsigned long long t0 = (unsigned long long) wall_clock64();
         while (__hip_atomic_load(&ikf_pm_arr, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT) < (unsigned int) (vb.gx * vb.gy)) {
+            if ((unsigned long long) wall_clock64() - t0 > IKF_SPIN_TICKS) {
+                __hip_atomic_fetch_add(&ikf_spin_timeouts, 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+                break;
+            }
             __builtin_amdgcn_s_sleep(1);
         }
     }
@@ -215,12 +232,14 @@ __global__ void __launch_bounds__(IKS_NT) ikf_post_mix_k(const ikf_pm_p a) {
 // T > IKS_PF_MIN_T post mix in two launches (the kernel boundary is the grid barrier): no spin, no co-residency
 // requirement. Body A and body B of ikf_post_mix_k, one block per (slice, token) as in ikf_post_mix_k.
 __global__ void __launch_bounds__(IKS_NT) ikf_post_mix_sa_k(const ikf_pm_p a) {
+    IKF_KST_GUARD(IKF_KST_POST_MIX_SA);
     __shared__ ikf_post_mix_a_lds sa;
     ikf_post_mix_a_body(a, rfp_vb_hw(), sa);
 }
 
 // IKF_PM_SB_PLAIN=1: body B with plain (pipelined) partial loads; the kernel boundary makes them coherent. Same bits.
 __global__ void __launch_bounds__(IKS_NT) ikf_post_mix_sb_k(const ikf_pm_p a) {
+    IKF_KST_GUARD(IKF_KST_POST_MIX_SB);
     __shared__ ikf_post_mix_b_lds sb;
     ikf_post_mix_b_body<true>(a, rfp_vb_hw(), sb);
 }
@@ -311,10 +330,27 @@ __global__ void __launch_bounds__(IKS_NT) ikf_mixo_k(const ikf_mix_in base) {
     ikf_mixo_body(base, rfp_vb_hw(), s);
 }
 
-template <int KM>
+template <int KM, int NQ = IKS_MAXQ>
 __global__ void __launch_bounds__(IKS_NT) ikf_mix_pf_k(const ikf_mix_in base) {
     __shared__ ikf_mix_pf_lds s;
-    ikf_mix_pf_body<KM>(base, rfp_vb_hw(), s);
+    ikf_mix_pf_body<KM, NQ>(base, rfp_vb_hw(), s);
+}
+template <int KM4>
+__global__ void __launch_bounds__(IKS_NT) ikf_mix_pf4_k(const ikf_mix_in base) {
+    __shared__ ikf_mix_pf_lds s;
+    ikf_mix_pf4_body<KM4>(base, rfp_vb_hw(), s);
+}
+// all row pointers of the mix 16-byte aligned with D % 4 == 0 (the float4 prefill mix)
+static bool ikf_mix_al16(const ikf_mix_in & b) {
+    if (b.D % 4 != 0) return false;
+    auto ok = [](const void * p) { return ((uintptr_t) p & 15) == 0; };
+    auto okp = [](const void * p) { return ((uintptr_t) p & 14) == 0; };   // pair: bit 0 = the bf16 tag (G97)
+    for (int i = 0; i < b.ns; ++i) if (!ok(b.s[i])) return false;
+    for (int j = 0; j < b.nq; ++j) {
+        if (!ok(b.q[j]) || (b.msg[j] && !ok(b.msg[j])) || (b.mo[j] && !ok(b.mo[j])) || (b.no[j] && !okp(b.no[j])) ||
+            (b.pair[j] && !okp(b.pair[j])) || (b.nw[j] && !ok(b.nw[j]))) return false;
+    }
+    return true;
 }
 
 __global__ void __launch_bounds__(IKS_NT)
@@ -349,6 +385,7 @@ ikf_router1_k(const ikf_router_args a) {
 #define IKS_RT_TB 4
 __device__ unsigned int ikf_rt_tile_ctr[IKF_MAX_CHUNK];
 __global__ void __launch_bounds__(IKS_NT) ikf_router2_k(const ikf_router_args a, int T) {
+    IKF_KST_GUARD(IKF_KST_ROUTER2);
     __shared__ float4 xs[IKS_RT_TB][32 * IKS_RT_B];
     __shared__ int s_last;
     const int E = a.E, K = a.K, D4 = a.D >> 2;
@@ -500,9 +537,21 @@ static bool ikf_mix_launch(const ikf_mix_in & b, int T, int D, hipStream_t st) {
         ikf_mix_k<<<dim3((unsigned int) ((D / 4 + IKS_SL4 - 1) / IKS_SL4), T), IKS_NT, 0, st>>>(b);
     } else if (ikf_mix_pf_route(T)) {
         const int KM = (D + IKS_NT - 1) / IKS_NT;   // channels per thread (D <= IKS_MIX_MAXD -> KM <= 12)
+        static const bool pf4 = [] { const char * e = getenv("IKF_MIX_PF4"); return e && atoi(e) == 1; }();   // G61: no faster (337 vs 339 us), off
+        const int KM4 = (D / 4 + IKS_NT - 1) / IKS_NT;   // float4 groups per thread
+        if (pf4 && KM4 <= 3 && ikf_mix_al16(b)) {
+            if (KM4 <= 1)      ikf_mix_pf4_k<1><<<T, IKS_NT, 0, st>>>(b);
+            else if (KM4 <= 2) ikf_mix_pf4_k<2><<<T, IKS_NT, 0, st>>>(b);
+            else               ikf_mix_pf4_k<3><<<T, IKS_NT, 0, st>>>(b);
+            return hipGetLastError() == hipSuccess;
+        }
         if (KM <= 3)      ikf_mix_pf_k<3><<<T, IKS_NT, 0, st>>>(b);
         else if (KM <= 6) ikf_mix_pf_k<6><<<T, IKS_NT, 0, st>>>(b);
-        else if (KM <= 9) ikf_mix_pf_k<9><<<T, IKS_NT, 0, st>>>(b);
+        else if (KM <= 9) {   // G80: the query count at compile time for the common shapes (D 2304)
+            if (b.nq <= 1)      ikf_mix_pf_k<9, 1><<<T, IKS_NT, 0, st>>>(b);
+            else if (b.nq <= 3) ikf_mix_pf_k<9, 3><<<T, IKS_NT, 0, st>>>(b);
+            else                ikf_mix_pf_k<9><<<T, IKS_NT, 0, st>>>(b);
+        }
         else              ikf_mix_pf_k<12><<<T, IKS_NT, 0, st>>>(b);
     } else {
         ikf_mixp_k<<<dim3(ikf_nslice(D), T), IKS_NT, 0, st>>>(b);
@@ -514,10 +563,13 @@ static bool ikf_mix_launch(const ikf_mix_in & b, int T, int D, hipStream_t st) {
 // Grid-barrier kernels (ikf_post_mix_k) are safe only if every block is resident at once: nb <= CU count (each CU
 // holds at least one block of this kernel: 256 threads, ~5 KB LDS). Blocks spin until all nb have arrived.
 static bool ikf_pm_coresident(unsigned int nb) {
-    static int cap = 0;   // co-resident blocks of ikf_post_mix_k (CUs x active blocks per CU)
+    // per device: co-resident blocks of ikf_post_mix_k (CUs x active blocks per CU) of the current device
+    static int cap_tab[RFP_DEV_SLOTS] = {};
+    const int dv = rfp_dev_slot();
+    if (dv < 0) return false;
+    int & cap = cap_tab[dv];
     if (cap == 0) {
-        int dev = 0, n = 0, per = 0;
-        if (hipGetDevice(&dev) != hipSuccess) return false;
+        int dev = dv, n = 0, per = 0;
         if (hipDeviceGetAttribute(&n, hipDeviceAttributeMultiprocessorCount, dev) != hipSuccess) return false;
         if (hipOccupancyMaxActiveBlocksPerMultiprocessor(&per, ikf_post_mix_k, IKS_NT, 0) != hipSuccess || per < 1) per = 1;
         cap = n * per;
@@ -530,12 +582,26 @@ static bool ikf_pm_coresident(unsigned int nb) {
 // per SIMD lane file, 16 waves per SIMD, 4 SIMDs per multiprocessor (HIP reports WGPs on gfx12), LDS per
 // multiprocessor, HIP occupancy as upper bound. Unknown arch or query failure: 0 (two launches). IKF_PM_ONE_LOG=1 prints
 // the computed numbers once to stderr.
+// IKF_PIPE_SPLIT: two engines may share a card. The spin barrier of ikf_post_mix_k waits for every block of its grid, and a
+// co-resident kernel of the other engine can keep blocks from running, so the split path always takes the two-launch form.
+static bool ikf_pm_nospin_split() {
+    static const bool v = [] { const char * e = getenv("IKF_PIPE_SPLIT"); return e != nullptr; }();
+    return v;
+}
+
 static bool ikf_pm_one_on() {
     static const bool v = [] { const char * e = getenv("IKF_PM_ONE"); return e && atoi(e) == 1; }();
     return v;
 }
 static unsigned int ikf_pm_one_capacity() {
-    static const unsigned int cap = [] {
+    // per device (CU count and occupancy are the device's own): computed on the first call on each device
+    static unsigned int cap_tab[RFP_DEV_SLOTS] = {};
+    static bool done_tab[RFP_DEV_SLOTS] = {};
+    const int dv = rfp_dev_slot();
+    if (dv < 0) return 0u;
+    if (done_tab[dv]) return cap_tab[dv];
+    done_tab[dv] = true;
+    cap_tab[dv] = [] {
         int dev = 0, per = 0;
         hipDeviceProp_t pr;
         hipFuncAttributes fa;
@@ -562,7 +628,7 @@ static unsigned int ikf_pm_one_capacity() {
         }
         return total;
     }();
-    return cap;
+    return cap_tab[dv];
 }
 static bool ikf_pm_one_resident(unsigned int nb) {
     return nb > 0 && nb <= ikf_pm_one_capacity();
@@ -702,12 +768,13 @@ static bool ikf_post_mix_impl(const float * x, const float * conv_w, float * con
         ikf_post_mix_1blk_k<<<1, IKS_NT, 0, st>>>(p, (int) ikf_nslice(D), T);
         return hipGetLastError() == hipSuccess;
     }
-    if (ikf_pm_one_on() && ikf_pm_one_resident((unsigned int) (ikf_nslice(D) * T))) {
-        // IKF_PM_ONE: one launch, grid barrier inside (every block of the grid is resident by ikf_pm_one_capacity)
+    if (ikf_pm_one_on() && !ikf_pm_nospin_split() && ikf_pm_one_resident((unsigned int) (ikf_nslice(D) * T))) {
+        // IKF_PM_ONE: one launch, grid barrier inside (every block of the grid is resident by ikf_pm_one_capacity).
+        // Not with IKF_PIPE_SPLIT (two engines may share a card: the spin would wait on the other engine's blocks).
         ikf_post_mix_k<<<dim3(ikf_nslice(D), T), IKS_NT, 0, st>>>(p);
         return hipGetLastError() == hipSuccess;
     }
-    if (ikf_pm_one_on() || T > IKS_PF_MIN_T) {
+    if (ikf_pm_one_on() || T > IKS_PF_MIN_T || ikf_pm_nospin_split()) {
         // the spin barrier needs all nslice*T blocks resident: not guaranteed at T > 16 (nb up to 9*32 = 288 blocks,
         // more than the occupancy check was run for), a non-resident block hangs the first wave. Two launches instead.
         // IKF_PM_ONE: the same when the grid is not resident (the old per-CU estimate is not used there).
@@ -734,9 +801,16 @@ bool ikf_post_mix_ms(const float * x, const float * conv_w, float * conv_state, 
 }
 
 // IKF_WO_PMA: device address of ikf_pm_wo_part (this TU's copy), for the WO epilogue (rfp-gemv.cu)
+// per device: the address of ikf_pm_wo_part on the current device (a cached address of another device faults)
 extern "C" float * ikf_pm_wo_part_addr() {
-    static float * addr = [] { void * p = nullptr; hipGetSymbolAddress(&p, HIP_SYMBOL(ikf_pm_wo_part)); return (float *) p; }();
-    return addr;
+    static float * addr_tab[RFP_DEV_SLOTS] = {};
+    const int dv = rfp_dev_slot();
+    if (dv < 0) return nullptr;
+    if (!addr_tab[dv]) {
+        void * p = nullptr;
+        if (hipGetSymbolAddress(&p, HIP_SYMBOL(ikf_pm_wo_part)) == hipSuccess) addr_tab[dv] = (float *) p;
+    }
+    return addr_tab[dv];
 }
 
 // IKF_WO_PMA: the WO GEMV (y = x, one segment) and the post conv + mix in two launches: rfp_gemv_wmma_pm (GEMV, body A per
@@ -752,7 +826,8 @@ extern "C" int rfp_gemv_wmma_qkvprep(const void * segs, int n_seg, int T, const 
 // caller then runs ikf_gemv_multi + ikf_attn_prep).
 extern "C" int ikf_qkv_prep(const ikf_seg * segs, int n_seg, const int * base, const int * rpr, int T,
                             const struct ikf_attn_prep_args * a, hipStream_t st) {
-    if (IK_REC || !segs || !a || T < 17 || T > 32 || T > IKF_MS_T || !a->ms) return -1;
+    // KV spill (c1 > 0): this variant writes the KV rows itself and does not route them; refuse (caller: ikf_attn_prep)
+    if (IK_REC || !segs || !a || a->c1 > 0 || T < 17 || T > 32 || T > IKF_MS_T || !a->ms) return -1;
     if (!a->q || !a->k || !a->v || !a->r || !a->k_conv_w || !a->v_conv_w || !a->q_clip_w || !a->rel_clip_w ||
         !a->conv_state || !a->k_cache || !a->v_cache || !a->pos || !a->q_out || !a->r_out) return -1;
     if (!a->is_swa && (!a->kdyn || !a->vdyn)) return -1;
@@ -917,6 +992,104 @@ bool ikf_ctrl_blend(const float * cur, const float * msg, const float * gain, co
     return hipGetLastError() == hipSuccess;
 }
 
+// ---- IKF_CTRL_GFO (prefill): gain / forget GEMMs (K = 64, bf16 WMMA in k order 0..63 from zero, the rocBLAS
+// MT16x16x32 one-wave order) fused with the blend: o = cur - tanh(forget) cur + tanh(gain) msg written once (no GA / GF
+// round trip), then the unchanged row norm reads o (ikf_ctrl_blend_pf_k<KQ, true>). Rows r of [nc * rows_per_w]: weights
+// of controller r / rows_per_w. Block: 16 * NG tokens x all D channels; wave w: channel tiles w, w + 8, ...
+typedef short ikg_s8 __attribute__((ext_vector_type(8)));
+typedef float ikg_f8 __attribute__((ext_vector_type(8)));
+struct ikf_gfo_w { const uint16_t * g[3]; const uint16_t * f[3]; };
+template <int NG>
+__global__ void __launch_bounds__(256) ikf_ctrl_gfo_k(const uint16_t * __restrict__ gt, int gt_ld, ikf_gfo_w w,
+                                                      const float * __restrict__ cur, const float * __restrict__ msg,
+                                                      float * __restrict__ o, int rows, int rows_per_w, int D) {
+    const int tid = threadIdx.x, wave = tid >> 5, lane = tid & 31, r = lane & 15, h = lane >> 4;
+    // blocks tile each controller's rows separately (a block never straddles two controllers): nbt blocks per controller
+    const int per = rows_per_w > 0 ? rows_per_w : rows, nbt = (per + 16 * NG - 1) / (16 * NG);
+    const int j = (int) blockIdx.x / nbt;
+    const int r0 = j * per + ((int) blockIdx.x % nbt) * 16 * NG;
+    rows = j * per + per < rows ? j * per + per : rows;   // row limit of this block's controller
+    const uint16_t * __restrict__ Wg = w.g[j];
+    const uint16_t * __restrict__ Wf = w.f[j];
+    ikg_s8 xb[NG][4];
+    bool ok[NG];
+#pragma unroll
+    for (int n = 0; n < NG; ++n) {
+        const int tr = r0 + 16 * n + r;
+        ok[n] = tr < rows;
+#pragma unroll
+        for (int s = 0; s < 4; ++s) {
+            const uint4 v = ok[n] ? *reinterpret_cast<const uint4 *>(gt + (size_t) tr * gt_ld + 16 * s + 8 * h) : make_uint4(0, 0, 0, 0);
+            xb[n][s] = __builtin_bit_cast(ikg_s8, v);
+        }
+    }
+    for (int ct = wave; ct < D / 16; ct += 8) {
+        const int c = ct * 16 + r;   // A row: output channel c, k 16 s + 8 h + [0, 8)
+        ikg_s8 ag[4], af[4];
+#pragma unroll
+        for (int s = 0; s < 4; ++s) {
+            ag[s] = __builtin_bit_cast(ikg_s8, *reinterpret_cast<const uint4 *>(Wg + (size_t) c * 64 + 16 * s + 8 * h));
+            af[s] = __builtin_bit_cast(ikg_s8, *reinterpret_cast<const uint4 *>(Wf + (size_t) c * 64 + 16 * s + 8 * h));
+        }
+#pragma unroll
+        for (int n = 0; n < NG; ++n) {
+            ikg_f8 dg, df;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) { dg[i] = 0.0f; df[i] = 0.0f; }
+#pragma unroll
+            for (int s = 0; s < 4; ++s) {
+                dg = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(ag[s], xb[n][s], dg);
+                df = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(af[s], xb[n][s], df);
+            }
+            if (!ok[n]) continue;
+            // D: lane (r, h) holds channels ct * 16 + 8 h + i of token r0 + 16 n + r
+            const size_t base = (size_t) (r0 + 16 * n + r) * D + ct * 16 + 8 * h;
+            const float4 * c4 = reinterpret_cast<const float4 *>(cur + base);
+            const float4 * m4 = reinterpret_cast<const float4 *>(msg + base);
+            float4 * o4 = reinterpret_cast<float4 *>(o + base);
+#pragma unroll
+            for (int q = 0; q < 2; ++q) {
+                const float4 cc = c4[q], m = m4[q];
+                const float4 g = make_float4(dg[4 * q], dg[4 * q + 1], dg[4 * q + 2], dg[4 * q + 3]);
+                const float4 f = make_float4(df[4 * q], df[4 * q + 1], df[4 * q + 2], df[4 * q + 3]);
+                float4 y;
+                y.x = cc.x - tanhf(f.x) * cc.x + tanhf(g.x) * m.x;
+                y.y = cc.y - tanhf(f.y) * cc.y + tanhf(g.y) * m.y;
+                y.z = cc.z - tanhf(f.z) * cc.z + tanhf(g.z) * m.z;
+                y.w = cc.w - tanhf(f.w) * cc.w + tanhf(g.w) * m.w;
+                o4[q] = y;
+            }
+        }
+    }
+}
+
+// gt16: bf16 [rows][gt_ld] (K = 64 used); wg / wf: bf16 [D][64] per controller (nc of them, controller of row r =
+// r / rows_per_w, rows_per_w = 0: one). o: [rows][D] scratch for the blended rows. Then the norm into normed with
+// nw0..nw2 / rows_per_j exactly as ikf_blend_pf_launch (out optional: o is copied there by the norm pass).
+bool ikf_ctrl_gfo(const uint16_t * gt16, int gt_ld, const uint16_t * const * wg, const uint16_t * const * wf, int nc,
+                  const float * cur, const float * msg, float * o, const float * nw0, const float * nw1, const float * nw2,
+                  float * normed, float eps, int rows, int rows_per_w, int rows_per_j, int D, hipStream_t st) {
+#define GFO_NO(c) do { (void) (c); return false; } while (0)   // declined: the caller runs the gain/forget GEMMs
+    if (IK_REC || !gt16 || !wg || !wf || nc < 1 || nc > 3 || !cur || !msg || !o || !normed) GFO_NO("args");
+    if (rows <= IKS_PF_MIN_T || (D % 16) != 0 || D > 4096 || gt_ld < 64 || (gt_ld % 8) != 0) GFO_NO("shape");
+    static const int ng = [] { const char * e = getenv("IKF_CTRL_GFO_NG"); return e ? atoi(e) : 2; }();
+    const int tb = 16 * (ng == 1 ? 1 : 2);
+    if (rows_per_w < 0 || (rows_per_w > 0 && rows != nc * rows_per_w)) GFO_NO("rpw");
+    ikf_gfo_w w{};
+    for (int i = 0; i < 3; ++i) { w.g[i] = wg[i < nc ? i : 0]; w.f[i] = wf[i < nc ? i : 0]; if (!w.g[i] || !w.f[i]) GFO_NO("w"); }
+    const int per = rows_per_w > 0 ? rows_per_w : rows;
+    const unsigned int nb = (unsigned int) ((rows_per_w > 0 ? nc : 1) * ((per + tb - 1) / tb));
+    if (ng == 1) ikf_ctrl_gfo_k<1><<<nb, 256, 0, st>>>(gt16, gt_ld, w, cur, msg, o, rows, rows_per_w, D);
+    else         ikf_ctrl_gfo_k<2><<<nb, 256, 0, st>>>(gt16, gt_ld, w, cur, msg, o, rows, rows_per_w, D);
+    if (hipError_t e = hipGetLastError(); e != hipSuccess) { fprintf(stderr, "ikf_ctrl_gfo: gfo launch %s\n", hipGetErrorString(e)); return false; }
+    const int KQ = (D / 4 + IKS_NT - 1) / IKS_NT;
+    if (KQ <= 1)      ikf_ctrl_blend_pf_k<1, true><<<rows, IKS_NT, 0, st>>>(o, nullptr, nullptr, nullptr, nullptr, nw0, nw1, nw2, normed, eps, D, rows_per_j);
+    else if (KQ == 2) ikf_ctrl_blend_pf_k<2, true><<<rows, IKS_NT, 0, st>>>(o, nullptr, nullptr, nullptr, nullptr, nw0, nw1, nw2, normed, eps, D, rows_per_j);
+    else if (KQ == 3) ikf_ctrl_blend_pf_k<3, true><<<rows, IKS_NT, 0, st>>>(o, nullptr, nullptr, nullptr, nullptr, nw0, nw1, nw2, normed, eps, D, rows_per_j);
+    else              ikf_ctrl_blend_pf_k<4, true><<<rows, IKS_NT, 0, st>>>(o, nullptr, nullptr, nullptr, nullptr, nw0, nw1, nw2, normed, eps, D, rows_per_j);
+    return hipGetLastError() == hipSuccess;
+}
+
 // rows = 3*T stacked [3][T][D]; row r uses norm_w[r / T]. normed required, out optional.
 bool ikf_ctrl_blend3(const float * cur, const float * msg, const float * gain, const float * forget, float * out,
                      const float * const * norm_w, float * normed, float eps, int T, int D, hipStream_t st) {
@@ -991,7 +1164,12 @@ __device__ __forceinline__ void ikcf_barrier(unsigned int * ctr) {
     __syncthreads();
     if (threadIdx.x == 0) {
         __hip_atomic_fetch_add(&ctr[0], 1u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+        const unsigned long long t0 = (unsigned long long) wall_clock64();
         while (__hip_atomic_load(&ctr[0], __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT) < (unsigned int) IKCF_G) {
+            if ((unsigned long long) wall_clock64() - t0 > IKF_SPIN_TICKS) {
+                __hip_atomic_fetch_add(&ikf_spin_timeouts, 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+                break;
+            }
             __builtin_amdgcn_s_sleep(1);
         }
         if (__hip_atomic_fetch_add(&ctr[1], 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT) == (unsigned int) IKCF_G - 1) {
@@ -1140,11 +1318,15 @@ __global__ void __launch_bounds__(IKCF_NT) ikf_ctrl_fused_k(const ikf_cf_p a) {
 }
 
 static bool ikcf_coresident(size_t lds) {
-    static int cap = 0;
-    static size_t cap_lds = 0;
+    // per device: the cap and the lds it was computed for
+    static int cap_tab[RFP_DEV_SLOTS] = {};
+    static size_t cap_lds_tab[RFP_DEV_SLOTS] = {};
+    const int dv = rfp_dev_slot();
+    if (dv < 0) return false;
+    int & cap = cap_tab[dv];
+    size_t & cap_lds = cap_lds_tab[dv];
     if (cap == 0 || cap_lds != lds) {
-        int dev = 0, n = 0, per = 0;
-        if (hipGetDevice(&dev) != hipSuccess) return false;
+        int dev = dv, n = 0, per = 0;
         if (hipDeviceGetAttribute(&n, hipDeviceAttributeMultiprocessorCount, dev) != hipSuccess) return false;
         if (hipOccupancyMaxActiveBlocksPerMultiprocessor(&per, ikf_ctrl_fused_k<IKF_W_ML8>, IKCF_NT, lds) != hipSuccess || per < 1) per = 1;
         cap = n * per;
@@ -1392,9 +1574,11 @@ template <int SC>
 __global__ void __launch_bounds__(256) ikf_kv_quant_k(const float * __restrict__ kv_tmp, const int32_t * __restrict__ pos,
                                                       const uint8_t * __restrict__ lut_k, const uint8_t * __restrict__ lut_v,
                                                       uint8_t * __restrict__ kc, uint8_t * __restrict__ vc,
-                                                      int C, int cap, int is_swa, const int32_t * __restrict__ ms) {
+                                                      int C, int cap, int is_swa, const int32_t * __restrict__ ms,
+                                                      int c1, uint8_t * __restrict__ kc_hi, uint8_t * __restrict__ vc_hi,
+                                                      int cap_hi) {
     __shared__ ikf_kv_quant_lds<SC> s;
-    const ikf_kv_quant_args a = {kv_tmp, pos, lut_k, lut_v, kc, vc, C, cap, is_swa, ms};
+    const ikf_kv_quant_args a = {kv_tmp, pos, lut_k, lut_v, kc, vc, C, cap, is_swa, ms, c1, kc_hi, vc_hi, cap_hi};
     ikf_kv_quant_body<SC>(a, rfp_vb_hw(), s);
 }
 
@@ -1416,6 +1600,9 @@ bool ikf_attn_prep(const struct ikf_attn_prep_args * a, int T, hipStream_t st) {
     const size_t shm = (size_t) 2 * a->hd * (a->L - 1) * sizeof(float);
     if (shm > IKS_PREP_SN * sizeof(float)) return false;   // ikf_attn_prep_lds bound
     if (a->ms && T > IKF_MS_T) return false;   // multi-sequence tables are decode-size only
+    // KV spill (c1 > 0, full layers): ml8_4 only (bf16 rows are not routed), hi buffers required, not recorded
+    if (a->c1 > 0 && !a->is_swa && (a->kv_fmt != IKF_KV_ML8_4 || !a->k_hi_cache || !a->v_hi_cache || a->cap_hi <= 0 || IK_REC))
+        return false;
     if (IK_REC) {
         if (T > IKS_PF_MIN_T || a->cs) return false;   // prefill shapes are not recorded; CSFOLD is not recorded
         const size_t NHs = (size_t) a->n_head, NRs = (size_t) a->n_rel, Cs = (size_t) C, Ts = (size_t) T;
@@ -1451,20 +1638,29 @@ bool ikf_attn_prep(const struct ikf_attn_prep_args * a, int T, hipStream_t st) {
         const int items = T * (a->n_head + a->n_head_kv);
         ikf_attn_prep_pf_k<<<(items + IKS_NW - 1) / IKS_NW, IKS_NT, 0, st>>>(*a, T);
     } else {
+        // IKF_GRID_PAD=1: a dispatch of ~64000..65536 work-items costs +13 us on the R9700 and +75 us on the RX 9070 XT
+        // (tests/test-xdev-ovh-bench, 2026-11-25; e.g. TP 16 roles x T 16 x 256, single 32 x T 8 x 256): one extra block
+        // (returns at once, the body never sees it) moves the grid past the window. Same math.
+        static const bool grid_pad = [] { const char * e = getenv("IKF_GRID_PAD"); return e && atoi(e) == 1; }();
+        unsigned int gx = (unsigned int) (a->n_head + a->n_head_kv);
+        const size_t wi = (size_t) gx * T * IKS_NT;
+        if (grid_pad && wi > 64000 && wi <= 65536) gx += 1;
         if (a->kv_fmt == IKF_KV_ML8_4 && a->kv_sc == 2 && a->hd == 128 && ikf_kvq_fuse_on()) {
-            ikf_attn_prep_fq_k<<<dim3(a->n_head + a->n_head_kv, T), IKS_NT, 0, st>>>(*a);
+            ikf_attn_prep_fq_k<<<dim3(gx, T), IKS_NT, 0, st>>>(*a);
             return hipGetLastError() == hipSuccess;   // quantized in place: no kv_tmp, no ikf_kv_quant_k launch
         }
-        ikf_attn_prep_k<<<dim3(a->n_head + a->n_head_kv, T), IKS_NT, 0, st>>>(*a);
+        ikf_attn_prep_k<<<dim3(gx, T), IKS_NT, 0, st>>>(*a);
     }
     if (a->kv_fmt == IKF_KV_ML8_4) {
         const dim3 qgrid(2 * (C / 256), T);
         if (a->kv_sc == 1)
             ikf_kv_quant_k<1><<<qgrid, 256, 0, st>>>(a->kv_tmp, a->pos, a->k_lut, a->v_lut, (uint8_t *) a->k_cache,
-                                                     (uint8_t *) a->v_cache, C, a->cap, a->is_swa, a->ms);
+                                                     (uint8_t *) a->v_cache, C, a->cap, a->is_swa, a->ms,
+                                                     a->c1, (uint8_t *) a->k_hi_cache, (uint8_t *) a->v_hi_cache, a->cap_hi);
         else
             ikf_kv_quant_k<2><<<qgrid, 256, 0, st>>>(a->kv_tmp, a->pos, a->k_lut, a->v_lut, (uint8_t *) a->k_cache,
-                                                     (uint8_t *) a->v_cache, C, a->cap, a->is_swa, a->ms);
+                                                     (uint8_t *) a->v_cache, C, a->cap, a->is_swa, a->ms,
+                                                     a->c1, (uint8_t *) a->k_hi_cache, (uint8_t *) a->v_hi_cache, a->cap_hi);
     }
     return hipGetLastError() == hipSuccess;
 }
@@ -1578,7 +1774,163 @@ bool ikf_route(const float * logits, const float * bias, int n_expert, int k, fl
     return hipGetLastError() == hipSuccess;
 }
 
+// Prefill route (IKF_ROUTE_WAVE, default 1 once measured): one WAVE per token, 8 tokens per block, ikf_route_wave_packed
+// (bit-identical ids / probabilities / weights to ikf_route_body's block-per-token route, no block barriers).
+__global__ void __launch_bounds__(IKS_NT) ikf_route_pf_k(const float * __restrict__ logits, const float * __restrict__ bias,
+                                                         int E, int K, float wscale, int32_t * __restrict__ ids,
+                                                         float * __restrict__ w, const uint8_t * gu, int64_t gue,
+                                                         const uint8_t * dn, int64_t dne, const uint8_t ** __restrict__ gu_ptr,
+                                                         const uint8_t ** __restrict__ dn_ptr, int T) {
+    const int lane = threadIdx.x & 31, wv = threadIdx.x >> 5;
+    const int t = blockIdx.x * IKS_NW + wv;
+    if (t >= T) return;
+    ikf_route_wave_packed(logits + (size_t) t * E, bias, E, K, wscale, ids + (size_t) t * K, w + (size_t) t * K, gu, gue, dn, dne,
+                          gu_ptr + (size_t) t * K, dn_ptr + (size_t) t * K, lane);
+}
+
+// Prefill router (T > 16, IKF_ROUTER_PF=1; default OFF: measured 1355 / 1020 us vs 109 / 194 us for SGEMM + route at T 1024): logits = gate . x and the route in ONE launch (replaces the F32 SGEMM, its
+// split-K reduce and ikf_route_k). Block = IKF_RPF_TB tokens x all E experts (E <= 128). D is streamed in IKF_RPF_KC-column
+// slabs through LDS: x [TB][KC] and the gate transposed [KC][E] (conflict-free reads: consecutive threads = consecutive
+// experts). Thread: expert e = tid % E, token group tid / E (TB / (NT / E) tokens). The logits go to LDS and to the logits
+// output; then wave w routes tokens w, w + 8, ... with ikf_route_wave_packed (same selection / weights as the other routers).
+// Only the summation order of the logits differs from the SGEMM.
+#define IKF_RPF_TB 16
+#define IKF_RPF_KC 64
+__global__ void __launch_bounds__(IKS_NT) ikf_router_pf_k(const ikf_router_args a, int T) {
+    __shared__ float xs[IKF_RPF_TB][IKF_RPF_KC];
+    __shared__ float gs[IKF_RPF_KC][128 + 1];   // +1: the transposed stores spread over banks
+    __shared__ float lg[IKF_RPF_TB][128];
+    const int E = a.E, D = a.D, tid = threadIdx.x;
+    const int t0 = blockIdx.x * IKF_RPF_TB;
+    const int ng = IKS_NT / E;                    // token groups (2 for E = 128)
+    const int e = tid % E, g = tid / E;
+    const int tpg = IKF_RPF_TB / ng;              // tokens per thread
+    float acc[IKF_RPF_TB];
+#pragma unroll
+    for (int i = 0; i < IKF_RPF_TB; ++i) acc[i] = 0.0f;
+    for (int d0 = 0; d0 < D; d0 += IKF_RPF_KC) {
+        // gate slab: E rows x KC columns (float4 loads, row-major in global), stored transposed
+        for (int i = tid; i < E * (IKF_RPF_KC / 4); i += IKS_NT) {
+            const int r = i / (IKF_RPF_KC / 4), c4 = i % (IKF_RPF_KC / 4), d = d0 + 4 * c4;
+            float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
+            if (d + 3 < D) v = *reinterpret_cast<const float4 *>(a.gate + (size_t) r * D + d);
+            gs[4 * c4 + 0][r] = v.x; gs[4 * c4 + 1][r] = v.y; gs[4 * c4 + 2][r] = v.z; gs[4 * c4 + 3][r] = v.w;
+        }
+        for (int i = tid; i < IKF_RPF_TB * (IKF_RPF_KC / 4); i += IKS_NT) {
+            const int r = i / (IKF_RPF_KC / 4), c4 = i % (IKF_RPF_KC / 4), d = d0 + 4 * c4;
+            float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
+            if (t0 + r < T && d + 3 < D) v = *reinterpret_cast<const float4 *>(a.x + (size_t) (t0 + r) * D + d);
+            *reinterpret_cast<float4 *>(&xs[r][4 * c4]) = v;
+        }
+        __syncthreads();
+        if (g < ng) {
+#pragma unroll 8
+            for (int kk = 0; kk < IKF_RPF_KC; ++kk) {
+                const float gv = gs[kk][e];
+#pragma unroll
+                for (int i = 0; i < IKF_RPF_TB; ++i) {
+                    if (i < tpg) acc[i] = fmaf(gv, xs[g * tpg + i][kk], acc[i]);
+                }
+            }
+        }
+        __syncthreads();
+    }
+    if (g < ng) {
+#pragma unroll
+        for (int i = 0; i < IKF_RPF_TB; ++i) {
+            if (i < tpg) {
+                const int tt = g * tpg + i;
+                lg[tt][e] = acc[i];
+                if (t0 + tt < T) a.logits[(size_t) (t0 + tt) * E + e] = acc[i];
+            }
+        }
+    }
+    __syncthreads();
+    const int lane = tid & 31, w = tid >> 5;
+    for (int tt = w; tt < IKF_RPF_TB; tt += IKS_NW) {
+        const int t = t0 + tt;
+        if (t >= T) break;
+        ikf_route_wave_packed(&lg[tt][0], a.bias, E, a.K, a.wscale, a.ids + (size_t) t * a.K, a.w + (size_t) t * a.K, a.gu, a.gue,
+                              a.dn, a.dne, a.gu_ptr + (size_t) t * a.K, a.dn_ptr + (size_t) t * a.K, lane);
+    }
+}
+
 // IKF_ROUTER_T32=1: T <= 32 takes the router1 path (one launch, no prefill route). Default: T <= IKS_PF_MIN_T.
+// Router logits for prefill (n_expert == 128): logits[t][e] = sum_k gate[e][k] * x[t][k], one FMA chain per output in
+// k order from 0 (the rocBLAS SGEMM order: no split-K). rocBLAS picks a 256x128 tile = T/128 workgroups (16 at T 2048);
+// here a block owns TB tokens x all 128 experts (x read once), T/TB blocks. Thread: TB/8 tokens x 4 experts (e + 32 j).
+template <int TB>
+__global__ void __launch_bounds__(256) ikf_router_gemm_k(const float * __restrict__ gate, const float * __restrict__ x,
+                                                         float * __restrict__ logits, int T, int D) {
+    constexpr int KC = 32, LS = KC + 4, TP = TB / 8;
+    __shared__ float4 ws4[128 * LS / 4];
+    __shared__ float4 xs4[TB * LS / 4];
+    const int tid = threadIdx.x, t0 = blockIdx.x * TB;
+    const int tg = tid >> 5, eg = tid & 31;
+    float acc[TP][4];
+#pragma unroll
+    for (int i = 0; i < TP; ++i)
+#pragma unroll
+        for (int j = 0; j < 4; ++j) acc[i][j] = 0.0f;
+    // register prefetch: chunk k0 + KC is loaded from global while chunk k0 is computed out of LDS
+    constexpr int XR = (TB * 8 + 255) / 256;   // x float4 per thread (TB 64: 2)
+    float4 wr[4], xr[XR];
+    auto gload = [&](int k0) {
+#pragma unroll
+        for (int r = 0; r < 4; ++r) {   // 128 x 32 gate floats = 1024 float4
+            const int q = tid + 256 * r, row = q >> 3, c4 = q & 7;
+            wr[r] = reinterpret_cast<const float4 *>(gate + (size_t) row * D + k0)[c4];
+        }
+#pragma unroll
+        for (int r = 0; r < XR; ++r) {
+            const int q = tid + 256 * r, row = q >> 3, c4 = q & 7, t = t0 + row;
+            xr[r] = (q < TB * 8 && t < T) ? reinterpret_cast<const float4 *>(x + (size_t) t * D + k0)[c4]
+                                          : make_float4(0.f, 0.f, 0.f, 0.f);
+        }
+    };
+    gload(0);
+    for (int k0 = 0; k0 < D; k0 += KC) {
+#pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            const int q = tid + 256 * r;
+            ws4[(q >> 3) * (LS / 4) + (q & 7)] = wr[r];
+        }
+#pragma unroll
+        for (int r = 0; r < XR; ++r) {
+            const int q = tid + 256 * r;
+            if (q < TB * 8) xs4[(q >> 3) * (LS / 4) + (q & 7)] = xr[r];
+        }
+        __syncthreads();
+        if (k0 + KC < D) gload(k0 + KC);
+#pragma unroll
+        for (int c4 = 0; c4 < KC / 4; ++c4) {
+            float4 wv[4], xv[TP];
+#pragma unroll
+            for (int j = 0; j < 4; ++j) wv[j] = ws4[(eg + 32 * j) * (LS / 4) + c4];
+#pragma unroll
+            for (int i = 0; i < TP; ++i) xv[i] = xs4[(tg * TP + i) * (LS / 4) + c4];
+#pragma unroll
+            for (int i = 0; i < TP; ++i)
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    acc[i][j] = fmaf(wv[j].x, xv[i].x, acc[i][j]);
+                    acc[i][j] = fmaf(wv[j].y, xv[i].y, acc[i][j]);
+                    acc[i][j] = fmaf(wv[j].z, xv[i].z, acc[i][j]);
+                    acc[i][j] = fmaf(wv[j].w, xv[i].w, acc[i][j]);
+                }
+        }
+        __syncthreads();
+    }
+#pragma unroll
+    for (int i = 0; i < TP; ++i) {
+        const int t = t0 + tg * TP + i;
+        if (t < T) {
+#pragma unroll
+            for (int j = 0; j < 4; ++j) logits[(size_t) t * 128 + eg + 32 * j] = acc[i][j];
+        }
+    }
+}
+
 static int ikf_router_tmax() {
     static const int v = [] { const char * e = getenv("IKF_ROUTER_T32"); return (e && atoi(e) == 1) ? 32 : IKS_PF_MIN_T; }();
     return v;
@@ -1602,9 +1954,35 @@ bool ikf_router(const float * x, const float * gate, float * logits, const float
         ik_rec(IK_OP_ROUTER, dim3((unsigned int) (n_expert / IKS_NW), T), a, sizeof(ikf_router_lds), rw);
         return true;
     }
+    static const bool rpf = [] { const char * e = getenv("IKF_ROUTER_PF"); return e && atoi(e) == 1; }();   // G55: 12x slower than SGEMM + route, off
+    if (T > ikf_router_tmax() && rpf && n_expert <= 128 && (IKS_NT % n_expert) == 0 && (D % 4) == 0 &&
+        ((uintptr_t) x & 15) == 0 && ((uintptr_t) gate & 15) == 0) {
+        const ikf_router_args ra = { x, gate, logits, bias, n_expert, k, w_scale, ids, w, gu_packed, gu_estride, dn_packed,
+                                     dn_estride, gu_ptr, dn_ptr, D };
+        ikf_router_pf_k<<<(unsigned int) ((T + IKF_RPF_TB - 1) / IKF_RPF_TB), IKS_NT, 0, st>>>(ra, T);
+        return hipGetLastError() == hipSuccess;
+    }
     if (T > ikf_router_tmax()) {
         // prefill (W14): logits = gate . x as one F32 SGEMM (rocBLAS), then the per-token route (one block per token)
-        if (!ikf_gemm_f32(gate, n_expert, D, x, D, logits, n_expert, T, 0, st)) return false;
+        // IKF_ROUTER_GEMM: 0 rocBLAS SGEMM, 16 / 32 / 64 ikf_router_gemm_k<TB> (n_expert 128), default (-1): 32 for
+        // T <= 3072, else 64. G85: bit-identical logits to the SGEMM; T 2048 238/327 -> 157/234 us (router + route).
+        static const int rgemm_env = [] { const char * e = getenv("IKF_ROUTER_GEMM"); return e ? atoi(e) : -1; }();
+        const int rgemm = rgemm_env >= 0 ? rgemm_env : (T <= 3072 ? 32 : 64);
+        if (rgemm != 0 && n_expert == 128 && (D % 32) == 0 && ((uintptr_t) x & 15) == 0 && ((uintptr_t) gate & 15) == 0) {
+            if (rgemm == 64)      ikf_router_gemm_k<64><<<(unsigned int) ((T + 63) / 64), 256, 0, st>>>(gate, x, logits, T, D);
+            else if (rgemm == 32) ikf_router_gemm_k<32><<<(unsigned int) ((T + 31) / 32), 256, 0, st>>>(gate, x, logits, T, D);
+            else             ikf_router_gemm_k<16><<<(unsigned int) ((T + 15) / 16), 256, 0, st>>>(gate, x, logits, T, D);
+            if (hipGetLastError() != hipSuccess) return false;
+        } else if (!ikf_gemm_f32(gate, n_expert, D, x, D, logits, n_expert, T, 0, st)) {
+            return false;
+        }
+        static const bool rwave = [] { const char * e = getenv("IKF_ROUTE_WAVE"); return !e || atoi(e) != 0; }();   // G57: 107/181 -> 77/96 us, bit-identical
+        if (rwave && n_expert <= 32 * IKS_RT_EU) {
+            ikf_route_pf_k<<<(unsigned int) ((T + IKS_NW - 1) / IKS_NW), IKS_NT, 0, st>>>(logits, bias, n_expert, k, w_scale, ids, w,
+                                                                                         gu_packed, gu_estride, dn_packed, dn_estride,
+                                                                                         gu_ptr, dn_ptr, T);
+            return hipGetLastError() == hipSuccess;
+        }
         ikf_route_k<<<T, IKS_NT, 0, st>>>(logits, bias, n_expert, k, w_scale, ids, w, gu_packed, gu_estride,
                                           dn_packed, dn_estride, gu_ptr, dn_ptr);
         return hipGetLastError() == hipSuccess;
@@ -1662,3 +2040,5 @@ bool ikf_softcap(float * logits, int n, int ld, float cap, int T, hipStream_t st
     ikf_softcap_k<<<dim3((n + IKS_NT - 1) / IKS_NT, T), IKS_NT, 0, st>>>(logits, n, ld, cap);
     return hipGetLastError() == hipSuccess;
 }
+
+IKF_KST_SETTER(ikf_kst_set_small)

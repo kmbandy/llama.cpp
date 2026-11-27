@@ -33,14 +33,20 @@ constexpr size_t nvfp4r_off_g(int64_t N, int64_t K) {
     return al256(nvfp4r_off_s(N, K) + (size_t) (K / 16) * (size_t) N);
 }
 
-constexpr size_t nvfp4r_packed_bytes(int64_t N, int64_t K) {
-    return nvfp4r_shape_ok(N, K) ? al256(nvfp4r_off_g(N, K) + 4 * (size_t) N) : 0;
+constexpr size_t nvfp4r_packed_bytes(int64_t N, int64_t K, bool gs) {
+    return nvfp4r_shape_ok(N, K) ? al256(nvfp4r_off_g(N, K) + 4 * (gs ? (size_t) 1 : (size_t) N)) : 0;
+}
+
+// RDNA4_NVFP4_G_SCALAR unset or non-0: one fp32 G per expert matrix (default on; same flag as nvfp4r_gs_env in nvfp4_radiance_layout.h)
+bool nvfp4r_gs_env() {
+    static const bool on = [] { const char * e = std::getenv("RDNA4_NVFP4_G_SCALAR"); return !e || e[0] != '0'; }();
+    return on;
 }
 
 } // namespace
 
 size_t llama_nvfp4_radiance_packed_bytes(int64_t N, int64_t K) {
-    return nvfp4r_packed_bytes(N, K);
+    return nvfp4r_packed_bytes(N, K, nvfp4r_gs_env());
 }
 
 // ---- layout ----
@@ -90,6 +96,7 @@ std::map<ggml_backend_dev_t, dev_fns> g_devs;
 
 // nullptr unless buft is the default buffer of a CUDA/HIP device whose backend reports radiance support (gfx1201).
 bool device_fns_for(ggml_backend_buffer_type_t buft, dev_fns & out) {
+    buft = llama_exps_buft_inner(buft);   // IKF_TP=2 expert wrapper (ROCm0_EXPS): the device's default buffer type
     if (buft == nullptr || ggml_backend_buft_is_host(buft)) {
         return false;
     }
@@ -226,6 +233,10 @@ bool llama_nvfp4_radiance_load(ggml_tensor * t,
 
 int llama_nvfp4_radiance_selftest(bool verbose) {
     int fails = 0;
+    // Expected sizes follow the env-selected G layout (RDNA4_NVFP4_G_SCALAR: one fp32 per matrix, then 256-B alignment).
+    const bool gs_ = nvfp4r_gs_env();
+    const long long SELF_GU_P = gs_ ? 2986240LL : 2995200LL;
+    const long long SELF_DN_P = gs_ ? 1493248LL : 1502208LL;
     auto check = [&](bool ok, const char * what, long long got, long long want) {
         if (!ok) {
             ++fails;
@@ -238,10 +249,10 @@ int llama_nvfp4_radiance_selftest(bool verbose) {
     // 1) packed bytes, expanded by hand (plan 2.2):
     //    gate_up N=2304 K=2304: off_s=2654208 off_g=2985984 P=2995200 (stock 2985984 + 4N)
     //    down    N=2304 K=1152: off_s=1327104 off_g=1492992 P=1502208 (stock 1492992 + 4N)
-    check(llama_nvfp4_radiance_packed_bytes(2304, 2304) == 2995200, "packed(N=2304,K=2304) gate_up expert",
-          (long long) llama_nvfp4_radiance_packed_bytes(2304, 2304), 2995200);
-    check(llama_nvfp4_radiance_packed_bytes(2304, 1152) == 1502208, "packed(N=2304,K=1152) down expert",
-          (long long) llama_nvfp4_radiance_packed_bytes(2304, 1152), 1502208);
+    check(llama_nvfp4_radiance_packed_bytes(2304, 2304) == SELF_GU_P, "packed(N=2304,K=2304) gate_up expert",
+          (long long) llama_nvfp4_radiance_packed_bytes(2304, 2304), SELF_GU_P);
+    check(llama_nvfp4_radiance_packed_bytes(2304, 1152) == SELF_DN_P, "packed(N=2304,K=1152) down expert",
+          (long long) llama_nvfp4_radiance_packed_bytes(2304, 1152), SELF_DN_P);
     check(llama_nvfp4_radiance_packed_bytes(16, 64) == 1024, "packed(N=16,K=64) minimal shape",
           (long long) llama_nvfp4_radiance_packed_bytes(16, 64), 1024);
     // shape gate: N%16, K%64
@@ -256,17 +267,17 @@ int llama_nvfp4_radiance_selftest(bool verbose) {
     const bool ok_dn = llama_nvfp4_radiance_make_layout(1152, 2304, 128, dn);
     check(ok_gu && ok_dn, "layouts accepted for Inkling gate_up and down", ok_gu && ok_dn, 1);
     check(gu.N == 2304 && gu.K == 2304 && gu.E == 128, "gate_up: N=2304 K=2304 E=128", (long long) gu.N, 2304);
-    check(gu.nb2 == 2995200, "gate_up: nb2 = P", (long long) gu.nb2, 2995200);
+    check(gu.nb2 == SELF_GU_P, "gate_up: nb2 = P", (long long) gu.nb2, SELF_GU_P);
     check(dn.N == 2304 && dn.K == 1152 && dn.E == 128, "down: N=2304 K=1152 E=128", (long long) dn.N, 2304);
-    check(dn.nb2 == 1502208, "down: nb2 = P", (long long) dn.nb2, 1502208);
+    check(dn.nb2 == SELF_DN_P, "down: nb2 = P", (long long) dn.nb2, SELF_DN_P);
 
     // stock per-expert bytes: row_size(NVFP4, K) = (K/64)*36; packed = stock + 4N tail (padding)
     const long long stock_gu = 2304LL * (long long) ggml_row_size(GGML_TYPE_NVFP4, 2304);   // 2304 * 1296
     const long long stock_dn = 2304LL * (long long) ggml_row_size(GGML_TYPE_NVFP4, 1152);   // 2304 * 648
-    check(stock_gu == 2985984 && (long long) gu.nb2 == stock_gu + 4 * 2304,
-          "gate_up stride = stock + 4N tail", (long long) gu.nb2, stock_gu + 4 * 2304);
-    check(stock_dn == 1492992 && (long long) dn.nb2 == stock_dn + 4 * 2304,
-          "down stride = stock + 4N tail", (long long) dn.nb2, stock_dn + 4 * 2304);
+    check(stock_gu == 2985984 && (long long) gu.nb2 == stock_gu + (gs_ ? 256 : 4 * 2304),
+          "gate_up stride = stock + 4N tail", (long long) gu.nb2, stock_gu + (gs_ ? 256 : 4 * 2304));
+    check(stock_dn == 1492992 && (long long) dn.nb2 == stock_dn + (gs_ ? 256 : 4 * 2304),
+          "down stride = stock + 4N tail", (long long) dn.nb2, stock_dn + (gs_ ? 256 : 4 * 2304));
 
     // 3) apply to real ggml tensors (no allocation): flag, strides, allocation bound
     //    The CUDA buffer type reserves max(ggml_nbytes(t), ne[3]*nb[3]) for a flagged tensor (ggml-cuda.cu).
@@ -279,11 +290,11 @@ int llama_nvfp4_radiance_selftest(bool verbose) {
     t->nb[3] = (size_t) gu.E * gu.nb2;
     check((t->flags & GGML_TENSOR_FLAG_NVFP4_RADIANCE) != 0, "applied gate_up: flag set",
           (t->flags & GGML_TENSOR_FLAG_NVFP4_RADIANCE) != 0, 1);
-    check(t->nb[2] == 2995200 && t->nb[1] == stock_row && stock_row == 1296,
-          "applied gate_up: nb[2]=P, nb[1] stock row (1296)", (long long) t->nb[2], 2995200);
+    check(t->nb[2] == SELF_GU_P && t->nb[1] == stock_row && stock_row == 1296,
+          "applied gate_up: nb[2]=P, nb[1] stock row (1296)", (long long) t->nb[2], SELF_GU_P);
     check(t->nb[3] == 383385600, "applied gate_up: nb[3] = E*P = 383385600", (long long) t->nb[3], 383385600);
     const long long alloc_bound = std::max<long long>((long long) ggml_nbytes(t), (long long) t->ne[3] * (long long) t->nb[3]);
-    const long long end_last = 127LL * 2995200LL + 2995200LL;   // last expert's end (exclusive)
+    const long long end_last = 128LL * SELF_GU_P;   // last expert's end (exclusive)
     check(alloc_bound >= end_last, "applied gate_up: CUDA alloc bound covers last expert", alloc_bound, end_last);
     check(llama_nvfp4_radiance_stock_nbytes(t) == 128LL * 2304 * 1296, "stock nbytes of gate_up = 128*2304*1296",
           (long long) llama_nvfp4_radiance_stock_nbytes(t), 128LL * 2304 * 1296);

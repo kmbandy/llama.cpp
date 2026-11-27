@@ -3157,6 +3157,11 @@ static bool ggml_backend_buft_is_cuda(ggml_backend_buffer_type_t buft) {
     return buft->iface.get_name == ggml_backend_cuda_buffer_type_get_name;
 }
 
+// the default buffer type of device, or its _EXPS alias (ggml_backend_cuda_buffer_type_exps_alias): same device, same iface
+static bool ggml_cuda_buft_on_device(ggml_backend_buffer_type_t buft, int device) {
+    return ggml_backend_buft_is_cuda(buft) && ((ggml_backend_cuda_buffer_type_context *) buft->context)->device == device;
+}
+
 static ggml_backend_buffer_t ggml_backend_cuda_buffer_type_alloc_buffer(ggml_backend_buffer_type_t buft, size_t size) {
     ggml_backend_cuda_buffer_type_context * buft_ctx = (ggml_backend_cuda_buffer_type_context *)buft->context;
 
@@ -3381,6 +3386,52 @@ ggml_backend_buffer_type_t ggml_backend_cuda_buffer_type(int device) {
         return nullptr;
     }
     return &ggml_backend_cuda_buffer_types[device];
+}
+
+// IKF_TP=2 expert alias: a second buffer type on the same device with the same iface and device, named "<default>_EXPS"
+// (ROCm0_EXPS). It is a real CUDA buffer type, so the device's supports_buft and the set/get paths accept its buffers.
+ggml_backend_buffer_type_t ggml_backend_cuda_buffer_type_exps_alias(int device) {
+    static ggml_backend_buffer_type ggml_backend_cuda_exps_buffer_types[GGML_CUDA_MAX_DEVICES];
+    static std::once_flag ggml_backend_cuda_exps_buffer_type_once;
+
+    if (device < 0 || device >= ggml_backend_cuda_get_device_count()) {
+        return nullptr;
+    }
+    std::call_once(ggml_backend_cuda_exps_buffer_type_once, [] {
+        for (int i = 0; i < ggml_backend_cuda_get_device_count(); i++) {
+            ggml_backend_buffer_type_t def = ggml_backend_cuda_buffer_type(i);
+            const auto * def_ctx = (const ggml_backend_cuda_buffer_type_context *) def->context;
+            ggml_backend_cuda_exps_buffer_types[i] = {
+                /* .iface    = */ def->iface,
+                /* .device   = */ def->device,
+                /* .context  = */ new ggml_backend_cuda_buffer_type_context{i, def_ctx->name + "_EXPS"},
+            };
+        }
+    });
+    return &ggml_backend_cuda_exps_buffer_types[device];
+}
+
+// IKF_VR_DENSEBUF: the "<device>_DENSE" alias of a device's default buffer type, the same as the _EXPS alias above (same iface,
+// same device, its own name). The dense attention tensors of the TP2 device-0 shards are routed to it (llama-model-loader.cpp).
+ggml_backend_buffer_type_t ggml_backend_cuda_buffer_type_dense_alias(int device) {
+    static ggml_backend_buffer_type ggml_backend_cuda_dense_buffer_types[GGML_CUDA_MAX_DEVICES];
+    static std::once_flag ggml_backend_cuda_dense_buffer_type_once;
+
+    if (device < 0 || device >= ggml_backend_cuda_get_device_count()) {
+        return nullptr;
+    }
+    std::call_once(ggml_backend_cuda_dense_buffer_type_once, [] {
+        for (int i = 0; i < ggml_backend_cuda_get_device_count(); i++) {
+            ggml_backend_buffer_type_t def = ggml_backend_cuda_buffer_type(i);
+            const auto * def_ctx = (const ggml_backend_cuda_buffer_type_context *) def->context;
+            ggml_backend_cuda_dense_buffer_types[i] = {
+                /* .iface    = */ def->iface,
+                /* .device   = */ def->device,
+                /* .context  = */ new ggml_backend_cuda_buffer_type_context{i, def_ctx->name + "_DENSE"},
+            };
+        }
+    });
+    return &ggml_backend_cuda_dense_buffer_types[device];
 }
 
 // NOTE(fork): the CUDA split-buffer implementation (-sm row) that lived here was
@@ -6983,7 +7034,7 @@ static void ggml_backend_cuda_set_tensor_async(ggml_backend_t backend, ggml_tens
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
     ggml_backend_buffer_t buf = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
 
-    GGML_ASSERT(buf->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) && "unsupported buffer type");
+    GGML_ASSERT(ggml_cuda_buft_on_device(buf->buft, cuda_ctx->device) && "unsupported buffer type");
 
     ggml_cuda_set_device(cuda_ctx->device);
     if (ggml_cuda_ml8_inplace_ok(tensor)) {
@@ -6999,7 +7050,7 @@ static void ggml_backend_cuda_get_tensor_async(ggml_backend_t backend, const ggm
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
     ggml_backend_buffer_t buf = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
 
-    GGML_ASSERT(buf->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) && "unsupported buffer type");
+    GGML_ASSERT(ggml_cuda_buft_on_device(buf->buft, cuda_ctx->device) && "unsupported buffer type");
 
     CUDA_CHECK(cudaMemcpyAsync(data, (const char *) tensor->data + offset, size, cudaMemcpyDeviceToHost, cuda_ctx->stream()));
     ggml_cuda_wp_xcopy_note("D2H", size, cuda_ctx, cuda_ctx->stream());
@@ -7010,7 +7061,7 @@ static void ggml_backend_cuda_set_tensor_2d_async(ggml_backend_t backend, struct
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
     ggml_backend_buffer_t buf = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
 
-    GGML_ASSERT(buf->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) && "unsupported buffer type");
+    GGML_ASSERT(ggml_cuda_buft_on_device(buf->buft, cuda_ctx->device) && "unsupported buffer type");
 
     // A degenerate 2D copy (one row, or rows that are contiguous on both
     // sides) is a plain 1D copy. On ROCm this matters: CLR runs every 2D host
@@ -7030,7 +7081,7 @@ static void ggml_backend_cuda_get_tensor_2d_async(ggml_backend_t backend, const 
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
     ggml_backend_buffer_t buf = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
 
-    GGML_ASSERT(buf->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) && "unsupported buffer type");
+    GGML_ASSERT(ggml_cuda_buft_on_device(buf->buft, cuda_ctx->device) && "unsupported buffer type");
 
     if (n_copies == 1 || (stride_tensor == size && stride_data == size)) {
         CUDA_CHECK(cudaMemcpyAsync(data, (const char *) tensor->data + offset, size * n_copies, cudaMemcpyDeviceToHost, cuda_ctx->stream()));
@@ -15860,12 +15911,12 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 // On integrated GPUs (APUs, e.g. RDNA3.5) the scheduler may place a
                 // node's output on the host-visible buffer, which the compute path
                 // handles. Allow that here, mirroring the src-tensor check below.
-                assert(node->buffer->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) ||
+                assert(ggml_cuda_buft_on_device(node->buffer->buft, cuda_ctx->device) ||
                        (integrated && ggml_backend_buft_is_cuda_host(node->buffer->buft)));
                 for (int j = 0; j < GGML_MAX_SRC; j++) {
                     if (node->src[j] != nullptr) {
                         assert(node->src[j]->buffer);
-                        assert(node->src[j]->buffer->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) ||
+                        assert(ggml_cuda_buft_on_device(node->src[j]->buffer->buft, cuda_ctx->device) ||
                                (integrated && ggml_backend_buft_is_cuda_host(node->src[j]->buffer->buft)));
                     }
                 }

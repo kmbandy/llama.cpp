@@ -44,12 +44,13 @@ __device__ __forceinline__ float ml8fp8m_f16_to_f32(uint32_t h) {
 // the lane slot holds k%8 = 0..7 contiguously, so the word is assembled in registers and stored once.
 // The thread with q&3 == 0 also writes the widened scale S[g*N + n].
 __global__ __launch_bounds__(128) void ml8fp8m_repack_kernel(const uint8_t* __restrict__ src, int N, int K,
-                                                             uint8_t* __restrict__ dst) {
+                                                             uint8_t* __restrict__ dst, int s16) {
     const int n = blockIdx.x, tid = threadIdx.x;
     const int nb = K / 32, nq = K / 8;
     const uint8_t* row = src + (size_t)n * nb * kMl8BlockBytes;
     uint8_t* W = dst;
-    float* S = reinterpret_cast<float*>(dst + ml8fp8m_off_s(N, K));
+    uint8_t* S = dst + ml8fp8m_off_s(N, K);
+    const size_t sb = ml8fp8m_scale_bytes(s16 != 0);
 
     for (int q = tid; q < nq; q += 128) {
         const int g = q >> 2, sub = q & 3;
@@ -60,7 +61,17 @@ __global__ __launch_bounds__(128) void ml8fp8m_repack_kernel(const uint8_t* __re
             // fp16 scale, byte-wise (blocks are 34 bytes, so the scale is not 2-byte aligned in general).
             const uint32_t h = (uint32_t)blk[0] | ((uint32_t)blk[1] << 8);
             if (((h >> 10) & 0x1Fu) == 0x1Fu) atomicOr(&g_ml8fp8m_bad, 1u);
-            S[ml8fp8m_s_index(N, g, n)] = ml8fp8m_f16_to_f32(h);
+            const size_t si = ml8fp8m_s_index(N, g, n) * sb;
+            if (s16) {
+                // fp16 bits as stored (exact); the kernels widen with ml8fp8m_h2f (same value as ml8fp8m_f16_to_f32).
+                S[si] = blk[0];
+                S[si + 1] = blk[1];
+            } else {
+                const float f = ml8fp8m_f16_to_f32(h);
+                uint32_t fb;
+                __builtin_memcpy(&fb, &f, 4);
+                for (int b = 0; b < 4; ++b) S[si + b] = (uint8_t)(fb >> (8 * b));   // little-endian fp32
+            }
         }
 
         uint64_t word = 0;
@@ -76,21 +87,22 @@ __global__ __launch_bounds__(128) void ml8fp8m_repack_kernel(const uint8_t* __re
 
     // Alignment gaps (after S, up to the per-expert stride) are zero, as in repack_ref.
     if (n == 0) {
-        const size_t s_end = ml8fp8m_off_s(N, K) + (size_t)ml8fp8m_ngroups(K) * N * 4;
-        const size_t P = ml8fp8m_packed_bytes(N, K);
+        const size_t s_end = ml8fp8m_off_s(N, K) + (size_t)ml8fp8m_ngroups(K) * N * sb;
+        const size_t P = ml8fp8m_packed_bytes(N, K, s16 != 0);
         for (size_t i = s_end + tid; i < P; i += 128) dst[i] = 0;
     }
 }
 
 bool rdna4_ml8fp8_moe_repack(const void* src_blocks, int N, int K, void* dst_packed, hipStream_t stream) {
     if (!ml8fp8m_shape_ok(N, K) || !src_blocks || !dst_packed) return false;
+    const int s16 = ml8fp8m_s16_env() ? 1 : 0;
 
     void* flag = nullptr;
     if (hipGetSymbolAddress(&flag, HIP_SYMBOL(g_ml8fp8m_bad)) != hipSuccess) return false;
     if (hipMemsetAsync(flag, 0, sizeof(unsigned int), stream) != hipSuccess) return false;
 
     hipLaunchKernelGGL(ml8fp8m_repack_kernel, dim3(N), dim3(128), 0, stream,
-                       static_cast<const uint8_t*>(src_blocks), N, K, static_cast<uint8_t*>(dst_packed));
+                       static_cast<const uint8_t*>(src_blocks), N, K, static_cast<uint8_t*>(dst_packed), s16);
 
     unsigned int bad = 0;
     if (hipMemcpyAsync(&bad, flag, sizeof bad, hipMemcpyDeviceToHost, stream) != hipSuccess) return false;

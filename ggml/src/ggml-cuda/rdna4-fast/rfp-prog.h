@@ -76,6 +76,12 @@ const void * rfp_prog_phases(const rfp_prog * p);   // const rfp_phase * (device
 int          rfp_prog_n_phases(const rfp_prog * p);
 size_t       rfp_prog_lds(const rfp_prog * p);       // largest lds_bytes recorded
 void         rfp_prog_free(rfp_prog * p);
+// Per-device tables of the fast engine are indexed by this slot: the ordinal of the current device, -1 when it is
+// outside [0, RFP_DEV_SLOTS) (unsupported). Host side only.
+#define RFP_DEV_SLOTS 16
+int          rfp_dev_slot(void);
+// Slot of the device a program was recorded on (its device pointers are valid there only); -1 for null.
+int          rfp_prog_device(const rfp_prog * p);
 
 // ---- segmented recording (IKF_RUNNER=2) --------------------------------------------------------------------------------
 // Heavy ops (GEMV, MoE, attention) are not phases: each one is launched as a normal kernel on the stream. The light ops

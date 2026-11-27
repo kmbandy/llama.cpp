@@ -161,7 +161,7 @@ bool rdna4_gemm_nvfp4_radiance_moe(const float* x, int64_t x_nb1, int64_t x_nb2,
                                    const float* topk_w, float* dst, int N, int K, void* ws, size_t ws_bytes,
                                    hipStream_t stream) {
     if (!x || !ids || !packed || !dst || !ws) return false;
-    if (estride < (int64_t)nvfp4r_packed_bytes(N, K)) return false;  // nvfp4r_packed_bytes is 0 if !shape_ok
+    if (estride < (int64_t)nvfp4r_packed_bytes(N, K, nvfp4r_gs_env())) return false;  // 0 if !shape_ok
 
     const int MT = pick_mt(n_tok);
     const int blk = 16 * MT;

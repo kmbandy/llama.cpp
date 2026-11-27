@@ -1,6 +1,7 @@
 #pragma once
 
 #include "llama.h"
+#include "ggml-cpp.h"
 #include "llama-arch.h"
 #include "llama-graph.h"
 #include "llama-hparams.h"
@@ -937,6 +938,11 @@ struct llama_rope_params {
     ggml_tensor * k_norm  = nullptr; // K norm weight applied after RoPE, a K-shift has to undo it
 };
 
+// IKF_TP=2: frees the backend buffer (and its ctx tensors' data) that holds any_tensor_in_it, once the engine has copied
+// the halves out. The buffer must be an "_EXPS" alias (every tensor an expert tensor) or, with IKF_VR_DENSEBUF, a "_DENSE"
+// alias (every tensor a dense attention tensor). Refuses (false) otherwise.
+bool llama_model_release_tensor_buffer(const struct llama_model & model, const struct ggml_tensor * any_tensor_in_it);
+
 struct llama_model {
     llm_type type = LLM_TYPE_UNKNOWN;
     llm_arch arch = LLM_ARCH_UNKNOWN;
@@ -1289,6 +1295,12 @@ protected:
 
     struct impl;
     std::unique_ptr<impl> pimpl;
+
+    // IKF_TP=2: 256-byte sentinel buffer that the released expert tensors point at (see llama_model_release_tensor_buffer).
+    // Owned here, outside ctxs_bufs, so the model's buffer accounting does not count it; freed with the model.
+    std::vector<ggml_backend_buffer_ptr> exps_placeholder_bufs;
+
+    friend bool llama_model_release_tensor_buffer(const struct llama_model & model, const struct ggml_tensor * any_tensor_in_it);
 };
 
 llama_model * llama_model_create(llm_arch arch, const llama_model_params & params);

@@ -345,7 +345,12 @@ struct LightDispatch {
 template __global__ void rfp_runner_k<InklingDispatch>(const rfp_phase *, int, unsigned int);
 
 // Abort watch of the production path (non-blocking, see rfp_abort_watch).
-static rfp_abort_watch g_ik_abort;
+// one abort watch per device: its pinned word and the pending copy belong to the stream of a launch on that device
+static rfp_abort_watch g_ik_abort_tab[RFP_DEV_SLOTS];
+static rfp_abort_watch * ik_abort_watch() {
+    const int dv = rfp_dev_slot();
+    return dv < 0 ? nullptr : &g_ik_abort_tab[dv];
+}
 
 // One runner launch with nb blocks: cooperative (the runtime guarantees co-residency or returns
 // hipErrorCooperativeLaunchTooLarge without running anything) or the plain launch when cooperative launch is unsupported.
@@ -365,13 +370,17 @@ struct ik_prof_state {
     bool on = getenv("IKF_RUNNER_PROF") != nullptr;
     bool registered = false;
     double ticks_per_us = 100.0;
-    unsigned long long * dbuf = nullptr;
-    size_t cap = 0;                       // phases the buffer holds
     std::map<int, ik_prof_op> ops;
     long long launches = 0;
     double launch_ticks = 0;
 };
 ik_prof_state g_prof;
+// per device: the record buffer, bound to the rfp_g_prof symbol of the device it was allocated on
+struct ik_prof_dev {
+    unsigned long long * dbuf = nullptr;
+    size_t cap = 0;                       // phases the buffer holds
+};
+ik_prof_dev g_prof_dev[RFP_DEV_SLOTS];
 
 void ik_prof_report() {
     if (g_prof.launches == 0) return;
@@ -394,6 +403,9 @@ void ik_prof_report() {
 // before a profiled launch: size the device buffer and reset the records (min start = ~0, max end = 0)
 bool ik_prof_begin(int nph) {
     if (!g_prof.on || nph <= 0) return false;
+    const int dv = rfp_dev_slot();
+    if (dv < 0) return false;
+    ik_prof_dev & pd = g_prof_dev[dv];
     if (!g_prof.registered) {
         g_prof.registered = true;
         int dev = 0, khz = 0;
@@ -401,27 +413,30 @@ bool ik_prof_begin(int nph) {
             g_prof.ticks_per_us = khz / 1000.0;
         std::atexit(ik_prof_report);
     }
-    if ((size_t) nph > g_prof.cap) {
-        if (g_prof.dbuf) (void) hipFree(g_prof.dbuf);
-        g_prof.dbuf = nullptr;
-        g_prof.cap = 0;
+    if ((size_t) nph > pd.cap) {
+        if (pd.dbuf) (void) hipFree(pd.dbuf);
+        pd.dbuf = nullptr;
+        pd.cap = 0;
         const size_t cap = (size_t) nph < 64 ? 64 : 2 * (size_t) nph;
-        if (hipMalloc((void **) &g_prof.dbuf, cap * 3 * sizeof(unsigned long long)) != hipSuccess) return false;
-        g_prof.cap = cap;
-        unsigned long long * dp = g_prof.dbuf;
+        if (hipMalloc((void **) &pd.dbuf, cap * 3 * sizeof(unsigned long long)) != hipSuccess) return false;
+        pd.cap = cap;
+        unsigned long long * dp = pd.dbuf;
         (void) hipMemcpyToSymbol(HIP_SYMBOL(rfp_g_prof), &dp, sizeof(dp));
     }
     std::vector<unsigned long long> h(3 * (size_t) nph);
     for (int p = 0; p < nph; ++p) { h[3 * p] = ~0ull; h[3 * p + 1] = 0; h[3 * p + 2] = 0; }
-    return hipMemcpy(g_prof.dbuf, h.data(), h.size() * sizeof(unsigned long long), hipMemcpyHostToDevice) == hipSuccess;
+    return hipMemcpy(pd.dbuf, h.data(), h.size() * sizeof(unsigned long long), hipMemcpyHostToDevice) == hipSuccess;
 }
 
 // after a profiled launch: wait for it, read the records back and accumulate per op id
 void ik_prof_end(const rfp_phase * dph, int nph, hipStream_t st) {
     if (hipStreamSynchronize(st) != hipSuccess) return;
+    const int dv = rfp_dev_slot();
+    if (dv < 0) return;
+    ik_prof_dev & pd = g_prof_dev[dv];
     std::vector<unsigned long long> h(3 * (size_t) nph);
     std::vector<rfp_phase> hp((size_t) nph);
-    if (hipMemcpy(h.data(), g_prof.dbuf, h.size() * sizeof(unsigned long long), hipMemcpyDeviceToHost) != hipSuccess) return;
+    if (hipMemcpy(h.data(), pd.dbuf, h.size() * sizeof(unsigned long long), hipMemcpyDeviceToHost) != hipSuccess) return;
     if (hipMemcpy(hp.data(), dph, hp.size() * sizeof(rfp_phase), hipMemcpyDeviceToHost) != hipSuccess) return;
     const unsigned long long none = ~0ull;
     unsigned long long first = none, last = 0;
@@ -449,10 +464,15 @@ extern "C" bool ikf_prog_launch(void * prog_v, void * stream) {
     const rfp_prog * prog = static_cast<const rfp_prog *>(prog_v);
     if (!prog) return false;
     hipStream_t st = (hipStream_t) stream;
+    // per device: the program's device pointers and its abort watch are those of the device it was recorded on
+    const int dv = rfp_dev_slot();
+    if (dv < 0 || rfp_prog_device(prog) != dv) return false;
+    rfp_abort_watch & aw = g_ik_abort_tab[dv];
     // IKF_RUNNER_CHECK=1 forces the synchronous per-launch abort check (debug); default is the non-blocking watch.
-    static const bool check = [] { const char * e = getenv("IKF_RUNNER_CHECK"); return (e && atoi(e) != 0) || !g_ik_abort.init(); }();
+    static const bool check_env = [] { const char * e = getenv("IKF_RUNNER_CHECK"); return e && atoi(e) != 0; }();
+    const bool check = check_env || !aw.init();
     // A launch before this one may have timed out on the device: fail this step (barrier words are reset).
-    if (g_ik_abort.poll_and_reset(st)) {
+    if (aw.poll_and_reset(st)) {
         fprintf(stderr, "ikf_prog_launch: runner grid barrier timed out on the previous launch: aborted (barrier reset)\n");
         return false;
     }
@@ -460,7 +480,8 @@ extern "C" bool ikf_prog_launch(void * prog_v, void * stream) {
     const size_t lds = rfp_prog_lds(prog);
     if (lds > RFP_LDS_MAX) return false;
     if (lds > 48 * 1024) {
-        static size_t attr_lds = (size_t) -1;
+        static size_t attr_lds_tab[RFP_DEV_SLOTS] = {};   // per device: the attribute is set on the launching device
+        size_t & attr_lds = attr_lds_tab[dv];
         if (attr_lds != lds) {
             if (hipFuncSetAttribute((const void *) rfp_runner_k<InklingDispatch>, hipFuncAttributeMaxDynamicSharedMemorySize,
                                     (int) RFP_LDS_MAX) != hipSuccess) {
@@ -469,12 +490,18 @@ extern "C" bool ikf_prog_launch(void * prog_v, void * stream) {
             attr_lds = lds;
         }
     }
-    static const bool coop_ok = [] {
-        int dev = 0, a = 0;
-        return hipGetDevice(&dev) == hipSuccess && hipDeviceGetAttribute(&a, hipDeviceAttributeCooperativeLaunch, dev) == hipSuccess && a != 0;
-    }();
-    static size_t nb_lds = (size_t) -1;   // lds for which nb_good was accepted
-    static int nb_good = 0;               // grid size accepted by the cooperative launch (cached)
+    // per device: cooperative launch support, and the grid accepted for an lds (the caches are this device's)
+    static signed char coop_tab[RFP_DEV_SLOTS] = {};   // 0 unknown, 1 supported, 2 not
+    static size_t nb_lds_tab[RFP_DEV_SLOTS] = {};
+    static int nb_good_tab[RFP_DEV_SLOTS] = {};
+    if (!coop_tab[dv]) {
+        int a = 0;
+        const bool sup = hipDeviceGetAttribute(&a, hipDeviceAttributeCooperativeLaunch, dv) == hipSuccess && a != 0;
+        coop_tab[dv] = sup ? 1 : 2;
+    }
+    const bool coop_ok = coop_tab[dv] == 1;
+    size_t & nb_lds = nb_lds_tab[dv];   // lds for which nb_good was accepted
+    int & nb_good = nb_good_tab[dv];    // grid size accepted by the cooperative launch (cached)
     // residency from the compiled kernel (wave32 VGPR granule on gfx11/12), capped by HIP's occupancy API
     rfp_resident_info res;
     if (!rfp_runner_resident<InklingDispatch>(lds, res)) return false;
@@ -511,7 +538,8 @@ extern "C" bool ikf_prog_launch(void * prog_v, void * stream) {
     static const int only = [] { const char * e = getenv("IKF_RUNNER_ONLY"); return e ? atoi(e) : -1; }();
     const rfp_phase * phases = static_cast<const rfp_phase *>(rfp_prog_phases(prog));
     if (only >= 0) {
-        static rfp_phase * dcopy = nullptr;
+        static rfp_phase * dcopy_tab[RFP_DEV_SLOTS] = {};   // per device (debug copy of the program)
+        rfp_phase *& dcopy = dcopy_tab[dv];
         std::vector<rfp_phase> h(rfp_prog_n_phases(prog));
         (void) hipMemcpy(h.data(), phases, h.size() * sizeof(rfp_phase), hipMemcpyDeviceToHost);
         for (size_t i = 0; i < h.size(); ++i) if ((int) i != only) h[i].op = RFP_OP_NOP;
@@ -520,18 +548,19 @@ extern "C" bool ikf_prog_launch(void * prog_v, void * stream) {
         phases = dcopy;
         fprintf(stderr, "only phase %d op %d\n", only, only < (int) h.size() ? 0 : -1);
     }
-    static int * beacon = nullptr;
+    static int * beacon_tab[RFP_DEV_SLOTS] = {};   // per device: host-mapped words, the device pointer is that device's
+    int *& beacon = beacon_tab[dv];
     if (dump && !beacon) {
         (void) hipHostMalloc((void **) &beacon, 1024 * sizeof(int), hipHostMallocMapped);
         for (int i = 0; i < 1024; ++i) beacon[i] = -1;
         int * dptr = nullptr;
         (void) hipHostGetDevicePointer((void **) &dptr, beacon, 0);
         (void) hipMemcpyToSymbol(HIP_SYMBOL(rfp_g_beacon), &dptr, sizeof(dptr));
-        std::thread([nb_max = nb_want]() {
+        std::thread([nb_max = nb_want, bc = beacon]() {
             for (int k = 0; k < 20; ++k) {
                 std::this_thread::sleep_for(std::chrono::seconds(2));
                 fprintf(stderr, "beacon:");
-                for (int b = 0; b < nb_max; ++b) fprintf(stderr, " %d", beacon[b]);
+                for (int b = 0; b < nb_max; ++b) fprintf(stderr, " %d", bc[b]);
                 fprintf(stderr, "\n");
             }
         }).detach();
@@ -588,7 +617,7 @@ extern "C" bool ikf_prog_launch(void * prog_v, void * stream) {
             return false;
         }
     } else {
-        g_ik_abort.after_launch(st);
+        aw.after_launch(st);
     }
     return true;
 }
@@ -607,7 +636,11 @@ extern "C" bool ikf_light_launch(const rfp_prog * prog, void * stream) {
     const size_t lds = rfp_prog_lds(prog);
     if (lds > RFP_LDS_MAX) return false;
     // residency per LDS size, queried on the recording call only (the replay runs under capture)
-    static std::map<size_t, int> nb_of;
+    // per device: the residency per lds of this device's launches (and its program is this device's)
+    const int dv = rfp_dev_slot();
+    if (dv < 0 || rfp_prog_device(prog) != dv) return false;
+    static std::map<size_t, int> nb_of_tab[RFP_DEV_SLOTS];
+    std::map<size_t, int> & nb_of = nb_of_tab[dv];
     auto it = nb_of.find(lds);
     if (it == nb_of.end()) {
         if (lds > 48 * 1024 && hipFuncSetAttribute((const void *) rfp_runner_k<LightDispatch>,
@@ -632,12 +665,16 @@ extern "C" bool ikf_light_launch(const rfp_prog * prog, void * stream) {
 
 // Abort watch around the segmented step (called by the engine before the first light launch and after the step).
 extern "C" bool ikf_seg_pre(void * stream) {
-    g_ik_abort.init();
-    if (g_ik_abort.poll_and_reset((hipStream_t) stream)) {
+    rfp_abort_watch * aw = ik_abort_watch();
+    if (!aw) return false;
+    aw->init();
+    if (aw->poll_and_reset((hipStream_t) stream)) {
         fprintf(stderr, "ikf_seg_pre: runner grid barrier timed out on the previous step: aborted (barrier reset)\n");
         return false;
     }
     return true;
 }
 
-extern "C" void ikf_seg_post(void * stream) { g_ik_abort.after_launch((hipStream_t) stream); }
+extern "C" void ikf_seg_post(void * stream) {
+    if (rfp_abort_watch * aw = ik_abort_watch()) aw->after_launch((hipStream_t) stream);
+}

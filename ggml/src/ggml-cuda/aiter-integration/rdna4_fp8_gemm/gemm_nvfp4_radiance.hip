@@ -65,7 +65,7 @@ __global__ void __launch_bounds__(1024) nvfp4r_decode_kernel(
     const uint8_t* __restrict__ A_hi, const uint8_t* __restrict__ A_lo, const float* __restrict__ As,
     const unsigned char* __restrict__ packed, int64_t estride, const float* __restrict__ topk_w,
     float* __restrict__ C, const int* __restrict__ sorted_ids, const int* __restrict__ expert_ids,
-    const int* __restrict__ ntpp, int a_row_div, int K, int N, int numel, int WV, int SK, int w16) {
+    const int* __restrict__ ntpp, int a_row_div, int K, int N, int numel, int WV, int SK, int w16, int gs) {
   // One workgroup row = one routing block of BLK sorted rows (K:202). Early exits are block-uniform.
   constexpr int BLK = 16 * MT;
   constexpr int KG = 16, SPG = 1;                   // NVFP4 scale group = 16 K (K:307, NV)
@@ -196,7 +196,7 @@ __global__ void __launch_bounds__(1024) nvfp4r_decode_kernel(
       float v = 0.f;
       for (int s = 0; s < SK; s++) v += red[(col * SK + s) * 256 + off];
       // Row scale = global multiplier G[n] (fp32, C1) times the per-row activation scale (K:478).
-      float sc = Wg[n] * As[fr / a_row_div];
+      float sc = Wg[nvfp4r_g_index(n, gs != 0)] * As[fr / a_row_div];   // gs: the one scalar G (row 0)
       if (topk_w) sc *= topk_w[fr];                               // router weight (K:480), before the store
       C[(size_t)fr * N + n] = v * sc;                             // f32, no bf16 cast (K:481)
     }
@@ -221,7 +221,7 @@ bool rdna4_nvfp4_radiance_gemm_decode(const int* sorted_ids, const int* expert_i
 #define NVFP4R_LAUNCH(MTv, NPv)                                                                                    \
   hipLaunchKernelGGL((nvfp4r_decode_kernel<MTv, NPv>), grid, block, smem, stream,                                  \
       A_hi, A_lo, a_scale, packed, estride, topk_w, dst, sorted_ids, expert_ids, ntpp, a_row_div, K, N, numel,    \
-      WV, SK, nvfp4r_w16_env() ? 1 : 0)
+      WV, SK, nvfp4r_w16_env() ? 1 : 0, nvfp4r_gs_env() ? 1 : 0)
 #define NVFP4R_NPW(MTv)                                                                                            \
   switch (NPW) {                                                                                                   \
     case 1: NVFP4R_LAUNCH(MTv, 1); break;                                                                          \

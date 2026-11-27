@@ -41,6 +41,10 @@ bool rdna4_gemm_nvfp4_radiance_moe(const float* x, int64_t x_nb1, int64_t x_nb2,
 // Same arguments and semantics as rdna4_gemm_nvfp4_radiance_moe. LDS-tiled fp8 WMMA, 64-row routing blocks
 // (tables from rdna4_nvfp4_radiance_prep / _align with blk = 64). Workspace: rdna4_nvfp4_radiance_moe_ws_bytes(
 // n_as, n_used, n_tok, N, K, 4). Env: RDNA4_NVFP4_PREFILL_CFG (0..2), RDNA4_NVFP4_PREFILL_HILO (default 1).
+// down projection with the activation (ikf_situ) folded into the f16 activation quant (gate/up output as input)
+bool rdna4_gemm_nvfp4_radiance_moe_prefill_situ(const float* gu, const float* situ_w, float beta, float lb, const int* ids,
+                                                int n_as, int n_used, int n_tok, const void* packed, int64_t estride,
+                                                float* dst, int N, int K, void* ws, size_t ws_bytes, hipStream_t stream);
 bool rdna4_gemm_nvfp4_radiance_moe_prefill(const float* x, int64_t x_nb1, int64_t x_nb2, bool bcast, const int* ids,
                                            int n_as, int n_used, int n_tok, const void* packed, int64_t estride,
                                            const float* topk_w, float* dst, int N, int K, void* ws, size_t ws_bytes,

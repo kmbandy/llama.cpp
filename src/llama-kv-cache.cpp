@@ -1717,26 +1717,89 @@ ggml_tensor * llama_kv_cache::get_v_storage(int32_t il) const {
     return layers[ikv].v;
 }
 
-int32_t llama_kv_cache::dspark_fast_cells(llama_seq_id seq_id, llama_pos pos_lt, int32_t cap, int32_t * cells, int32_t * pos) const {
-    const auto & vc = get_cells(seq_id);
+// the cells of seq_id with pos < pos_lt, from the per-sequence index (llama_kv_cells::seq_pos_get): O(cells of seq_id)
+// instead of a scan of the whole cache. the index holds one (pos, cell) entry per cell carrying seq_id, so the walk
+// visits exactly the cells the old scan kept; they are emitted in ascending cell order, as the scan did
+// one walk of the per-sequence index (seq_pos_get: (pos, cell) pairs, ascending pos) collects the cells of seq_id with
+// pos < pos_lt; dspark_fast_cells_count() and the following dspark_fast_cells() for the same (cache, seq, pos_lt) share it
+// (thread_local memo: one walk per block and kind per step). Emitted in ascending cell order, as the full scan produced; the
+// sort is skipped when the walk already yields ascending cells (the usual unified-KV layout)
+namespace {
+struct dsf_cell_memo {
+    const void * kv = nullptr;
+    llama_seq_id seq = -1;
+    llama_pos pos_lt = -1;
+    std::vector<std::pair<int32_t, int32_t>> sel;   // (cell, pos)
+};
+// one step: counts for every (kind, block) first, then the fills; a count after a fill starts the next step
+thread_local std::vector<dsf_cell_memo> g_dsf_memo;
+thread_local size_t g_dsf_n = 0;
+thread_local bool g_dsf_filling = false;
+}
 
-    int32_t n = 0;
-    for (uint32_t i = 0; i < vc.size(); ++i) {
-        if (vc.is_empty(i) || !vc.seq_has(i, seq_id)) {
-            continue;
-        }
-        const llama_pos p = vc.pos_get(i);
-        if (p >= pos_lt) {
-            continue;
-        }
-        if (n >= cap) {
-            return -1;
-        }
-        cells[n] = (int32_t) i;
-        pos[n]   = (int32_t) p;
-        ++n;
+static void dsf_cells_walk(const llama_kv_cells & cells, llama_seq_id seq_id, llama_pos pos_lt,
+                           std::vector<std::pair<int32_t, int32_t>> & sel) {
+    // DSPARK_CELLS_IDX: 0 = full scan of every cell (A/B), 2 = per-sequence index walk (A/B), unset/other = auto:
+    // scan when cells.size() <= K * (cells of seq_id), else index walk. K from DSPARK_CELLS_RATIO (default 24), read once.
+    // both paths emit ascending cell order, so the output is identical
+    static const int mode = [] { const char * e = std::getenv("DSPARK_CELLS_IDX"); return e == nullptr ? -1 : std::atoi(e); }();
+    static const double ratio = [] { const char * e = std::getenv("DSPARK_CELLS_RATIO"); return e == nullptr ? 24.0 : std::atof(e); }();
+    sel.clear();
+    bool scan;
+    if (mode == 0) {
+        scan = true;
+    } else if (mode == 2) {
+        scan = false;
+    } else {
+        // seq_n_cells(seq_id) == seq_pos_get(seq_id).size(): O(1) count of the cells that carry seq_id
+        scan = (double) cells.size() <= ratio * (double) cells.seq_n_cells(seq_id);
     }
-    return n;
+    if (scan) {
+        for (uint32_t i = 0; i < cells.size(); ++i) {
+            if (!cells.is_empty(i) && cells.seq_has(i, seq_id) && cells.pos_get(i) < pos_lt) {
+                sel.emplace_back((int32_t) i, (int32_t) cells.pos_get(i));
+            }
+        }
+        return;
+    }
+    const auto & sp = cells.seq_pos_get(seq_id);
+    bool sorted = true;
+    for (auto it = sp.begin(); it != sp.end() && it->first < pos_lt; ++it) {
+        const int32_t c = (int32_t) it->second;
+        if (!sel.empty() && c < sel.back().first) sorted = false;
+        sel.emplace_back(c, (int32_t) it->first);
+    }
+    if (!sorted) {
+        std::sort(sel.begin(), sel.end());
+    }
+}
+
+int32_t llama_kv_cache::dspark_fast_cells_count(llama_seq_id seq_id, llama_pos pos_lt) const {
+    if (g_dsf_filling) { g_dsf_n = 0; g_dsf_filling = false; }
+    if (g_dsf_memo.size() <= g_dsf_n) g_dsf_memo.resize(g_dsf_n + 1);
+    dsf_cell_memo & m = g_dsf_memo[g_dsf_n++];
+    m.kv = this; m.seq = seq_id; m.pos_lt = pos_lt;
+    dsf_cells_walk(get_cells(seq_id), seq_id, pos_lt, m.sel);
+    return (int32_t) m.sel.size();
+}
+
+int32_t llama_kv_cache::dspark_fast_cells(llama_seq_id seq_id, llama_pos pos_lt, int32_t cap, int32_t * cells, int32_t * pos) const {
+    g_dsf_filling = true;
+    const std::vector<std::pair<int32_t, int32_t>> * sel = nullptr;
+    for (size_t i = 0; i < g_dsf_n; ++i) {
+        const dsf_cell_memo & m = g_dsf_memo[i];
+        if (m.kv == this && m.seq == seq_id && m.pos_lt == pos_lt) { sel = &m.sel; break; }
+    }
+    thread_local std::vector<std::pair<int32_t, int32_t>> fresh;
+    if (!sel) { dsf_cells_walk(get_cells(seq_id), seq_id, pos_lt, fresh); sel = &fresh; }
+    if ((int32_t) sel->size() > cap) {
+        return -1;
+    }
+    for (size_t n = 0; n < sel->size(); ++n) {
+        cells[n] = (*sel)[n].first;
+        pos[n]   = (*sel)[n].second;
+    }
+    return (int32_t) sel->size();
 }
 
 uint32_t llama_kv_cache::dspark_fast_cell_count() const {

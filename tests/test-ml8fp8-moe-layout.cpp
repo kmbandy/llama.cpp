@@ -50,7 +50,8 @@ static bool same_bits(float a, float b) {
 
 // Reference repack, M1 layout. x is block_ml8_fp8[N][K/32], row-major. Returns false on a NaN code or non-finite scale.
 static bool repack_ref(const block_ml8_fp8 * x, int N, int K, std::vector<uint8_t> & out) {
-    out.assign(ml8fp8m_packed_bytes(N, K), 0);
+    const bool s16 = ml8fp8m_s16_env();   // RDNA4_ML8FP8_MOE_S16: fp16 bits of the block scale, else fp32
+    out.assign(ml8fp8m_packed_bytes(N, K, s16), 0);
     uint8_t * W = out.data();
     uint8_t * S = W + ml8fp8m_off_s(N, K);
     const int nb = K / 32;
@@ -62,7 +63,11 @@ static bool repack_ref(const block_ml8_fp8 * x, int N, int K, std::vector<uint8_
             if (!std::isfinite(s)) {
                 return false;
             }
-            std::memcpy(S + 4 * ml8fp8m_s_index(N, b, n), &s, 4);
+            if (s16) {
+                std::memcpy(S + 2 * ml8fp8m_s_index(N, b, n), &blk.scale, 2);
+            } else {
+                std::memcpy(S + 4 * ml8fp8m_s_index(N, b, n), &s, 4);
+            }
             for (int kk = 0; kk < 32; kk++) {
                 if (e4m3_is_nan(blk.qs[kk])) {
                     return false;
@@ -82,7 +87,13 @@ static void dequant_ref(const std::vector<uint8_t> & blob, int N, int K, std::ve
     for (int n = 0; n < N; n++) {
         for (int k = 0; k < K; k++) {
             float sg;
-            std::memcpy(&sg, S + 4 * ml8fp8m_s_index(N, k / 32, n), 4);
+            if (ml8fp8m_s16_env()) {
+                uint16_t h;
+                std::memcpy(&h, S + 2 * ml8fp8m_s_index(N, k / 32, n), 2);
+                sg = ml8fp8m_h2f(h);
+            } else {
+                std::memcpy(&sg, S + 4 * ml8fp8m_s_index(N, k / 32, n), 4);
+            }
             out[(size_t) n * K + k] = e4m3_decode(W[ml8fp8m_w_byte(K, n, k)]) * sg;
         }
     }

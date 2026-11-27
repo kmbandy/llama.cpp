@@ -10,8 +10,9 @@
 //
 // Per-expert blob for W[N][K] (N % 16 == 0, K % 64 == 0; all offsets bytes):
 //   off_W = 0                       N*K bytes     e4m3 codes in WMMA B-fragment order (below)
-//   off_S = N*K                     (K/32)*N*4    fp32 scales, index g*N + n, g = k/32 (= fp16 d widened)
-//   P     = al256(off_S + (K/32)*N*4)            per-expert stride (nb[2] of the tensor)
+//   off_S = N*K                     (K/32)*N*S    scales, index g*N + n, g = k/32; S = 4 (fp32, default)
+//                                                 or 2 (RDNA4_ML8FP8_MOE_S16=1: the fp16 bits of the stock d)
+//   P     = al256(off_S + (K/32)*N*S)            per-expert stride (nb[2] of the tensor)
 // No per-row G region (ML8_FP8 has no scale2). Both regions start on 256-byte boundaries (N*K is a multiple
 // of 1024 under the shape gate).
 //
@@ -58,9 +59,51 @@ constexpr bool ml8fp8m_shape_ok(int N, int K) { return N > 0 && K > 0 && N % 16 
 // Byte offset of the scale region = size of the W region. Returns 0 if !shape_ok.
 constexpr size_t ml8fp8m_off_s(int N, int K) { return ml8fp8m_shape_ok(N, K) ? (size_t)N * K : 0; }
 
+// Scale element size: s16 = false -> fp32 (RDNA4_ML8FP8_MOE_S16 unset, the default layout); s16 = true -> the fp16
+// bits of the stock block scale (RDNA4_ML8FP8_MOE_S16=1). The flag is fixed per process (ml8fp8m_s16_env) and must be
+// passed to every reader, writer and size computation.
+constexpr size_t ml8fp8m_scale_bytes(bool s16) { return s16 ? 2 : 4; }
+
 // Per-expert blob size = per-expert stride P (bytes). Returns 0 if !shape_ok.
-constexpr size_t ml8fp8m_packed_bytes(int N, int K) {
-    return ml8fp8m_shape_ok(N, K) ? ml8fp8m_al256(ml8fp8m_off_s(N, K) + (size_t)(K / 32) * N * 4) : 0;
+constexpr size_t ml8fp8m_packed_bytes(int N, int K, bool s16 = false) {
+    return ml8fp8m_shape_ok(N, K) ? ml8fp8m_al256(ml8fp8m_off_s(N, K) + (size_t)(K / 32) * N * ml8fp8m_scale_bytes(s16)) : 0;
+}
+
+// Host-only: RDNA4_ML8FP8_MOE_S16 unset = fp16 scales (default on); RDNA4_ML8FP8_MOE_S16=0 = fp32 scales. Read once per process.
+#include <cstdlib>
+inline bool ml8fp8m_s16_env() {
+    static const bool on = [] { const char* e = std::getenv("RDNA4_ML8FP8_MOE_S16"); return !e || e[0] != '0'; }();
+    return on;
+}
+
+// Device-callable (CUDA/HIP) helpers for the scale region.
+#if defined(__HIPCC__) || defined(__CUDACC__)
+#define ML8FP8M_HD __host__ __device__
+#else
+#define ML8FP8M_HD
+#endif
+
+// Exact fp16 -> fp32 widening for finite inputs (exp != 31; the repack rejects non-finite scales). Same value as
+// __half2float for every finite fp16, including subnormals and signed zero.
+ML8FP8M_HD inline float ml8fp8m_h2f(uint32_t h) {
+    const uint32_t s = (h & 0x8000u) << 16;
+    const uint32_t e = (h >> 10) & 0x1Fu;
+    const uint32_t m = h & 0x3FFu;
+    union { uint32_t u; float f; } cv;
+    if (e == 0) {
+        // Subnormal or zero: m * 2^-24 is exact in fp32; the sign bit is ORed in afterwards.
+        cv.f = (float)m * (1.0f / 16777216.0f);
+        cv.u |= s;
+    } else {
+        cv.u = s | ((e + 112u) << 23) | (m << 13);
+    }
+    return cv.f;
+}
+
+// fp32 value of scale element idx of the S region (base = blob + off_s). Element idx = g * N + n.
+ML8FP8M_HD inline float ml8fp8m_scale_f32(const unsigned char* s_base, size_t idx, bool s16) {
+    if (s16) return ml8fp8m_h2f(*(const uint16_t*)(s_base + 2 * idx));
+    return *(const float*)(s_base + 4 * idx);
 }
 
 // ---- host-side index helpers (used by the reference repack/dequant and by the device kernels' comments) ----
@@ -83,7 +126,7 @@ constexpr size_t ml8fp8m_w_byte(int K, int n, int k) {
            (size_t)ml8fp8m_lane(n, k) * 8 + (size_t)(k % 8);
 }
 
-// Index (in fp32 elements, from the start of the S region) of the scale for row n, group g = k/32.
+// Index (in scale elements, from the start of the S region) of the scale for row n, group g = k/32.
 constexpr size_t ml8fp8m_s_index(int N, int g, int n) { return (size_t)g * N + n; }
 
 #endif  // ML8FP8_MOE_LAYOUT_H

@@ -103,6 +103,8 @@ struct ikf_moe_gu_args {
     float beta;
     float lb;
     float* h;
+    int s16;   // ML8 scales are fp16 (RDNA4_ML8FP8_MOE_S16), set by the host wrapper from the env
+    int gs;    // NVFP4 G is one scalar per expert (RDNA4_NVFP4_G_SCALAR)
 };
 struct ikf_moe_gu_lds {
     float s_g[IK_WAVES][16];
@@ -122,6 +124,7 @@ __device__ __forceinline__ void ikf_moe_gu_body(const ikf_moe_gu_args& a, const 
     const int k = a.k;
     const float beta = a.beta, lb = a.lb;
     float* __restrict__ h = a.h;
+    const bool s16 = a.s16 != 0, gs = a.gs != 0;
 
     const int rt = vb.x;                // 16-row tile of the gate (and of the up) half
     const int p = vb.y;                 // (token, slot) pair
@@ -168,7 +171,7 @@ __device__ __forceinline__ void ikf_moe_gu_body(const ikf_moe_gu_args& a, const 
             au = fmaf(ik_e4m3_scale(su[i]), pu, au);
         }
     } else {  // IKF_E_ML8FP8
-        const float* __restrict__ Sf = reinterpret_cast<const float*>(blob + ml8fp8m_off_s(N, D));
+        const uint8_t* __restrict__ Sf = blob + ml8fp8m_off_s(N, D);
         uint2 qg[GPW], qu[GPW];
         float sgf[GPW], suf[GPW];
 #pragma unroll
@@ -176,8 +179,8 @@ __device__ __forceinline__ void ikf_moe_gu_body(const ikf_moe_gu_args& a, const 
             const int g = g0 + i;
             qg[i] = *reinterpret_cast<const uint2*>(blob + ((size_t)tile_g * NG + g) * 256 + lane * 8);
             qu[i] = *reinterpret_cast<const uint2*>(blob + ((size_t)tile_u * NG + g) * 256 + lane * 8);
-            sgf[i] = Sf[(size_t)(g >> 1) * N + ng];   // fp32 scale per 32-K group
-            suf[i] = Sf[(size_t)(g >> 1) * N + nu];
+            sgf[i] = ml8fp8m_scale_f32(Sf, (size_t)(g >> 1) * N + ng, s16);   // fp32 scale per 32-K group
+            suf[i] = ml8fp8m_scale_f32(Sf, (size_t)(g >> 1) * N + nu, s16);
         }
 #pragma unroll
         for (int i = 0; i < GPW; i++) {
@@ -216,8 +219,8 @@ __device__ __forceinline__ void ikf_moe_gu_body(const ikf_moe_gu_args& a, const 
         if constexpr (ET != IKF_E_ML8FP8) {
             // per-row global multiplier G[n] = scale2 of this expert
             const float* __restrict__ Gs = reinterpret_cast<const float*>(blob + nvfp4r_off_g(N, D));
-            G *= Gs[ng];
-            U *= Gs[nu];
+            G *= Gs[nvfp4r_g_index(ng, gs)];
+            U *= Gs[nvfp4r_g_index(nu, gs)];
         }
         // SITU (LLM_FFN_SITU): gate has the sigmoid, up is the linear-bounded tanh (lb > 0)
         const float sig = 1.f / (1.f + expf(-G));
@@ -236,6 +239,8 @@ struct ikf_moe_dn_args {
     int k;
     float* y;
     int accumulate;
+    int s16;   // as ikf_moe_gu_args
+    int gs;
 };
 template <int F>
 struct ikf_moe_dn_lds {
@@ -256,6 +261,7 @@ __device__ __forceinline__ void ikf_moe_dn_body(const ikf_moe_dn_args& a, const 
     const int k = a.k;
     float* __restrict__ y = a.y;
     const int accumulate = a.accumulate;
+    const bool s16 = a.s16 != 0, gs = a.gs != 0;
 
     const int rt = vb.x;
     const int t = vb.y;
@@ -308,9 +314,9 @@ __device__ __forceinline__ void ikf_moe_dn_body(const ikf_moe_dn_args& a, const 
             a_slot += __shfl_xor(a_slot, 16);
             // per-row global multiplier of the expert that owns this slot
             const float* __restrict__ Gs = reinterpret_cast<const float*>(blob + nvfp4r_off_g(N, F));
-            a_slot *= Gs[n];
+            a_slot *= Gs[nvfp4r_g_index(n, gs)];
         } else {  // IKF_E_ML8FP8
-            const float* __restrict__ Sf = reinterpret_cast<const float*>(blob + ml8fp8m_off_s(N, F));
+            const uint8_t* __restrict__ Sf = blob + ml8fp8m_off_s(N, F);
 #pragma unroll 1   // chunks stay rolled: unrolled, the compiler hoists all loads (256 VGPR, spills)
             for (int c = 0; c < NCH; c++) {
                 uint2 q[IK_DN_CHUNK];
@@ -319,7 +325,7 @@ __device__ __forceinline__ void ikf_moe_dn_body(const ikf_moe_dn_args& a, const 
                 for (int i = 0; i < IK_DN_CHUNK; i++) {
                     const int g = c * IK_DN_CHUNK + i;
                     q[i] = *reinterpret_cast<const uint2*>(blob + ((size_t)rt * NG + g) * 256 + lane * 8);
-                    sf[i] = Sf[(size_t)(g >> 1) * N + n];
+                    sf[i] = ml8fp8m_scale_f32(Sf, (size_t)(g >> 1) * N + n, s16);
                 }
 #pragma unroll
                 for (int i = 0; i < IK_DN_CHUNK; i++) {

@@ -196,6 +196,8 @@ public:
     // DSpark fast path (src/llama-dspark-fast.cpp): committed cells of seq_id with pos < pos_lt, as (cell, pos) pairs.
     // Returns the count, or -1 when there are more than cap cells. Single stream only (the caller checks).
     int32_t dspark_fast_cells(llama_seq_id seq_id, llama_pos pos_lt, int32_t cap, int32_t * cells, int32_t * pos) const;
+    // number of cells dspark_fast_cells() would return for seq_id and pos_lt
+    int32_t dspark_fast_cells_count(llama_seq_id seq_id, llama_pos pos_lt) const;
     // DSPARK_FAST_INJ: cell / pos / seq of every token of the last applied ubatch (apply_ubatch, stream 0 order)
     const std::vector<int32_t> & dspark_last_idx() const { return dsf_last_idx; }
     const std::vector<int32_t> & dspark_last_pos() const { return dsf_last_pos; }

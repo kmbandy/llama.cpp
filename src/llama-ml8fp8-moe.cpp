@@ -13,7 +13,8 @@
 #include <vector>
 
 // ---- packed-size arithmetic (contract M1; mirrors D/ml8fp8_moe_layout.h, duplicated until that header exists) ----
-// off_s = al256(N*K); packed = al256(off_s + 4*(K/32)*N)   (W = N*K e4m3 bytes, S = fp32 [K/32][N])
+// off_s = al256(N*K); packed = al256(off_s + S*(K/32)*N)   (W = N*K e4m3 bytes, S = 4-byte fp32 [K/32][N],
+// or 2-byte fp16 when RDNA4_ML8FP8_MOE_S16=1; the same env flag as ml8fp8m_s16_env in ml8fp8_moe_layout.h)
 
 namespace {
 
@@ -29,14 +30,19 @@ constexpr size_t ml8r_off_s(int64_t N, int64_t K) {
     return al256((size_t) N * (size_t) K);
 }
 
-constexpr size_t ml8r_packed_bytes(int64_t N, int64_t K) {
-    return ml8r_shape_ok(N, K) ? al256(ml8r_off_s(N, K) + 4 * (size_t) (K / 32) * (size_t) N) : 0;
+constexpr size_t ml8r_packed_bytes(int64_t N, int64_t K, bool s16) {
+    return ml8r_shape_ok(N, K) ? al256(ml8r_off_s(N, K) + (s16 ? 2 : 4) * (size_t) (K / 32) * (size_t) N) : 0;
+}
+
+bool ml8r_s16_env() {
+    static const bool on = [] { const char * e = std::getenv("RDNA4_ML8FP8_MOE_S16"); return !e || e[0] != '0'; }();
+    return on;
 }
 
 } // namespace
 
 size_t llama_ml8fp8_moe_packed_bytes(int64_t N, int64_t K) {
-    return ml8r_packed_bytes(N, K);
+    return ml8r_packed_bytes(N, K, ml8r_s16_env());
 }
 
 // ---- layout ----
@@ -86,6 +92,7 @@ std::map<ggml_backend_dev_t, dev_fns> g_devs;
 
 // false unless buft is the default buffer of a CUDA/HIP device whose backend reports ML8_FP8 MoE support (gfx1201).
 bool device_fns_for(ggml_backend_buffer_type_t buft, dev_fns & out) {
+    buft = llama_exps_buft_inner(buft);   // IKF_TP=2 expert wrapper (ROCm0_EXPS): the device's default buffer type
     if (buft == nullptr || ggml_backend_buft_is_host(buft)) {
         return false;
     }
@@ -215,6 +222,10 @@ bool llama_ml8fp8_moe_load(ggml_tensor * t, const llama_ml8fp8_moe_reader & read
 
 int llama_ml8fp8_moe_selftest(bool verbose) {
     int fails = 0;
+    // Expected sizes follow the env-selected scale width (RDNA4_ML8FP8_MOE_S16: fp16 scales, then 256-B alignment).
+    const bool s16_ = ml8r_s16_env();
+    const long long SELF_GU_P = s16_ ? 5640192LL : 5971968LL;
+    const long long SELF_DN_P = s16_ ? 2820096LL : 2985984LL;
     auto check = [&](bool ok, const char * what, long long got, long long want) {
         if (!ok) {
             ++fails;
@@ -227,10 +238,10 @@ int llama_ml8fp8_moe_selftest(bool verbose) {
     // 1) packed bytes, expanded by hand (M1):
     //    gate_up N=2304 K=2304: W=5308416 off_s=5308416 S=72*2304*4=663552 P=5971968
     //    down    N=2304 K=1152: W=2654208 off_s=2654208 S=36*2304*4=331776 P=2985984
-    check(llama_ml8fp8_moe_packed_bytes(2304, 2304) == 5971968, "packed(N=2304,K=2304) gate_up expert",
-          (long long) llama_ml8fp8_moe_packed_bytes(2304, 2304), 5971968);
-    check(llama_ml8fp8_moe_packed_bytes(2304, 1152) == 2985984, "packed(N=2304,K=1152) down expert",
-          (long long) llama_ml8fp8_moe_packed_bytes(2304, 1152), 2985984);
+    check(llama_ml8fp8_moe_packed_bytes(2304, 2304) == SELF_GU_P, "packed(N=2304,K=2304) gate_up expert",
+          (long long) llama_ml8fp8_moe_packed_bytes(2304, 2304), SELF_GU_P);
+    check(llama_ml8fp8_moe_packed_bytes(2304, 1152) == SELF_DN_P, "packed(N=2304,K=1152) down expert",
+          (long long) llama_ml8fp8_moe_packed_bytes(2304, 1152), SELF_DN_P);
     check(llama_ml8fp8_moe_packed_bytes(16, 64) == 1280, "packed(N=16,K=64) minimal shape (W 1024 + S 128 -> al256)",
           (long long) llama_ml8fp8_moe_packed_bytes(16, 64), 1280);
     // shape gate: N%16, K%64
@@ -245,9 +256,9 @@ int llama_ml8fp8_moe_selftest(bool verbose) {
     const bool ok_dn = llama_ml8fp8_moe_make_layout(1152, 2304, 128, dn);
     check(ok_gu && ok_dn, "layouts accepted for Inkling gate_up and down", ok_gu && ok_dn, 1);
     check(gu.N == 2304 && gu.K == 2304 && gu.E == 128, "gate_up: N=2304 K=2304 E=128", (long long) gu.N, 2304);
-    check(gu.nb2 == 5971968, "gate_up: nb2 = P", (long long) gu.nb2, 5971968);
+    check(gu.nb2 == SELF_GU_P, "gate_up: nb2 = P", (long long) gu.nb2, SELF_GU_P);
     check(dn.N == 2304 && dn.K == 1152 && dn.E == 128, "down: N=2304 K=1152 E=128", (long long) dn.N, 2304);
-    check(dn.nb2 == 2985984, "down: nb2 = P", (long long) dn.nb2, 2985984);
+    check(dn.nb2 == SELF_DN_P, "down: nb2 = P", (long long) dn.nb2, SELF_DN_P);
 
     // stock per-expert bytes: row_size(ML8_FP8, K) = (K/32)*34; stock matrix = N * row_size
     check(ggml_row_size(GGML_TYPE_ML8_FP8, 2304) == 2448, "row_size(ML8_FP8, 2304) = 72*34",
@@ -266,11 +277,11 @@ int llama_ml8fp8_moe_selftest(bool verbose) {
     t->nb[3] = (size_t) gu.E * gu.nb2;
     check((t->flags & GGML_TENSOR_FLAG_ML8_FP8_MOE) != 0, "applied gate_up: flag set",
           (t->flags & GGML_TENSOR_FLAG_ML8_FP8_MOE) != 0, 1);
-    check(t->nb[2] == 5971968 && t->nb[1] == stock_row && stock_row == 2448,
-          "applied gate_up: nb[2]=P, nb[1] stock row (2448)", (long long) t->nb[2], 5971968);
+    check(t->nb[2] == SELF_GU_P && t->nb[1] == stock_row && stock_row == 2448,
+          "applied gate_up: nb[2]=P, nb[1] stock row (2448)", (long long) t->nb[2], SELF_GU_P);
     check(t->nb[3] == 764411904, "applied gate_up: nb[3] = E*P = 764411904", (long long) t->nb[3], 764411904);
     const long long alloc_bound = std::max<long long>((long long) ggml_nbytes(t), (long long) t->ne[3] * (long long) t->nb[3]);
-    const long long end_last = 127LL * 5971968LL + 5971968LL;   // last expert's end (exclusive)
+    const long long end_last = 128LL * SELF_GU_P;   // last expert's end (exclusive)
     check(alloc_bound >= end_last, "applied gate_up: CUDA alloc bound covers last expert", alloc_bound, end_last);
     check(llama_ml8fp8_moe_stock_nbytes(t) == 128LL * 2304 * 2448, "stock nbytes of gate_up = 128*2304*2448",
           (long long) llama_ml8fp8_moe_stock_nbytes(t), 128LL * 2304 * 2448);

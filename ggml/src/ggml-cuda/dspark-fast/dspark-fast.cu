@@ -17,10 +17,56 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <mutex>
+#include <unordered_map>
 
 #include "dspark-fast.h"
 #include "../aiter-integration/turbo_fp8_data/qwen35_4b_bs256_centroids.h"
 #include "../inkling/inkling-fast.h"
+
+// Device slot of the current device (rfp-prog.cu). The drafter keeps one state per device: its streams and
+// buffers are device-bound, so a state made on one device must not be used on another.
+extern "C" int rfp_dev_slot(void);
+// split-K GEMV scratch API (rdna4-fast/rfp-gemv.cu)
+extern "C" bool rfp_gemv_wm_scratch_new(void ** part, unsigned int ** ctr);
+extern "C" void rfp_gemv_wm_scratch_use(void * part, unsigned int * ctr);
+#define DF_DEV_SLOTS 16
+
+// Drafter calls are serialized process-wide: the drafter state (DfState / InjState per device, the repack and ring buffers)
+// is shared by every context of the process, and each call syncs its stream before it returns, so one call at a time is
+// both safe and complete. The call's device gets its own split-K scratch (the engine's GEMVs use the module globals).
+static std::mutex g_df_mtx;
+static void * g_df_wm_part[DF_DEV_SLOTS];
+static unsigned int * g_df_wm_ctr[DF_DEV_SLOTS];
+// the token table (rdna4-fast/rfp-moe.cu): the drafter takes its mutex for the whole call and orders its stream after the
+// device's last token event (arm, once its stream exists) and publishes its own end (destructor, after the call's sync)
+extern "C" void rfp_tok_lock(void);
+extern "C" void rfp_tok_unlock(void);
+extern "C" void rfp_tok_wait_nolock(int dev, hipStream_t st);
+extern "C" void rfp_tok_record_nolock(int dev, hipStream_t st);
+struct DfCallGuard {
+    std::unique_lock<std::mutex> lk;   // process-wide drafter serialization
+    int dv_;
+    hipStream_t st_ = nullptr;         // set by arm(): the token applies to this stream
+    explicit DfCallGuard(int dv) : lk(g_df_mtx), dv_(dv) {
+        if (!g_df_wm_part[dv] && !rfp_gemv_wm_scratch_new(&g_df_wm_part[dv], &g_df_wm_ctr[dv])) {
+            fprintf(stderr, "dspark-fast: split-K scratch allocation failed on device %d: the engine's scratch is used\n", dv);
+            g_df_wm_part[dv] = nullptr;
+            g_df_wm_ctr[dv] = nullptr;
+        }
+        rfp_gemv_wm_scratch_use(g_df_wm_part[dv], g_df_wm_ctr[dv]);
+        rfp_tok_lock();
+    }
+    void arm(hipStream_t st) {
+        st_ = st;
+        rfp_tok_wait_nolock(dv_, st);
+    }
+    ~DfCallGuard() {
+        rfp_gemv_wm_scratch_use(nullptr, nullptr);
+        if (st_) rfp_tok_record_nolock(dv_, st_);
+        rfp_tok_unlock();
+    }
+};
 
 namespace {
 
@@ -1007,7 +1053,10 @@ struct DfState {
     bool       ready = false;
     hipStream_t st   = nullptr;
     int E = 0, ff = 0, N = 0, R = 0, QD = 0, KD = 0;
-    int cap = 0;
+    int cap[2] = { 0, 0 };   // cell-list stride per kind (allocated)
+    int crows  = 0;          // cell-list rows allocated (n_blk)
+    int rows   = 0;          // scratch rows allocated (n_blk * W)
+    int nsplit = 0;          // scratch key-split stride of att_pm / att_pl / att_pacc
     // scratch
     float * xres = nullptr, * xn = nullptr, * qb = nullptr, * kb = nullptr, * vb = nullptr, * qr = nullptr;
     float * att_pm = nullptr, * att_pl = nullptr, * att_pacc = nullptr;
@@ -1032,7 +1081,12 @@ struct DfState {
     uint8_t * d_lut = nullptr;
 };
 
-static DfState g_df;
+static DfState g_df_dev[DF_DEV_SLOTS];
+// the state of the current device; the entry points validate the slot before any use
+static DfState & df_cur() {
+    const int d = rfp_dev_slot();
+    return g_df_dev[d < 0 ? 0 : d];
+}
 
 static bool df_check(hipError_t e, const char * what) {
     if (e != hipSuccess) {
@@ -1044,12 +1098,20 @@ static bool df_check(hipError_t e, const char * what) {
 
 // IKF_MEM_LOG accounting: bytes hipMalloc'd by this file (allocation behavior unchanged)
 static size_t df_mem_total = 0;
+static std::unordered_map<void *, size_t> g_df_sizes;   // live tracked allocations: df_mem_total = sum of these
 static void df_mem_add(size_t n) { df_mem_total += n; }
 static bool df_mem_log() { static const bool on = [] { const char * e = getenv("IKF_MEM_LOG"); return e && atoi(e) != 0; }(); return on; }
 static hipError_t df_hip_malloc(void ** p, size_t n) {
     const hipError_t e = hipMalloc(p, n);
-    if (e == hipSuccess) df_mem_add(n);
+    if (e == hipSuccess) { df_mem_add(n); g_df_sizes[*p] = n; }
     return e;
+}
+// free a tracked allocation (subtracts it from df_mem_total); untracked pointers are freed as-is
+static void df_hip_free(void * p) {
+    if (p == nullptr) return;
+    auto it = g_df_sizes.find(p);
+    if (it != g_df_sizes.end()) { df_mem_total -= it->second; g_df_sizes.erase(it); }
+    hipFree(p);
 }
 
 template <class T>
@@ -1057,49 +1119,93 @@ static bool df_malloc(T ** p, size_t n, const char * what) {
     return df_check(df_hip_malloc((void **) p, n * sizeof(T)), what);
 }
 
-static bool df_alloc(const dspark_fast_args * a) {
-    DfState & s = g_df;
-    const int T = DSPARK_FAST_MAX_T;
+// DSPARK_VR_CELLS / DSPARK_VR_SCR (default 1): cell lists sized by n_blk rows and the per-kind packed stride; scratch
+// sized by the rows the step uses (n_blk * W, grown on demand) and the key-split cap. 0: the legacy DSPARK_FAST_MAX_T sizes.
+static bool df_vr_env(const char * n) { const char * e = getenv(n); return e == nullptr || atoi(e) != 0; }
+static bool df_vr_cells() { static const bool v = df_vr_env("DSPARK_VR_CELLS"); return v; }
+static bool df_vr_scr()   { static const bool v = df_vr_env("DSPARK_VR_SCR");   return v; }
+// DSPARK_FAST_ATT_SPLITS: cap of the key splits (default 8, max DF_AMAXS); one value for the process (shared with the launch)
+static int df_split_cap() {
+    static const int v = [] { const char * e = getenv("DSPARK_FAST_ATT_SPLITS"); const int x = e ? atoi(e) : 8;
+                              return x < 1 ? 1 : x > DF_AMAXS ? DF_AMAXS : x; }();
+    return v;
+}
+// packed cell-list stride of one kind (0 from an older caller: the shared stride)
+static int32_t df_cap_of(const dspark_fast_args * a, int k) { return a->cap_k[k] > 0 ? a->cap_k[k] : a->cap; }
+
+// every T-sized scratch buffer of a step (rows = n_blk * W); freed together when the row count grows
+static void df_free_scratch(DfState & s) {
+    void ** slots[] = {
+        (void **) &s.xres, (void **) &s.xn, (void **) &s.qb, (void **) &s.kb, (void **) &s.vb, (void **) &s.qr,
+        (void **) &s.ao, (void **) &s.att_pm, (void **) &s.att_pl, (void **) &s.att_pacc, (void **) &s.yo,
+        (void **) &s.g, (void **) &s.u, (void **) &s.hh, (void **) &s.H, (void **) &s.fpad, (void **) &s.base,
+        (void **) &s.PH, (void **) &s.PF, (void **) &s.z2, (void **) &s.J, (void **) &s.lat, (void **) &s.bias,
+        (void **) &s.margin, (void **) &s.kblk, (void **) &s.vblk, (void **) &s.d_anchor, (void **) &s.d_tok_rows,
+        (void **) &s.d_pos, (void **) &s.d_ring, (void **) &s.d_out,
+    };
+    for (void ** p : slots) {
+        df_hip_free(*p);
+        *p = nullptr;
+    }
+}
+
+static bool df_alloc_scratch(DfState & s, const dspark_fast_args * a, int rows, int nsplit) {
+    const int T = rows;
     const int E = a->E, ff = a->ff, N = a->N, R = a->R;
     const int QD = a->nh * a->hd, KD = a->nkv * a->hd;
+    bool ok = true;
+    ok = ok && df_malloc(&s.xres, (size_t) T * E, "xres");
+    ok = ok && df_malloc(&s.xn, (size_t) T * E, "xn");
+    ok = ok && df_malloc(&s.qb, (size_t) T * QD, "qb");
+    ok = ok && df_malloc(&s.kb, (size_t) T * KD, "kb");
+    ok = ok && df_malloc(&s.vb, (size_t) T * KD, "vb");
+    ok = ok && df_malloc(&s.qr, (size_t) T * QD, "qr");
+    ok = ok && df_malloc(&s.ao, (size_t) T * QD, "ao");
+    // pm / pl / pacc are indexed [row * nsplit + split]: the split stride is the runtime split count (<= nsplit)
+    ok = ok && df_malloc(&s.att_pm, (size_t) T * a->nh * nsplit, "att pm");
+    ok = ok && df_malloc(&s.att_pl, (size_t) T * a->nh * nsplit, "att pl");
+    ok = ok && df_malloc(&s.att_pacc, (size_t) T * a->nh * nsplit * DF_HD, "att pacc");
+    ok = ok && df_malloc(&s.yo, (size_t) T * E, "yo");
+    ok = ok && df_malloc(&s.g, (size_t) T * ff, "g");
+    ok = ok && df_malloc(&s.u, (size_t) T * ff, "u");
+    ok = ok && df_malloc(&s.hh, (size_t) T * ff, "hh");
+    ok = ok && df_malloc(&s.H, (size_t) T * E, "H");
+    ok = ok && df_malloc(&s.fpad, (size_t) T * E, "fpad");
+    ok = ok && df_malloc(&s.base, (size_t) T * N, "base");
+    ok = ok && df_malloc(&s.PH, (size_t) T * DF_JOUT, "PH");
+    ok = ok && df_malloc(&s.PF, (size_t) T * DF_JOUT, "PF");
+    ok = ok && df_malloc(&s.z2, (size_t) T * 2 * R, "z2");
+    ok = ok && df_malloc(&s.J, (size_t) T * DF_JOUT, "J");
+    ok = ok && df_malloc(&s.lat, (size_t) T * R, "lat");
+    ok = ok && df_malloc(&s.bias, (size_t) T * N, "bias");
+    ok = ok && df_malloc(&s.margin, (size_t) T, "margin");
+    ok = ok && df_malloc(&s.kblk, (size_t) T * KD, "kblk");
+    ok = ok && df_malloc(&s.vblk, (size_t) T * KD, "vblk");
+    ok = ok && df_malloc(&s.d_anchor, (size_t) T, "anchor");
+    ok = ok && df_malloc(&s.d_tok_rows, (size_t) T * E, "tok rows");
+    ok = ok && df_malloc(&s.d_pos, (size_t) T, "pos");
+    ok = ok && df_malloc(&s.d_ring, (size_t) T, "ring idx");
+    ok = ok && df_malloc(&s.d_out, (size_t) T, "out ids");
+    if (ok) {
+        s.rows = T;
+        s.nsplit = nsplit;
+    }
+    return ok;
+}
+
+static bool df_alloc(const dspark_fast_args * a) {
+    DfState & s = df_cur();
+    const int E = a->E, ff = a->ff, N = a->N, R = a->R;
+    const int QD = a->nh * a->hd, KD = a->nkv * a->hd;
+    const int nsplit = df_vr_scr() ? df_split_cap() : DF_AMAXS;   // legacy: DF_AMAXS splits
+    const int srows  = df_vr_scr() ? a->n_blk * a->W : DSPARK_FAST_MAX_T;   // rows this step uses
     if (!s.ready) {
         if (!df_check(hipStreamCreateWithFlags(&s.st, hipStreamNonBlocking), "stream create")) {
             return false;
         }
         s.E = E; s.ff = ff; s.N = N; s.R = R; s.QD = QD; s.KD = KD;
-        bool ok = true;
-        ok = ok && df_malloc(&s.xres, (size_t) T * E, "xres");
-        ok = ok && df_malloc(&s.xn, (size_t) T * E, "xn");
-        ok = ok && df_malloc(&s.qb, (size_t) T * QD, "qb");
-        ok = ok && df_malloc(&s.kb, (size_t) T * KD, "kb");
-        ok = ok && df_malloc(&s.vb, (size_t) T * KD, "vb");
-        ok = ok && df_malloc(&s.qr, (size_t) T * QD, "qr");
-        ok = ok && df_malloc(&s.ao, (size_t) T * QD, "ao");
-        ok = ok && df_malloc(&s.att_pm, (size_t) T * a->nh * DF_AMAXS, "att pm");
-        ok = ok && df_malloc(&s.att_pl, (size_t) T * a->nh * DF_AMAXS, "att pl");
-        ok = ok && df_malloc(&s.att_pacc, (size_t) T * a->nh * DF_AMAXS * DF_HD, "att pacc");
-        ok = ok && df_malloc(&s.yo, (size_t) T * E, "yo");
-        ok = ok && df_malloc(&s.g, (size_t) T * ff, "g");
-        ok = ok && df_malloc(&s.u, (size_t) T * ff, "u");
-        ok = ok && df_malloc(&s.hh, (size_t) T * ff, "hh");
-        ok = ok && df_malloc(&s.H, (size_t) T * E, "H");
-        ok = ok && df_malloc(&s.fpad, (size_t) T * E, "fpad");
-        ok = ok && df_malloc(&s.base, (size_t) T * N, "base");
-        ok = ok && df_malloc(&s.PH, (size_t) T * DF_JOUT, "PH");
-        ok = ok && df_malloc(&s.PF, (size_t) T * DF_JOUT, "PF");
-        ok = ok && df_malloc(&s.z2, (size_t) T * 2 * R, "z2");
-        ok = ok && df_malloc(&s.J, (size_t) T * DF_JOUT, "J");
-        ok = ok && df_malloc(&s.lat, (size_t) T * R, "lat");
-        ok = ok && df_malloc(&s.bias, (size_t) T * N, "bias");
-        ok = ok && df_malloc(&s.margin, (size_t) T, "margin");
-        ok = ok && df_malloc(&s.kblk, (size_t) T * KD, "kblk");
-        ok = ok && df_malloc(&s.vblk, (size_t) T * KD, "vblk");
-        ok = ok && df_malloc(&s.d_anchor, (size_t) T, "anchor");
-        ok = ok && df_malloc(&s.d_tok_rows, (size_t) T * E, "tok rows");
+        bool ok = df_alloc_scratch(s, a, srows, nsplit);
         ok = ok && df_malloc(&s.d_tok_norm, (size_t) E, "tok norm");
-        ok = ok && df_malloc(&s.d_pos, (size_t) T, "pos");
-        ok = ok && df_malloc(&s.d_ring, (size_t) T, "ring idx");
-        ok = ok && df_malloc(&s.d_out, (size_t) T, "out ids");
         ok = ok && df_check(df_hip_malloc((void **) &s.W_sw, (size_t) DF_JOUT * 2 * R * 2), "W_sw");
         ok = ok && df_check(df_hip_malloc((void **) &s.W_h, (size_t) DF_JOUT * E * 2), "W_h");
         ok = ok && df_check(df_hip_malloc((void **) &s.W_f, (size_t) DF_JOUT * E * 2), "W_f");
@@ -1107,34 +1213,48 @@ static bool df_alloc(const dspark_fast_args * a) {
             return false;
         }
         s.ready = true;
+    } else if (srows > s.rows) {
+        // a larger step than any before: re-size the scratch (hipFree syncs, the same cost as a cell-list growth)
+        df_free_scratch(s);
+        if (!df_alloc_scratch(s, a, srows, nsplit)) {
+            return false;
+        }
     }
     if (s.E != E || s.ff != ff || s.N != N || s.R != R || s.QD != QD || s.KD != KD) {
         fprintf(stderr, "dspark-fast: shape changed after init (E %d->%d, ff %d->%d, N %d->%d)\n",
                 s.E, E, s.ff, ff, s.N, N);
         return false;
     }
-    // per-kind cell lists, grown on demand
-    if (a->cap > s.cap) {
-        // geometric growth: the packed stride grows with the context, a realloc (hipFree syncs) per step would cost
-        const int ncap = std::max(a->cap, std::max(2 * s.cap, 1024));
-        for (int k = 0; k < 2; ++k) {
-            if (s.d_cell[k])  { hipFree(s.d_cell[k]); }
-            if (s.d_cpos[k])  { hipFree(s.d_cpos[k]); }
-            if (s.d_cnt[k])   { hipFree(s.d_cnt[k]); }
-            s.d_cell[k] = nullptr; s.d_cpos[k] = nullptr; s.d_cnt[k] = nullptr;
-            if (!df_malloc(&s.d_cell[k], (size_t) T * ncap, "cells") ||
-                !df_malloc(&s.d_cpos[k], (size_t) T * ncap, "cell pos") ||
-                !df_malloc(&s.d_cnt[k], (size_t) T, "cell n")) {
-                return false;
-            }
+    // per-kind cell lists, grown on demand: n_blk rows (legacy: DSPARK_FAST_MAX_T), stride per kind
+    const int crows = df_vr_cells() ? a->n_blk : DSPARK_FAST_MAX_T;
+    const bool rows_grow = crows > s.crows;
+    for (int k = 0; k < 2; ++k) {
+        const int need = df_cap_of(a, k);
+        if (!rows_grow && need <= s.cap[k]) {
+            continue;
         }
-        s.cap = ncap;
+        // geometric growth: the packed stride grows with the context, a realloc (hipFree syncs) per step would cost
+        const int ncap = need > s.cap[k] ? std::max(need, std::max(2 * s.cap[k], 1024)) : s.cap[k];
+        const int nrows = std::max(crows, s.crows);
+        df_hip_free(s.d_cell[k]);  s.d_cell[k] = nullptr;
+        df_hip_free(s.d_cpos[k]);  s.d_cpos[k] = nullptr;
+        df_hip_free(s.d_cnt[k]);   s.d_cnt[k] = nullptr;
+        if (!df_malloc(&s.d_cell[k], (size_t) nrows * ncap, "cells") ||
+            !df_malloc(&s.d_cpos[k], (size_t) nrows * ncap, "cell pos") ||
+            !df_malloc(&s.d_cnt[k], (size_t) nrows, "cell n")) {
+            return false;
+        }
+        s.cap[k] = ncap;
+    }
+    if (rows_grow) {
+        s.crows = crows;
     }
     if (df_mem_log()) {
         static size_t last_total = 0;
         if (df_mem_total != last_total) {
             last_total = df_mem_total;
-            fprintf(stderr, "IKF_MEM dspark-fast total %.1f MiB (cap %d)\n", (double) df_mem_total / (1024.0 * 1024.0), s.cap);
+            fprintf(stderr, "IKF_MEM dspark-fast total %.1f MiB (cap %d/%d rows %d scratch rows %d splits %d)\n",
+                    (double) df_mem_total / (1024.0 * 1024.0), s.cap[0], s.cap[1], s.crows, s.rows, s.nsplit);
         }
     }
     return true;
@@ -1160,7 +1280,7 @@ static bool df_is_host_ptr(const void * p) {
 }
 
 static bool df_repack_joint(const dspark_fast_args * a) {
-    DfState & s = g_df;
+    DfState & s = df_cur();
     if (df_is_host_ptr(a->joint_w)) {
         return false;
     }
@@ -1199,7 +1319,7 @@ static bool df_segs_ok(const ikf_seg * segs, int n) {
 }
 
 static bool df_gemv(const ikf_seg * segs, int n, int T) {
-    return df_segs_ok(segs, n) && ikf_gemv_multi(segs, n, T, g_df.st);
+    return df_segs_ok(segs, n) && ikf_gemv_multi(segs, n, T, df_cur().st);
 }
 
 // DSPARK_FAST_ML8=1: drafter GEMV weights (layers, joint, fold) as engine ML8 (IKF_W_ML8: e4m3 + fp16 per-32 scale,
@@ -1210,11 +1330,65 @@ static bool df_env(const char * n) { const char * e = getenv(n); return e && ato
 static bool df_ml8_on()      { static const bool v = df_env("DSPARK_FAST_ML8");      return v; }
 static bool df_head_ml8_on() { static const bool v = df_env("DSPARK_FAST_HEAD_ML8"); return v; }
 
+// IKF_RB_FUSE=1: pass uploads and the result readback use pinned staging. Pageable copies wait for the stream.
+// Same bytes, same buffers, same stream order. Slots are reused: a pass ends with a sync, and pend forces one early.
+static bool rb_fuse_on() { static const bool v = df_env("IKF_RB_FUSE"); return v; }
+struct RbCtx { bool pend = false; };
+static RbCtx g_rb_draft_dev[DF_DEV_SLOTS], g_rb_inj_dev[DF_DEV_SLOTS];
+enum : int { RB_UP = 0, RB_OUT_IDS = 24, RB_OUT_MARGIN = 25, RB_INJ = 32, RB_SLOTS = 48 };
+static void * g_rb_p_dev[DF_DEV_SLOTS][RB_SLOTS];   // per device: pinned staging slots
+static size_t g_rb_cap_dev[DF_DEV_SLOTS][RB_SLOTS];
+
+static void * rb_slot(int i, size_t n) {
+    const int d = rfp_dev_slot();
+    if (d < 0) return nullptr;
+    void ** g_rb_p = g_rb_p_dev[d];
+    size_t * g_rb_cap = g_rb_cap_dev[d];
+    if (g_rb_cap[i] < n) {
+        const size_t c = n > 4096 ? n : 4096;
+        if (g_rb_p[i]) hipHostFree(g_rb_p[i]);
+        g_rb_p[i] = nullptr;
+        g_rb_cap[i] = 0;
+        if (hipHostMalloc(&g_rb_p[i], c, hipHostMallocDefault) != hipSuccess) {
+            g_rb_p[i] = nullptr;
+            return nullptr;
+        }
+        g_rb_cap[i] = c;
+    }
+    return g_rb_p[i];
+}
+
+// wait for the staged copies of an earlier pass on this stream before its slots are written again
+static void rb_begin(RbCtx & c, hipStream_t st) {
+    if (rb_fuse_on() && c.pend) {
+        (void) hipStreamSynchronize(st);
+        c.pend = false;
+    }
+}
+
+// host -> device upload of n bytes from src (pageable) to dst on st; slot i is the staging of this upload
+static bool rb_up(RbCtx & c, int i, void * dst, const void * src, size_t n, hipStream_t st, const char * what) {
+    if (!rb_fuse_on()) {
+        return df_check(hipMemcpyAsync(dst, src, n, hipMemcpyHostToDevice, st), what);
+    }
+    void * p = rb_slot(i, n);
+    if (p == nullptr) {
+        return df_check(hipMemcpyAsync(dst, src, n, hipMemcpyHostToDevice, st), what);
+    }
+    if (n > 0) memcpy(p, src, n);
+    c.pend = true;
+    return df_check(hipMemcpyAsync(dst, p, n, hipMemcpyHostToDevice, st), what);
+}
+
 struct DfMl8Copy { const void * src; void * dst; };
-static DfMl8Copy g_ml8[64];
-static int       g_n_ml8 = 0;
+static DfMl8Copy g_ml8_dev[DF_DEV_SLOTS][64];   // per device: the ml8 copies are device memory
+static int       g_n_ml8_dev[DF_DEV_SLOTS];
 
 static const void * df_ml8_of(const void * W, int rows, int K, hipStream_t st) {
+    const int d = rfp_dev_slot();
+    if (d < 0) return nullptr;
+    DfMl8Copy * g_ml8 = g_ml8_dev[d];
+    int & g_n_ml8 = g_n_ml8_dev[d];
     for (int i = 0; i < g_n_ml8; ++i) if (g_ml8[i].src == W) return g_ml8[i].dst;
     if (g_n_ml8 >= 64 || K % 32 != 0) return nullptr;
     // host-resident source: staged through a temp device copy (raw hipMalloc, not in the df_mem total)
@@ -1241,7 +1415,7 @@ static const void * df_ml8_of(const void * W, int rows, int K, hipStream_t st) {
         hipStreamSynchronize(st);   // the quantize reads tmp on st
         hipFree(tmp);
     }
-    if (!ok) { hipFree(dst); return nullptr; }
+    if (!ok) { df_hip_free(dst); return nullptr; }
     if (host && df_mem_log()) fprintf(stderr, "DSPARK_FAST ml8 from host %d x %d\n", rows, K);
     g_ml8[g_n_ml8++] = { W, dst };
     return dst;
@@ -1264,7 +1438,11 @@ static ikf_seg df_seg(const void * W, int rows, int K, const float * x, int x_ld
 } // namespace
 
 extern "C" int dspark_fast_run(const dspark_fast_args * a) {
-    DfState & s = g_df;
+    const int dv = rfp_dev_slot();
+    if (dv < 0) return -1;
+    DfCallGuard guard(dv);
+    DfState & s = g_df_dev[dv];
+    RbCtx & g_rb_draft = g_rb_draft_dev[dv];
     if (a == nullptr || a->n_blk <= 0 || a->W < 1 || a->n_blk * a->W > DF_T || a->n_layer <= 0 ||
             a->n_layer > DSPARK_FAST_MAX_LAYERS || a->hd != DF_HD || a->R != 256 || a->E <= 0 || a->N <= 0) {
         return -1;
@@ -1272,28 +1450,30 @@ extern "C" int dspark_fast_run(const dspark_fast_args * a) {
     if (!df_alloc(a) || !df_repack_joint(a)) {
         return -2;
     }
+    guard.arm(s.st);   // device order: after the device's last token event, before any drafter launch
     const int T  = a->n_blk * a->W;
     const int W  = a->W;
     const int E  = a->E, R = a->R, ff = a->ff, N = a->N, nh = a->nh, nkv = a->nkv;
     const int n_blk = a->n_blk;
     hipStream_t st = s.st;
     bool ok = true;
+    rb_begin(g_rb_draft, st);
 
     // per-step uploads (pageable host memory: staged, complete before the first launch)
-    ok = ok && df_check(hipMemcpyAsync(s.d_anchor, a->h_anchor, sizeof(int32_t) * n_blk, hipMemcpyHostToDevice, st), "up anchor");
+    ok = ok && rb_up(g_rb_draft, RB_UP + 0, s.d_anchor, a->h_anchor, sizeof(int32_t) * n_blk, st, "up anchor");
     if (a->h_tok_norm && !s.tok_norm_up) {
-        ok = ok && df_check(hipMemcpyAsync(s.d_tok_norm, a->h_tok_norm, sizeof(float) * (size_t) a->E, hipMemcpyHostToDevice, st), "up tok norm");
+        ok = ok && rb_up(g_rb_draft, RB_UP + 1, s.d_tok_norm, a->h_tok_norm, sizeof(float) * (size_t) a->E, st, "up tok norm");
         s.tok_norm_up = ok;
     }
     if (a->h_tok_rows) {
-        ok = ok && df_check(hipMemcpyAsync(s.d_tok_rows, a->h_tok_rows, sizeof(float) * (size_t) n_blk * a->E, hipMemcpyHostToDevice, st), "up tok rows");
+        ok = ok && rb_up(g_rb_draft, RB_UP + 2, s.d_tok_rows, a->h_tok_rows, sizeof(float) * (size_t) n_blk * a->E, st, "up tok rows");
     }
-    ok = ok && df_check(hipMemcpyAsync(s.d_pos, a->h_pos, sizeof(int32_t) * T, hipMemcpyHostToDevice, st), "up pos");
-    ok = ok && df_check(hipMemcpyAsync(s.d_ring, a->h_ring_idx, sizeof(int32_t) * n_blk, hipMemcpyHostToDevice, st), "up ring");
+    ok = ok && rb_up(g_rb_draft, RB_UP + 3, s.d_pos, a->h_pos, sizeof(int32_t) * T, st, "up pos");
+    ok = ok && rb_up(g_rb_draft, RB_UP + 4, s.d_ring, a->h_ring_idx, sizeof(int32_t) * n_blk, st, "up ring");
     for (int k = 0; k < 2; ++k) {
-        ok = ok && df_check(hipMemcpyAsync(s.d_cell[k], a->h_cell[k], sizeof(int32_t) * n_blk * a->cap, hipMemcpyHostToDevice, st), "up cells");
-        ok = ok && df_check(hipMemcpyAsync(s.d_cpos[k], a->h_cellpos[k], sizeof(int32_t) * n_blk * a->cap, hipMemcpyHostToDevice, st), "up cell pos");
-        ok = ok && df_check(hipMemcpyAsync(s.d_cnt[k], a->h_cell_n[k], sizeof(int32_t) * n_blk, hipMemcpyHostToDevice, st), "up cell n");
+        ok = ok && rb_up(g_rb_draft, RB_UP + 5 + 3 * k + 0, s.d_cell[k], a->h_cell[k], sizeof(int32_t) * n_blk * df_cap_of(a, k), st, "up cells");
+        ok = ok && rb_up(g_rb_draft, RB_UP + 5 + 3 * k + 1, s.d_cpos[k], a->h_cellpos[k], sizeof(int32_t) * n_blk * df_cap_of(a, k), st, "up cell pos");
+        ok = ok && rb_up(g_rb_draft, RB_UP + 5 + 3 * k + 2, s.d_cnt[k], a->h_cell_n[k], sizeof(int32_t) * n_blk, st, "up cell n");
     }
     if (!ok) {
         return -3;
@@ -1317,7 +1497,7 @@ extern "C" int dspark_fast_run(const dspark_fast_args * a) {
         for (int l = 0; l < a->n_layer; ++l) {
             const int64_t nc = a->layer[l].n_cells;
             if (s.kq_cells[l] != nc) {
-                if (s.kq[l]) { hipFree(s.kq[l]); hipFree(s.vq[l]); s.kq[l] = s.vq[l] = nullptr; }
+                if (s.kq[l]) { df_hip_free(s.kq[l]); df_hip_free(s.vq[l]); s.kq[l] = s.vq[l] = nullptr; }
                 if (!df_check(df_hip_malloc((void **) &s.kq[l], (size_t) nc * qrow), "kvq k") || !df_check(df_hip_malloc((void **) &s.vq[l], (size_t) nc * qrow), "kvq v")) {
                     return -21;
                 }
@@ -1328,7 +1508,7 @@ extern "C" int dspark_fast_run(const dspark_fast_args * a) {
             const int n = a->n_dirty[k];
             if (n <= 0) continue;
             if ((size_t) n > s.dirty_cap[k]) {
-                if (s.d_dirty[k]) hipFree(s.d_dirty[k]);
+                if (s.d_dirty[k]) df_hip_free(s.d_dirty[k]);
                 s.dirty_cap[k] = std::max((size_t) n, 2 * s.dirty_cap[k]);
                 if (!df_malloc(&s.d_dirty[k], s.dirty_cap[k], "kvq dirty")) { return -22; }
             }
@@ -1381,8 +1561,7 @@ extern "C" int dspark_fast_run(const dspark_fast_args * a) {
             const int n_ctx_max = nt_max;
             nt_max += W;
             // DSPARK_FAST_ATT_SPLITS: cap of the key splits (default 8, max DF_AMAXS)
-            static const int split_cap = [] { const char * e = getenv("DSPARK_FAST_ATT_SPLITS"); const int v = e ? atoi(e) : 8;
-                                              return v < 1 ? 1 : v > DF_AMAXS ? DF_AMAXS : v; }();
+            const int split_cap = df_split_cap();
             int nsplit = (nt_max + 511) / 512;           // >= 512 keys per split; 1 split at short context
             nsplit = nsplit < 1 ? 1 : nsplit > split_cap ? split_cap : nsplit;
             // attn3 (same grid, args and combine as attn2): matrix-core path, R = W * g <= 16; reads the ML8 shadows when kv_ml8
@@ -1396,13 +1575,13 @@ extern "C" int dspark_fast_run(const dspark_fast_args * a) {
                 if (three) {
                     df_attn3_k<<<dim3(n_blk, nkv, nsplit), DF_BLK, 0, st>>>(s.qr, s.kblk, s.vblk, s.d_pos,
                             kf16, vf16, L.cache_row_halves, s.d_cell[kind],
-                            s.d_cpos[kind], s.d_cnt[kind], a->cap, L.is_swa, a->n_swa, W, nh, nkv, scale, nsplit, s.ao,
+                            s.d_cpos[kind], s.d_cnt[kind], df_cap_of(a, kind), L.is_swa, a->n_swa, W, nh, nkv, scale, nsplit, s.ao,
                             s.att_pm, s.att_pl, s.att_pacc, shadow_on ? s.kq[l] : nullptr, shadow_on ? s.vq[l] : nullptr, s.d_lut,
                             L.kv_ml8, kc8, vc8, L.cache_row_bytes, L.lut_k, L.lut_v);
                 } else {
                     df_attn2_k<<<dim3(n_blk, nkv, nsplit), DF_BLK, 0, st>>>(s.qr, s.kblk, s.vblk, s.d_pos,
                             kf16, vf16, L.cache_row_halves, s.d_cell[kind],
-                            s.d_cpos[kind], s.d_cnt[kind], a->cap, L.is_swa, a->n_swa, W, nh, nkv, scale, nsplit, s.ao,
+                            s.d_cpos[kind], s.d_cnt[kind], df_cap_of(a, kind), L.is_swa, a->n_swa, W, nh, nkv, scale, nsplit, s.ao,
                             s.att_pm, s.att_pl, s.att_pacc, shadow_on ? s.kq[l] : nullptr, shadow_on ? s.vq[l] : nullptr, s.d_lut,
                             L.kv_ml8, kc8, vc8, L.cache_row_bytes, L.lut_k, L.lut_v);
                 }
@@ -1445,7 +1624,7 @@ extern "C" int dspark_fast_run(const dspark_fast_args * a) {
             if (L.kv_ml8) { return -30; }   // df_attn_k reads the f16 cache only (no ml8 path)
             df_attn_k<<<dim3(T, nh), DF_BLK, 0, st>>>(s.qr, s.kblk, s.vblk, s.d_pos, (const __half *) L.k_cache,
                     (const __half *) L.v_cache, L.cache_row_halves, s.d_cell[kind], s.d_cpos[kind], s.d_cnt[kind],
-                    a->cap, L.is_swa, a->n_swa, W, nh, nkv, scale, s.ao);
+                    df_cap_of(a, kind), L.is_swa, a->n_swa, W, nh, nkv, scale, s.ao);
         }
         // wo, residual into xres
         ikf_seg wo = df_seg(L.wo, E, nh * a->hd, s.ao, nh * a->hd, s.xres, E, 1, df_ml8_on(), st);
@@ -1487,6 +1666,20 @@ extern "C" int dspark_fast_run(const dspark_fast_args * a) {
     }
 
     // results back
+    int32_t * rb_ids = rb_fuse_on() && ok ? (int32_t *) rb_slot(RB_OUT_IDS, sizeof(int32_t) * T) : nullptr;
+    float   * rb_mar = rb_ids != nullptr ? (float *) rb_slot(RB_OUT_MARGIN, sizeof(float) * T) : nullptr;
+    if (rb_mar != nullptr) {
+        // pinned: both copies are async, one sync, then host copies (the pageable copies below each waited)
+        ok = ok && df_check(hipMemcpyAsync(rb_ids, s.d_out, sizeof(int32_t) * T, hipMemcpyDeviceToHost, st), "down ids");
+        ok = ok && df_check(hipMemcpyAsync(rb_mar, s.margin, sizeof(float) * T, hipMemcpyDeviceToHost, st), "down margin");
+        ok = ok && df_check(hipStreamSynchronize(st), "sync");
+        if (ok) {
+            g_rb_draft.pend = false;
+            memcpy(a->h_out_ids, rb_ids, sizeof(int32_t) * T);
+            memcpy(a->h_out_margin, rb_mar, sizeof(float) * T);
+        }
+        return ok ? 0 : -12;
+    }
     ok = ok && df_check(hipMemcpyAsync(a->h_out_ids, s.d_out, sizeof(int32_t) * T, hipMemcpyDeviceToHost, st), "down ids");
     ok = ok && df_check(hipMemcpyAsync(a->h_out_margin, s.margin, sizeof(float) * T, hipMemcpyDeviceToHost, st), "down margin");
     ok = ok && df_check(hipStreamSynchronize(st), "sync");
@@ -1752,12 +1945,16 @@ struct InjState {
     int64_t * d_ring = nullptr;
     unsigned int * d_err = nullptr;
 };
-InjState g_inj;
+InjState g_inj_dev[DF_DEV_SLOTS];
 
 } // namespace
 
 extern "C" int dspark_fast_inject_run(const dspark_fast_inj_args * a) {
-    InjState & s = g_inj;
+    const int dv = rfp_dev_slot();
+    if (dv < 0) return -1;
+    DfCallGuard guard(dv);
+    InjState & s = g_inj_dev[dv];
+    RbCtx & g_rb_inj = g_rb_inj_dev[dv];
     if (a == nullptr || a->n <= 0 || a->n > DSPARK_INJ_MAX_T || a->hd != DF_HD || a->n_layer <= 0 ||
             a->n_layer > DSPARK_FAST_MAX_LAYERS || a->n_taps < 1 || a->n_taps > 8 || a->E <= 0) {
         return -1;
@@ -1785,12 +1982,14 @@ extern "C" int dspark_fast_inject_run(const dspark_fast_inj_args * a) {
     }
     if (ml8 && (a->nkv % 2) != 0) return -8;
     hipStream_t st = s.st;
+    guard.arm(st);   // device order: after the device's last token event, before any drafter launch
     bool ok = true;
-    ok = ok && df_check(hipMemcpyAsync(s.d_rows, a->h_rows, sizeof(int32_t) * n, hipMemcpyHostToDevice, st), "inj up rows");
-    ok = ok && df_check(hipMemcpyAsync(s.d_pos, a->h_pos, sizeof(int32_t) * n, hipMemcpyHostToDevice, st), "inj up pos");
-    ok = ok && df_check(hipMemcpyAsync(s.d_cell[0], a->h_cell[0], sizeof(int32_t) * n, hipMemcpyHostToDevice, st), "inj up cell0");
-    ok = ok && df_check(hipMemcpyAsync(s.d_cell[1], a->h_cell[1], sizeof(int32_t) * n, hipMemcpyHostToDevice, st), "inj up cell1");
-    ok = ok && df_check(hipMemcpyAsync(s.d_ring, a->h_ring_idx, sizeof(int64_t) * n, hipMemcpyHostToDevice, st), "inj up ring");
+    rb_begin(g_rb_inj, st);
+    ok = ok && rb_up(g_rb_inj, RB_INJ + 0, s.d_rows, a->h_rows, sizeof(int32_t) * n, st, "inj up rows");
+    ok = ok && rb_up(g_rb_inj, RB_INJ + 1, s.d_pos, a->h_pos, sizeof(int32_t) * n, st, "inj up pos");
+    ok = ok && rb_up(g_rb_inj, RB_INJ + 2, s.d_cell[0], a->h_cell[0], sizeof(int32_t) * n, st, "inj up cell0");
+    ok = ok && rb_up(g_rb_inj, RB_INJ + 3, s.d_cell[1], a->h_cell[1], sizeof(int32_t) * n, st, "inj up cell1");
+    ok = ok && rb_up(g_rb_inj, RB_INJ + 4, s.d_ring, a->h_ring_idx, sizeof(int64_t) * n, st, "inj up ring");
     if (a->check) ok = ok && df_check(hipMemsetAsync(s.d_err, 0, sizeof(unsigned int) * INJ_ERR_WORDS, st), "inj err clr");
     if (!ok) return -4;
 
@@ -1838,6 +2037,7 @@ extern "C" int dspark_fast_inject_run(const dspark_fast_inj_args * a) {
     ok = ok && df_check(hipGetLastError(), "inj launch");
     ok = ok && df_check(hipStreamSynchronize(st), "inj sync");
     if (!ok) return -6;
+    g_rb_inj.pend = false;
     if (a->check && a->h_err) {
         for (int i = 0; i < 6; ++i) { float f; memcpy(&f, &herr[i], 4); a->h_err[i] = f; }
         a->h_err[6] = (float) herr[6];   // ml8: differing K blocks (counts, not float bits)

@@ -2815,6 +2815,11 @@ void common_prompt_checkpoint::update_tgt(
     abandon_tgt("update_tgt(): resize() guard (unexpected -- same object captured twice)");
 
     const size_t ckpt_size = llama_state_seq_get_size_ext(ctx, seq_id, flags);
+    if (ckpt_size == 0) {
+        // not serializable: stay empty, load_tgt() then reports the failure
+        data_tgt.clear();
+        return;
+    }
 
     static const bool prefault = [] {
         const char * env = std::getenv("WP_CKPT_PREFAULT");
@@ -2883,7 +2888,8 @@ bool common_prompt_checkpoint::load_tgt(
     wait_tgt("load_tgt(): restore");
 
     if (data_tgt.empty()) {
-        return true;
+        // no target state was captured (not serializable): nothing to restore
+        return false;
     }
 
     const size_t n = llama_state_seq_set_data_ext(ctx, data_tgt.data(), data_tgt.size(), seq_id, flags);
