@@ -3839,9 +3839,16 @@ struct llama_inkling_fast::impl {
             const int pmin = pp_min();
             if (xr_env >= 2 && pmin > 0 && sm == 0 && pmin < chunk) {
                 x_ring = xr_env;
-                // IKF_VR_XROWS (default on, =0 off): region A holds 32-row slots only (decode / verify T <= 32); prefill chunks
-                // with 32 < T <= pmin take a region B ring slot, the same plain-exchange path as T > pmin
-                static const bool vr_xrows = [] { const char * e = std::getenv("IKF_VR_XROWS"); return !e || std::atoi(e) != 0; }();
+                // IKF_VR_XROWS (default OFF, =1 on): region A holds 32-row slots only (decode / verify T <= 32); prefill chunks
+                // with 32 < T <= pmin take a region B ring slot, the same plain-exchange path as T > pmin.
+                // Off by default (2026-11-27): the plain exchange's wire seq is the step only (no exchange salt, ik-xdev.cu
+                // ikf_tp_xchg*_pk_kernel / tp_recv), while the ping-pong path writes step + e into the same ring slots. A plain
+                // 33..pmin-row chunk right after a ping-pong chunk then accepts a slot's stale unit whose salted seq equals its
+                // unsalted one (and exchanges e, e + ring of one plain chunk share a slot and a seq), so the receiver decodes
+                // the wrong exchange: nondeterministic prefill state (llama-ikf-restore-test --mixed / --G 0, 4096 + 192 rows:
+                // seq-0 logits differ by up to ~14 between identical runs). Region A sized for pmin rows keeps every plain
+                // exchange on its own unsalted slot (+~200 MiB device 0 at 96 exchanges).
+                static const bool vr_xrows = [] { const char * e = std::getenv("IKF_VR_XROWS"); return e && std::atoi(e) != 0; }();
                 x_rows_a = vr_xrows ? 32 : std::max(pmin, IKF_MS_T);
                 x_units_a = api.tp_xchg_units(x_rows_a, D);
                 x_units_b = tp2_units;
