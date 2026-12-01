@@ -150,6 +150,10 @@ __device__ __forceinline__ void direct_tables(const int* __restrict__ ids, int n
 __device__ __forceinline__ void quant_row_hilo(const float* __restrict__ x, int64_t ld, int K, int row,
                                                unsigned char* __restrict__ q, unsigned char* __restrict__ q_lo,
                                                float* __restrict__ scale, float* lds) {
+#if defined(__HIP_DEVICE_COMPILE__) && !defined(__gfx1200__) && !defined(__gfx1201__)
+  // fp8 conversion builtins are gfx12-only; the radiance NVFP4 path never runs on other archs (gfx1030 builds)
+  __builtin_trap();
+#else
   const int tid = threadIdx.x;
   const float *xr = x + (int64_t)row * ld;
   float amax = 0.f;
@@ -180,6 +184,7 @@ __device__ __forceinline__ void quant_row_hilo(const float* __restrict__ x, int6
                                                             fminf(fmaxf(rb, -448.f), 448.f), 0u, false) & 0xffffu;
     *(unsigned short *)(qlr + k) = (unsigned short)pl;
   }
+#endif
 }
 
 // Single block of ALIGN_NT threads (standalone align, unchanged behaviour).

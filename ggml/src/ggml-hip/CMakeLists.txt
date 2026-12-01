@@ -86,25 +86,44 @@ file(GLOB   GGML_SOURCES_ROCM "../ggml-cuda/*.cu")
 # hc-fuse/: GGML_OP_HC_READ_DOWN / _MIX (self-contained kernels + adapter, shared with the CUDA build).
 file(GLOB   GGML_SOURCES_ROCM_HC_FUSE "../ggml-cuda/hc-fuse/*.cu")
 list(APPEND GGML_SOURCES_ROCM ${GGML_SOURCES_ROCM_HC_FUSE})
-# inkling/: Inkling-2 fast path kernels (ik-*.cu) and the engine's kernel/runtime proc table (ik-engine-misc.cu).
-# Exposed to libllama through ggml_backend_reg_get_proc_address (see ik_proc_address in ggml-cuda.cu).
-file(GLOB   GGML_SOURCES_ROCM_INKLING "../ggml-cuda/inkling/*.cu")
-list(APPEND GGML_SOURCES_ROCM ${GGML_SOURCES_ROCM_INKLING})
-# rdna4-fast/: model-independent RDNA4 fast-path kernel library (rfp_*: WMMA GEMV, ML8 repack, grouped WMMA MoE),
-# shared by the dedicated model engines; exposed through rfp_proc_address (ggml-cuda.cu).
-file(GLOB   GGML_SOURCES_ROCM_RFP "../ggml-cuda/rdna4-fast/*.cu")
-list(APPEND GGML_SOURCES_ROCM ${GGML_SOURCES_ROCM_RFP})
+# The Inkling/RDNA4 fast-path kernels (inkling/, rdna4-fast/, dspark-fast/, dflash2-fast/) use gfx12 WMMA and
+# fp8-conversion builtins with no other-arch fallback, so -- like the ml8-4 MoE kernels below -- they are built
+# only when EVERY requested offload arch is gfx12xx. Otherwise GGML_HIP_INKLING stays undefined, the proc tables
+# in ggml-cuda.cu are compiled out and the engine (RDNA4_INKLING_FAST=1) fails closed with "kernel missing".
+set(_inkling_targets ${AMDGPU_TARGETS} ${GPU_TARGETS})
+set(GGML_HIP_INKLING_DEFAULT OFF)
+if (_inkling_targets)
+    set(GGML_HIP_INKLING_DEFAULT ON)
+    foreach(_t IN LISTS _inkling_targets)
+        if (NOT _t MATCHES "^gfx12")
+            set(GGML_HIP_INKLING_DEFAULT OFF)
+        endif()
+    endforeach()
+endif()
+option(GGML_HIP_INKLING "Build the Inkling/RDNA4 fast-path kernels (gfx12 only)" ${GGML_HIP_INKLING_DEFAULT})
+if (GGML_HIP_INKLING)
+    # inkling/: Inkling-2 fast path kernels (ik-*.cu) and the engine's kernel/runtime proc table (ik-engine-misc.cu).
+    # Exposed to libllama through ggml_backend_reg_get_proc_address (see ik_proc_address in ggml-cuda.cu).
+    file(GLOB   GGML_SOURCES_ROCM_INKLING "../ggml-cuda/inkling/*.cu")
+    list(APPEND GGML_SOURCES_ROCM ${GGML_SOURCES_ROCM_INKLING})
+    # rdna4-fast/: model-independent RDNA4 fast-path kernel library (rfp_*: WMMA GEMV, ML8 repack, grouped WMMA MoE),
+    # shared by the dedicated model engines; exposed through rfp_proc_address (ggml-cuda.cu).
+    file(GLOB   GGML_SOURCES_ROCM_RFP "../ggml-cuda/rdna4-fast/*.cu")
+    list(APPEND GGML_SOURCES_ROCM ${GGML_SOURCES_ROCM_RFP})
 
-# dspark-fast/: DSpark drafter draft step on the inkling/rdna4 engine kernels (DSPARK_FAST=1). Exposed through
-# dspark_fast_proc_address (ggml-cuda.cu). Needs a cmake reconfigure: the file(GLOB) above only runs at configure time.
-file(GLOB   GGML_SOURCES_ROCM_DSPARK_FAST "../ggml-cuda/dspark-fast/*.cu")
-list(APPEND GGML_SOURCES_ROCM ${GGML_SOURCES_ROCM_DSPARK_FAST})
+    # dspark-fast/: DSpark drafter draft step on the inkling/rdna4 engine kernels (DSPARK_FAST=1). Exposed through
+    # dspark_fast_proc_address (ggml-cuda.cu). Needs a cmake reconfigure: the file(GLOB) above only runs at configure time.
+    file(GLOB   GGML_SOURCES_ROCM_DSPARK_FAST "../ggml-cuda/dspark-fast/*.cu")
+    list(APPEND GGML_SOURCES_ROCM ${GGML_SOURCES_ROCM_DSPARK_FAST})
 
-# dflash2-fast/: DFlash 2 drafter block kernels and whole-step draft / context entry points on the inkling engine
-# GEMV. Exposed through dflash2_fast_proc_address (ggml-cuda.cu). Needs a cmake reconfigure (file(GLOB) at configure time).
-file(GLOB   GGML_SOURCES_ROCM_DFLASH2_FAST "../ggml-cuda/dflash2-fast/*.cu")
-list(APPEND GGML_SOURCES_ROCM ${GGML_SOURCES_ROCM_DFLASH2_FAST})
-add_compile_definitions(GGML_HIP_INKLING=1)
+    # dflash2-fast/: DFlash 2 drafter block kernels and whole-step draft / context entry points on the inkling engine
+    # GEMV. Exposed through dflash2_fast_proc_address (ggml-cuda.cu). Needs a cmake reconfigure (file(GLOB) at configure time).
+    file(GLOB   GGML_SOURCES_ROCM_DFLASH2_FAST "../ggml-cuda/dflash2-fast/*.cu")
+    list(APPEND GGML_SOURCES_ROCM ${GGML_SOURCES_ROCM_DFLASH2_FAST})
+    add_compile_definitions(GGML_HIP_INKLING=1)
+else()
+    message(STATUS "GGML_HIP_INKLING: off (needs every offload arch to be gfx12)")
+endif()
 # ml8-4 fused MoE op kernels (GGML_OP_ML8_MOE_FFN, ggml-cuda/ml8-moe/). HIP-only (hip_runtime.h), so
 # they are added here and not to ggml-cuda/CMakeLists.txt, whose CUDA build would not compile them.
 # The kernels use gfx12 WMMA and fp8-conversion builtins, so they are built only when EVERY

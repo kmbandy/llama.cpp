@@ -465,21 +465,21 @@ if (GGML_HIP)
     target_link_libraries(test-nvfp4-pf-bench PRIVATE hip::host)
     llama_build(test-ml8fp8-moe.cpp LINK ggml)
 endif()
-if (GGML_HIP)
+if (GGML_HIP AND GGML_HIP_INKLING)  # Inkling/RDNA4 fast-path kernels: gfx12-only builds
     # rfp WMMA GEMV micro-benchmark (old kernel vs IKF_GEMV_V5) on the Inkling-2 segment shapes. Needs the GPU:
     # built but not registered with ctest. Run by hand (see the source header).
     llama_build(test-rfp-gemv-bench.cpp LINK ggml ggml-hip)
     find_package(hip REQUIRED)
     target_link_libraries(test-rfp-gemv-bench PRIVATE hip::host)
 endif()
-if (GGML_HIP)
+if (GGML_HIP AND GGML_HIP_INKLING)  # Inkling/RDNA4 fast-path kernels: gfx12-only builds
     # ikf_chain_sample (device top_k/top_p/min_p/temp/Gumbel sampler) vs the llama sampler chain. Needs the GPU:
     # built but not registered with ctest. Run by hand (see the source header).
     llama_build(test-ikf-chain-sample.cpp LINK llama ggml ggml-hip)
     find_package(hip REQUIRED)
     target_link_libraries(test-ikf-chain-sample PRIVATE hip::host)
 endif()
-if (GGML_HIP)
+if (GGML_HIP AND GGML_HIP_INKLING)  # Inkling/RDNA4 fast-path kernels: gfx12-only builds
     # ML8_4 decode v2 (rdna4_gemm_ml84_decode_v2) vs the engine ML8 GEMV (ikf_gemv_multi) on the Inkling/Qwen decode shapes.
     # Needs the GPU: built but not registered with ctest. Run by hand (see the source header).
     llama_build(bench-ml84-decode-v2.cpp LINK ggml ggml-hip)
@@ -1162,7 +1162,7 @@ endif()
 
 # NVFP4 grouped MoE (rfp_moe_wmma_v, rdna4-fast/rfp-moe.cu) at the DSpark verify shape: us/call and GB/s over the
 # union experts for variants fused / fused-v2 / split. NOT a ctest test: run by hand (see the header of the .cpp).
-if (GGML_HIP)
+if (GGML_HIP AND GGML_HIP_INKLING)  # Inkling/RDNA4 fast-path kernels: gfx12-only builds
     llama_build(test-rw-moe-bench.cpp LINK ggml ggml-hip)
     set_source_files_properties(test-rw-moe-bench.cpp PROPERTIES LANGUAGE HIP)
     set_target_properties(test-rw-moe-bench PROPERTIES HIP_ARCHITECTURES "${AMDGPU_TARGETS}")
