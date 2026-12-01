@@ -457,8 +457,9 @@ struct Api {
     bool   (*chain_keys)(const int32_t *, const uint64_t *, int, int, uint64_t *, void *) = nullptr;
     bool   (*chain_sample)(const float *, int64_t, int, int, const void *, const uint64_t *, int32_t *, void *) = nullptr;
     // IKF_CHAIN_LOOKUP (optional, ik-chain.cu): history append after the accept, and the prompt-lookup drafter
-    bool   (*chain_hist)(const int32_t *, const int32_t *, int32_t *, int32_t *, size_t, int, int, void *) = nullptr;
-    bool   (*chain_lookup)(int32_t *, const int32_t *, const int32_t *, size_t, int, int, int, int, int32_t *, void *) = nullptr;
+    bool   (*chain_hist)(int32_t *, const int32_t *, int32_t *, int32_t *, size_t, int, int, void *) = nullptr;
+    bool   (*chain_lookup)(int32_t *, const int32_t *, const int32_t *, size_t, int, int, int, int, int32_t *, const float *, int,
+                           void *) = nullptr;
 };
 
 template <typename F>
@@ -3266,6 +3267,7 @@ struct llama_inkling_fast::impl {
     unsigned * tp2_base[2] = {}, * tp2_err[2] = {};  // per device: step seq base word, error words [2]
     unsigned * tp2_ring = nullptr;                   // pinned host: seq base of the last 64 steps (async upload sources)
     unsigned * tp2_errh = nullptr;                   // pinned host: [2][2] error words read after the step
+    unsigned tp2_last_e = 0;                         // exchange index e of the last launched exchange (diagnostics only)
     unsigned tp2_step = 0;
     size_t tp2_units = 0;                            // units of one exchange slot (chunk rows x D)
     int tp2_nblk = 8;                                // blocks per exchange (IKF_TP_XBLK)
@@ -4061,6 +4063,7 @@ struct llama_inkling_fast::impl {
     // streamed MoE exchange of the current visit: request for the next MoE launch (this card's units, device 1's push target)
     bool tp2_stream_arm(int T) {
         const unsigned e = 2u * (unsigned) cur_visit + 1u;
+        tp2_last_e = e;
         const size_t off = xoff(e, T);
         if (view == 1 && tp2_stream_mode == 2) {
             // the MoE writes local units (agent fence); the push agent on the side stream forwards them to device 0
@@ -4078,6 +4081,7 @@ struct llama_inkling_fast::impl {
     // receive side of the streamed MoE exchange: out (T x D) = dec(p0) + dec(p1)
     bool tp2_recv(float * out, int T) {
         const unsigned e = 2u * (unsigned) cur_visit + 1u;
+        tp2_last_e = e;
         const size_t off = xoff(e, T);
         char * s0 = (char *) tp2_S0 + off, * m1 = (char *) tp2_M1 + off;
         const int r = view == 0
@@ -4527,6 +4531,7 @@ struct llama_inkling_fast::impl {
         const PpCtx & x = pp_ctx[pp_cur];
         const int c = pp_cur % 2;   // sub-chunk (A / B) of the running coroutine
         const unsigned e = 2u * (unsigned) cur_visit + (unsigned) which;
+        tp2_last_e = e;
         const size_t sub = (size_t) 8 * (size_t) x.r0 * (size_t) (D / 192) * 16u;
         const size_t off = xoff_pp(e) + sub;   // G114: the device-0 ring slot (salted seq) or the per-exchange slot
         char * s0 = (char *) tp2_S0 + off, * m1 = (char *) tp2_M1 + off;
@@ -4601,9 +4606,36 @@ struct llama_inkling_fast::impl {
         const int J = T * (D / 192);
         return std::min(std::max(tp2_nblk, (J + 63) / 64), 4096);
     }
+    // IKF_TP=2 error report (cold path; both streams already synced by the caller). Reads both devices' exchange error words
+    // (ikf_tp_poll / push agent census) and step base words, logs them with the last launched exchange index, then zeroes the
+    // error words on both devices so a later timeout is reported with fresh data. Returns false if a read or clear failed.
+    bool tp2_err_dump_clear(const char * who, void * st0, void * st1) {
+        unsigned w0[16] = {}, w1[16] = {}, b0 = 0, b1 = 0;
+        const bool rd = dev_enter(0) && api.memcpy(w0, tp2_err[0], sizeof(w0), 3, st0) == 0 &&
+                        api.memcpy(&b0, tp2_base[0], sizeof(b0), 1, st0) == 0 && api.stream_sync(st0) == 0 &&
+                        dev_enter(1) && api.memcpy(w1, tp2_err[1], sizeof(w1), 3, st1) == 0 &&
+                        api.memcpy(&b1, tp2_base[1], sizeof(b1), 1, st1) == 0 && api.stream_sync(st1) == 0;
+        if (rd) {
+            LLAMA_LOG_ERROR("%s: IKF_TP=2: %s error words: device 0: code %u seq %u | device 1: code %u seq %u\n", __func__,
+                            who, w0[0], w0[1], w1[0], w1[1]);
+            LLAMA_LOG_ERROR("%s: IKF_TP=2: step base device 0 %u, device 1 %u (%s), last launched exchange e %u (visit %d)\n", __func__,
+                            b0, b1, b0 == b1 ? "equal" : "DESYNC", tp2_last_e, cur_visit);
+            for (int dv = 0; dv < 2; ++dv) {
+                const unsigned * w = dv == 0 ? w0 : w1;
+                LLAMA_LOG_ERROR("%s: IKF_TP=2: device %d err words: unit %u held-tag %u n %u | at-seq %u prev-step %u other %u | "
+                                "first missing %u last current %u | 0.5 s later current %u first missing %u\n",
+                                __func__, dv, w[2], w[3], w[5], w[6], w[7], w[8], w[9], w[10], w[11], w[12]);
+            }
+        }
+        if (!rd) return false;
+        const bool clr = dev_enter(0) && api.memset(tp2_err[0], 0, 64, st0) == 0 && api.stream_sync(st0) == 0 &&
+                         dev_enter(1) && api.memset(tp2_err[1], 0, 64, st1) == 0 && api.stream_sync(st1) == 0 && dev_enter(0);
+        return clr;
+    }
     bool tp2_xchg(int which, float * P, int T) {
         if (pp_on) return tp2_xchg_pp(which, P, T);
         const unsigned e = 2u * (unsigned) cur_visit + (unsigned) which;
+        tp2_last_e = e;
         const size_t off = xoff(e, T);   // G114: region A (T <= x_rows_a) or a ring slot (the plain exchange's seq carries e)
         char * s0 = (char *) tp2_S0 + off, * m1 = (char *) tp2_M1 + off;
         // MoE exchange: ikf_tp_xchg_moe folds a pending MoE combine (tp2_fold) into its encode
@@ -7538,15 +7570,9 @@ struct llama_inkling_fast::impl {
             if (tp2_errh[0] != 0 || tp2_errh[2] != 0) {
                 LLAMA_LOG_ERROR("%s: IKF_TP=2: exchange wait timed out (device 0: code %u seq %u, device 1: code %u seq %u)\n",
                                 __func__, tp2_errh[0], tp2_errh[1], tp2_errh[2], tp2_errh[3]);
-                {   // diagnostics: device 1's full error words (push agent: stuck unit, its seq, base, units) and both MoE queues
-                    unsigned w[16] = {};
-                    if (dev_enter(1) && api.memcpy(w, tp2_err[1], sizeof(w), 3, arenas[1].st) == 0 && api.stream_sync(arenas[1].st) == 0) {
-                        LLAMA_LOG_ERROR("%s: IKF_TP=2: device 1 err words: code %u seq %u unit %u held-seq %u base %u units %u (T %d)\n",
-                                        __func__, w[0], w[1], w[2], w[3], w[4], w[5], Tc);
-                        LLAMA_LOG_ERROR("%s: IKF_TP=2: device 1 units at timeout: current %u previous-step %u other %u, first missing %u, last current %u\n",
-                                        __func__, w[6], w[7], w[8], w[9], w[10]);
-                        LLAMA_LOG_ERROR("%s: IKF_TP=2: device 1 units 0.5 s later: current %u, first missing %u\n", __func__, w[11], w[12]);
-                    }
+                // diagnostics: both devices' error words and step bases (then the words are zeroed for the next batch), and both MoE queues
+                (void) tp2_err_dump_clear("batch", arenas[0].st, arenas[1].st);
+                {
                     for (int dv = 0; dv < 2 && api.moe_abort_async && api.moe_abort_read; ++dv) {
                         unsigned int g = 0, n = 0, ntp = 0, to = 0;
                         if (!dev_enter(dv) || !api.moe_abort_async(arenas[dv].st) || api.stream_sync(arenas[dv].st) != 0) continue;
@@ -7981,7 +8007,7 @@ struct llama_inkling_fast::impl {
     // Embedding rows: pass C gathers them on device from the host token table mapped zero-copy (hipHostRegister in place,
     // falling back to a pinned mapped copy); no per-round host gather.
     static constexpr int CH_CTL = 32, CH_SEQ = 0, CH_P = 1, CH_NACC = 2, CH_BONUS = 3, CH_ANCH = 4, CH_SNAP = 5, CH_SNAPN = 6,
-                         CH_BASE = 7, CH_DRAFT = 8;   // CTL row layout (ik-chain.cu IKF_CH_*: keep in sync)
+                         CH_BASE = 7, CH_DRAFT = 8, CH_LKA = 17, CH_LKT = 18;   // CTL row layout (ik-chain.cu IKF_CH_*: keep in sync)
     bool chain_bench_logged = false;
     static int chain_bench_rounds() {
         static const int n = [] { const char * e = std::getenv("IKF_CHAIN_BENCH"); return e ? std::max(0, std::atoi(e)) : 0; }();
@@ -8186,6 +8212,7 @@ struct llama_inkling_fast::impl {
         uint64_t * SEED = nullptr, * KEYS = nullptr;
         // IKF_CHAIN_LOOKUP (DFlash2 sessions only): prompt-lookup drafts from the committed history of the ring sequences
         bool lk = false;                                      // this session looks up its drafts (chain_begin)
+        bool lk_priced = false;                               // IKF_CHAIN_LOOKUP_PRICED: lookup drafts compete with the drafter's probabilities
         int lk_n = 0, lk_min = 0;                             // key length (tokens before the anchor), least backward match
         int32_t * LTH = nullptr, * LLEN = nullptr, * LKC = nullptr;   // device 0: history [4][n_ctx], lengths [4], counters [2]
         void * evA = nullptr, * evD = nullptr, * evB0 = nullptr, * evC1 = nullptr;
@@ -8254,6 +8281,7 @@ struct llama_inkling_fast::impl {
         chs.sampled = false;
         chs.dfl = false;
         chs.lk = false;
+        chs.lk_priced = false;
         chs_samp.clear();
         dev_enter(view);
     }
@@ -8367,7 +8395,11 @@ struct llama_inkling_fast::impl {
             // IKF_CHAIN_LOOKUP: the n-gram drafts of the slots whose history matches overwrite the drafter's draft words (before the
             // build reads them); the history is current through the accept of the previous round (chain_step)
             if (okd && draft && chs.lk) {
-                okd = api.chain_lookup(chs.CTL0, chs.LTH, chs.LLEN, (size_t) n_ctx, S, W, chs.lk_n, chs.lk_min, chs.LKC, st0);
+                // IKF_CHAIN_LOOKUP_PRICED: the drafter's row probabilities of this round (device 0, after evD); null = unpriced
+                const float * pr = chs.lk_priced ? llama_dflash2_chain_prob(0) : nullptr;
+                okd = (!chs.lk_priced || pr) &&
+                      api.chain_lookup(chs.CTL0, chs.LTH, chs.LLEN, (size_t) n_ctx, S, W, chs.lk_n, chs.lk_min, chs.LKC, pr,
+                                       LLAMA_DFLASH2_CHAIN_PROB_LD, st0);
             }
             if (okd && draft) {
                 okd = api.chain_build(chs.CTL0, MS, IDX, chs.emb_d[0], chs.emb_stride, EMB, chs.DFT0, S, W, D, st0) &&
@@ -8421,6 +8453,14 @@ struct llama_inkling_fast::impl {
         }
         if (const char * why = chain_state_block(Tc, W)) {
             LLAMA_LOG_WARN("IKF_CHAIN session: begin refused: %s\n", why);
+            return false;
+        }
+        // IKF_CHAIN_MIN_CTX=<n> (default 0 = off): single-slot sessions below position n are refused (debug log, every tick).
+        // Checked before any allocation or engine change; multi-slot sessions are not gated.
+        static const int min_ctx = [] { const char * e = std::getenv("IKF_CHAIN_MIN_CTX"); return e ? std::atoi(e) : 0; }();
+        if (S == 1 && min_ctx > 0 && seqs_in[0] >= 0 && seqs_in[0] < (int) sq.size() && sq[(size_t) seqs_in[0]].n_past < min_ctx) {
+            LLAMA_LOG_DEBUG("IKF_CHAIN session: begin refused: seq %d position %d below IKF_CHAIN_MIN_CTX %d\n", (int) seqs_in[0],
+                            (int) sq[(size_t) seqs_in[0]].n_past, min_ctx);
             return false;
         }
         if (!chain_alloc()) {
@@ -8545,12 +8585,17 @@ struct llama_inkling_fast::impl {
         static const bool lk_env = [] { const char * e = std::getenv("IKF_CHAIN_LOOKUP"); return e && std::atoi(e) == 1; }();
         static const int lk_n_env = [] { const char * e = std::getenv("IKF_CHAIN_LOOKUP_N"); return e ? std::atoi(e) : 3; }();
         static const int lk_min_env = [] { const char * e = std::getenv("IKF_CHAIN_LOOKUP_MIN"); return e ? std::atoi(e) : 3; }();
+        // IKF_CHAIN_LOOKUP_PRICED=1 (default off, needs IKF_CHAIN_LOOKUP=1): a lookup draft replaces the drafter's only when its
+        // expected accepted count beats the drafter's (ikf_chain_lookup_k). Unset: the plain rule.
+        static const bool lkp_env = [] { const char * e = std::getenv("IKF_CHAIN_LOOKUP_PRICED"); return e && std::atoi(e) == 1; }();
         chs.lk = false;
+        chs.lk_priced = false;
         if (lk_env && att_dfl) {
             chs.lk = chain_lookup_alloc();
             if (!chs.lk) LLAMA_LOG_WARN("IKF_CHAIN session: IKF_CHAIN_LOOKUP off (kernels or device buffers missing)\n");
             chs.lk_n = std::min(16, std::max(1, lk_n_env));
             chs.lk_min = std::min(CH_LK_CAP, std::max(1, lk_min_env));
+            chs.lk_priced = chs.lk && lkp_env;
         }
         chs.tap = attached ? ctx_tgt->get_layer_inp_dev() : nullptr;
         chs.tap_row = chs.tap ? chs.tap->nb[1] : 0;
@@ -8578,6 +8623,7 @@ struct llama_inkling_fast::impl {
             if (inject_first) c[CH_NACC] = W - 1;
             c[CH_SNAPN] = sq[(size_t) seqs[(size_t) s]].dec_next;
             c[CH_BASE] = chs.Pb[(size_t) s];
+            c[CH_LKA] = c[CH_LKT] = 0;   // priced lookup counters (ikf_chain_hist)
         }
         void * st0 = arenas[0].st;
         if (!dev_enter(0) || api.memcpy(chs.CTL0, hctl.data(), ctl_b, 0, st0) != 0 ||
@@ -8765,6 +8811,7 @@ struct llama_inkling_fast::impl {
                 ok = false;
                 LLAMA_LOG_ERROR("IKF_CHAIN session: exchange wait timed out (device 0: code %u seq %u, device 1: code %u seq %u)\n",
                                 tp2_errh[0], tp2_errh[1], tp2_errh[2], tp2_errh[3]);
+                (void) tp2_err_dump_clear("IKF_CHAIN session", st0, st1);
             }
         }
         if (synced && hs_ready) {   // IKF_HEAD_SPLIT merge timeouts of this session (an id was taken from device 0's slice alone)
@@ -9366,6 +9413,7 @@ struct llama_inkling_fast::impl {
                     c_err = true;
                     LLAMA_LOG_ERROR("IKF_CHAIN_BENCH pass C: exchange wait timed out (device 0: code %u seq %u, device 1: code %u seq %u)\n",
                                     tp2_errh[0], tp2_errh[1], tp2_errh[2], tp2_errh[3]);
+                    (void) tp2_err_dump_clear("IKF_CHAIN_BENCH pass C", st0, st1);
                 }
             }
             ok = ok && !c_err && api.memcpy(recC.data(), REC0, recC.size() * sizeof(int32_t), 1, st0) == 0 && digest(0, dC[0]) && digest(1, dC[1]);
@@ -9958,8 +10006,8 @@ std::unique_ptr<llama_inkling_fast> llama_inkling_fast::create(const llama_model
     if (void * fp = get("ikf_chain_host_devptr")) s.api.chain_host_devptr = sym<void * (*)(void *)>(fp);
     if (void * fp = get("ikf_chain_host_unmap")) s.api.chain_host_unmap = sym<void (*)(void *, int)>(fp);
     if (void * fp = get("ikf_chain_keys")) s.api.chain_keys = sym<bool (*)(const int32_t *, const uint64_t *, int, int, uint64_t *, void *)>(fp);
-    if (void * fp = get("ikf_chain_hist")) s.api.chain_hist = sym<bool (*)(const int32_t *, const int32_t *, int32_t *, int32_t *, size_t, int, int, void *)>(fp);
-    if (void * fp = get("ikf_chain_lookup")) s.api.chain_lookup = sym<bool (*)(int32_t *, const int32_t *, const int32_t *, size_t, int, int, int, int, int32_t *, void *)>(fp);
+    if (void * fp = get("ikf_chain_hist")) s.api.chain_hist = sym<bool (*)(int32_t *, const int32_t *, int32_t *, int32_t *, size_t, int, int, void *)>(fp);
+    if (void * fp = get("ikf_chain_lookup")) s.api.chain_lookup = sym<bool (*)(int32_t *, const int32_t *, const int32_t *, size_t, int, int, int, int, int32_t *, const float *, int, void *)>(fp);
     if (void * fp = get("ikf_chain_sample")) {
         s.api.chain_sample = sym<bool (*)(const float *, int64_t, int, int, const void *, const uint64_t *, int32_t *, void *)>(fp);
     }

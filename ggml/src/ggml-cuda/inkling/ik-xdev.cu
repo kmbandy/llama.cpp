@@ -374,6 +374,30 @@ __device__ __forceinline__ void ikf_tp_stamp(unsigned long long * xph, unsigned 
 }
 constexpr unsigned long long kTpWaitTicks = 200000000ull;   // ~2 s at the 100 MHz wall clock
 
+// Timeout census of the polled range [0, n) (run by the one thread that wins the timeout CAS; cold path only). Words written:
+//   err[2] first unit whose tag != seq (0xffffffff: none), err[3] tag it holds, err[4] not recorded here (0xffffffff),
+//   err[5] n, err[6] units with tag == seq, err[7] units with the previous step's tag, err[8] units with any other tag,
+//   err[9] = err[2], err[10] last unit with tag == seq, err[11] / err[12] not recorded here (0xffffffff).
+// The previous step's tag is seq - 128 for SH 0 (base steps by 128 per step) and (seq - 1) & 0xff for SH 24 (seq8 = base >> 7).
+template <unsigned SH>
+__device__ void ikf_tp_census(const ik_wire_v4u * base, unsigned n, unsigned seq, unsigned * err) {
+    const unsigned prev = SH ? ((seq - 1u) & 0xffu) : seq - 128u;
+    unsigned n_cur = 0, n_prev = 0, n_oth = 0, first_miss = 0xffffffffu, miss_tag = 0xffffffffu, last_ok = 0xffffffffu;
+    for (unsigned k = 0; k < n; ++k) {
+        const unsigned q = __hip_atomic_load((const unsigned *) (base + k) + 3, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) >> SH;
+        if (q == seq) {
+            ++n_cur;
+            last_ok = k;
+        } else {
+            if (first_miss == 0xffffffffu) { first_miss = k; miss_tag = q; }
+            if (q == prev) ++n_prev; else ++n_oth;
+        }
+    }
+    err[2] = first_miss; err[3] = miss_tag; err[4] = 0xffffffffu; err[5] = n;
+    err[6] = n_cur; err[7] = n_prev; err[8] = n_oth; err[9] = first_miss; err[10] = last_ok;
+    err[11] = 0xffffffffu; err[12] = 0xffffffffu;
+}
+
 // SH: the seq is word 3 >> SH (0: the whole word; 24: the packed wire's top byte)
 template <unsigned NMAX, unsigned SH = 0>
 __device__ __forceinline__ bool ikf_tp_poll(const ik_wire_v4u * base, unsigned first, unsigned stride, unsigned n, unsigned seq,
@@ -399,7 +423,10 @@ __device__ __forceinline__ bool ikf_tp_poll(const ik_wire_v4u * base, unsigned f
         if (all) return true;
         if (*(const volatile unsigned *) err != 0u) return false;
         if (wall_clock64() - t0 > kTpWaitTicks) {
-            if (atomicCAS(err, 0u, code) == 0u) err[1] = seq;
+            if (atomicCAS(err, 0u, code) == 0u) {
+                err[1] = seq;
+                ikf_tp_census<SH>(base, n, seq, err);   // diagnostics (see ikf_tp_census); only the CAS winner writes
+            }
             return false;
         }
         __builtin_amdgcn_s_sleep(1);

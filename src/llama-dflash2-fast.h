@@ -45,3 +45,7 @@ struct llama_dflash2_chain_round_args {
     void * ev_wait, * ev_done;
 };
 bool llama_dflash2_chain_round(const llama_dflash2_chain_round_args & r);
+// device probabilities of the last chain draft step of device slot dev_slot: row s * LLAMA_DFLASH2_CHAIN_PROB_LD + i is the
+// largest softmax probability of draft i + 1 of slot s. Null when no chain is attached or the state is not built.
+#define LLAMA_DFLASH2_CHAIN_PROB_LD 7   // = DFLASH2_FAST_MASK
+const float * llama_dflash2_chain_prob(int dev_slot);

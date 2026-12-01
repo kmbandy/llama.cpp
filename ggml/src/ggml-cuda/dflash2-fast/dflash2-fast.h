@@ -243,6 +243,8 @@ typedef struct dflash2_fast_chain_args {
     void * ev_wait, * ev_done;    // hipEvent_t (nullable)
 } dflash2_fast_chain_args;
 int dflash2_fast_chain_run(const dflash2_fast_chain_args * a);
+// device probabilities of the last draft step of device slot dv (row s * DFLASH2_FAST_MASK + i, draft i + 1 of slot s)
+const float * dflash2_fast_last_prob(int dv);
 
 // Both run on the device of the calling thread (one state per device, one call at a time per process).
 // Each call syncs its own stream before it returns.

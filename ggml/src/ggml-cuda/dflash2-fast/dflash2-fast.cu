@@ -1984,11 +1984,19 @@ extern "C" void dflash2_fast_reset(int seq) {
     (void) seq;
 }
 
+// Device probabilities of the last draft step of device slot dv: row s * kMask + i = the largest softmax probability of
+// draft i + 1 of slot s (dfl_draft_body). Null for a bad slot. Valid until the next draft step of that device.
+extern "C" const float * dflash2_fast_last_prob(int dv) {
+    if (dv < 0 || dv >= kDevSlots) return nullptr;
+    return dfl_cur(dv).prob;
+}
+
 extern "C" void * dflash2_fast_proc_address(const char * name) {
     if (name == nullptr) return nullptr;
     if (strcmp(name, "dflash2_fast_draft_run") == 0) return (void *) &dflash2_fast_draft_run;
     if (strcmp(name, "dflash2_fast_ctx_run") == 0) return (void *) &dflash2_fast_ctx_run;
     if (strcmp(name, "dflash2_fast_reset") == 0) return (void *) &dflash2_fast_reset;
     if (strcmp(name, "dflash2_fast_chain_run") == 0) return (void *) &dflash2_fast_chain_run;
+    if (strcmp(name, "dflash2_fast_last_prob") == 0) return (void *) &dflash2_fast_last_prob;
     return nullptr;
 }

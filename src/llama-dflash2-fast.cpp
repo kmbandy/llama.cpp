@@ -132,6 +132,7 @@ struct dflash2_state {
     void *                   fn_draft = nullptr;
     void *                   fn_ctx   = nullptr;
     void *                   fn_chain = nullptr;
+    void *                   fn_prob  = nullptr;
     int32_t                  mask_id  = -1;
     owned_mem                mem;
     dflash2_fast_weights     w{};
@@ -246,6 +247,7 @@ bool dflash2_build(dflash2_state & s, llama_context * ctx_dft, const llama_conte
     s.fn_draft = ggml_backend_reg_get_proc_address(reg, "dflash2_fast_draft_run");
     s.fn_ctx   = ggml_backend_reg_get_proc_address(reg, "dflash2_fast_ctx_run");
     s.fn_chain = ggml_backend_reg_get_proc_address(reg, "dflash2_fast_chain_run");
+    s.fn_prob  = ggml_backend_reg_get_proc_address(reg, "dflash2_fast_last_prob");
     if (s.fn_draft == nullptr || s.fn_ctx == nullptr) DFLASH2_REJECT("engine entry points not exported (ggml-cuda dflash2-fast not built)");
 
     dflash2_fast_weights & w = s.w;
@@ -500,4 +502,12 @@ bool llama_dflash2_chain_round(const llama_dflash2_chain_round_args & r) {
         return false;
     }
     return true;
+}
+
+const float * llama_dflash2_chain_prob(int dev_slot) {
+    if (!g_chain_tgt || !g_chain_dft) return nullptr;
+    dflash2_state * s = dflash2_get(g_chain_dft, g_chain_tgt);
+    if (s == nullptr || s->fn_prob == nullptr) return nullptr;
+    using prob_fn = const float * (*)(int);
+    return reinterpret_cast<prob_fn>(s->fn_prob)(dev_slot);
 }
