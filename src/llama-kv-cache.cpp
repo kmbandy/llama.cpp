@@ -1774,7 +1774,130 @@ static void dsf_cells_walk(const llama_kv_cells & cells, llama_seq_id seq_id, ll
     }
 }
 
+// DSPARK_CELLS_CACHE (default on; 0 = off): the (cell, pos) list of each sequence persists across steps, kept in
+// ascending cell order (the order dsf_cells_walk emits), keyed on (cells object, seq). Each update reads the edit
+// tracking of llama_kv_cells (llama_kv_seq_gen / llama_kv_seq_mods): a new generation (reset, copy) or more edits than
+// the ring holds rebuilds the list; otherwise the entries at or above the lowest edited position are dropped (one
+// contiguous pass, the speculative rollback of the last few positions every step) and every index entry above the
+// highest kept position is inserted by cell. The walk was O(context) per block and step (or a scan of the whole cell
+// pool), ~half of the decode host thread at 128k-token slots.
+namespace {
+struct dsf_seq_cache {
+    const llama_kv_cells * cells = nullptr;
+    llama_seq_id seq = -1;
+    uint64_t gen = 0;
+    uint64_t mver = 0;
+    llama_pos maxpos = -1;                           // highest pos in ent (-1 when empty)
+    std::vector<std::pair<int32_t, int32_t>> ent;   // (cell, pos), ascending cell
+};
+thread_local std::vector<dsf_seq_cache> g_dsf_cache;
+}
+
+static bool dsf_cache_on() {
+    static const bool on = [] {
+        const char * e = std::getenv("DSPARK_CELLS_CACHE"), * m = std::getenv("DSPARK_CELLS_IDX");
+        return !(e && std::atoi(e) == 0) && !(m && std::atoi(m) == 0);   // DSPARK_CELLS_IDX=0 forces the full scan
+    }();
+    return on;
+}
+
+static dsf_seq_cache & dsf_cache_update(const llama_kv_cells & cells, llama_seq_id seq_id) {
+    dsf_seq_cache * c = nullptr;
+    for (auto & e : g_dsf_cache) {
+        if (e.cells == &cells && e.seq == seq_id) { c = &e; break; }
+    }
+    if (!c) {
+        g_dsf_cache.emplace_back();
+        c = &g_dsf_cache.back();
+        c->cells = &cells;
+        c->seq = seq_id;
+        c->gen = ~(uint64_t) 0;   // never a live generation (they start at 1): the first use rebuilds
+    }
+    const auto & sp   = cells.seq_pos_get(seq_id);
+    const auto & mods = cells.seq_pos_mods(seq_id);
+    const uint64_t g  = cells.seq_pos_gen(seq_id);
+    llama_pos lo = 0;
+    if (c->gen != g || !mods.lo_since(c->mver, lo)) {
+        c->ent.clear();
+        c->maxpos = -1;
+    } else if (mods.ver != c->mver && lo <= c->maxpos) {
+        // drop the edited tail; entries below lo were not touched since the last update
+        llama_pos mx = -1;
+        size_t w = 0;
+        for (size_t r = 0; r < c->ent.size(); ++r) {
+            if (c->ent[r].second < lo) {
+                mx = std::max(mx, (llama_pos) c->ent[r].second);
+                c->ent[w++] = c->ent[r];
+            }
+        }
+        c->ent.resize(w);
+        c->maxpos = mx;
+    }
+    c->gen  = g;
+    c->mver = mods.ver;
+    // every index entry above the highest kept position (in-order appends and the re-read edited tail)
+    auto it = c->maxpos < 0 ? sp.begin() : sp.upper_bound({ c->maxpos, std::numeric_limits<uint32_t>::max() });
+    for (; it != sp.end(); ++it) {
+        const std::pair<int32_t, int32_t> e((int32_t) it->second, (int32_t) it->first);
+        if (c->ent.empty() || c->ent.back().first < e.first) {
+            c->ent.push_back(e);
+        } else {
+            c->ent.insert(std::upper_bound(c->ent.begin(), c->ent.end(), e), e);
+        }
+        c->maxpos = std::max(c->maxpos, (llama_pos) it->first);
+    }
+    return *c;
+}
+
+// the entries with pos < pos_lt, in cell order: all of them when pos_lt is above the highest position (the drafter's
+// query), else a filtered copy
+static const std::pair<int32_t, int32_t> * dsf_cache_sel(const dsf_seq_cache & c, llama_pos pos_lt, size_t & n) {
+    if (pos_lt > c.maxpos) {
+        n = c.ent.size();
+        return c.ent.data();
+    }
+    thread_local std::vector<std::pair<int32_t, int32_t>> sub;
+    sub.clear();
+    for (const auto & e : c.ent) {
+        if (e.second < pos_lt) {
+            sub.push_back(e);
+        }
+    }
+    n = sub.size();
+    return sub.data();
+}
+
+// DSPARK_CELLS_CHECK=1 (verification): every cached answer is compared with the full walk; a difference aborts
+static bool dsf_check_on() {
+    static const bool chk = [] { const char * e = std::getenv("DSPARK_CELLS_CHECK"); return e && std::atoi(e) != 0; }();
+    return chk;
+}
+
+static void dsf_cache_check(const llama_kv_cells & cells, llama_seq_id seq_id, llama_pos pos_lt,
+                            const std::pair<int32_t, int32_t> * got, size_t n) {
+    if (!dsf_check_on()) {
+        return;
+    }
+    thread_local std::vector<std::pair<int32_t, int32_t>> ref;
+    dsf_cells_walk(cells, seq_id, pos_lt, ref);
+    static uint64_t n_checked = 0;
+    if (ref.size() != n || !std::equal(ref.begin(), ref.end(), got)) {
+        GGML_ABORT("DSPARK_CELLS_CHECK: cached cell list differs from the walk (seq %d, pos_lt %d, cached %zu, walk %zu)",
+                   seq_id, pos_lt, n, ref.size());
+    }
+    if ((++n_checked & 0xffff) == 0) {
+        LLAMA_LOG_INFO("DSPARK_CELLS_CHECK: %llu cached cell lists match the walk\n", (unsigned long long) n_checked);
+    }
+}
+
 int32_t llama_kv_cache::dspark_fast_cells_count(llama_seq_id seq_id, llama_pos pos_lt) const {
+    if (dsf_cache_on()) {
+        const dsf_seq_cache & c = dsf_cache_update(get_cells(seq_id), seq_id);
+        size_t n = 0;
+        const std::pair<int32_t, int32_t> * got = dsf_cache_sel(c, pos_lt, n);
+        dsf_cache_check(get_cells(seq_id), seq_id, pos_lt, got, n);
+        return (int32_t) n;
+    }
     if (g_dsf_filling) { g_dsf_n = 0; g_dsf_filling = false; }
     if (g_dsf_memo.size() <= g_dsf_n) g_dsf_memo.resize(g_dsf_n + 1);
     dsf_cell_memo & m = g_dsf_memo[g_dsf_n++];
@@ -1784,6 +1907,20 @@ int32_t llama_kv_cache::dspark_fast_cells_count(llama_seq_id seq_id, llama_pos p
 }
 
 int32_t llama_kv_cache::dspark_fast_cells(llama_seq_id seq_id, llama_pos pos_lt, int32_t cap, int32_t * cells, int32_t * pos) const {
+    if (dsf_cache_on()) {
+        const dsf_seq_cache & c = dsf_cache_update(get_cells(seq_id), seq_id);
+        size_t n = 0;
+        const std::pair<int32_t, int32_t> * src = dsf_cache_sel(c, pos_lt, n);
+        if ((int64_t) n > (int64_t) cap) {
+            return -1;
+        }
+        dsf_cache_check(get_cells(seq_id), seq_id, pos_lt, src, n);
+        for (size_t k = 0; k < n; ++k) {
+            cells[k] = src[k].first;
+            pos[k]   = src[k].second;
+        }
+        return (int32_t) n;
+    }
     g_dsf_filling = true;
     const std::vector<std::pair<int32_t, int32_t>> * sel = nullptr;
     for (size_t i = 0; i < g_dsf_n; ++i) {
@@ -1804,6 +1941,108 @@ int32_t llama_kv_cache::dspark_fast_cells(llama_seq_id seq_id, llama_pos pos_lt,
 
 uint32_t llama_kv_cache::dspark_fast_cell_count() const {
     return v_cells.empty() ? 0 : v_cells[0].size();
+}
+
+int32_t llama_kv_cache::dspark_free_cells_top(int32_t n, int32_t * out) const {
+    if (v_cells.empty() || n <= 0) {
+        return 0;
+    }
+    const llama_kv_cells & cells = v_cells[0];
+    int32_t k = 0;
+    for (int64_t i = (int64_t) cells.size() - 1; i >= 0 && k < n; --i) {
+        if (cells.is_empty((uint32_t) i)) {
+            out[k++] = (int32_t) i;
+        }
+    }
+    return k;
+}
+
+// DSpark chain commit: one-sequence ubatch of n tokens with the given positions and token ids.
+// seq_store is what the ubatch points at for every token, so it must outlive the ubatch.
+static llama_ubatch dspark_commit_ubatch(llama_batch_allocr & balloc, llama_seq_id seq_id, int32_t n,
+        const llama_pos * pos, const llama_token * tok, llama_seq_id & seq_store) {
+    llama_ubatch ub = balloc.ubatch_reserve(n, 1);
+
+    seq_store = seq_id;
+    ub.seq_id_unq[0] = seq_id;
+    for (int32_t i = 0; i < n; ++i) {
+        ub.pos[i]      = pos[i];
+        ub.token[i]    = tok[i];
+        ub.n_seq_id[i] = 1;
+        ub.seq_id[i]   = &seq_store;
+    }
+
+    return ub;
+}
+
+// the given cells are in range, empty and distinct
+static bool dspark_commit_cells_ok(const llama_kv_cells & cc, int32_t n, const int32_t * cells) {
+    std::vector<int32_t> s(cells, cells + n);
+    std::sort(s.begin(), s.end());
+    for (size_t i = 0; i < s.size(); ++i) {
+        if (s[i] < 0 || (uint32_t) s[i] >= cc.size() || !cc.is_empty((uint32_t) s[i])) {
+            return false;
+        }
+        if (i > 0 && s[i] == s[i - 1]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool llama_kv_cache::dspark_commit_cells(llama_seq_id seq_id, int32_t n, const llama_pos * pos, const llama_token * tok, const int32_t * cells) {
+    if (other != nullptr || get_n_stream() != 1 || n <= 0 || pos == nullptr || tok == nullptr || cells == nullptr) {
+        return false;
+    }
+    if (seq_id < 0 || (size_t) seq_id >= seq_to_stream.size() || seq_to_stream[seq_id] != 0) {
+        return false;
+    }
+    if (!dspark_commit_cells_ok(v_cells[0], n, cells)) {
+        return false;
+    }
+
+    llama_batch_allocr balloc(hparams.n_pos_per_embd());
+    llama_seq_id seq_store = seq_id;
+    llama_ubatch ub = dspark_commit_ubatch(balloc, seq_id, n, pos, tok, seq_store);
+
+    slot_info sinfo;
+    sinfo.s0 = 0;
+    sinfo.s1 = 0;
+    sinfo.resize(1);
+    sinfo.strm[0] = 0;
+    sinfo.idxs[0].resize(n);
+    for (int32_t i = 0; i < n; ++i) {
+        sinfo.idxs[0][i] = (uint32_t) cells[i];
+    }
+
+    apply_ubatch(sinfo, ub);
+
+    return true;
+}
+
+bool llama_kv_cache::dspark_alloc_commit_cells(llama_seq_id seq_id, int32_t n, const llama_pos * pos, const llama_token * tok, int32_t * out_cells) {
+    if (other != nullptr || get_n_stream() != 1 || n <= 0 || pos == nullptr || tok == nullptr || out_cells == nullptr) {
+        return false;
+    }
+    if (seq_id < 0 || (size_t) seq_id >= seq_to_stream.size() || seq_to_stream[seq_id] != 0) {
+        return false;
+    }
+
+    llama_batch_allocr balloc(hparams.n_pos_per_embd());
+    llama_seq_id seq_store = seq_id;
+    llama_ubatch ub = dspark_commit_ubatch(balloc, seq_id, n, pos, tok, seq_store);
+
+    slot_info sinfo = find_slot(ub, false);
+    if (sinfo.empty() || sinfo.n_stream() != 1 || sinfo.idxs[0].size() != (size_t) n) {
+        return false;
+    }
+    for (int32_t i = 0; i < n; ++i) {
+        out_cells[i] = (int32_t) sinfo.idxs[0][i];
+    }
+
+    apply_ubatch(sinfo, ub);
+
+    return true;
 }
 
 const llama_kv_cells & llama_kv_cache::get_cells(llama_seq_id seq_id) const {

@@ -9,6 +9,8 @@
 #define IKF_FAIL_NULL do { LLAMA_LOG_ERROR("inkling fast path: step failed at %s:%d\n", __FILE__, __LINE__); return nullptr; } while (0)
 
 #include "llama-batch.h"
+#include "llama-context.h"
+#include "llama-dspark-fast.h"
 #include "llama-impl.h"
 #include "llama-memory.h"
 #include "llama-model.h"
@@ -21,6 +23,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdlib>
 #include <cstring>
 #include <cstdio>
@@ -32,6 +35,7 @@
 #include <set>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 #include <ucontext.h>
 
@@ -209,6 +213,7 @@ struct ikf_attn_args {
     const int32_t * ms;
     int multi;
     int seg_all;
+    int seg_nt;
     const void * prep;       // IKF_ATT_PREPFOLD: ikf_attn_prep_args of this visit, null: none
     int kv_hpb;              // mirror of inkling-fast.h (split entry points only; 0 = default layout)
     int kv_split_mult;       // mirror of inkling-fast.h (kv_hpb 1 only; 0 = auto)
@@ -415,7 +420,41 @@ struct Api {
     bool   (*ev_wait)(void *, void *) = nullptr;     // (event, stream)
     // IKF_GPU_ARGMAX / IKF_PIPE (optional: absent kernels turn the feature off)
     bool   (*argmax_rows)(const float *, int, int, int32_t *, int32_t *, void *) = nullptr;   // (x, n, V, out, tok, stream)
+    // WP_SAMPLE_GPU_GUMBEL (optional): (x, V, n, rows, inv_t, keys, ban, n_ban, out, stream)
+    bool   (*gumbel_rows)(const float *, int, int, const int32_t *, const float *, const uint64_t *, const int32_t *, int,
+                          int32_t *, void *) = nullptr;
+    // WP_SAMPLE_FAST_TEMP=3 rejection verify (optional): (x, V, n, rows, inv_t, keys, excl, ban, n_ban, out, stream)
+    bool   (*reject_rows)(const float *, int, int, const int32_t *, const float *, const uint64_t *, const int32_t *,
+                          const int32_t *, int, float *, void *) = nullptr;
+    // IKF_HEAD_SCREEN (optional, ik-screen.cu): exact screened greedy head
+    bool   (*scr_build)(const void *, int, int, void *, void *, void *, unsigned *, void *) = nullptr;
+    bool   (*scr_xprep)(const float *, int, int, float *, unsigned *, int *, int *, void *) = nullptr;
+    bool   (*scr_proxy)(const void *, const void *, const void *, const float *, const float *, int, int, int, float, float,
+                        void *, unsigned *, void *) = nullptr;
+    bool   (*scr_cand)(const void *, int, int, float, const unsigned *, int *, int *, int *, int *, void *) = nullptr;
+    bool   (*scr_gather)(const void *, int, int, const int *, const int *, void *, void *) = nullptr;
+    bool   (*scr_argmax)(const float *, int, float, const int *, const int *, const int *, const int *, const float *, int, int *,
+                         int *, void *) = nullptr;
+    int    (*scr_rp)(void) = nullptr;
     int    (*ev_sync)(void *) = nullptr;             // host wait for an event
+    // IKF_CHAIN (optional, ik-chain.cu): device-chained speculative round (A1 accept, A2 build, A3 rewind), the oracle
+    // drafter and the runtime helpers of the IKF_CHAIN_BENCH harness. Any missing entry turns the bench off (log line).
+    bool   (*hs_push)(const float *, int, int, int, int, void *, void *) = nullptr;
+    bool   (*hs_merge)(const float *, int, int, int, const void *, int32_t *, unsigned int *, void *) = nullptr;
+    bool   (*hs_reset)(void *) = nullptr;
+    bool   (*chain_accept)(const int32_t *, const int32_t *, int32_t *, const int32_t *, int, int, int, int, int32_t *, void *) = nullptr;
+    bool   (*chain_build)(const int32_t *, int32_t *, int32_t *, const void *, size_t, uint16_t *, int32_t *, int, int, int, void *) = nullptr;
+    bool   (*chain_rewind)(float *, const float *, float *, const int32_t *, size_t, int, int, int, int, void *) = nullptr;
+    bool   (*chain_oracle)(int32_t *, const int32_t *, int, int, int, int, int, void *) = nullptr;
+    void * (*chain_tev_new)(void) = nullptr;                    // timed event (free with ev_free)
+    int    (*chain_tev_ms)(void *, void *, float *) = nullptr;  // (start, end, ms out)
+    void * (*chain_host_map)(void *, size_t, int *) = nullptr;  // (host ptr, bytes, mode out) -> mapped host ptr
+    void * (*chain_host_devptr)(void *) = nullptr;              // device pointer of a mapped host ptr (current device)
+    void   (*chain_host_unmap)(void *, int) = nullptr;
+    // sampled chain rounds (optional): stream keys (ctl, seeds, S, W, keys, stream) and the device sampler (logits, ld, n_rows, V,
+    // prm, keys, out, stream); struct ChainSamp below has the layout of ikf_samp_params
+    bool   (*chain_keys)(const int32_t *, const uint64_t *, int, int, uint64_t *, void *) = nullptr;
+    bool   (*chain_sample)(const float *, int64_t, int, int, const void *, const uint64_t *, int32_t *, void *) = nullptr;
 };
 
 template <typename F>
@@ -568,6 +607,7 @@ void lk_score(LkPred & p, size_t vis, const int32_t * P, const int32_t * A, cons
 
 // the split graphs failed once in this process: every later engine takes the eager route
 static std::atomic<bool> g_split_graphs_failed{ false };   // read and set by engines on any thread
+static std::atomic<bool> g_chain_bench_done{ false };      // IKF_CHAIN_BENCH: the harness ran (or cannot run), once per process
 
 // IKF_PIPE_SPLIT: device-1 copies of model tensors, shared by the engines of the process. Keyed by the source address, the
 // device ordinal and the size; refs counts the engines holding the copy, and the last release frees it.
@@ -674,10 +714,14 @@ struct llama_inkling_fast::impl {
     bool cur_multi = false;   // the current batch holds more than one sequence
     bool swa_stage_on = false;   // IKF_VR_SWASTAGE: per-sequence SWA rings are n_swa + IKF_SWA_SLACK rows, prefill uses staging
     bool cur_stage = false;      // the current batch is a single-sequence prefill chunk (T > IKF_MS_T) on the staging rings
-    bool cur_segall = false;  // IKF_ATT_FUSE: every segment has GQA * len <= 16 (ikf_attn_args::seg_all)
+    bool cur_segall = false;  // IKF_ATT_FUSE: every segment has GQA * len <= 16 (ikf_attn_args::seg_all, kv heads != 4)
+    int cur_segnt = 1;        // shard (4 kv heads) segment tiles NT = ceil(GQA * longest segment / 16), 1..3 (ikf_attn_args::seg_nt)
+    bool cur_segfit = false;  // shard: every segment has GQA * len <= 16 * cur_segnt (ikf_attn_args::seg_all, IKF_ATT_FUSE)
     bool cur_spill = false;   // IKF_KV_SPILL: this batch reaches past spill_c1 (set in run_chunk; graph key bit 8)
     // graph / program key bits of the batch shape (the launch set of the attention depends on them)
-    int key_mode() const { return (cur_multi ? 1 : 0) + (cur_segall ? 2 : 0) + (rec_steps ? 4 : 0) + (cur_spill ? 8 : 0); }
+    // bits 16 / 32: cur_segnt - 1 (launch config of the shard segment kernels), bit 64: cur_segfit (seg_all of the shard)
+    int key_mode() const { return (cur_multi ? 1 : 0) + (cur_segall ? 2 : 0) + (rec_steps ? 4 : 0) + (cur_spill ? 8 : 0) +
+                                  16 * (cur_segnt - 1) + (cur_segfit ? 64 : 0); }
     int32_t * MS = nullptr;   // device [3][IKF_MS_T] sequence table (see inkling-fast.h)
 
     std::vector<Layer> L;
@@ -746,6 +790,14 @@ struct llama_inkling_fast::impl {
     float * lazy_src = nullptr;         // LOG rows of the last graphed batch, copied to lazy_dst when requested
     float * lazy_dst = nullptr;
     int     lazy_n = 0;
+    int64_t lazy_row0 = 0;              // output row of lazy_src[0] (lazy_dst = logits + lazy_row0 * n_vocab)
+    bool    dev_rows_valid = false;     // lazy_src rows still hold this decode call's logits (gumbel_rows); not cleared by materialize
+    static constexpr int gum_n = 32;    // gumbel_rows: max rows and max banned ids per call
+    int32_t * GUM = nullptr;            // device [gum_n] sampled ids
+    int32_t * gum_ring = nullptr;       // pinned host [gum_n]
+    static constexpr int rej_stride = 3 + 2 * 16;   // reject_rows out per row: lse, best score, best id, 16 x (l_e, G_e)
+    float * REJ = nullptr;              // device [gum_n * rej_stride]
+    float * rej_ring = nullptr;         // pinned host [gum_n * rej_stride]
     bool    lazy_on = false;
     bool    ids_ok = false;             // ids of the current decode call are produced (no eager chunk so far)
     int64_t dec_row0 = 0;               // first logit row of the current decode call
@@ -759,6 +811,19 @@ struct llama_inkling_fast::impl {
     uint16_t * w16 = nullptr;       // ML8 dense weights: bf16 dequant scratch of one weight (prefill), w16_elems values
     void * head_ml8 = nullptr;      // IKF_HEAD_ML8: ML8 copy of output.weight (rows V), used for n <= IKF_MS_T only
     bool head_host = false;         // output.weight is host memory: head_ml8 is the only head copy, no device head
+    // IKF_HEAD_SCREEN (ik-screen.cu): scr_on = the greedy head of eligible calls (scr_eligible) is screened: IDS / scr_ovf come
+    // from the screen and LOG is not filled; the logits readers recompute it exactly (screen_ensure_lazy, head_exact).
+    bool scr_on = false, scr_check = false;
+    float scr_eps = 0.0f;
+    void * scr_p4 = nullptr, * scr_s4 = nullptr, * scr_dm = nullptr, * scr_hi = nullptr, * scr_wg = nullptr;
+    unsigned * scr_lenc = nullptr, * scr_bad = nullptr;
+    int * scr_pool_v = nullptr, * scr_pool_t = nullptr, * scr_pool_n = nullptr, * scr_ovf_pool = nullptr, * scr_ovf = nullptr;
+    float * scr_xs = nullptr, * scr_yp = nullptr, * scr_stage = nullptr, * scr_sx = nullptr, * scr_logx = nullptr;
+    int32_t * scr_idsx = nullptr, * scr_ovf_ring = nullptr;   // scr_ovf_ring: pinned host [2 * IKF_MAX_CHUNK]
+    std::vector<int> scr_gs, scr_gn;                          // per ids ring index: group start / size
+    std::vector<uint8_t> scr_grp;                             // per ids ring index: 0 not screened, 1 screened, 2 resolved
+    bool scr_lazy = false, scr_lazy_done = false; int scr_lazy_off = 0;
+    int64_t scr_nfix = 0, scr_nchk = 0, scr_nbad = 0;
     size_t w16_elems = 0;
     size_t ws_gemm_bytes = 0, ws_att_bytes = 0, ws_moe_bytes = 0;
 
@@ -920,6 +985,7 @@ struct llama_inkling_fast::impl {
     // A ring slot of SWA layer holds positions [n - cap, n). Positions [q - n_swa + 1, q) are needed by a query at
     // q, so a restore to q is exact iff n - q <= cap - n_swa + 1 (min over the SWA visit slots; see create()).
     int64_t swa_slack = 0;
+    llama_pos sync_from = 0;   // sync_memory_append: the memory already holds [0, sync_from) of the sequence
     struct Seq {
         int n_past = 0;
         std::vector<int32_t> hist;         // token id at each position [0, n_past)
@@ -2154,6 +2220,8 @@ struct llama_inkling_fast::impl {
     }
 
     ~impl() {
+        chain_teardown();   // an open chain session (no-op otherwise), its events
+        tp2_par_stop();
         tok_engine_down();
         drop_graphs();
         if (!dev1_held.empty()) {   // release the shared device-1 copies; the last holder frees one
@@ -3200,6 +3268,17 @@ struct llama_inkling_fast::impl {
     uint16_t * tp2_emb1 = nullptr;                   // device 1: the step's gathered embedding rows (host embedding, as EMB)
     int32_t * tp2_iota1 = nullptr;                   // device 1: 0 .. chunk-1 (as IOTA)
     const ggml_tensor * tp2_toknorm1 = nullptr;      // device 1: tok_norm
+    const ggml_tensor * tp2_onorm1 = nullptr, * tp2_ores1 = nullptr;   // device 1: output_norm / output_res_query (IKF_HEAD_SPLIT)
+    // IKF_HEAD_SPLIT=<V0> (default off; TP2 + IKF_HEAD_ML8 + greedy chain rounds): device 0's ML8 head is rewritten in place to
+    // [rows 0..V0 | their scales | rows V0..V | their scales] (every ML8 head GEMV then runs as two segments, same per-row
+    // results); device 1 holds slice 1. In a greedy chain round (hs_now) device 0 computes only slice 0 and device 1 slice 1
+    // + its per-row argmax, pushed to device 0 (hs_rec) and merged there (ikf_hs_merge) into IDS.
+    int hs_V0 = 0;
+    bool hs_ready = false, hs_tried = false, hs_now = false;
+    size_t hs_off1 = 0;            // byte offset of slice 1 in head_ml8
+    void * hs_W1 = nullptr;        // device 1: slice 1 (ML8 layout, V - V0 rows)
+    void * hs_rec = nullptr;       // device 0 fine-grained: [IKF_HS_MAXR] {value, id, stamp, pad}
+    unsigned int * hs_err = nullptr;   // device 0: merge timeouts
     bool tp2_graph = true;                           // IKF_TP2_GRAPH (default 1): one graph per card per batch
     bool tp2_stream = true;                          // IKF_TP_STREAM=1|2: the MoE streams its partial (no separate encode / push)
     int tp2_stream_mode = 0;                         // 1: device 1 pushes from the MoE; 2: device 1's push agent on a side stream
@@ -3213,6 +3292,15 @@ struct llama_inkling_fast::impl {
     std::vector<Tp2Push> tp2_side_rec;
     std::map<int, void *> graphs1s;
     std::chrono::steady_clock::time_point tp2_t_l1{};   // host time device 1's batch launch returned
+    // IKF_TP2_PAR_LAUNCH=1: steady-state device-1 launches run on a worker thread (device 1 current there)
+    struct Tp2Job { int ord = 0; void * s1 = nullptr, * side = nullptr, * evf = nullptr, * evj = nullptr; unsigned * base = nullptr;
+                    void * exec1 = nullptr, * execs = nullptr; };
+    std::thread tp2_par_th;
+    std::mutex tp2_par_mtx;
+    std::condition_variable tp2_par_cv;
+    bool tp2_par_job = false, tp2_par_done = false, tp2_par_quit = false;
+    Tp2Job tp2_par_jb;
+    int tp2_par_res = 0;
     // IKF_TP_XPH=1 (measurement): exchange phase stamps per card ([2 n_slot][8] wall-clock ticks), accumulated per batch
     unsigned long long * tp2_xph[2] = {};
     std::vector<unsigned long long> tp2_xph_h[2];
@@ -3933,6 +4021,8 @@ struct llama_inkling_fast::impl {
             tp2_iota1 = (int32_t *) tp2_upload(1, io.data(), io.size() * sizeof(int32_t));
         }
         tp2_toknorm1 = sh(model->tok_norm);
+        tp2_onorm1 = sh(model->output_norm);
+        tp2_ores1 = sh(model->output_res_query);
         if (!tp2_emb1 || !tp2_iota1 || !tp2_toknorm1 || !ok) return false;
         tp2_graph = [] { const char * e = std::getenv("IKF_TP2_GRAPH"); return !e || std::atoi(e) != 0; }();
         tp2_stream_mode = [] { const char * e = std::getenv("IKF_TP_STREAM"); return e ? std::atoi(e) : 0; }();
@@ -5380,7 +5470,9 @@ struct llama_inkling_fast::impl {
         aa.rel_bias = (const float *) l.attn_rel_bias->data;
         aa.k_cache = lkc; aa.v_cache = lvc; aa.cap = kcap; aa.is_swa = swa ? 1 : 0;
         aa.ms = ms; aa.multi = (use_ms && (cur_multi || T > 16)) ? 1 : 0;   // T > 16: per-token decode kernels (no WMMA verify kernel past 16)
-        aa.seg_all = (use_ms && cur_segall && !sp_full) ? 1 : 0;   // IKF_ATT_FUSE: not on spill visits
+        // IKF_ATT_FUSE: not on spill visits. Shard (4 kv heads): the segment kernel takes cur_segnt tiles (see ikf_attn_args::seg_nt)
+        aa.seg_all = (use_ms && (nkv == 4 ? cur_segfit : cur_segall) && !sp_full) ? 1 : 0;
+        aa.seg_nt = nkv == 4 ? cur_segnt : 1;
         aa.prep = pfold_on ? (const void *) &pa : nullptr;
         aa.kv_fmt = kv_fmt; aa.k_lut = l.lutk; aa.v_lut = l.lutv; aa.kv_sc = kv_sc;
         aa.window = swa ? n_swa : n_ctx;
@@ -6011,7 +6103,16 @@ struct llama_inkling_fast::impl {
         N1 = N0 + (size_t) T * D; N2 = N0 + (size_t) 2 * T * D;
         M1 = M0 + (size_t) T * D; M2 = M0 + (size_t) 2 * T * D;
         if (!api.embed_norm(tp2_emb1, tp2_iota1, (const float *) tp2_toknorm1->data, A, T, D, eps, st)) { IKF_FALSE_AT(); return false; }
-        if (!run_visits_tp2(T) || !flush_pend()) { IKF_FALSE_AT(); return false; }
+        float * c1 = run_visits_tp2(T);
+        if (!c1) { IKF_FALSE_AT(); return false; }
+        if (hs_now) {   // IKF_HEAD_SPLIT: slice 1 of the head on this card, its per-row argmax pushed to device 0
+            const int V1 = (int) V - hs_V0;
+            ikf_seg sg = {};
+            sg.W = hs_W1; sg.wtype = IKF_W_ML8; sg.rows = V1; sg.K = D; sg.x = HN; sg.x_ld = D; sg.y = LOG; sg.y_ld = V1;
+            if (!head_prepare(c1, T) || !dense(&sg, 1, T) ||
+                (softcap != 0.0f && !api.softcap(LOG, V1, V1, softcap, T, st)) ||
+                !api.hs_push(LOG, V1, V1, hs_V0, T, hs_rec, st)) { IKF_FALSE_AT(); return false; }
+        } else if (!flush_pend()) { IKF_FALSE_AT(); return false; }
         if (tp2_stream && tp2_stream_mode == 2 && !tp2_side_cap &&
             (!api.ev_record(tp2_evj1, tp2_side1) || !api.ev_wait(tp2_evj1, st))) {
             IKF_FALSE_AT(); return false;   // the push agents of this step are joined into device 1's stream (graph)
@@ -6131,8 +6232,8 @@ struct llama_inkling_fast::impl {
         for (int i = 0; i < nb; ++i) states[ns++] = BS[i];
         states[ns++] = cur;
         float * normed[1] = { HN };
-        const ggml_tensor * hnorm = view == 1 ? wdev1.head.output_norm : model->output_norm;
-        const ggml_tensor * hres = view == 1 ? wdev1.head.output_res_query : model->output_res_query;
+        const ggml_tensor * hnorm = view == 1 ? (tp2 ? tp2_onorm1 : wdev1.head.output_norm) : model->output_norm;
+        const ggml_tensor * hres = view == 1 ? (tp2 ? tp2_ores1 : wdev1.head.output_res_query) : model->output_res_query;
         const float * nw[1] = { (const float *) hnorm->data };
         const float * q = (const float *) hres->data;
         if (T <= ikf_t_fast() && pend.on && pend.out == cur && pend.T == T) {
@@ -6142,25 +6243,245 @@ struct llama_inkling_fast::impl {
         return api.mix_rms(states, ns, q, 1, nullptr, normed, nw, eps, T, D, st);
     }
 
+    // ---- IKF_HEAD_SCREEN (ik-screen.cu; design notes there). Eligible calls: n <= IKF_MS_T, and the ML8 path of dense() is the
+    // gemv_multi path (n <= 16, or dchunk where dense() calls gemv_multi too). The screen writes IDS / scr_ovf, not LOG.
+    static constexpr int scr_tc = 16;   // tokens per screen pass (WMMA N)
+    bool scr_eligible(int n) const { return scr_on && n >= 1 && n <= IKF_MS_T && (n <= scr_tc || dchunk); }
+
+    // setup at create (after the gpu_argmax block): proxy build from head_ml8, buffers, one sync (finite check). Any failure
+    // leaves scr_on false (the default path).
+    void screen_setup() {
+        const char * e = std::getenv("IKF_HEAD_SCREEN");
+        if (!e || std::atoi(e) == 0) return;
+        if (!gpu_argmax || pipe_on || !head_ml8 || two_card || !api.scr_build || !api.scr_xprep || !api.scr_proxy ||
+                !api.scr_cand || !api.scr_gather || !api.scr_argmax || !api.scr_rp || !api.gemv_multi || !api.memcpy || !api.argmax_rows) {
+            LLAMA_LOG_WARN("IKF_HEAD_SCREEN needs IKF_GPU_ARGMAX, IKF_HEAD_ML8 (device ML8 copy of the head), IKF_PIPE off, no two-card split and the screen kernels: off\n");
+            return;
+        }
+        const int rp = api.scr_rp();
+        if (rp != 2048 || D % 32 != 0 || V <= 0) { LLAMA_LOG_WARN("IKF_HEAD_SCREEN: unsupported shape: off\n"); return; }
+        const int G = D / 32;
+        const size_t nb = (size_t) V * G;
+        scr_p4 = dalloc((size_t) V * D / 2);
+        scr_s4 = dalloc(nb * 2);
+        scr_dm = dalloc(nb * 2);
+        scr_hi = dalloc((size_t) scr_tc * V * 2);
+        scr_lenc = (unsigned *) dalloc(scr_tc * sizeof(unsigned));
+        scr_xs = (float *) dalloc((size_t) scr_tc * G * sizeof(float));
+        scr_pool_v = (int *) dalloc((size_t) rp * sizeof(int));
+        scr_pool_t = (int *) dalloc((size_t) rp * sizeof(int));
+        scr_pool_n = (int *) dalloc(sizeof(int));
+        scr_ovf_pool = (int *) dalloc(sizeof(int));
+        scr_yp = (float *) dalloc((size_t) scr_tc * rp * sizeof(float));
+        scr_wg = dalloc((size_t) rp * D + (size_t) rp * G * 2);
+        scr_ovf = (int *) dalloc((size_t) IKF_MAX_CHUNK * sizeof(int));
+        scr_idsx = (int32_t *) dalloc((size_t) IKF_MS_T * sizeof(int32_t));
+        scr_stage = (float *) dalloc((size_t) IKF_MS_T * D * sizeof(float));
+        scr_sx = (float *) dalloc((size_t) IKF_MAX_CHUNK * D * sizeof(float));
+        scr_logx = (float *) dalloc((size_t) IKF_MS_T * V * sizeof(float));
+        scr_bad = (unsigned *) dalloc(sizeof(unsigned));
+        scr_ovf_ring = (int32_t *) api.rt_host_malloc((size_t) 2 * IKF_MAX_CHUNK * sizeof(int32_t));
+        if (!scr_p4 || !scr_s4 || !scr_dm || !scr_hi || !scr_lenc || !scr_xs || !scr_pool_v || !scr_pool_t || !scr_pool_n ||
+                !scr_ovf_pool || !scr_yp || !scr_wg || !scr_ovf || !scr_idsx || !scr_stage || !scr_sx || !scr_logx || !scr_bad ||
+                !scr_ovf_ring) {
+            LLAMA_LOG_WARN("IKF_HEAD_SCREEN: buffer allocation failed: off\n");
+            return;
+        }
+        allocs.push_back({ scr_ovf_ring, true });
+        scr_gs.assign(IKF_MAX_CHUNK, 0);
+        scr_gn.assign(IKF_MAX_CHUNK, 0);
+        scr_grp.assign(IKF_MAX_CHUNK, 0);
+        const unsigned zero = 0;
+        unsigned bad = 1;
+        if (api.memcpy(scr_bad, &zero, sizeof(zero), 0, st) != 0 ||
+                !api.scr_build(head_ml8, (int) V, D, scr_p4, scr_s4, scr_dm, scr_bad, st) || api.stream_sync(st) != 0 ||
+                api.memcpy(&bad, scr_bad, sizeof(bad), 1, st) != 0 || bad != 0) {
+            LLAMA_LOG_WARN("IKF_HEAD_SCREEN: proxy build failed or a scale / bound is not finite in f16: off\n");
+            return;
+        }
+        int eps_log2 = 10;   // eps = 2^-10 * sum_g (7 s4 + DM) X_g (see ik-screen.cu; IKF_HEAD_SCREEN_EPS=9 for the worst case)
+        if (const char * ee = std::getenv("IKF_HEAD_SCREEN_EPS")) eps_log2 = std::atoi(ee);
+        scr_eps = std::ldexp(1.0f, -eps_log2);
+        const char * ec = std::getenv("IKF_HEAD_SCREEN_CHECK");
+        scr_check = ec && std::atoi(ec) != 0;
+        scr_on = true;
+        LLAMA_LOG_INFO("%s: IKF_HEAD_SCREEN=1: exact screened greedy head (eps 2^-%d, check %d)\n", __func__, eps_log2, scr_check ? 1 : 0);
+    }
+
+    // IKF_HEAD_SPLIT setup (create, before any graph): split layout of device 0's ML8 head (in place), slice 1 on device 1,
+    // the record buffer and the error counter. false: left off (nothing changed unless the in-place rewrite was reached).
+    bool hs_setup() {
+        hs_tried = true;
+        const char * e = std::getenv("IKF_HEAD_SPLIT");
+        const int v0 = e ? std::atoi(e) : 0;
+        if (!tp2 || !head_ml8 || scr_on || !gpu_argmax || !api.hs_push || !api.hs_merge || !api.hs_reset || !api.xdev_alloc_slot ||
+                !tp2_onorm1 || !tp2_ores1 || v0 < 64 || v0 % 64 != 0 || v0 > (int) V - 64 || (D % 32) != 0) {
+            LLAMA_LOG_WARN("IKF_HEAD_SPLIT=%d: needs IKF_TP=2, IKF_HEAD_ML8, IKF_GPU_ARGMAX, no screen, V0 a multiple of 64 in "
+                           "[64, V - 64]: off\n", v0);
+            return false;
+        }
+        const size_t R = (size_t) D, SC = (size_t) (D / 32) * sizeof(uint16_t), Vs = (size_t) V, V0 = (size_t) v0, V1 = Vs - V0;
+        const size_t tot = Vs * R + Vs * SC;
+        std::vector<uint8_t> h(tot), o(tot);
+        if (!dev_enter(0) || api.memcpy(h.data(), head_ml8, tot, 1, arenas[0].st) != 0) return false;
+        size_t q = 0;
+        std::memcpy(o.data() + q, h.data(), V0 * R); q += V0 * R;
+        std::memcpy(o.data() + q, h.data() + Vs * R, V0 * SC); q += V0 * SC;
+        const size_t off1 = q;
+        std::memcpy(o.data() + q, h.data() + V0 * R, V1 * R); q += V1 * R;
+        std::memcpy(o.data() + q, h.data() + Vs * R + V0 * SC, V1 * SC);
+        void * w1 = tp2_upload(1, o.data() + off1, tot - off1);
+        if (!dev_enter(0) || !w1) { LLAMA_LOG_WARN("IKF_HEAD_SPLIT: device-1 slice allocation failed: off\n"); return false; }
+        void * rec = api.xdev_alloc_slot(64 * 16);
+        unsigned int * err = (unsigned int *) dalloc_on(0, sizeof(unsigned int));
+        std::vector<uint8_t> z(64 * 16, 0);
+        if (!rec || !err || !dev_enter(0) || api.memcpy(rec, z.data(), z.size(), 0, arenas[0].st) != 0 ||
+                api.memcpy(err, z.data(), sizeof(unsigned int), 0, arenas[0].st) != 0 ||
+                api.memcpy(head_ml8, o.data(), tot, 0, arenas[0].st) != 0 || api.stream_sync(arenas[0].st) != 0) {
+            LLAMA_LOG_ERROR("IKF_HEAD_SPLIT: device-0 rewrite failed\n");
+            return false;
+        }
+        hs_off1 = off1; hs_W1 = w1; hs_rec = rec; hs_err = err; hs_V0 = v0; hs_ready = true;
+        LLAMA_LOG_WARN("IKF_HEAD_SPLIT: head rows [0, %d) on device 0, [%d, %d) on device 1 (%.1f MiB), greedy chain rounds\n",
+                       v0, v0, (int) V, (double) (tot - off1) / 1048576.0);
+        return true;
+    }
+
+    // ML8 head GEMV of n rows x into y [n][ld]: one segment, or the two IKF_HEAD_SPLIT slices (only0: slice 0, columns [0, V0))
+    bool head_ml8_dense(const float * x, int n, float * y, int ld, bool only0) {
+        ikf_seg sg[2] = {};
+        int ns = 1;
+        sg[0].W = head_ml8; sg[0].wtype = IKF_W_ML8; sg[0].rows = hs_ready ? hs_V0 : (int) V; sg[0].K = D;
+        sg[0].x = x; sg[0].x_ld = D; sg[0].y = y; sg[0].y_ld = ld;
+        if (hs_ready && !only0) {
+            sg[1] = sg[0];
+            sg[1].W = (const uint8_t *) head_ml8 + hs_off1; sg[1].rows = (int) V - hs_V0; sg[1].y = y + hs_V0;
+            ns = 2;
+        }
+        return dense(sg, ns, n);
+    }
+
+    // exact dense head of n rows (what head_logits does without the screen): y [n][V], softcapped
+    bool head_exact(const float * x, int n, float * y) {
+        if (head_host) {   // same chunking as the host branch of head_logits (IKF_MS_T rows per dense() call)
+            for (int r0 = 0; r0 < n; r0 += IKF_MS_T) {
+                const int rows = std::min(IKF_MS_T, n - r0);
+                float * yr = y + (size_t) r0 * V;
+                if (!head_ml8_dense(x + (size_t) r0 * D, rows, yr, V, false)) return false;
+                if (softcap != 0.0f && !api.softcap(yr, V, V, softcap, rows, st)) return false;
+            }
+            return true;
+        }
+        if (head_ml8 && n <= IKF_MS_T) {
+            if (!head_ml8_dense(x, n, y, V, false)) return false;
+        } else {
+            ikf_seg s = seg(wt(head_out()), V, D, x, D, y, V);
+            if (!dense(&s, 1, n)) return false;
+        }
+        if (softcap != 0.0f && !api.softcap(y, V, V, softcap, n, st)) return false;
+        return true;
+    }
+
+    // screened greedy ids of n rows (x [n][D]): IDS[0..n) and scr_ovf[0..n) (device). The rows are staged (scr_stage) so the
+    // graph captures a fixed source and the engine can copy them into scr_sx after the batch.
+    bool screen_head(const float * x, int n) {
+        if (api.memcpy(scr_stage, x, (size_t) n * D * sizeof(float), 2, st) != 0) return false;
+        const int rp = api.scr_rp();
+        for (int c0 = 0; c0 < n; c0 += scr_tc) {
+            const int Tc = std::min(scr_tc, n - c0);
+            const float * xc = scr_stage + (size_t) c0 * D;
+            if (!api.scr_xprep(xc, Tc, D, scr_xs, scr_lenc, scr_pool_n, scr_ovf_pool, st)) return false;
+            if (!api.scr_proxy(scr_p4, scr_s4, scr_dm, xc, scr_xs, (int) V, D, Tc, softcap, scr_eps, scr_hi, scr_lenc, st)) return false;
+            if (!api.scr_cand(scr_hi, (int) V, Tc, softcap, scr_lenc, scr_pool_v, scr_pool_t, scr_pool_n, scr_ovf_pool, st)) return false;
+            if (!api.scr_gather(head_ml8, (int) V, D, scr_pool_v, scr_pool_n, scr_wg, st)) return false;
+            // exact pool: the same gemv_multi path the full head takes for this T (rows padded to rp: WMMA / ROW modes, no split-K)
+            ikf_seg gs{};
+            gs.W = scr_wg; gs.wtype = IKF_W_ML8; gs.rows = rp; gs.K = D;
+            gs.x = xc; gs.x_ld = D; gs.y = scr_yp; gs.y_ld = rp; gs.accumulate = 0;
+            if (!api.gemv_multi(&gs, 1, Tc, st)) return false;
+            if (!api.scr_argmax(scr_yp, Tc, softcap, scr_pool_v, scr_pool_t, scr_pool_n, scr_ovf_pool, scr_xs, D, IDS + c0,
+                                scr_ovf + c0, st)) return false;
+        }
+        return true;
+    }
+
+    // after a screened head call of rows [off, off + n) of the ids ring: keep their x rows (for the exact recompute) and the
+    // overflow flags (D2H async: the caller records the ids event after this)
+    bool scr_after_head(int off, int n) {
+        if (off < 0 || n < 1 || off + n > IKF_MAX_CHUNK) return false;
+        if (api.memcpy(scr_sx + (size_t) off * D, scr_stage, (size_t) n * D * sizeof(float), 2, st) != 0) return false;
+        if (api.memcpy(scr_ovf_ring + off, scr_ovf, (size_t) n * sizeof(int), 3, st) != 0) return false;
+        for (int k = off; k < off + n; ++k) {
+            scr_gs[k] = off;
+            scr_gn[k] = n;
+            scr_grp[k] = 1;
+        }
+        return true;
+    }
+
+    // ids ring index k (screened): recompute its group exactly when its row overflowed (or always, IKF_HEAD_SCREEN_CHECK), and
+    // write the exact ids back to the ring. Synchronous on the stream; called at id consumption (argmax_row).
+    bool screen_resolve(int k) {
+        if (k < 0 || k >= IKF_MAX_CHUNK || scr_grp[k] != 1) return true;   // not screened, or resolved already
+        const bool flagged = scr_ovf_ring[k] != 0;
+        if (!flagged && !scr_check) return true;
+        const int gs = scr_gs[k], gn = scr_gn[k];
+        std::vector<int32_t> was((size_t) gn);
+        std::memcpy(was.data(), ids_ring + gs, (size_t) gn * sizeof(int32_t));
+        if (!head_exact(scr_sx + (size_t) gs * D, gn, scr_logx)) return false;
+        if (!api.argmax_rows(scr_logx, gn, (int) V, scr_idsx, nullptr, st)) return false;
+        if (api.memcpy(ids_ring + gs, scr_idsx, (size_t) gn * sizeof(int32_t), 1, st) != 0) return false;
+        if (flagged) {
+            scr_nfix++;
+            if ((scr_nfix & 255) == 1) LLAMA_LOG_WARN("IKF_HEAD_SCREEN: pool overflow or non-finite input: %lld rows recomputed exactly\n", (long long) scr_nfix);
+        }
+        if (scr_check) {
+            scr_nchk++;
+            for (int i = 0; i < gn; ++i) {
+                if (was[i] != ids_ring[gs + i]) {
+                    scr_nbad++;
+                    if (scr_nbad <= 16) {
+                        LLAMA_LOG_WARN("IKF_HEAD_SCREEN_CHECK: id mismatch row %d: screened %d exact %d (group %d rows, flagged %d)\n",
+                                       gs + i, (int) was[i], (int) ids_ring[gs + i], gn, flagged ? 1 : 0);
+                    }
+                }
+            }
+        }
+        for (int r = gs; r < gs + gn; ++r) {
+            scr_ovf_ring[r] = 0;
+            scr_grp[r] = 2;
+        }
+        return true;
+    }
+
+    // logits of the held batch (lazy_src) when the screen did not fill them: exact head from the saved x rows
+    bool screen_ensure_lazy() {
+        if (!scr_lazy || !lazy_on || scr_lazy_done) return true;
+        if (!head_exact(scr_sx + (size_t) scr_lazy_off * D, lazy_n, lazy_src)) return false;
+        scr_lazy_done = true;
+        return true;
+    }
+
     // LM head on x rows (n) into LOG [n][V], softcapped.
     bool head_logits(const float * x, int n) {
+        if (scr_eligible(n) && head_ml8) return screen_head(x, n);   // ids / overflow flags only (IKF_HEAD_SCREEN)
         if (head_host) {   // host head: only the ML8 copy, in chunks of IKF_MS_T rows
             for (int r0 = 0; r0 < n; r0 += IKF_MS_T) {
                 const int rows = std::min(IKF_MS_T, n - r0);
                 float * y = LOG + (size_t) r0 * V;
-                ikf_seg hs = seg(wt(head_out()), V, D, x + (size_t) r0 * D, D, y, V);
-                hs.W = head_ml8;
-                hs.wtype = IKF_W_ML8;
-                if (!dense(&hs, 1, rows)) return false;
-                if (softcap != 0.0f && !api.softcap(y, V, V, softcap, rows, st)) return false;
+                const bool o0 = hs_now && view == 0;
+                if (!head_ml8_dense(x + (size_t) r0 * D, rows, y, V, o0)) return false;
+                if (softcap != 0.0f && !api.softcap(y, o0 ? hs_V0 : (int) V, V, softcap, rows, st)) return false;
             }
             return true;
         }
-        ikf_seg s = seg(wt(head_out()), V, D, x, D, LOG, V);
         if (head_ml8 && n <= IKF_MS_T) {   // decode / verify: the ML8 copy (prefill groups keep the bf16 head)
-            s.W = head_ml8;
-            s.wtype = IKF_W_ML8;
+            const bool o0 = hs_now && view == 0;   // IKF_HEAD_SPLIT chain round: device 0's slice only
+            if (!head_ml8_dense(x, n, LOG, V, o0)) return false;
+            if (softcap != 0.0f && !api.softcap(LOG, o0 ? hs_V0 : (int) V, V, softcap, n, st)) return false;
+            return true;
         }
+        ikf_seg s = seg(wt(head_out()), V, D, x, D, LOG, V);
         if (!dense(&s, 1, n)) return false;
         if (softcap != 0.0f && !api.softcap(LOG, V, V, softcap, n, st)) return false;
         return true;
@@ -6214,7 +6535,7 @@ struct llama_inkling_fast::impl {
             LLAMA_LOG_ERROR("%s: IKF_RUNNER=2 needs the segmented runner entry points\n", __func__);
             { IKF_FALSE_AT(); return false; }
         }
-        const int key = (Tc * IKF_GRAPH_KEY_T + n_out) * 16 + key_mode();
+        const int key = (Tc * IKF_GRAPH_KEY_T + n_out) * 128 + key_mode();
         if (!api.seg_pre(st)) { IKF_FALSE_AT(); return false; }
         auto lit = seglists.find(key);
         if (lit == seglists.end()) {
@@ -6314,7 +6635,7 @@ struct llama_inkling_fast::impl {
             fprintf(stderr, "IKF_GRAPH_CHECK: buffers unavailable, batch not checked\n");
             return run_graphed(Tc, n_out);
         }
-        const int key = ((Tc * IKF_GRAPH_KEY_T + n_out) * 16 + key_mode()) * 2 + (LOG == LOG1 && LOG1 ? 1 : 0);
+        const int key = ((Tc * IKF_GRAPH_KEY_T + n_out) * 128 + key_mode()) * 2 + (LOG == LOG1 && LOG1 ? 1 : 0);
         const size_t cn = (size_t) n_seq * arenas[0].conv_seq;
         const size_t lg_n = (size_t) n_out * V;
         const size_t row = (size_t) Tc * D;
@@ -6451,11 +6772,78 @@ struct llama_inkling_fast::impl {
         if (!set_view(0)) { IKF_FALSE_AT(); return false; }
         return body(Tc, n_out, true);
     }
+    // device 1's launches of one steady-state batch (the same calls as the serial path below); runs on the worker
+    int tp2_dev1_launch(const Tp2Job & j) {
+        if (!api.rt_set_device || api.rt_set_device(j.ord) != 0) return -1;
+        if (!j.execs) return api.graph_launch(j.exec1, j.s1);
+        const bool okf = api.tp_seq_bump(j.base, 128u, j.s1) == 0 && api.ev_record(j.evf, j.s1) &&
+                         api.ev_wait(j.evf, j.side) && api.graph_launch(j.execs, j.side) == 0;
+        int r = okf ? api.graph_launch(j.exec1, j.s1) : -1;
+        if (r == 0 && (!api.ev_record(j.evj, j.side) || !api.ev_wait(j.evj, j.s1))) r = -1;
+        return r;
+    }
+    void tp2_par_loop() {
+        std::unique_lock<std::mutex> lk(tp2_par_mtx);
+        for (;;) {
+            tp2_par_cv.wait(lk, [this] { return tp2_par_job || tp2_par_quit; });
+            if (!tp2_par_job) return;
+            const Tp2Job j = tp2_par_jb;
+            lk.unlock();
+            const int r = tp2_dev1_launch(j);
+            lk.lock();
+            tp2_par_res = r;
+            tp2_par_job = false;
+            tp2_par_done = true;
+            tp2_par_cv.notify_all();
+        }
+    }
+    void tp2_par_post(const Tp2Job & j) {
+        std::lock_guard<std::mutex> lk(tp2_par_mtx);
+        if (!tp2_par_th.joinable()) tp2_par_th = std::thread([this] { tp2_par_loop(); });
+        tp2_par_jb = j;
+        tp2_par_job = true;
+        tp2_par_done = false;
+        tp2_par_cv.notify_all();
+    }
+    int tp2_par_wait() {
+        std::unique_lock<std::mutex> lk(tp2_par_mtx);
+        tp2_par_cv.wait(lk, [this] { return tp2_par_done; });
+        return tp2_par_res;
+    }
+    void tp2_par_stop() {
+        if (!tp2_par_th.joinable()) return;
+        {
+            std::lock_guard<std::mutex> lk(tp2_par_mtx);
+            tp2_par_quit = true;
+        }
+        tp2_par_cv.notify_all();
+        tp2_par_th.join();
+    }
+    // steady state only (both graphs of key exist): device 1 on the worker, device 0's launch here, then join
+    bool run_tp2_par(int key) {
+        Tp2Job j;
+        j.ord = arenas[1].ord;
+        j.s1 = arenas[1].st;
+        j.side = tp2_side1;
+        j.evf = tp2_evf1;
+        j.evj = tp2_evj1;
+        j.base = tp2_base[1];
+        j.exec1 = graphs1.find(key)->second;
+        auto gs = graphs1s.find(key);
+        j.execs = gs != graphs1s.end() ? gs->second : nullptr;
+        if (!set_view(0)) { IKF_FALSE_AT(); return false; }
+        tp2_par_post(j);
+        tp2_t_l1 = std::chrono::steady_clock::now();
+        const bool okg = api.graph_launch(graphs.find(key)->second, st) == 0;
+        const int r1 = tp2_par_wait();
+        if (r1 != 0) { IKF_FALSE_AT(); return false; }
+        return okg;
+    }
     bool run_graphed(int Tc, int n_out) {
         static const int runner_mode = [] { const char * e = std::getenv("IKF_RUNNER"); return e ? std::atoi(e) : 0; }();
         if (runner_mode == 2 && !rd_on) return run_segmented(Tc, n_out);
         if (runner_mode == 1 && !rd_on && api.rec_begin && api.prog_launch) {
-            const int key = (Tc * IKF_GRAPH_KEY_T + n_out) * 16 + key_mode();
+            const int key = (Tc * IKF_GRAPH_KEY_T + n_out) * 128 + key_mode();
             auto it = progs.find(key);
             static const bool trace = std::getenv("IKF_RUNNER_TRACE") != nullptr;
             if (it == progs.end()) {
@@ -6479,8 +6867,15 @@ struct llama_inkling_fast::impl {
         }
         // the sequence mix is device data (MS), but a multi-sequence batch takes the per-token attention kernel.
         // The LOG row parity (IKF_PIPE: LOG1 for odd positions) is part of the key: the head writes LOG at capture.
-        const int key = ((Tc * IKF_GRAPH_KEY_T + n_out) * 16 + key_mode()) * 2 + (LOG == LOG1 && LOG1 ? 1 : 0);
+        const int key0 = ((Tc * IKF_GRAPH_KEY_T + n_out) * 128 + key_mode()) * 2 + (LOG == LOG1 && LOG1 ? 1 : 0);
+        const int key = hs_now ? -key0 - 1 : key0;   // IKF_HEAD_SPLIT rounds: their own graphs on both cards
         if (two_card) return run_split_graphed(Tc, n_out, key);
+        static const bool tp2_par = [] { const char * e = std::getenv("IKF_TP2_PAR_LAUNCH"); return e && std::atoi(e) == 1; }();
+        if (tp2 && tp2_par) {
+            auto g1p = graphs1.find(key);
+            auto g0p = graphs.find(key);
+            if (g1p != graphs1.end() && g1p->second && g0p != graphs.end() && g0p->second) return run_tp2_par(key);
+        }
         if (tp2) {   // IKF_TP=2: device 1's graph (its part of the batch) on its stream, then device 0's below
             auto g1 = graphs1.find(key);
             if (g1 == graphs1.end()) {
@@ -6865,6 +7260,20 @@ struct llama_inkling_fast::impl {
         // longest segment (one sequence's rows in this batch): the kernels write its steps 0..len-1 (t - g0), stride n_tok
         int max_seg = 0;
         for (int g = 0; g < nseg; ++g) max_seg = std::max(max_seg, seg0[g + 1] - seg0[g]);
+        {
+            // IKF_ATT_NKV_MT (default on): shard segment kernel with NT = ceil(GQA * max_seg / 16) query tiles per kv head (1..3),
+            // so segments of up to 16 * NT / GQA rows take it (no per-token fallback). Off (IKF_ATT_NKV_MT=0), or the debug
+            // kernels (IKF_ATT_ABL / IKF_ATT_DIRECT), or the rfp runner (IKF_RUNNER): NT = 1 as before.
+            static const bool nkv_mt = [] { const char * e = std::getenv("IKF_ATT_NKV_MT"); return !(e && std::atoi(e) == 0); }();
+            static const bool dbg = [] {
+                const char * a = std::getenv("IKF_ATT_ABL"), * d = std::getenv("IKF_ATT_DIRECT"), * r = std::getenv("IKF_RUNNER");
+                return (a && std::atoi(a) != 0) || (d && std::atoi(d) != 0) || (r && std::atoi(r) != 0);
+            }();
+            static const bool fuse_env = [] { const char * e = std::getenv("IKF_ATT_FUSE"); return e && std::atoi(e) != 0; }();
+            const int rows = 3 * max_seg;   // GQA rows per token (IKF_GQA)
+            cur_segnt  = (cur_multi && nkv_mt && !dbg) ? std::min(std::max((rows + 15) / 16, 1), 3) : 1;
+            cur_segfit = cur_multi && fuse_env && rows <= 16 * cur_segnt;
+        }
         rec_steps = fast_rw && Tc >= 2 && Tc <= ikf_t_fast() && max_seg <= n_tok;
         // IKF_ROUTE_DUMP: verify-size batches are dumped (eager: the route reads need the host, so no graphs or runner)
         rd_on = Tc >= 2 && Tc <= 32 && route_dump_file() != nullptr;
@@ -6877,8 +7286,11 @@ struct llama_inkling_fast::impl {
         // must have run. The logits of the previous graphed batch of this decode call are copied before LOG is reused.
         if (gpu_argmax && ev_h2d[0] && api.ev_sync(ev_h2d[0]) != 0) { IKF_FALSE_AT(); return false; }
         if (gpu_argmax && (two_card || tp2) && ev_h2d_d1 && api.ev_sync(ev_h2d_d1) != 0) return split_fail("staging wait (device 1)", __LINE__);
+        dev_rows_valid = false;   // this batch overwrites LOG
         if (lazy_on && !materialize()) { IKF_FALSE_AT(); return false; }
         LOG = LOG0;
+        scr_lazy = false;
+        scr_lazy_done = false;
 
         int32_t * sms = stage - 3 * IKF_MS_T;   // MS table, right before TOK in the stage (and on the device)
         for (int g = 0; g < nseg; ++g) {
@@ -6957,8 +7369,10 @@ struct llama_inkling_fast::impl {
                 // greedy ids of these rows: async D2H behind the batch, no sync. The logits are not copied here: they
                 // are copied when llama_get_logits* asks (materialize), or when the next batch needs LOG.
                 const int64_t off = row0 - dec_row0;
+                const bool scr = scr_eligible((int) n_out);   // the head of this graph was the screen (IDS, not LOG)
+                if (scr && !scr_after_head((int) off, (int) n_out)) return split_fail("screen rows", __LINE__);
                 if (ids_ok && off >= 0 && off + n_out <= IKF_MAX_CHUNK) {
-                    if (!api.argmax_rows(LOG, n_out, (int) n_vocab, IDS, nullptr, st)) return split_fail("argmax", __LINE__);
+                    if (!scr && !api.argmax_rows(LOG, n_out, (int) n_vocab, IDS, nullptr, st)) return split_fail("argmax", __LINE__);
                     if (api.memcpy(ids_ring + off, IDS, (size_t) n_out * sizeof(int32_t), 3, st) != 0) return split_fail("ids copy", __LINE__);
                     if (!api.ev_record(ev_ids[0], st)) return split_fail("ids event", __LINE__);
                     ids_half = 0;
@@ -6977,7 +7391,12 @@ struct llama_inkling_fast::impl {
                     lazy_src = LOG;
                     lazy_dst = logits + row0 * n_vocab;
                     lazy_n   = n_out;
+                    lazy_row0 = row0;
                     lazy_on  = true;
+                    dev_rows_valid = true;
+                    scr_lazy = scr;
+                    scr_lazy_off = (int) off;
+                    scr_lazy_done = false;
                 }
             } else if (n_out > 0 && api.memcpy(logits + row0 * n_vocab, LOG, (size_t) n_out * n_vocab * sizeof(float), 1, st) != 0) {
                 return split_fail("logits copy", __LINE__);
@@ -7019,7 +7438,9 @@ struct llama_inkling_fast::impl {
                 }
                 if (api.memcpy(IDX, stage + 2 * IKF_MAX_CHUNK, (size_t) n * sizeof(int32_t), 0, st) != 0) { IKF_FALSE_AT(); return false; }
                 if (!head_group(n, IDX)) { IKF_FALSE_AT(); return false; }
-                if (diff_active) {   // the head rows of the traced chunk: LOG and HX (first row each) against the copied logits
+                const bool scr = scr_eligible(n);
+                if (scr && !scr_after_head((int) off + g0, n)) { IKF_FALSE_AT(); return false; }
+                if (diff_active && !scr) {   // the head rows of the traced chunk: LOG and HX (first row each) against the copied logits
                     std::vector<float> lg((size_t) n_vocab), hx((size_t) D);
                     if (api.memcpy(lg.data(), LOG, lg.size() * sizeof(float), 1, st) == 0 &&
                         api.memcpy(hx.data(), HX, hx.size() * sizeof(float), 1, st) == 0) {
@@ -7028,10 +7449,11 @@ struct llama_inkling_fast::impl {
                     }
                 }
                 if (ids_here) {
-                    if (!api.argmax_rows(LOG, n, (int) n_vocab, IDS, nullptr, st)) { IKF_FALSE_AT(); return false; }
+                    if (!scr && !api.argmax_rows(LOG, n, (int) n_vocab, IDS, nullptr, st)) { IKF_FALSE_AT(); return false; }
                     if (api.memcpy(ids_ring + off + g0, IDS, (size_t) n * sizeof(int32_t), 3, st) != 0) { IKF_FALSE_AT(); return false; }
                 }
                 if (!lazy_here) {
+                    if (scr && !head_exact(scr_sx + (size_t) (off + g0) * D, n, LOG)) { IKF_FALSE_AT(); return false; }
                     const int64_t row = row0 + g0;
                     if (api.memcpy(logits + row * n_vocab, LOG, (size_t) n * n_vocab * sizeof(float), 1, st) != 0) {
                         { IKF_FALSE_AT(); return false; }
@@ -7045,10 +7467,15 @@ struct llama_inkling_fast::impl {
                 ids_n    = (int) (off + n_out);
             }
             if (lazy_here) {
+                scr_lazy = scr_eligible((int) n_out);
+                scr_lazy_off = (int) off;
+                scr_lazy_done = false;
                 lazy_src = LOG;
                 lazy_dst = logits + row0 * n_vocab;
                 lazy_n   = n_out;
+                lazy_row0 = row0;
                 lazy_on  = true;
+                dev_rows_valid = true;
             }
         }
         // IKF_VR_SWASTAGE: the rows the sequence ring keeps after this chunk, queued behind its visits on each card's stream
@@ -7218,6 +7645,7 @@ struct llama_inkling_fast::impl {
     // Copies the held logit rows (lazy_src) to the caller's buffer on request. Synchronous (kind 1) on the stream.
     bool materialize() {
         if (!lazy_on) return true;
+        if (!screen_ensure_lazy()) return false;
         lazy_on = false;
         return api.memcpy(lazy_dst, lazy_src, (size_t) lazy_n * V * sizeof(float), 1, st) == 0;
     }
@@ -7285,6 +7713,8 @@ struct llama_inkling_fast::impl {
         cur_seq   = 0;
         cur_multi = false;
         cur_segall = false;
+        cur_segnt = 1;
+        cur_segfit = false;
         rec_steps = false;
         if (!fed && !t1_launch(pos, x, false)) { IKF_FALSE_AT(); return false; }
         // commit the step at pos (its input is x)
@@ -7304,7 +7734,9 @@ struct llama_inkling_fast::impl {
         lazy_src = par ? LOG1 : LOG0;
         lazy_dst = logits + out_row * n_vocab_;
         lazy_n   = 1;
+        lazy_row0 = out_row;
         lazy_on  = true;
+        dev_rows_valid = true;
         // lookahead: the conv state before it is the state now (after pos); its input is the device argmax of pos
         if (pipe_on && pos + 1 < n_ctx) {
             if (api.memcpy(conv_pre, conv_seq_ptr(0, 0), arenas[0].conv_seq * sizeof(float), 2, st) != 0) { IKF_FALSE_AT(); return false; }
@@ -7520,6 +7952,1794 @@ struct llama_inkling_fast::impl {
         return sq[s].n_past == p;
     }
 
+    // ---- IKF_CHAIN_BENCH=N (M1 harness of the device-chained speculative round; default off) ----
+    // Once per process, after the first verify batch that ran graphed on two cards (IKF_TP=2, IKF_GPU_ARGMAX, IKF_REWIND_FAST)
+    // with every segment W >= 2 rows and every row an output, the engine runs N rounds of S slots x W rows three ways from the
+    // state S0 the batch left (conv / snapshots / steps of the batch's sequences on both cards, the host sequence state):
+    //   A (truth)     host-driven rounds whose drafts are arbitrary, collecting each slot's greedy continuation (N*W tokens);
+    //   B (reference) host-driven rounds through run_chunk / argmax ids / host accept / rewind (the current path), with the
+    //                 oracle drafts below, synced every round;
+    //   C (chained)   the same N rounds enqueued back to back: ikf_chain_accept / _rewind / _oracle / _build and the
+    //                 cross-card events, no host sync until the end (the ids, n_acc and positions come back in one ring).
+    // B and C must agree bit for bit (ids rows, n_acc and positions per round and slot, final conv digests per card). S0 is
+    // restored after each pass and before the call returns, with the batch's logit rows and ids, so the caller (server)
+    // continues as if the bench had not run.
+    // IKF_CHAIN_BENCH_DFT=1 (with the above): pass C drafts with the real drafter (llama_dspark_chain_*, attached by the server)
+    // instead of the oracle. Its committed tokens are checked against the truth stream (ids[i] == truth[P - P0 + 1 + i] for
+    // i <= n_acc); B and C accept differently, so the B-vs-C comparison is skipped. Off (default): unchanged.
+    // Oracle drafts of round r, slot s: draft i = truth[P - P0 + 1 + i] (truth[0] is the anchor at the base position P0);
+    // draft k = hash(r, s) % W is replaced by (truth + 1) % V, and k == W - 1 (no such draft) leaves the round uncorrupted,
+    // so roughly one round in W accepts every draft. Passes B and C use the same rule (chain_corrupt_k == ikf_chain_hash).
+    // Limits (N is clamped, with a log line): N <= 63, so pass C stays inside one 64-step IKF_TP_PK window (host-driven
+    // padding batches, S0 restored after each, move the step counter past the next buffer clear first when needed: pass C
+    // never runs the per-step drain or the clear); N*W + 2W <= swa_slack, so the SWA ring rows any rewind of S0 needs are
+    // never overwritten (the passes write positions >= the S0 length only); positions stay below n_ctx and IKF_KV_SPILL_C1.
+    // Embedding rows: pass C gathers them on device from the host token table mapped zero-copy (hipHostRegister in place,
+    // falling back to a pinned mapped copy); no per-round host gather.
+    static constexpr int CH_CTL = 32, CH_SEQ = 0, CH_P = 1, CH_NACC = 2, CH_BONUS = 3, CH_ANCH = 4, CH_SNAP = 5, CH_SNAPN = 6,
+                         CH_BASE = 7, CH_DRAFT = 8;   // CTL row layout (ik-chain.cu IKF_CH_*: keep in sync)
+    bool chain_bench_logged = false;
+    static int chain_bench_rounds() {
+        static const int n = [] { const char * e = std::getenv("IKF_CHAIN_BENCH"); return e ? std::max(0, std::atoi(e)) : 0; }();
+        return n;
+    }
+    // ik-chain.cu ikf_chain_hash (keep in sync): corrupted draft index of (round r, slot s)
+    static int chain_corrupt_k(int r, int s, int W) {
+        uint32_t x = (uint32_t) r * 0x9E3779B1u ^ ((uint32_t) s + 1u) * 0x85EBCA77u;
+        x ^= x >> 15;
+        x *= 0x2C1B3C6Du;
+        x ^= x >> 12;
+        x *= 0x297A2D39u;
+        x ^= x >> 15;
+        return (int) (x % (uint32_t) W);
+    }
+    // the drafts of a slot whose next anchor is at P (base P0, truth stream tr), round r, slot s (W - 1 ids)
+    void chain_oracle_host(const std::vector<int32_t> & tr, int32_t P, int32_t P0, int r, int s, int W, int32_t * d) const {
+        const int off = P - P0;
+        const int k = chain_corrupt_k(r, s, W);
+        for (int i = 0; i < W - 1; ++i) {
+            const int q = off + 1 + i;
+            int32_t v = q >= 0 && q < (int) tr.size() ? tr[(size_t) q] : 0;
+            if (i == k) v = (int32_t) (((uint32_t) v + 1u) % (uint32_t) V);
+            d[i] = v;
+        }
+    }
+    // greedy accept of one slot (common_sampler_sample_and_accept_n): drafts tok[1..W), ids[0..W)
+    int chain_accept_host(const int32_t * tok, const int32_t * ids, int W) const {
+        for (int i = 0; i < W - 1; ++i) {
+            if (tok[1 + i] != ids[i] || (model->vocab.is_eog(ids[i]) && i + 1 < W - 1)) return i;
+        }
+        return W - 1;
+    }
+
+    // Host Seq state after N device-chained rounds (pass C). Per slot and round, with p0 = rec P, n = rec n_acc, p1 = p0 + 1 + n:
+    //  - run_chunk (7548-7553) + rewind_fast (7750-7759) give: step_start = p0, step_len = W (rec_steps), n_past = p1,
+    //    hist = old hist[0..p0) + batch tokens tok[0..n] (n + 1 tokens: anchor, accepted drafts). Same as the host result.
+    //  - ends: drop entries > p0, add p1 (run_chunk pushes p0 + W, rewind_fast cuts it back to p1).
+    //  - snapshot: the chain writes one snapshot per round, at ring index dec_next (ik-chain.cu A1: SNAP = SNAPN, SNAPN + 1),
+    //    holding the state at p1 (A3 rewind). Set snap_pos[idx] = p1, cut snap_pos > p1 (rewind_fast 7756-7757).
+    //  - host path NOT mirrored: run_chunk's verify save (save_snap(s, n > 1), 7553) writes an SN_CHK entry at p0 + W every
+    //    round and advances chk_next; the device writes no SN_CHK entry. Rewind-only host decode saves (save_snap(s, false) in
+    //    rewind_fast) advance dec_next only when n < W - 1; the device advances it every round. So the ring indices differ and
+    //    chk_next is left unchanged. The valid positions match when the ring does not wrap over a valid entry.
+    // No device copy: conv and the snapshot are already on the device. Pass C never touched sq, so sq is the S0 state on entry.
+    // Returns false (partial update) when a record does not continue the host state (positions or hist length).
+    bool chain_commit_host(const std::vector<int> & seqs, const int32_t * rec, const int32_t * btok_rec, int N, int S, int W) {
+        const int RW = W + 2;   // record per (round, slot): n_acc, P, ids[W]
+        for (int s = 0; s < S; ++s) {
+            Seq & x = sq[(size_t) seqs[(size_t) s]];
+            for (int r = 0; r < N; ++r) {
+                const int32_t * rc = rec + ((size_t) r * S + s) * RW;
+                const int n = rc[0];
+                const int32_t p0 = rc[1];
+                if (n < 0 || n > W - 1 || p0 != x.n_past || (int32_t) x.hist.size() != p0) {
+                    LLAMA_LOG_WARN("IKF_CHAIN_BENCH chain_commit_host: round %d slot %d: record n_acc %d P %d does not continue host "
+                                   "state n_past %d hist %zu\n", r, s, n, (int) p0, x.n_past, x.hist.size());
+                    return false;
+                }
+                const int32_t p1 = p0 + 1 + n;
+                const int32_t * bt = btok_rec + (size_t) r * S * W + (size_t) s * W;   // batch tokens of round r, slot s
+                x.step_start = p0;
+                x.step_len = rec_steps ? W : 0;   // run_chunk 7549: n = W rows of the verify batch
+                x.hist.resize(p0);
+                x.hist.insert(x.hist.end(), bt, bt + n + 1);
+                x.n_past = p1;
+                while (!x.ends.empty() && x.ends.back() > p0) x.ends.pop_back();
+                if (x.ends.empty() || x.ends.back() != p1) x.ends.push_back(p1);
+                const int idx = x.dec_next;   // device SNAPN (ik-chain.cu A1); advances once per round
+                x.dec_next = (idx + 1) % sn_dec;
+                x.snap_pos[idx] = p1;
+                for (int i = 0; i < sn_tot(); ++i) {
+                    if (i != idx && x.snap_pos[i] > p1) x.snap_pos[i] = -1;
+                }
+            }
+        }
+        return true;
+    }
+
+    // Why the batch cannot start the bench (nullptr: eligible). fatal: it never can in this engine.
+    // Engine-wide reasons the chain cannot run (permanent for this engine; nullptr: ok). Shared by the bench and the session.
+    const char * chain_engine_block() const {
+        if (!tp2 || arenas.size() != 2) return "needs IKF_TP=2 (two cards)";
+        if (!tp2_graph) return "needs IKF_TP2_GRAPH on";
+        if (!gpu_argmax || !IDS || !ids_ring) return "needs IKF_GPU_ARGMAX=1";
+        if (!fast_rw) return "needs IKF_REWIND_FAST=1";
+        if (scr_on) return "IKF_HEAD_SCREEN is on (no LOG rows)";
+        if (pipe_on) return "IKF_PIPE is on";
+        if (!api.chain_accept || !api.chain_build || !api.chain_rewind || !api.chain_oracle || !api.chain_tev_new ||
+            !api.chain_tev_ms || !api.chain_host_map || !api.chain_host_devptr || !api.chain_host_unmap) {
+            return "ik-chain.cu entry points missing from the proc table";
+        }
+        if (!api.ev_new || !api.ev_free || !api.ev_record || !api.ev_wait || !api.ev_sync) return "event entry points missing";
+        if (!model->tok_embd || ggml_row_size(model->tok_embd->type, D) != (size_t) D * sizeof(uint16_t) ||
+            model->tok_embd->ne[0] != D) {
+            return "token table is not 16-bit rows";
+        }
+        {
+            const char * e = std::getenv("IKF_RUNNER");
+            if (e && std::atoi(e) != 0) return "IKF_RUNNER is set";
+        }
+        {
+            std::lock_guard<std::mutex> lock(g_segtok.mu);
+            if (g_segtok.engines >= 2) return "more than one engine";
+        }
+        return nullptr;
+    }
+    // run_chunk's graphed predicate for a TP2 verify batch of Tc rows (transient: the next batch may pass)
+    const char * chain_graph_block(int Tc) const {
+        static const bool multi_on = [] { const char * e = std::getenv("IKF_GRAPH_MULTI"); return !e || std::strcmp(e, "0") != 0; }();
+        static const bool dbg_on = std::getenv("IKF_DUMP") != nullptr || std::getenv("IKF_KV_DUMP_DIR") != nullptr;
+        if (xs_on || tp_on || (tp_side & 0x1) || mb_sub || diff_on || lk.on || rd_on || ikf_wire_eager() || !multi_on || dbg_on ||
+            Tc < 2 || Tc > std::min(ikf_graph_t_max(), ikf_t_fast())) {
+            return "batch not graphed";
+        }
+        return nullptr;
+    }
+    // the batch's shape and the held state of the last decode (transient). W: verify rows per segment.
+    const char * chain_state_block(int Tc, int W) const {
+        if (W < 2 || W > n_tok || W - 1 > CH_CTL - CH_DRAFT || Tc % W != 0) return "segment length out of range";
+        if (!rec_steps || cur_spill || cur_stage) return "batch recorded no steps or ran the spill / staging split";
+        if (LOG != LOG0 || !ids_ok || ids_n != Tc || ids_half != 0 || ids_row0 != dec_row0) return "ids of the batch not held";
+        return nullptr;
+    }
+
+    const char * chain_bench_block(const int32_t * tseq, int Tc, const std::vector<uint32_t> & out, int & W, bool & fatal) const {
+        fatal = true;
+        if (const char * why = chain_engine_block()) return why;
+        // transient: this batch's shape (the next one may do)
+        fatal = false;
+        if (const char * why = chain_graph_block(Tc)) return why;
+        if ((int) out.size() != Tc) return "not every row is an output";
+        for (int k = 0; k < Tc; ++k) {
+            if ((int) out[(size_t) k] != k) return "output rows are not 0..T-1";
+        }
+        W = 0;
+        for (int t = 0, g0 = 0; t <= Tc; ++t) {
+            if (t == Tc || (t > 0 && tseq[t] != tseq[t - 1])) {
+                if (W == 0) W = t - g0;
+                if (t - g0 != W) return "segments of different lengths";
+                g0 = t;
+            }
+        }
+        return chain_state_block(Tc, W);
+    }
+
+    // ---- chain session: the engine side of the device-chained speculative round, driven round by round (llama_inkling_fast's
+    // chain_begin / chain_step / chain_read / chain_end). The split of pass C's loop: chain_begin enqueues the drafts of round 0
+    // (chain_prep(0)) and the device-1 build; chain_step(r) enqueues verify r, accept r (record entry r % CH_RING: device REC,
+    // then a D2H copy to the pinned ring, then the event), rewind on device 0, and then the drafts of round r + 1 and the
+    // device-1 rewind / build. That is pass C's order exactly (prep0(r+1) follows the rewind, side1 follows prep0).
+    // Drafter rounds: session round r is drafter chain round r + off. A chain round k injects the verify window of round k - 1
+    // and drafts round k. Session round 0 has no window to inject (the host path injected the batch's window), so with
+    // off = 0 its chain round 0 is draft only (llama_dspark_chain_round: r == 0 skips the inject). Pass C's S0 window is not
+    // injected by the host path, so the bench (inject_first) runs chain round 1 first, with NACC = W - 1 and Pd = n_past - W,
+    // which is pass C's convention. Without inject_first, Pd = n_past and NACC is left 0.
+    // The host never waits inside chain_step. The records of round r are copied out by chain_read (in order); chain_step
+    // refuses to run ahead of the reads (round r + 1 - CH_RING must be read before the enqueue that would overwrite it).
+    static constexpr int CH_RING = 8;
+    // sampler of one slot (chain_set_sampling); the device rows use the ikf_samp_params layout (ik-chain.cu)
+    struct ChainSampSlot {
+        bool set = false;
+        float temp = 0.0f, top_p = 1.0f, min_p = 0.0f;
+        int32_t top_k = 1;
+        uint64_t seed = 0;
+    };
+    struct ChainSampDev {
+        float temp, top_p, min_p;
+        int32_t top_k;
+    };
+    static constexpr int CH_SAMP_ROWS = 32;   // ikf_chain_sample: rows per call (IKF_SAMP_MAX_ROWS)
+    static constexpr int CH_SAMP_V    = 32 * 8192;   // ikf_chain_sample: V <= IKF_SAMP_NB * IKF_SAMP_SLICE
+    std::vector<ChainSampSlot> chs_samp;   // chain_set_sampling: slots of the next session (cleared at chain_close)
+
+    struct ChainSess {
+        bool open = false;
+        bool sampled = false;  // a slot has temp > 0: the rounds draw with ikf_chain_sample (chain_draw)
+        bool inject_first = false;
+        int S = 0, W = 0, Tc = 0, R = 0, off = 0;
+        int next = 0;          // rounds enqueued (verify batches run)
+        int read = 0;          // rounds read by chain_read (their host copies are in hrec / hdrf)
+        bool failed = false;   // an enqueue failed: the session can only be ended
+        std::vector<int> seqs;
+        std::vector<int32_t> Pb;              // n_past of each slot at begin (the anchor positions)
+        std::vector<int32_t> Pd;              // drafter boundary of each slot (llama_dspark_chain_commit base)
+        std::vector<int32_t> anch0;           // anchors at begin (the next token when no round ran)
+        std::vector<int32_t> hrec, hdrf;      // host copies of every read round: records (S x (W+2)), batch tokens (S x W)
+        int n_eog = 0;
+        size_t emb_stride = 0;                // token table row stride (bytes)
+        const void * emb_d[2] = {};           // token table, mapped for each card
+        void * emb_map = nullptr;
+        int emb_mode = 0;
+        llama_dspark_chain * dchain = nullptr;
+        ggml_tensor * tap = nullptr;          // target layer-input tap buffer (device 0)
+        size_t tap_row = 0;
+        // device and pinned buffers: allocated once, reused by every session (owned by allocs; events by evs)
+        int32_t * CTL0 = nullptr, * DFT0 = nullptr, * EOG0 = nullptr, * RECD = nullptr;   // device 0
+        int32_t * RECH = nullptr, * DRFH = nullptr;                                       // pinned host rings
+        ChainSampDev * SPRM = nullptr;                                                    // device 0, sampled sessions only
+        uint64_t * SEED = nullptr, * KEYS = nullptr;
+        void * evA = nullptr, * evD = nullptr, * evB0 = nullptr, * evC1 = nullptr;
+        void * evR[CH_RING] = {};
+        std::vector<void *> evs;
+        // engine state the session sets (restored by chain_release)
+        bool lazy_on = false, cur_stage = false;
+    };
+    ChainSess chs;
+    int chs_last_err = 0;   // class of the last chain_end: 0 ok, 1 target/device failed, 2 only the drafter commit failed
+
+    // one-time device and pinned allocations of the session (sizes: S x (W+2) <= 2 IKF_MAX_CHUNK, S x W <= IKF_MAX_CHUNK,
+    // S <= IKF_MAX_CHUNK / 2). Events are created on the device that waits on them.
+    bool chain_alloc() {
+        if (!api.rt_host_malloc || !api.xdev_alloc_slot) return false;
+        const size_t ctl_b = (size_t) (IKF_MAX_CHUNK / 2) * CH_CTL * sizeof(int32_t);
+        const size_t rec_b = (size_t) CH_RING * 2 * IKF_MAX_CHUNK * sizeof(int32_t);
+        const size_t drf_b = (size_t) CH_RING * IKF_MAX_CHUNK * sizeof(int32_t);
+        if (!chs.CTL0) chs.CTL0 = (int32_t *) api.xdev_alloc_slot(ctl_b);   // fine-grained device 0: device 1 reads it in place
+        if (!chs.DFT0 && dev_enter(0)) chs.DFT0 = (int32_t *) dalloc_on(0, IKF_MAX_CHUNK * sizeof(int32_t));
+        if (!chs.EOG0 && dev_enter(0)) chs.EOG0 = (int32_t *) dalloc_on(0, 256 * sizeof(int32_t));
+        if (!chs.RECD && dev_enter(0)) chs.RECD = (int32_t *) dalloc_on(0, rec_b);
+        if (!chs.RECH) {
+            chs.RECH = (int32_t *) api.rt_host_malloc(rec_b);
+            if (chs.RECH) allocs.push_back({ (void *) chs.RECH, true });
+        }
+        if (!chs.DRFH) {
+            chs.DRFH = (int32_t *) api.rt_host_malloc(drf_b);
+            if (chs.DRFH) allocs.push_back({ (void *) chs.DRFH, true });
+        }
+        auto ev = [&](int dv) -> void * {
+            if (!dev_enter(dv)) return nullptr;
+            void * e = api.ev_new();
+            if (e) chs.evs.push_back(e);
+            return e;
+        };
+        if (!chs.evA) chs.evA = ev(0);
+        if (!chs.evD) chs.evD = ev(0);
+        if (!chs.evB0) chs.evB0 = ev(0);
+        if (!chs.evC1) chs.evC1 = ev(1);
+        for (int k = 0; k < CH_RING; ++k) if (!chs.evR[k]) chs.evR[k] = ev(0);
+        dev_enter(view);
+        bool all = chs.CTL0 && chs.DFT0 && chs.EOG0 && chs.RECD && chs.RECH && chs.DRFH && chs.evA && chs.evD && chs.evB0 && chs.evC1;
+        for (int k = 0; k < CH_RING; ++k) all = all && chs.evR[k];
+        return all;
+    }
+
+    // frees the drafter chain and the token table mapping (chain_finish on the server path, the release of a bench session)
+    void chain_free_drafter() {
+        if (chs.dchain) {
+            dev_enter(0);
+            llama_dspark_chain_free(chs.dchain);
+            chs.dchain = nullptr;
+        }
+        if (chs.emb_map) {
+            api.chain_host_unmap(chs.emb_map, chs.emb_mode);
+            chs.emb_map = nullptr;
+        }
+    }
+
+    // restores the engine flags the session set and closes it (device view back)
+    void chain_close() {
+        lazy_on = chs.lazy_on;
+        cur_stage = chs.cur_stage;
+        chs.open = false;
+        chs.sampled = false;
+        chs_samp.clear();
+        dev_enter(view);
+    }
+
+    // sampled rounds: stream keys of the batch rows (before the accept moves P), then the device draw of the rows into IDS
+    bool chain_draw(void * st0) {
+        return api.chain_keys(chs.CTL0, chs.SEED, chs.S, chs.W, chs.KEYS, st0) &&
+               api.chain_sample(LOG, V, chs.Tc, V, chs.SPRM, chs.KEYS, IDS, st0);
+    }
+
+    // sampled session: per row the params of its slot (greedy slots: top-1), per slot the seed. Device buffers are allocated on
+    // first use (greedy sessions never allocate them). Uploads complete before return.
+    bool chain_samp_upload(int S, int W) {
+        if (!chs.SPRM) chs.SPRM = (ChainSampDev *) dalloc_on(0, CH_SAMP_ROWS * sizeof(ChainSampDev));
+        if (!chs.SEED) chs.SEED = (uint64_t *) dalloc_on(0, (size_t) (IKF_MAX_CHUNK / 2) * sizeof(uint64_t));
+        if (!chs.KEYS) chs.KEYS = (uint64_t *) dalloc_on(0, (size_t) IKF_MAX_CHUNK * sizeof(uint64_t));
+        if (!chs.SPRM || !chs.SEED || !chs.KEYS) return false;
+        std::vector<ChainSampDev> prm((size_t) S * W);
+        std::vector<uint64_t> seed((size_t) S);
+        for (int s = 0; s < S; ++s) {
+            const ChainSampSlot g = (size_t) s < chs_samp.size() ? chs_samp[(size_t) s] : ChainSampSlot{};
+            seed[(size_t) s] = g.seed;
+            for (int i = 0; i < W; ++i) {
+                prm[(size_t) s * W + i] = g.set && g.temp > 0.0f ? ChainSampDev{ g.temp, g.top_p, g.min_p, g.top_k }
+                                                                  : ChainSampDev{ 0.0f, 1.0f, 0.0f, 1 };
+            }
+        }
+        void * st0 = arenas[0].st;
+        return dev_enter(0) && api.memcpy(chs.SPRM, prm.data(), prm.size() * sizeof(ChainSampDev), 0, st0) == 0 &&
+               api.memcpy(chs.SEED, seed.data(), seed.size() * sizeof(uint64_t), 0, st0) == 0 && api.stream_sync(st0) == 0;
+    }
+
+    // ends the session's resources and restores the engine flags it set (also the begin failure path)
+    void chain_release() {
+        chain_free_drafter();
+        chain_close();
+    }
+
+    // destructor: an open session is released, every session event is freed
+    void chain_teardown() {
+        if (chs.open) chain_release();
+        else chain_free_drafter();
+        if (api.ev_free) {
+            for (void * e : chs.evs) api.ev_free(e);
+        }
+        chs.evs.clear();
+        chs.evA = chs.evD = chs.evB0 = chs.evC1 = nullptr;
+        for (void *& e : chs.evR) e = nullptr;
+    }
+
+    // drafts of round p (drafter chain round p + off) and the device-0 batch of round p: the tap export (p > 0: the taps of verify
+    // p - 1 into the drafter's buffer, as pass C's prep0), the drafter round, the build; the batch tokens go to the pinned ring
+    // entry p % CH_RING (D2H, kind 3); evB0 behind them
+    bool chain_prep(int p) {
+        void * st0 = arenas[0].st;
+        if (!dev_enter(0)) return false;
+        const int S = chs.S, W = chs.W, Tc = chs.Tc;
+        const size_t rowb = (size_t) D * sizeof(float);
+        const int nt = (int) (chs.tap_row / rowb);
+        bool tx = nt == n_tap_slots && api.memcpy2d != nullptr;
+        for (int j = 0; tx && p > 0 && j < nt; ++j) {
+            tx = api.memcpy2d((char *) chs.tap->data + (size_t) j * rowb, chs.tap_row, tap_buf(j), rowb, rowb, (size_t) Tc, st0) == 0;
+        }
+        if (!tx) {
+            LLAMA_LOG_WARN("IKF_CHAIN session: tap export failed (slots %d, engine %d) at round %d\n", nt, n_tap_slots, p);
+            return false;
+        }
+        const size_t k = (size_t) (p % CH_RING);
+        return api.ev_record(chs.evA, st0) && llama_dspark_chain_round(chs.dchain, p + chs.off, chs.evA, chs.evD) &&
+               api.ev_wait(chs.evD, st0) &&
+               api.chain_build(chs.CTL0, MS, IDX, chs.emb_d[0], chs.emb_stride, EMB, chs.DFT0, S, W, D, st0) &&
+               api.memcpy(chs.DRFH + k * Tc, chs.DFT0, (size_t) Tc * sizeof(int32_t), 3, st0) == 0 &&
+               api.ev_record(chs.evB0, st0);
+    }
+
+    // device 1 of one round (pass C's side1): after evB0 its rewind (CTL0 as accepted) and its build; evC1 behind them
+    bool chain_side1(bool rw, bool build) {
+        void * st1 = arenas[1].st;
+        bool r1 = dev_enter(1) && api.ev_wait(chs.evB0, st1);
+        if (r1 && rw) {
+            r1 = api.chain_rewind(arenas[1].conv, arenas[1].steps, arenas[1].snap, chs.CTL0, arenas[1].conv_seq, n_tok, sn_tot(),
+                                  chs.W, chs.S, st1);
+        }
+        if (r1 && build) {
+            r1 = api.chain_build(chs.CTL0, scr[1].MS, nullptr, chs.emb_d[1], chs.emb_stride, tp2_emb1, nullptr, chs.S, chs.W, D, st1);
+        }
+        r1 = r1 && api.ev_record(chs.evC1, st1);
+        return dev_enter(0) && r1;
+    }
+
+    // Starts a session from the state the last decode left: a graphed two-card verify batch of S x W rows, held ids (the
+    // anchors are the batch's last id of each slot, seqs[s] at n_past). max_rounds: rounds wanted (clamped to 63, to the SWA
+    // and n_ctx limits, and to the IKF_TP_PK window: no 64-step buffer clear inside the session). inject_first: bench only (see
+    // above). false (logged) with the engine restored when a precondition fails.
+    // Server path (inject_first false): the anchors are any token (the server's sampled ids). The caller guarantees: the last
+    // decode was the S x W verify batch of these seqs in this order, its accept / rewind is applied (n_past = committed
+    // length), and the drafter injected that batch and rolled back to n_past. chain_finish must follow the previous session.
+    bool chain_begin(const int32_t * seqs_in, const int32_t * anchors, int S, int W, bool inject_first = false, int max_rounds = 62) {
+        if (chs.open || chs.dchain) {
+            LLAMA_LOG_WARN("IKF_CHAIN session: begin refused: a session is open or its drafter chain is not finished\n");
+            return false;
+        }
+        if (!seqs_in || !anchors || S < 1 || W < 2 || S * W > IKF_MAX_CHUNK) return false;
+        if (const char * why = chain_engine_block()) {
+            LLAMA_LOG_WARN("IKF_CHAIN session: begin refused: %s\n", why);
+            return false;
+        }
+        const int Tc = S * W;
+        if (const char * why = chain_graph_block(Tc)) {
+            LLAMA_LOG_WARN("IKF_CHAIN session: begin refused: %s\n", why);
+            return false;
+        }
+        if (const char * why = chain_state_block(Tc, W)) {
+            LLAMA_LOG_WARN("IKF_CHAIN session: begin refused: %s\n", why);
+            return false;
+        }
+        if (!chain_alloc()) {
+            LLAMA_LOG_WARN("IKF_CHAIN session: begin refused: device or pinned allocation failed\n");
+            return false;
+        }
+        if (hs_ready && (!dev_enter(1) || !api.hs_reset(arenas[1].st) || !dev_enter(0) || !api.hs_reset(arenas[0].st))) {
+            LLAMA_LOG_WARN("IKF_CHAIN session: begin refused: IKF_HEAD_SPLIT stamp reset failed\n");
+            return false;
+        }
+        if (api.ev_sync(ev_ids[0]) != 0) { IKF_FALSE_AT(); return false; }
+        std::vector<int> seqs((size_t) S);
+        int32_t pmax = 0;
+        for (int s = 0; s < S; ++s) {
+            const int q = seqs_in[s];
+            if (q < 0 || q >= (int) sq.size() || sq[(size_t) q].n_past < W) {
+                LLAMA_LOG_WARN("IKF_CHAIN session: begin refused: slot %d seq %d has no batch\n", s, q);
+                return false;
+            }
+            if (inject_first && anchors[s] != ids_ring[s * W + W - 1]) {
+                LLAMA_LOG_WARN("IKF_CHAIN session: begin refused: slot %d anchor %d is not the batch's last id %d\n", s, (int) anchors[s],
+                               (int) ids_ring[s * W + W - 1]);
+                return false;
+            }
+            for (int t = 0; t < s; ++t) {
+                if (seqs[(size_t) t] == q) {
+                    LLAMA_LOG_WARN("IKF_CHAIN session: begin refused: seq %d twice\n", q);
+                    return false;
+                }
+            }
+            seqs[(size_t) s] = q;
+            pmax = std::max(pmax, sq[(size_t) q].n_past);
+        }
+        // rounds: the bench's limits (SWA slack, n_ctx, spill) and the IKF_TP_PK window (no buffer clear inside the session)
+        int R = std::min(max_rounds, 63);
+        // SWA slack: only the bench restores the start state after the session (the rounds' own rewinds stay inside one batch)
+        if (inject_first && swa_slack < INT64_MAX) R = (int) std::min<int64_t>(R, (swa_slack - 2 * W) / W);
+        R = std::min(R, (n_ctx - pmax - W) / W);
+        if (spill_c1 > 0) R = std::min(R, (spill_c1 - pmax - W) / W);
+        static const bool pk = [] {   // as run_chunk and the bench (packed wire default on, IKF_TP_PK=0 off, off when streaming)
+            const char * a = std::getenv("IKF_TP_PK"), * b = std::getenv("IKF_TP_STREAM");
+            return !(a && std::atoi(a) == 0) && !(b && std::atoi(b) != 0);
+        }();
+        if (pk) {   // the first step count k with (steps + k) % 64 == 63 must lie beyond the session
+            const int m = (int) (tp2_pk_steps % 64);
+            R = std::min(R, m <= 62 ? 62 - m : 63);
+        }
+        if (R < 1) {
+            LLAMA_LOG_WARN("IKF_CHAIN session: begin refused: no room for a round (S0 length %d, W %d, swa_slack %lld, n_ctx %d, "
+                           "spill %d, IKF_TP_PK step %lu)\n", (int) pmax, W, (long long) swa_slack, n_ctx, spill_c1,
+                           (unsigned long) tp2_pk_steps);
+            return false;
+        }
+
+        // sampled session (some slot has temp > 0): needs the device sampler binds and its row / vocab limits
+        bool sampled = false;
+        for (int s = 0; s < S && s < (int) chs_samp.size(); ++s) {
+            sampled = sampled || (chs_samp[(size_t) s].set && chs_samp[(size_t) s].temp > 0.0f);
+        }
+        if (sampled && (!api.chain_keys || !api.chain_sample || Tc > CH_SAMP_ROWS || V > CH_SAMP_V)) {
+            LLAMA_LOG_WARN("IKF_CHAIN session: begin refused: sampled slots need ikf_chain_sample / ikf_chain_keys "
+                           "(rows %d <= %d, V %d <= %d)\n", Tc, CH_SAMP_ROWS, V, CH_SAMP_V);
+            return false;
+        }
+
+        // from here the engine is changed: chain_release restores it
+        chs.lazy_on = lazy_on;
+        chs.cur_stage = cur_stage;
+        chs.sampled = sampled;
+        chs.inject_first = inject_first;
+        chs.off = inject_first ? 1 : 0;
+        chs.S = S; chs.W = W; chs.Tc = Tc; chs.R = R;
+        chs.next = 0; chs.read = 0; chs.failed = false;
+        chs.seqs = seqs;
+        chs.Pb.assign((size_t) S, 0);
+        for (int s = 0; s < S; ++s) chs.Pb[(size_t) s] = sq[(size_t) seqs[(size_t) s]].n_past;
+        chs.anch0.assign(anchors, anchors + S);
+        chs.hrec.assign((size_t) R * S * (W + 2), 0);
+        chs.hdrf.assign((size_t) R * Tc, 0);
+        chs.open = true;
+        lazy_on = false;
+        cur_stage = false;
+        auto fail = [&](const char * what) -> bool {
+            LLAMA_LOG_WARN("IKF_CHAIN session: begin failed: %s (engine restored)\n", what);
+            chain_release();
+            return false;
+        };
+
+        tok_wait(0, arenas[0].st);
+        if (!set_view(0)) return fail("set_view");
+
+        // the token table, read by both cards (zero-copy mapping, as the bench)
+        const size_t tb_bytes = ggml_nbytes(model->tok_embd);
+        if (!dev_enter(0)) return fail("device 0");
+        chs.emb_map = api.chain_host_map(model->tok_embd->data, tb_bytes, &chs.emb_mode);
+        if (!chs.emb_map) return fail("token table mapping");
+        for (int dv = 0; dv < 2; ++dv) {
+            if (!dev_enter(dv)) return fail("device for the token table");
+            chs.emb_d[dv] = api.chain_host_devptr(chs.emb_map);
+            if (!chs.emb_d[dv]) return fail("token table device pointer");
+        }
+        dev_enter(0);
+        chs.emb_stride = model->tok_embd->nb[1];
+
+        // the drafter's layer-input tap buffer and the token table (as the bench's IKF_CHAIN_BENCH_DFT)
+        llama_context * ctx_tgt = nullptr, * ctx_dft = nullptr;
+        const bool attached = llama_dspark_chain_get(&ctx_tgt, &ctx_dft) && ctx_tgt && ctx_dft;
+        chs.tap = attached ? ctx_tgt->get_layer_inp_dev() : nullptr;
+        chs.tap_row = chs.tap ? chs.tap->nb[1] : 0;
+        const bool shape = chs.tap && chs.tap->type == GGML_TYPE_F32 && chs.tap->data && chs.tap->ne[1] >= Tc &&
+                           (int64_t) chs.tap_row == chs.tap->ne[0] * (int64_t) sizeof(float);
+        const bool bf16 = model->tok_embd->type == GGML_TYPE_BF16 && model->tok_embd->nb[1] % sizeof(uint16_t) == 0;
+        if (!attached || !shape || !bf16) return fail("drafter not attached, no layer-input tap rows, or token table not bf16");
+
+        // EOG ids (the accept's stop rule)
+        std::vector<int32_t> eog;
+        for (uint32_t t = 0; t < model->vocab.n_tokens(); ++t) {
+            if (model->vocab.is_eog((llama_token) t)) eog.push_back((int32_t) t);
+        }
+        if (eog.size() > 256) return fail("more than 256 EOG ids");
+        chs.n_eog = (int) eog.size();
+
+        // CTL rows of the session's first round (pass C's init; NACC only with inject_first)
+        const size_t ctl_b = (size_t) S * CH_CTL * sizeof(int32_t);
+        std::vector<int32_t> hctl((size_t) S * CH_CTL, 0);
+        for (int s = 0; s < S; ++s) {
+            int32_t * c = hctl.data() + (size_t) s * CH_CTL;
+            c[CH_SEQ] = seqs[(size_t) s];
+            c[CH_P] = chs.Pb[(size_t) s];
+            c[CH_BONUS] = c[CH_ANCH] = anchors[s];
+            if (inject_first) c[CH_NACC] = W - 1;
+            c[CH_SNAPN] = sq[(size_t) seqs[(size_t) s]].dec_next;
+            c[CH_BASE] = chs.Pb[(size_t) s];
+        }
+        void * st0 = arenas[0].st;
+        if (!dev_enter(0) || api.memcpy(chs.CTL0, hctl.data(), ctl_b, 0, st0) != 0 ||
+            (!eog.empty() && api.memcpy(chs.EOG0, eog.data(), eog.size() * sizeof(int32_t), 0, st0) != 0) ||
+            api.stream_sync(st0) != 0) {
+            return fail("CTL / EOG upload");
+        }
+        if (sampled && !chain_samp_upload(S, W)) return fail("sampler rows upload");
+
+        // the drafter chain: Pd = n_past of each slot (less W with inject_first: the window that chain round 1 injects)
+        std::vector<int32_t> dseq((size_t) S), dPd((size_t) S), dring((size_t) S);
+        for (int s = 0; s < S; ++s) {
+            dseq[(size_t) s] = seqs[(size_t) s];
+            dPd[(size_t) s] = chs.Pb[(size_t) s] - (inject_first ? W : 0);
+            dring[(size_t) s] = llama_dspark_chain_ring_slot((llama_seq_id) seqs[(size_t) s], (llama_pos) (dPd[(size_t) s] - 1));
+        }
+        chs.Pd = dPd;
+        llama_dspark_chain_cfg cfg{};
+        cfg.S = S;
+        cfg.W = W;
+        cfg.rounds = R + chs.off;
+        cfg.seq = dseq.data();
+        cfg.Pd = dPd.data();
+        cfg.ring_slot0 = dring.data();
+        cfg.ctl = chs.CTL0;
+        cfg.emb_bf16 = (const uint16_t *) chs.emb_d[0];
+        cfg.emb_stride_elems = chs.emb_stride / sizeof(uint16_t);
+        cfg.stream = nullptr;
+        dev_enter(0);
+        chs.dchain = llama_dspark_chain_setup(cfg);
+        if (!chs.dchain) return fail("drafter chain setup");
+
+        // round 0's drafts and the device-1 build (pass C's prep0(0) and side1(false, true))
+        if (!chain_prep(0) || !chain_side1(false, true)) return fail("round 0 drafts");
+        return true;
+    }
+
+    // Enqueues one round (round r = rounds enqueued so far): verify, argmax, wait for device 1's copy, accept (REC ring entry),
+    // D2H of the record, rewind on device 0; then the drafts of round r + 1 (if any) and the device-1 rewind / build. Never
+    // waits on the host. false: past the session's rounds, the host has not read a round the ring would overwrite, or an
+    // enqueue failed (then the session can only be ended).
+    bool chain_step() {
+        if (!chs.open || chs.failed) return false;
+        const int r = chs.next;
+        if (r >= chs.R) return false;
+        const bool more = r + 1 < chs.R;
+        const int need = r + 1 - CH_RING + (more ? 1 : 0);   // rounds below need are read: their ring entries are free
+        if (chs.read < need) {
+            LLAMA_LOG_WARN("IKF_CHAIN session: step %d refused: round %d must be read first\n", r, need - 1);
+            return false;
+        }
+        void * st0 = arenas[0].st;
+        const size_t k = (size_t) (r % CH_RING);
+        const size_t rec_n = (size_t) chs.S * (chs.W + 2);
+        hs_now = hs_ready && !chs.sampled && chs.Tc <= 64;
+        bool ok = run_graphed(chs.Tc, chs.Tc) && set_view(0);
+        const bool hs_round = hs_now;
+        hs_now = false;
+        ok = ok && (chs.sampled ? chain_draw(st0)
+                    : hs_round ? api.hs_merge(LOG, V, hs_V0, chs.Tc, hs_rec, IDS, hs_err, st0)
+                               : api.argmax_rows(LOG, chs.Tc, V, IDS, nullptr, st0)) &&
+             api.ev_wait(chs.evC1, st0) &&   // device 1 has copied CTL0 of the previous round: the accept may rewrite it
+             api.chain_accept(IDS, chs.DFT0, chs.CTL0, chs.EOG0, chs.n_eog, chs.S, chs.W, sn_dec, chs.RECD + k * rec_n, st0) &&
+             api.memcpy(chs.RECH + k * rec_n, chs.RECD + k * rec_n, rec_n * sizeof(int32_t), 3, st0) == 0 &&
+             api.ev_record(chs.evR[k], st0) &&
+             api.chain_rewind(arenas[0].conv, arenas[0].steps, arenas[0].snap, chs.CTL0, arenas[0].conv_seq, n_tok, sn_tot(), chs.W,
+                              chs.S, st0);
+        ok = ok && (more ? chain_prep(r + 1) : api.ev_record(chs.evB0, st0));
+        ok = ok && chain_side1(true, more);
+        if (!ok) {
+            chs.failed = true;
+            LLAMA_LOG_WARN("IKF_CHAIN session: step %d failed (device enqueue)\n", r);
+            return false;
+        }
+        ++chs.next;
+        return true;
+    }
+
+    // Waits for round r (r == chs.read: in order; r < chs.read: again, while the ring still holds it) and returns its records
+    // (S x (W+2) ints) and batch tokens (S x W ints) from the pinned ring. Also copies them to hrec / hdrf for chain_end.
+    bool chain_read(int r, const int32_t ** rec, const int32_t ** btok) {
+        if (!chs.open || r < 0 || r >= chs.next || r < chs.next - CH_RING || r > chs.read) return false;
+        const size_t k = (size_t) (r % CH_RING);
+        const size_t rec_n = (size_t) chs.S * (chs.W + 2);
+        const size_t tok_n = (size_t) chs.Tc;
+        if (r == chs.read) {
+            if (api.ev_sync(chs.evR[k]) != 0) { IKF_FALSE_AT(); return false; }
+            std::memcpy(chs.hrec.data() + (size_t) r * rec_n, chs.RECH + k * rec_n, rec_n * sizeof(int32_t));
+            std::memcpy(chs.hdrf.data() + (size_t) r * tok_n, chs.DRFH + k * tok_n, tok_n * sizeof(int32_t));
+            chs.read = r + 1;
+        }
+        *rec = chs.RECH + k * rec_n;
+        *btok = chs.DRFH + k * tok_n;
+        return true;
+    }
+
+    // Exports the target layer-input taps of the last verify (device 0 tap buffer) into the drafter's buffer, as chain_prep does
+    // before a drafter round. Only the last verify needs it: chain_prep(p) exports verify p - 1.
+    bool chain_tap_export() {
+        void * st0 = arenas[0].st;
+        if (!dev_enter(0)) return false;
+        const size_t rowb = (size_t) D * sizeof(float);
+        const int nt = (int) (chs.tap_row / rowb);
+        bool tx = nt == n_tap_slots && api.memcpy2d != nullptr;
+        for (int j = 0; tx && j < nt; ++j) {
+            tx = api.memcpy2d((char *) chs.tap->data + (size_t) j * rowb, chs.tap_row, tap_buf(j), rowb, rowb, (size_t) chs.Tc, st0) == 0;
+        }
+        if (!tx) {
+            LLAMA_LOG_WARN("IKF_CHAIN session: tap export failed (slots %d, engine %d) after the last round\n", nt, n_tap_slots);
+        }
+        return tx;
+    }
+
+    // Server path, after chain_commit_host: the drafter takes the last verify window (export, flush) and the committed tokens of
+    // every slot (llama_dspark_chain_commit, base at Pd). The drafter chain stays alive until chain_finish.
+    bool chain_commit_drafter() {
+        if (!chs.dchain) return false;
+        // IKF_CHAIN_TEST_FAIL_COMMIT=N (test only): the N-th drafter commit fails, to exercise the server's class-2 fallback
+        static const int fail_at = [] { const char * e = std::getenv("IKF_CHAIN_TEST_FAIL_COMMIT"); return e ? std::atoi(e) : 0; }();
+        static int n_commit = 0;
+        if (fail_at > 0 && ++n_commit == fail_at) {
+            LLAMA_LOG_WARN("IKF_CHAIN session: drafter commit failure injected (IKF_CHAIN_TEST_FAIL_COMMIT=%d)\n", fail_at);
+            return false;
+        }
+        void * st0 = arenas[0].st;
+        if (!chain_tap_export() || !dev_enter(0) || !api.ev_record(chs.evA, st0) ||
+            !llama_dspark_chain_flush(chs.dchain, chs.evA, chs.evD) || api.ev_sync(chs.evD) != 0) {
+            LLAMA_LOG_WARN("IKF_CHAIN session: drafter flush failed\n");
+            return false;
+        }
+        std::vector<int32_t> P((size_t) chs.S);
+        std::vector<const int32_t *> toks((size_t) chs.S);
+        for (int s = 0; s < chs.S; ++s) {
+            const Seq & x = sq[(size_t) chs.seqs[(size_t) s]];
+            P[(size_t) s] = x.n_past;
+            if (x.n_past < chs.Pd[(size_t) s] || (int32_t) x.hist.size() != x.n_past) {
+                LLAMA_LOG_WARN("IKF_CHAIN session: drafter commit: slot %d has no committed tokens\n", s);
+                return false;
+            }
+            toks[(size_t) s] = x.hist.data() + chs.Pd[(size_t) s];
+        }
+        if (!llama_dspark_chain_commit(chs.dchain, P.data(), toks.data(), nullptr)) {
+            LLAMA_LOG_WARN("IKF_CHAIN session: drafter commit failed\n");
+            return false;
+        }
+        return true;
+    }
+
+    // rounds the open session can still step (0 when closed or failed)
+    int chain_rounds_left() const {
+        return chs.open && !chs.failed ? chs.R - chs.next : 0;
+    }
+
+    // Drains both cards and the drafter, reads the rounds not yet read, checks the exchange and the drafter error words, commits
+    // the host state of all rounds (chain_commit_host: sq), counts the steps for IKF_TP_PK, and restores the engine's flags.
+    // Bench (inject_first): also releases the drafter chain and the token table mapping. Server path: the drafter takes the last
+    // window and the committed tokens (chain_commit_drafter) and stays alive for chain_finish. out_npast (optional, S ints):
+    // committed n_past per slot. out_anchor (optional, S ints): the next token to feed per slot (the bonus of the last round,
+    // not in KV yet; the begin anchor when no round ran; -1 when the state did not check out).
+    // false: a round or the state did not check out (sq may then be partially committed).
+    bool chain_end(int32_t * out_npast, int32_t * out_anchor = nullptr) {
+        if (!chs.open) {
+            chs_last_err = 1;
+            return false;
+        }
+        void * st0 = arenas[0].st, * st1 = arenas[1].st;
+        using eclk = std::chrono::steady_clock;
+        auto ems = [](eclk::time_point a, eclk::time_point b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
+        const auto te0 = eclk::now();
+        const bool synced = dev_enter(0) && api.stream_sync(st0) == 0 && dev_enter(1) && api.stream_sync(st1) == 0 && dev_enter(0);
+        const auto te1 = eclk::now();
+        bool ok = synced && !chs.failed;
+        if (synced) {   // the exchange error words of the rounds (as pass C)
+            if (!dev_enter(1) || api.memcpy(tp2_errh + 2, tp2_err[1], 2 * sizeof(unsigned), 3, st1) != 0 || !dev_enter(0) ||
+                api.memcpy(tp2_errh, tp2_err[0], 2 * sizeof(unsigned), 3, st0) != 0 || api.stream_sync(st0) != 0 || !dev_enter(1) ||
+                api.stream_sync(st1) != 0 || !dev_enter(0)) {
+                ok = false;
+            } else if (tp2_errh[0] != 0 || tp2_errh[2] != 0) {
+                ok = false;
+                LLAMA_LOG_ERROR("IKF_CHAIN session: exchange wait timed out (device 0: code %u seq %u, device 1: code %u seq %u)\n",
+                                tp2_errh[0], tp2_errh[1], tp2_errh[2], tp2_errh[3]);
+            }
+        }
+        if (synced && hs_ready) {   // IKF_HEAD_SPLIT merge timeouts of this session (an id was taken from device 0's slice alone)
+            unsigned int he = 0;
+            const unsigned int zero = 0;
+            if (api.memcpy(&he, hs_err, sizeof(he), 1, st0) != 0 || api.memcpy(hs_err, &zero, sizeof(zero), 0, st0) != 0 ||
+                api.stream_sync(st0) != 0) {
+                ok = false;
+            } else if (he != 0) {
+                ok = false;
+                LLAMA_LOG_ERROR("IKF_CHAIN session: IKF_HEAD_SPLIT: %u head merge wait(s) timed out\n", he);
+            }
+        }
+        // the unread rounds: still in the ring (chain_step keeps the unread rounds within CH_RING of the newest)
+        for (int r = chs.read; ok && r < chs.next; ++r) {
+            const int32_t * a = nullptr, * b = nullptr;
+            ok = chain_read(r, &a, &b);
+        }
+        const int32_t derr = synced && chs.dchain ? llama_dspark_chain_err(chs.dchain) : 0;
+        if (derr != 0) {
+            ok = false;
+            LLAMA_LOG_WARN("IKF_CHAIN session: drafter chain error word %d\n", (int) derr);
+        }
+        const auto te2 = eclk::now();
+        if (ok) ok = chain_commit_host(chs.seqs, chs.hrec.data(), chs.hdrf.data(), chs.next, chs.S, chs.W);
+        const bool tgt_ok = ok;   // the target state is committed (out_anchor is valid)
+        if (ok) tp2_pk_steps += (unsigned long) chs.next;
+        const auto te3 = eclk::now();
+        // no round ran: the taps still hold the batch the drafter injected before the session, nothing to commit
+        if (ok && !chs.inject_first && chs.next > 0) ok = chain_commit_drafter();
+        chs_last_err = ok ? 0 : (tgt_ok ? 2 : 1);
+        const auto te4 = eclk::now();
+        if (!chs.inject_first) {
+            LLAMA_LOG_WARN("IKF_CHAIN session: end timing: drain %.1f ms, reads+errs %.1f ms, commit host %.1f ms, commit drafter %.1f ms\n",
+                           ems(te0, te1), ems(te1, te2), ems(te2, te3), ems(te3, te4));
+        }
+        if (out_npast) {
+            for (int s = 0; s < chs.S; ++s) out_npast[s] = sq[(size_t) chs.seqs[(size_t) s]].n_past;
+        }
+        if (out_anchor) {
+            const size_t rec_n = (size_t) chs.S * (chs.W + 2);
+            for (int s = 0; s < chs.S; ++s) {
+                if (!tgt_ok) {
+                    out_anchor[s] = -1;
+                } else if (chs.next == 0) {
+                    out_anchor[s] = chs.anch0[(size_t) s];
+                } else {
+                    const int32_t * rc = chs.hrec.data() + (size_t) (chs.next - 1) * rec_n + (size_t) s * (chs.W + 2);
+                    out_anchor[s] = rc[2 + rc[0]];   // ids[n_acc]: the bonus token of the last round
+                }
+            }
+        }
+        if (synced) tok_record(0, st0);
+        if (!ok) LLAMA_LOG_WARN("IKF_CHAIN session: end: the session did not complete (%d of %d rounds read)\n", chs.read, chs.next);
+        if (chs.inject_first) {
+            chain_release();
+        } else {
+            chain_close();   // the drafter chain stays for chain_finish
+        }
+        return ok;
+    }
+
+    // Server path, after the caller adopted every slot (common_speculative_chain_adopt): frees the drafter chain and the token
+    // table mapping. false while a session is open.
+    bool chain_finish() {
+        if (chs.open) return false;
+        chain_free_drafter();
+        chs_samp.clear();
+        dev_enter(view);
+        return true;
+    }
+
+    // chain_set_sampling (public): the sampler of slot `slot` of the next session. temp <= 0 is greedy (top-1, as argmax_rows).
+    bool chain_set_sampling(int slot, float temp, int top_k, float top_p, float min_p, uint64_t seed) {
+        if (chs.open || slot < 0 || slot >= IKF_MAX_CHUNK / 2 || !(temp >= 0.0f) || !std::isfinite(temp)) return false;
+        if (temp > 0.0f && (top_k < 1 || top_k > 128 || !(top_p > 0.0f && top_p <= 1.0f) || !(min_p >= 0.0f && min_p < 1.0f))) {
+            return false;
+        }
+        if ((int) chs_samp.size() <= slot) chs_samp.resize((size_t) slot + 1);
+        chs_samp[(size_t) slot] = { true, temp, top_p, min_p, top_k, seed };
+        return true;
+    }
+
+    // Entry from decode: checks the batch, runs the bench once. false only when S0 could not be restored (engine state lost).
+    bool chain_bench_try(const int32_t * tseq, int Tc, const std::vector<uint32_t> & out, float * logits) {
+        int W = 0;
+        bool fatal = false;
+        const char * why = chain_bench_block(tseq, Tc, out, W, fatal);
+        if (why) {
+            if (fatal) {
+                LLAMA_LOG_WARN("IKF_CHAIN_BENCH: off: %s\n", why);
+                g_chain_bench_done = true;
+            } else if (!chain_bench_logged && Tc >= 2) {
+                LLAMA_LOG_WARN("IKF_CHAIN_BENCH: waiting for an eligible verify batch (this one: %s)\n", why);
+                chain_bench_logged = true;
+            }
+            return true;
+        }
+        // IKF_CHAIN_BENCH_SKIP=K: let K eligible batches pass first (the server's deferred drafter catch-up of the prompt
+        // tail runs after the first sampled token, so the drafter is only current a few rounds in)
+        static const int skip = [] { const char * e = std::getenv("IKF_CHAIN_BENCH_SKIP"); return e ? std::max(0, std::atoi(e)) : 0; }();
+        static int seen = 0;
+        if (seen < skip) { ++seen; return true; }
+        bool expected = false;
+        if (!g_chain_bench_done.compare_exchange_strong(expected, true)) return true;
+        return chain_bench(tseq, Tc, W, logits);
+    }
+
+    bool chain_bench(const int32_t * tseq, int Tc, int W, float * logits) {
+        const int S = Tc / W;
+        DevScope dscope{ this };
+        // ---- limits: N ----
+        int N = std::min(chain_bench_rounds(), 63);
+        std::vector<int> seqs((size_t) S);
+        std::vector<int32_t> Pb((size_t) S);   // base position of each slot (the S0 length)
+        int32_t pmax = 0;
+        for (int s = 0; s < S; ++s) {
+            seqs[(size_t) s] = tseq[s * W];
+            Pb[(size_t) s] = sq[(size_t) seqs[(size_t) s]].n_past;
+            pmax = std::max(pmax, Pb[(size_t) s]);
+        }
+        if (swa_slack < INT64_MAX) N = (int) std::min<int64_t>(N, (swa_slack - 2 * W) / W);
+        N = std::min(N, (n_ctx - pmax - W) / W);
+        if (spill_c1 > 0) N = std::min(N, (spill_c1 - pmax - W) / W);
+        if (N < 1) {
+            LLAMA_LOG_WARN("IKF_CHAIN_BENCH: no room for one round (swa_slack %lld, n_ctx %d, spill_c1 %d, S0 length %d, W %d): off\n",
+                           (long long) swa_slack, n_ctx, spill_c1, (int) pmax, W);
+            return true;
+        }
+        if (N != chain_bench_rounds()) {
+            LLAMA_LOG_WARN("IKF_CHAIN_BENCH: %d rounds asked, %d run (<= 63 for one IKF_TP_PK window, N*W + 2W <= swa_slack %lld, "
+                           "positions < n_ctx / spill_c1)\n", chain_bench_rounds(), N, (long long) swa_slack);
+        }
+        const int L = N * W;   // truth tokens per slot
+        LLAMA_LOG_WARN("IKF_CHAIN_BENCH: start: %d rounds, %d slots x W %d (T %d), S0 lengths %d..%d\n", N, S, W, Tc,
+                       (int) *std::min_element(Pb.begin(), Pb.end()), (int) pmax);
+
+        // ---- bench buffers (freed at the end) ----
+        std::vector<std::pair<void *, int>> bufs;   // device allocations (pointer, device)
+        auto bmal = [&](int dv, size_t n) -> void * {
+            if (!dev_enter(dv)) return nullptr;
+            void * p = api.rt_malloc(n);
+            if (p) bufs.push_back({ p, dv });
+            return p;
+        };
+        std::vector<void *> evs;
+        auto bev = [&](int dv, bool timed) -> void * {
+            if (!dev_enter(dv)) return nullptr;
+            void * e = timed ? api.chain_tev_new() : api.ev_new();
+            if (e) evs.push_back(e);
+            return e;
+        };
+        void * emb_map = nullptr;
+        int emb_mode = 0;
+        // IKF_CHAIN_BENCH_DFT=1 (pass C drafts with the drafter chain; default off, dft_on stays false)
+        static const bool dft_env = [] { const char * e = std::getenv("IKF_CHAIN_BENCH_DFT"); return e && std::atoi(e) == 1; }();
+        bool dft_on = false;
+        llama_dspark_chain * dchain = nullptr;
+        ggml_tensor * tap = nullptr;     // target's layer-input tap buffer (device 0, F32, one row of tap_row bytes per token)
+        size_t tap_row = 0;
+        void * tap_save = nullptr;       // bench copy of the tap rows 0..Tc-1 (the S0 batch)
+        std::vector<int32_t> dseq((size_t) S), dPd((size_t) S), dring((size_t) S);
+        bool ok = true;      // bench steps succeeded (a false here ends the bench, S0 is still restored)
+        bool state_ok = true;
+        auto release = [&]() {
+            for (int dv = 0; dv < 2; ++dv) {
+                dev_enter(dv);
+                api.stream_sync(arenas[dv].st);
+            }
+            for (void * e : evs) api.ev_free(e);
+            for (auto & b : bufs) {
+                dev_enter(b.second);
+                api.rt_free(b.first);
+            }
+            if (emb_map) api.chain_host_unmap(emb_map, emb_mode);
+            dev_enter(view);
+        };
+
+        // ---- S0: per card, per slot: conv | snapshots | steps; the batch's logit rows and ids; host state ----
+        const size_t per0 = (size_t) (1 + sn_tot() + n_tok);
+        float * bk[2] = {};
+        for (int dv = 0; dv < 2 && ok; ++dv) {
+            bk[dv] = (float *) bmal(dv, (size_t) S * per0 * arenas[dv].conv_seq * sizeof(float));
+            ok = bk[dv] != nullptr;
+        }
+        float * log_bk = ok ? (float *) bmal(0, (size_t) Tc * V * sizeof(float)) : nullptr;
+        ok = ok && log_bk;
+        if (!ok) {
+            LLAMA_LOG_WARN("IKF_CHAIN_BENCH: S0 backup allocation failed (%.1f MiB per card): off\n",
+                           (double) S * per0 * arenas[0].conv_seq * sizeof(float) / (1024.0 * 1024.0));
+            release();
+            return true;
+        }
+        LLAMA_LOG_WARN("IKF_CHAIN_BENCH: S0 backup %.1f / %.1f MiB (device 0 / 1) + logits %.1f MiB\n",
+                       (double) S * per0 * arenas[0].conv_seq * 4 / 1048576.0, (double) S * per0 * arenas[1].conv_seq * 4 / 1048576.0,
+                       (double) Tc * V * 4 / 1048576.0);
+        // the copy of one card's S0 in (dir 0) or out (dir 1)
+        auto s0_copy = [&](int dv, int dir) -> bool {
+            if (!dev_enter(dv)) return false;
+            const size_t cs = arenas[dv].conv_seq, cb = cs * sizeof(float);
+            for (int s = 0; s < S; ++s) {
+                const int q = seqs[(size_t) s];
+                float * b = bk[dv] + (size_t) s * per0 * cs;
+                void * a[3] = { conv_seq_ptr(dv, q), snap_seq_ptr(dv, q, 0), step_seq_ptr(dv, q, 1) };
+                const size_t nb[3] = { cb, (size_t) sn_tot() * cb, (size_t) n_tok * cb };
+                size_t o = 0;
+                for (int k = 0; k < 3; ++k) {
+                    void * dst = dir == 0 ? (void *) (b + o) : a[k];
+                    const void * src = dir == 0 ? a[k] : (const void *) (b + o);
+                    if (api.memcpy(dst, src, nb[k], 2, arenas[dv].st) != 0) return false;
+                    o += nb[k] / sizeof(float);
+                }
+            }
+            return api.stream_sync(arenas[dv].st) == 0;
+        };
+        // the bench overwrites the batch's ids, logits and these fields; restored at the end
+        if (api.ev_sync(ev_ids[0]) != 0) {
+            release();
+            { IKF_FALSE_AT(); return false; }
+        }
+        const std::vector<int32_t> ids0(ids_ring, ids_ring + Tc);
+        std::vector<Seq> sq0((size_t) S);
+        for (int s = 0; s < S; ++s) sq0[(size_t) s] = sq[(size_t) seqs[(size_t) s]];
+        struct Fields {
+            float * lazy_src, * lazy_dst; int lazy_n; int64_t lazy_row0; bool lazy_on, dev_rows_valid, scr_lazy, scr_lazy_done;
+            int scr_lazy_off; bool ids_ok; int64_t dec_row0, ids_row0; int ids_n, ids_half;
+            int cur_seq; bool cur_multi, cur_segall, rec_steps, cur_spill; int cur_segnt; bool cur_segfit;
+        };
+        const Fields f0 { lazy_src, lazy_dst, lazy_n, lazy_row0, lazy_on, dev_rows_valid, scr_lazy, scr_lazy_done, scr_lazy_off, ids_ok,
+                          dec_row0, ids_row0, ids_n, ids_half, cur_seq, cur_multi, cur_segall, rec_steps, cur_spill, cur_segnt, cur_segfit };
+        state_ok = s0_copy(0, 0) && s0_copy(1, 0) && dev_enter(0) &&
+                   api.memcpy(log_bk, LOG0, (size_t) Tc * V * sizeof(float), 2, arenas[0].st) == 0 && api.stream_sync(arenas[0].st) == 0;
+        if (!state_ok) {
+            LLAMA_LOG_ERROR("IKF_CHAIN_BENCH: S0 save failed\n");
+            release();
+            { IKF_FALSE_AT(); return false; }
+        }
+        // IKF_CHAIN_BENCH_DFT: the drafter reads the target's layer-input taps of the S0 batch, which passes A/B overwrite. Save
+        // rows 0..Tc-1 (device 0, D2D = api.memcpy kind 2); restored before the chain setup and at the end (the server injects
+        // the S0 window from them). Any problem turns the DFT mode off (pass C then uses the oracle).
+        if (dft_env) {
+            llama_context * ctx_tgt = nullptr, * ctx_dft = nullptr;
+            const bool attached = llama_dspark_chain_get(&ctx_tgt, &ctx_dft) && ctx_tgt && ctx_dft;
+            tap = attached ? ctx_tgt->get_layer_inp_dev() : nullptr;
+            tap_row = tap ? tap->nb[1] : 0;
+            const bool shape = tap && tap->type == GGML_TYPE_F32 && tap->data && tap->ne[1] >= Tc &&
+                               (int64_t) tap_row == tap->ne[0] * (int64_t) sizeof(float);
+            const bool bf16 = model->tok_embd->type == GGML_TYPE_BF16 && model->tok_embd->nb[1] % sizeof(uint16_t) == 0;
+            if (!attached || !shape || !bf16) {
+                LLAMA_LOG_WARN("IKF_CHAIN_BENCH_DFT: off (%s): pass C drafts with the oracle\n",
+                               !attached ? "drafter not attached" : !shape ? "no layer-input tap rows for the batch" : "token table is not bf16");
+            } else {
+                tap_save = bmal(0, (size_t) Tc * tap_row);
+                dft_on = tap_save && dev_enter(0) &&
+                         api.memcpy(tap_save, tap->data, (size_t) Tc * tap_row, 2, arenas[0].st) == 0 && api.stream_sync(arenas[0].st) == 0;
+                if (!dft_on) LLAMA_LOG_WARN("IKF_CHAIN_BENCH_DFT: off: layer-input tap save failed\n");
+            }
+        }
+        auto tap_restore = [&]() -> bool {
+            return dft_on && dev_enter(0) && api.memcpy(tap->data, tap_save, (size_t) Tc * tap_row, 2, arenas[0].st) == 0 &&
+                   api.stream_sync(arenas[0].st) == 0;
+        };
+        lazy_on = false;   // the passes' run_chunk must not copy LOG into the caller's buffer
+        auto restore = [&]() -> bool {
+            for (int s = 0; s < S; ++s) sq[(size_t) seqs[(size_t) s]] = sq0[(size_t) s];
+            return s0_copy(0, 1) && s0_copy(1, 1) && dev_enter(view);
+        };
+        // conv digest of the slots' sequences on card dv (FNV-1a 64 over the bytes, slot order)
+        std::vector<float> hbuf;
+        auto digest = [&](int dv, uint64_t & h) -> bool {
+            h = 1469598103934665603ull;
+            const size_t cs = arenas[dv].conv_seq;
+            hbuf.resize(cs);
+            for (int s = 0; s < S; ++s) {
+                if (!host_get(hbuf.data(), conv_seq_ptr(dv, seqs[(size_t) s]), cs * sizeof(float), dv)) return false;
+                const unsigned char * b = (const unsigned char *) hbuf.data();
+                for (size_t i = 0; i < cs * sizeof(float); ++i) {
+                    h ^= b[i];
+                    h *= 1099511628211ull;
+                }
+            }
+            return dev_enter(view);
+        };
+
+        // ---- one host-driven round (passes A, B and the padding): run_chunk, ids, host accept, rewind ----
+        std::vector<int32_t> btseq((size_t) Tc), brel((size_t) Tc), btok((size_t) Tc), bids((size_t) Tc);
+        for (int t = 0; t < Tc; ++t) {
+            btseq[(size_t) t] = seqs[(size_t) (t / W)];
+            brel[(size_t) t] = t;
+        }
+        auto host_round = [&](bool accept, std::vector<int> & nacc) -> bool {
+            lazy_on = false;
+            ids_ok = true;
+            dec_row0 = 0;
+            if (!run_chunk(btok.data(), btseq.data(), Tc, brel, logits, V, 0)) return false;
+            if (!ids_ok || ids_n != Tc || api.ev_sync(ev_ids[0]) != 0) return false;
+            std::memcpy(bids.data(), ids_ring, (size_t) Tc * sizeof(int32_t));
+            if (!accept) return true;
+            nacc.assign((size_t) S, 0);
+            for (int s = 0; s < S; ++s) {
+                const int q = seqs[(size_t) s];
+                const int n = chain_accept_host(btok.data() + (size_t) s * W, bids.data() + (size_t) s * W, W);
+                nacc[(size_t) s] = n;
+                const int32_t p = sq[(size_t) q].n_past - W + 1 + n;   // the batch started at n_past - W
+                if (p < sq[(size_t) q].n_past && !rewind(q, p)) return false;
+            }
+            return true;
+        };
+        using clk = std::chrono::steady_clock;
+        auto ms_since = [](clk::time_point a) { return std::chrono::duration<double, std::milli>(clk::now() - a).count(); };
+        std::vector<int32_t> anc((size_t) S), P((size_t) S);
+        std::vector<int> nacc;
+
+        // ---- pass A: truth ----
+        std::vector<std::vector<int32_t>> truth((size_t) S);
+        int ra = 0;
+        double ta = 0.0;
+        if (ok) {
+            state_ok = restore();
+            ok = state_ok;
+            for (int s = 0; s < S; ++s) {
+                anc[(size_t) s] = ids0[(size_t) (s * W + W - 1)];   // the target's id after the batch's last row
+                P[(size_t) s] = Pb[(size_t) s];
+                truth[(size_t) s].assign(1, anc[(size_t) s]);
+            }
+            auto short_of = [&]() {
+                for (int s = 0; s < S; ++s) if ((int) truth[(size_t) s].size() < L) return true;
+                return false;
+            };
+            while (ok && short_of() && ra < L) {
+                for (int s = 0; s < S; ++s) {
+                    btok[(size_t) (s * W)] = anc[(size_t) s];
+                    for (int i = 1; i < W; ++i) btok[(size_t) (s * W + i)] = (int32_t) (((uint32_t) anc[(size_t) s] + (uint32_t) i) % (uint32_t) V);
+                }
+                const auto t0 = clk::now();
+                ok = host_round(true, nacc);
+                ta += ms_since(t0);
+                for (int s = 0; ok && s < S; ++s) {
+                    const int n = nacc[(size_t) s];
+                    for (int i = 0; i <= n; ++i) truth[(size_t) s].push_back(bids[(size_t) (s * W + i)]);   // accepted drafts + bonus
+                    anc[(size_t) s] = bids[(size_t) (s * W + n)];
+                    P[(size_t) s] += 1 + n;
+                }
+                ++ra;
+            }
+            for (int s = 0; s < S; ++s) truth[(size_t) s].resize((size_t) L, 0);
+            LLAMA_LOG_WARN("IKF_CHAIN_BENCH pass A (truth): %s, %d host-driven rounds, %d truth tokens per slot, %.3f ms/round (host wall)\n",
+                           ok ? "ok" : "FAILED", ra, L, ra ? ta / ra : 0.0);
+        }
+
+        // ---- pass B: host-driven reference with the oracle drafts ----
+        const int RW = W + 2;   // record per (round, slot): n_acc, P, ids row
+        std::vector<int32_t> recB((size_t) N * S * RW, -1), recC((size_t) N * S * RW, -2);
+        uint64_t dB[2] = {}, dC[2] = {};
+        std::vector<uint64_t> dBr;   // per round, per card
+        double tb = 0.0;
+        int accB = 0;
+        if (ok) {
+            state_ok = restore();
+            ok = state_ok;
+            for (int s = 0; s < S; ++s) {
+                anc[(size_t) s] = ids0[(size_t) (s * W + W - 1)];
+                P[(size_t) s] = Pb[(size_t) s];
+            }
+            for (int r = 0; ok && r < N; ++r) {
+                for (int s = 0; s < S; ++s) {
+                    btok[(size_t) (s * W)] = anc[(size_t) s];
+                    chain_oracle_host(truth[(size_t) s], P[(size_t) s], Pb[(size_t) s], r, s, W, btok.data() + (size_t) s * W + 1);
+                }
+                const auto t0 = clk::now();
+                ok = host_round(true, nacc);
+                tb += ms_since(t0);
+                for (int s = 0; ok && s < S; ++s) {
+                    int32_t * rc = recB.data() + ((size_t) r * S + s) * RW;
+                    rc[0] = nacc[(size_t) s];
+                    rc[1] = P[(size_t) s];
+                    std::memcpy(rc + 2, bids.data() + (size_t) s * W, (size_t) W * sizeof(int32_t));
+                    accB += nacc[(size_t) s];
+                    anc[(size_t) s] = bids[(size_t) (s * W + nacc[(size_t) s])];
+                    P[(size_t) s] += 1 + nacc[(size_t) s];
+                }
+                uint64_t h0 = 0, h1 = 0;
+                ok = ok && digest(0, h0) && digest(1, h1);   // outside the round timing
+                dBr.push_back(h0);
+                dBr.push_back(h1);
+            }
+            if (ok) {
+                dB[0] = dBr[dBr.size() - 2];
+                dB[1] = dBr[dBr.size() - 1];
+            }
+            LLAMA_LOG_WARN("IKF_CHAIN_BENCH pass B (host-driven reference): %s, %d rounds, %d of %d drafts accepted, %.3f ms/round "
+                           "(host wall, synced per round), conv digests %016llx / %016llx\n", ok ? "ok" : "FAILED", N, accB, N * S * (W - 1),
+                           N ? tb / N : 0.0, (unsigned long long) dB[0], (unsigned long long) dB[1]);
+        }
+
+        // ---- IKF_TP_PK window: pass C must not reach the 64-step exchange buffer clear (padding batches, S0 restored after each) ----
+        if (ok) {
+            static const bool pk = [] {   // as run_chunk (packed wire default on, IKF_TP_PK=0 off, off when streaming)
+                const char * a = std::getenv("IKF_TP_PK"), * b = std::getenv("IKF_TP_STREAM");
+                return !(a && std::atoi(a) == 0) && !(b && std::atoi(b) != 0);
+            }();
+            const int pad = pk ? (int) ((63 - (int) (tp2_pk_steps % 64) + 64) % 64) : 0;
+            bool need = false;
+            for (int k = 1; pk && k <= N; ++k) need = need || ((tp2_pk_steps + (unsigned long) k) % 64) == 63;
+            for (int i = 0; need && ok && i < pad; ++i) {
+                state_ok = restore();
+                ok = state_ok;
+                for (int s = 0; s < S; ++s) {
+                    btok[(size_t) (s * W)] = ids0[(size_t) (s * W + W - 1)];
+                    for (int j = 1; j < W; ++j) btok[(size_t) (s * W + j)] = btok[(size_t) (s * W)];
+                }
+                ok = ok && host_round(false, nacc);
+            }
+            if (need) LLAMA_LOG_WARN("IKF_CHAIN_BENCH: %d padding batches to pass the IKF_TP_PK buffer clear before pass C\n", pad);
+        }
+
+        // ---- pass C: device-chained ----
+        int32_t * DRF0 = nullptr;   // DFT mode: the verify batch tokens of each chained round (device 0), replayed by pass D
+        double tc_wall = 0.0, tc_enq = 0.0;
+        float tc_dev = 0.0f;
+        int accC = 0;
+        bool c_err = false;
+        std::vector<int32_t> drf;   // DFT mode: the batch tokens of every chained round (host copy of DRF0), for chain_commit_host and pass D
+        if (ok) {
+            state_ok = restore();
+            ok = state_ok;
+            // token table readable by both cards
+            const size_t tb_bytes = ggml_nbytes(model->tok_embd);
+            dev_enter(0);
+            emb_map = api.chain_host_map(model->tok_embd->data, tb_bytes, &emb_mode);
+            const void * emb_d[2] = {};
+            for (int dv = 0; dv < 2 && emb_map; ++dv) {
+                dev_enter(dv);
+                emb_d[dv] = api.chain_host_devptr(emb_map);
+            }
+            if (!emb_map || !emb_d[0] || !emb_d[1]) {
+                LLAMA_LOG_WARN("IKF_CHAIN_BENCH: token table mapping failed (%.1f MiB)\n", (double) tb_bytes / 1048576.0);
+                ok = false;
+            } else {
+                LLAMA_LOG_WARN("IKF_CHAIN_BENCH: token table %.1f MiB read zero-copy by both cards: %s\n", (double) tb_bytes / 1048576.0,
+                               emb_mode == 1 ? "hipHostRegister in place" : emb_mode == 3 ? "already pinned host memory" :
+                                                                                            "pinned mapped host copy");
+            }
+            const size_t emb_stride = model->tok_embd->nb[1];
+            // device buffers: CTL per card, the batch tokens, truth, EOG ids, the round records (device 0)
+            std::vector<int32_t> eog;
+            for (uint32_t t = 0; t < model->vocab.n_tokens(); ++t) {
+                if (model->vocab.is_eog((llama_token) t)) eog.push_back((int32_t) t);
+            }
+            if (eog.size() > 256) {
+                LLAMA_LOG_WARN("IKF_CHAIN_BENCH: %zu EOG ids (max 256)\n", eog.size());
+                ok = false;
+            }
+            const size_t ctl_b = (size_t) S * CH_CTL * sizeof(int32_t);
+            // CTL0 is device-0 fine-grained memory (the TP exchange's allocator) so device 1's kernels read it directly: a
+            // hipMemcpyAsync from device-0 memory on device 1's stream segfaults in HIP on this pair (9070 small BAR, no
+            // peer mapping). Not freed (the slot allocator has no free; once per process).
+            int32_t * CTL0 = ok && api.xdev_alloc_slot ? (int32_t *) api.xdev_alloc_slot(ctl_b) : nullptr;
+            int32_t * CTL1 = ok ? (int32_t *) bmal(1, ctl_b) : nullptr;
+            int32_t * DFT0 = ok ? (int32_t *) bmal(0, (size_t) Tc * sizeof(int32_t)) : nullptr;
+            int32_t * TRU0 = ok ? (int32_t *) bmal(0, (size_t) S * L * sizeof(int32_t)) : nullptr;
+            int32_t * EOG0 = ok ? (int32_t *) bmal(0, std::max<size_t>(eog.size(), 1) * sizeof(int32_t)) : nullptr;
+            int32_t * REC0 = ok ? (int32_t *) bmal(0, recC.size() * sizeof(int32_t)) : nullptr;
+            if (ok && dft_on) DRF0 = (int32_t *) bmal(0, (size_t) N * Tc * sizeof(int32_t));
+            void * evB0 = ok ? bev(0, false) : nullptr;   // device 0: the round's CTL0 (accept + oracle) and its batch are ready
+            void * evC1 = ok ? bev(1, false) : nullptr;   // device 1: its CTL1 copy of CTL0 has been taken
+            void * tevA = ok ? bev(0, true) : nullptr, * tevB = ok ? bev(0, true) : nullptr;
+            ok = ok && CTL0 && CTL1 && DFT0 && TRU0 && EOG0 && REC0 && evB0 && evC1 && tevA && tevB && (!dft_on || DRF0);
+            std::vector<int32_t> hctl((size_t) S * CH_CTL, 0), htru((size_t) S * L);
+            for (int s = 0; s < S; ++s) {
+                int32_t * c = hctl.data() + (size_t) s * CH_CTL;
+                const int q = seqs[(size_t) s];
+                c[CH_SEQ] = q;
+                c[CH_P] = Pb[(size_t) s];
+                c[CH_BONUS] = c[CH_ANCH] = ids0[(size_t) (s * W + W - 1)];
+                if (dft_on) c[CH_NACC] = W - 1;   // the first chain round injects the S0 window (positions Pb-W .. Pb-1)
+                c[CH_SNAPN] = sq[(size_t) q].dec_next;
+                c[CH_BASE] = Pb[(size_t) s];
+                std::memcpy(htru.data() + (size_t) s * L, truth[(size_t) s].data(), (size_t) L * sizeof(int32_t));
+            }
+            void * st0 = arenas[0].st, * st1 = arenas[1].st;
+            ok = ok && dev_enter(0) && api.memcpy(CTL0, hctl.data(), ctl_b, 0, st0) == 0 &&
+                 api.memcpy(TRU0, htru.data(), htru.size() * sizeof(int32_t), 0, st0) == 0 &&
+                 (eog.empty() || api.memcpy(EOG0, eog.data(), eog.size() * sizeof(int32_t), 0, st0) == 0) &&
+                 api.stream_sync(st0) == 0;
+            // the batch flags of this shape (the graph key: run_chunk set them for the S0 batch)
+            cur_seq = f0.cur_seq; cur_multi = f0.cur_multi; cur_segall = f0.cur_segall; rec_steps = f0.rec_steps;
+            cur_spill = f0.cur_spill; cur_segnt = f0.cur_segnt; cur_segfit = f0.cur_segfit; cur_stage = false;
+            LOG = LOG0;
+            ok = ok && set_view(0);
+            // IKF_CHAIN_BENCH_DFT: the drafter chain. Setup is one-time, before the timed rounds. A warm-up round (the first
+            // async drafter call does one-time weight work) injects the S0 window and writes the draft words of CTL0; both are
+            // idempotent for these inputs (same cells, same taps), but CTL0 and the taps are re-uploaded after it anyway.
+            void * evA = nullptr, * evD = nullptr;
+            if (ok && dft_on) {
+                evA = bev(0, false);
+                evD = bev(0, false);
+                for (int s = 0; s < S; ++s) {
+                    dseq[(size_t) s] = seqs[(size_t) s];
+                    dPd[(size_t) s] = Pb[(size_t) s] - W;
+                    dring[(size_t) s] = llama_dspark_chain_ring_slot((llama_seq_id) seqs[(size_t) s], (llama_pos) (dPd[(size_t) s] - 1));
+                }
+                llama_dspark_chain_cfg cfg{};
+                cfg.S = S;
+                cfg.W = W;
+                cfg.rounds = N + 1;   // chain rounds 1..N are used (round r+1 injects the window of verify r)
+                cfg.seq = dseq.data();
+                cfg.Pd = dPd.data();
+                cfg.ring_slot0 = dring.data();
+                cfg.ctl = CTL0;
+                cfg.emb_bf16 = (const uint16_t *) emb_d[0];
+                cfg.emb_stride_elems = emb_stride / sizeof(uint16_t);
+                cfg.stream = nullptr;
+                dchain = dev_enter(0) && evA && evD ? llama_dspark_chain_setup(cfg) : nullptr;
+                if (!dchain) {
+                    LLAMA_LOG_WARN("IKF_CHAIN_BENCH_DFT: drafter chain setup failed (unsupported config)\n");
+                    ok = false;
+                }
+                // IKF_CHAIN_BENCH_NOWARM=1: no warm-up round (diagnostic: is the first drafter call equal to a repeated one?)
+                static const bool nowarm = [] { const char * e = std::getenv("IKF_CHAIN_BENCH_NOWARM"); return e && std::atoi(e) != 0; }();
+                const bool w_tap = ok && tap_restore();
+                const bool w_rec = w_tap && api.ev_record(evA, st0);
+                const bool w_run = w_rec && (nowarm || llama_dspark_chain_round(dchain, 1, evA, evD));
+                const bool w_syn = w_run && (nowarm || api.ev_sync(evD) == 0);
+                if (ok && !w_syn) LLAMA_LOG_WARN("IKF_CHAIN_BENCH_DFT: warm-up failed (tap %d rec %d round %d sync %d)\n", w_tap, w_rec, w_run, w_syn);
+                ok = ok && w_syn;
+                ok = ok && dev_enter(0) && api.memcpy(CTL0, hctl.data(), ctl_b, 0, st0) == 0 && tap_restore();
+                if (ok && dchain) {
+                    const int32_t e = llama_dspark_chain_err(dchain);
+                    if (e != 0) LLAMA_LOG_WARN("IKF_CHAIN_BENCH_DFT: warm-up prep error word %d\n", e);
+                }
+                if (ok) LLAMA_LOG_WARN("IKF_CHAIN_BENCH_DFT: drafter chain set up for %d rounds, warm-up round synced\n", N + 1);
+            }
+            const int sn_d = sn_dec, sn_t = sn_tot();
+            // device 0: the round's drafts (drafter chain round r+1, or the oracle), then the batch (MS | TOK | POS, IDX, EMB,
+            // DFT0); evB0 behind it
+            auto prep0 = [&](int r) {
+                if (dft_on) {
+                    // the graphed verify writes its taps into the engine tap scratch (tap_buf); the host path exports them
+                    // to the drafter's buffer after the drain (issue_taps). Here: the same 2D copies on st0, before the drafter
+                    const size_t rowb = (size_t) D * sizeof(float);
+                    const int nt = (int) (tap_row / rowb);
+                    bool tx = nt == n_tap_slots && api.memcpy2d != nullptr;
+                    // prep0(0) runs before the first chained verify: the buffer holds the restored S0 batch taps then
+                    for (int j = 0; tx && r > 0 && j < nt; ++j) {
+                        tx = api.memcpy2d((char *) tap->data + (size_t) j * rowb, tap_row, tap_buf(j), rowb, rowb, (size_t) Tc, st0) == 0;
+                    }
+                    if (!tx) LLAMA_LOG_WARN("IKF_CHAIN_BENCH_DFT: tap export failed (slots %d, engine %d)\n", nt, n_tap_slots);
+                    return tx && api.ev_record(evA, st0) && llama_dspark_chain_round(dchain, r + 1, evA, evD) && api.ev_wait(evD, st0) &&
+                           api.chain_build(CTL0, MS, IDX, emb_d[0], emb_stride, EMB, DFT0, S, W, D, st0) &&
+                           api.memcpy(DRF0 + (size_t) r * Tc, DFT0, (size_t) Tc * sizeof(int32_t), 2, st0) == 0 &&
+                           api.ev_record(evB0, st0);
+                }
+                return api.chain_oracle(CTL0, TRU0, L, r, S, W, V, st0) &&
+                       api.chain_build(CTL0, MS, IDX, emb_d[0], emb_stride, EMB, DFT0, S, W, D, st0) && api.ev_record(evB0, st0);
+            };
+            // device 1: after evB0 its rewind and batch read CTL0 in place; evC1 behind them (device 0 waits on it before the next accept)
+            auto side1 = [&](bool rw, bool build) {
+                bool r1 = dev_enter(1) && api.ev_wait(evB0, st1);   // device 1 reads CTL0 in place (fine-grained, device 0)
+                if (r1 && rw) r1 = api.chain_rewind(arenas[1].conv, arenas[1].steps, arenas[1].snap, CTL0, arenas[1].conv_seq, n_tok, sn_t, W, S, st1);
+                if (r1 && build) r1 = api.chain_build(CTL0, scr[1].MS, nullptr, emb_d[1], emb_stride, tp2_emb1, nullptr, S, W, D, st1);
+                r1 = r1 && api.ev_record(evC1, st1);
+                return dev_enter(0) && r1;
+            };
+            tok_wait(0, st0);
+            const auto t0 = clk::now();
+            ok = ok && api.ev_record(tevA, st0) && prep0(0) && side1(false, true);
+            for (int r = 0; ok && r < N; ++r) {
+                ok = run_graphed(Tc, Tc) && set_view(0);   // device 1's graph, then device 0's (each after its batch inputs)
+                ok = ok && api.argmax_rows(LOG, Tc, V, IDS, nullptr, st0) &&
+                     api.ev_wait(evC1, st0) &&   // device 1 has copied CTL0 for this round: the accept may rewrite it
+                     api.chain_accept(IDS, DFT0, CTL0, EOG0, (int) eog.size(), S, W, sn_d, REC0 + (size_t) r * S * RW, st0) &&
+                     api.chain_rewind(arenas[0].conv, arenas[0].steps, arenas[0].snap, CTL0, arenas[0].conv_seq, n_tok, sn_t, W, S, st0);
+                ok = ok && (r + 1 < N ? prep0(r + 1) : api.ev_record(evB0, st0));
+                ok = ok && side1(true, r + 1 < N);
+            }
+            ok = ok && api.ev_wait(evC1, st0) && api.ev_record(tevB, st0);
+            tc_enq = ms_since(t0);
+            const bool synced = dev_enter(0) && api.stream_sync(st0) == 0 && dev_enter(1) && api.stream_sync(st1) == 0 && dev_enter(0);
+            tc_wall = ms_since(t0);
+            ok = ok && synced;
+            tok_record(0, st0);
+            if (ok) tp2_pk_steps += (unsigned long) N;   // the step counter of the IKF_TP_PK clear (run_chunk's, per batch)
+            ok = ok && api.chain_tev_ms(tevA, tevB, &tc_dev) == 0;
+            // the exchange error words of the pass (read once, after it)
+            if (synced) {
+                if (!dev_enter(1) || api.memcpy(tp2_errh + 2, tp2_err[1], 2 * sizeof(unsigned), 3, st1) != 0 ||
+                    !dev_enter(0) || api.memcpy(tp2_errh, tp2_err[0], 2 * sizeof(unsigned), 3, st0) != 0 ||
+                    api.stream_sync(st0) != 0 || !dev_enter(1) || api.stream_sync(st1) != 0 || !dev_enter(0)) {
+                    ok = false;
+                } else if (tp2_errh[0] != 0 || tp2_errh[2] != 0) {
+                    c_err = true;
+                    LLAMA_LOG_ERROR("IKF_CHAIN_BENCH pass C: exchange wait timed out (device 0: code %u seq %u, device 1: code %u seq %u)\n",
+                                    tp2_errh[0], tp2_errh[1], tp2_errh[2], tp2_errh[3]);
+                }
+            }
+            ok = ok && !c_err && api.memcpy(recC.data(), REC0, recC.size() * sizeof(int32_t), 1, st0) == 0 && digest(0, dC[0]) && digest(1, dC[1]);
+            if (ok && dft_on) {
+                drf.resize((size_t) N * Tc);
+                ok = dev_enter(0) && api.memcpy(drf.data(), DRF0, drf.size() * sizeof(int32_t), 1, arenas[0].st) == 0;
+            }
+            for (int i = 0; ok && i < N * S; ++i) accC += recC[(size_t) i * RW];
+            LLAMA_LOG_WARN("IKF_CHAIN_BENCH pass C (device-chained): %s, %d rounds, %d of %d drafts accepted, %.3f ms/round host wall "
+                           "(enqueue %.3f), %.3f ms/round device (hipEvent), conv digests %016llx / %016llx\n", ok ? "ok" : "FAILED", N,
+                           accC, N * S * (W - 1), tc_wall / N, tc_enq / N, (double) tc_dev / N, (unsigned long long) dC[0],
+                           (unsigned long long) dC[1]);
+        }
+
+        // ---- DFT mode: host Seq state the chain leaves (sq is still the S0 state here), compared with the host path after pass D ----
+        std::vector<Seq> sqC;
+        bool cmt_ok = false;
+        if (ok && dft_on) {
+            cmt_ok = chain_commit_host(seqs, recC.data(), drf.data(), N, S, W);
+            for (int s = 0; s < S; ++s) sqC.push_back(sq[(size_t) seqs[(size_t) s]]);
+        }
+
+        // ---- drafter chain: error word, then free (pass C is over; the drafter's last work is ordered before st0's sync) ----
+        int32_t dft_err = 0;
+        if (dchain) {
+            dft_err = ok ? llama_dspark_chain_err(dchain) : 0;
+            dev_enter(0);
+            llama_dspark_chain_free(dchain);
+            dchain = nullptr;
+        }
+
+        // ---- compare B vs C (oracle mode); DFT mode: committed tokens vs the truth stream ----
+        if (ok && dft_on) {
+            int mr = -1, ms = -1, mi = -1;
+            int32_t ex = 0, gt = 0;
+            long long acc = 0, unchecked = 0, bad_n = 0;
+            for (int r = 0; r < N; ++r) {
+                for (int s = 0; s < S; ++s) {
+                    const int32_t * rc = recC.data() + ((size_t) r * S + s) * RW;   // n_acc, P, ids[W]
+                    const int n = rc[0];
+                    acc += n;
+                    if (n < 0 || n > W - 1) { ++bad_n; continue; }
+                    for (int i = 0; i <= n && mr < 0; ++i) {   // ids[i] for i <= n_acc: accepted drafts and the bonus
+                        const long long q = (long long) (rc[1] - Pb[(size_t) s]) + 1 + i;
+                        if (q < 0 || q >= L) { ++unchecked; continue; }
+                        const int32_t e = truth[(size_t) s][(size_t) q];
+                        if (rc[2 + i] != e) { mr = r; ms = s; mi = i; ex = e; gt = rc[2 + i]; }
+                    }
+                }
+            }
+            const double ms_round = tc_wall / N;
+            const double tok_round = (double) acc / N + S;   // (accepted + N*S) / N
+            LLAMA_LOG_WARN("IKF_CHAIN_BENCH DFT stats: %.3f mean accepted drafts per round per slot (%lld of %d), %.3f tokens per round "
+                           "(%d slots), %.3f ms/round (host wall), %.1f tokens/s, %lld token checks past the truth stream, chain err %d\n",
+                           (double) acc / ((double) N * S), acc, N * S * (W - 1), tok_round, S, ms_round,
+                           ms_round > 0.0 ? tok_round / ms_round * 1000.0 : 0.0, unchecked, (int) dft_err);
+            if (dft_err != 0) {
+                LLAMA_LOG_WARN("IKF_CHAIN_BENCH FAIL (DFT): drafter chain error word %d (prep detected out-of-range)\n", (int) dft_err);
+            } else if (bad_n) {
+                LLAMA_LOG_WARN("IKF_CHAIN_BENCH FAIL (DFT): %lld rounds with an accepted count out of range\n", bad_n);
+            } else if (mr >= 0) {
+                LLAMA_LOG_WARN("IKF_CHAIN_BENCH note (DFT): truth stream differs: first mismatch round %d slot %d (seq %d) i %d: expected %d got %d\n", mr, ms,
+                               seqs[(size_t) ms], mi, ex, gt);
+            } else {
+                LLAMA_LOG_WARN("IKF_CHAIN_BENCH DFT ok: %d rounds x %d slots, committed tokens match the truth stream\n", N, S);
+            }
+        } else if (ok) {
+            static const char * fld[2] = { "n_acc", "P" };
+            int mr = -1, ms = -1, mk = -1;
+            for (int r = 0; mr < 0 && r < N; ++r) {
+                for (int s = 0; mr < 0 && s < S; ++s) {
+                    for (int k = 0; k < RW; ++k) {
+                        const size_t i = ((size_t) r * S + s) * RW + k;
+                        if (recB[i] != recC[i]) { mr = r; ms = s; mk = k; break; }
+                    }
+                }
+            }
+            if (mr >= 0) {
+                const size_t i = ((size_t) mr * S + ms) * RW + mk;
+                char what[32];
+                if (mk < 2) snprintf(what, sizeof(what), "%s", fld[mk]);
+                else snprintf(what, sizeof(what), "ids[%d]", mk - 2);
+                LLAMA_LOG_WARN("IKF_CHAIN_BENCH FAIL: first mismatch round %d slot %d (seq %d) %s: B %d C %d\n", mr, ms,
+                               seqs[(size_t) ms], what, recB[i], recC[i]);
+            } else if (dB[0] != dC[0] || dB[1] != dC[1]) {
+                LLAMA_LOG_WARN("IKF_CHAIN_BENCH FAIL: rounds identical, final conv digests differ (device 0 %s, device 1 %s)\n",
+                               dB[0] == dC[0] ? "same" : "differs", dB[1] == dC[1] ? "same" : "differs");
+            } else {
+                LLAMA_LOG_WARN("IKF_CHAIN_BENCH PASS: %d rounds x %d slots bit-identical (ids, n_acc, positions, conv on both cards); "
+                               "B %.3f vs C %.3f ms/round (host wall), C device %.3f ms/round\n", N, S, tb / N, tc_wall / N, (double) tc_dev / N);
+            }
+        } else {
+            LLAMA_LOG_WARN("IKF_CHAIN_BENCH FAIL: the bench did not complete%s\n", c_err ? " (pass C exchange timeout)" : "");
+        }
+
+        // ---- DFT mode: host-driven replay of a batch-token table (pass B's structure), used by pass D (pass C's drafts) and pass F
+        // (the session's drafts). btoks holds N rounds of Tc batch tokens (round r at r * Tc, slot s at s * W). From S0: one host
+        // round per round with the given drafts (anchors from the host), its rows (n_acc, P, ids) into rec_out, the conv digests
+        // after each round (the last round's into dig_out), the bench seqs' host state after the last round into sq_out, and the
+        // round time (host wall, excluding the digests) into ms_out. The first round whose chained anchor differs from the host
+        // anchor is left in anc_mr / anc_ms (-1 = none) for the caller to report.
+        int anc_mr = -1, anc_ms = -1;
+        auto replay = [&](const std::vector<int32_t> & btoks, std::vector<int32_t> & rec_out, uint64_t dig_out[2],
+                          std::vector<Seq> & sq_out, double & ms_out) -> bool {
+            rec_out.assign((size_t) N * S * RW, -1);
+            dig_out[0] = 0;
+            dig_out[1] = 0;
+            sq_out.clear();
+            ms_out = 0.0;
+            anc_mr = -1;
+            anc_ms = -1;
+            std::vector<uint64_t> dr_all;
+            double tms = 0.0;
+            state_ok = restore();
+            bool rok = state_ok;
+            for (int s = 0; s < S; ++s) {
+                anc[(size_t) s] = ids0[(size_t) (s * W + W - 1)];
+                P[(size_t) s] = Pb[(size_t) s];
+            }
+            for (int r = 0; rok && r < N; ++r) {
+                for (int s = 0; s < S; ++s) {
+                    const int32_t * dr = btoks.data() + (size_t) r * Tc + (size_t) s * W;   // the chained batch of round r, slot s
+                    if (dr[0] != anc[(size_t) s] && anc_mr < 0) {
+                        anc_mr = r;
+                        anc_ms = s;
+                    }
+                    btok[(size_t) (s * W)] = anc[(size_t) s];
+                    std::memcpy(btok.data() + (size_t) s * W + 1, dr + 1, (size_t) (W - 1) * sizeof(int32_t));
+                }
+                const auto t0 = clk::now();
+                rok = host_round(true, nacc);
+                tms += ms_since(t0);
+                for (int s = 0; rok && s < S; ++s) {
+                    int32_t * rc = rec_out.data() + ((size_t) r * S + s) * RW;
+                    rc[0] = nacc[(size_t) s];
+                    rc[1] = P[(size_t) s];
+                    std::memcpy(rc + 2, bids.data() + (size_t) s * W, (size_t) W * sizeof(int32_t));
+                    anc[(size_t) s] = bids[(size_t) (s * W + nacc[(size_t) s])];
+                    P[(size_t) s] += 1 + nacc[(size_t) s];
+                }
+                uint64_t h0 = 0, h1 = 0;
+                rok = rok && digest(0, h0) && digest(1, h1);   // outside the round timing
+                dr_all.push_back(h0);
+                dr_all.push_back(h1);
+            }
+            if (rok && dr_all.size() >= 2) {
+                dig_out[0] = dr_all[dr_all.size() - 2];
+                dig_out[1] = dr_all[dr_all.size() - 1];
+                for (int s = 0; s < S; ++s) sq_out.push_back(sq[(size_t) seqs[(size_t) s]]);
+            }
+            ms_out = tms;
+            return rok;
+        };
+
+        // ---- DFT mode: pass D replays the chained drafts on the host path (pass B's structure) and compares with pass C ----
+        if (ok && dft_on) {
+            std::vector<int32_t> recD;
+            uint64_t dD[2] = {};
+            std::vector<Seq> sqD;
+            double td = 0.0;
+            ok = replay(drf, recD, dD, sqD, td);
+            int accD = 0;
+            for (size_t i = 0; i < recD.size(); i += RW) accD += std::max(0, recD[i]);
+            if (anc_mr >= 0) {
+                LLAMA_LOG_WARN("IKF_CHAIN_BENCH pass D: chained anchor differs from the host anchor (round %d slot %d); "
+                               "its drafts are replayed anyway\n", anc_mr, anc_ms);
+            }
+            LLAMA_LOG_WARN("IKF_CHAIN_BENCH pass D (host-driven replay of the chained drafts): %s, %d rounds, %d of %d drafts accepted, "
+                           "%.3f ms/round (host wall, synced per round), conv digests %016llx / %016llx\n", ok ? "ok" : "FAILED", N, accD,
+                           N * S * (W - 1), N ? td / N : 0.0, (unsigned long long) dD[0], (unsigned long long) dD[1]);
+            if (ok) {
+                static const char * fld[2] = { "n_acc", "P" };
+                int mr = -1, ms = -1, mk = -1;
+                for (int r = 0; mr < 0 && r < N; ++r) {
+                    for (int s = 0; mr < 0 && s < S; ++s) {
+                        for (int k = 0; k < RW; ++k) {
+                            const size_t i = ((size_t) r * S + s) * RW + k;
+                            if (recD[i] != recC[i]) { mr = r; ms = s; mk = k; break; }
+                        }
+                    }
+                }
+                if (mr >= 0) {
+                    const size_t i = ((size_t) mr * S + ms) * RW + mk;
+                    char what[32];
+                    if (mk < 2) snprintf(what, sizeof(what), "%s", fld[mk]);
+                    else snprintf(what, sizeof(what), "ids[%d]", mk - 2);
+                    LLAMA_LOG_WARN("IKF_CHAIN_BENCH DFT FAIL: first mismatch round %d slot %d (seq %d) %s: D %d C %d\n", mr, ms,
+                                   seqs[(size_t) ms], what, recD[i], recC[i]);
+                } else if (dD[0] != dC[0] || dD[1] != dC[1]) {
+                    LLAMA_LOG_WARN("IKF_CHAIN_BENCH DFT FAIL: rounds identical, final conv digests differ (device 0 %s, device 1 %s)\n",
+                                   dD[0] == dC[0] ? "same" : "differs", dD[1] == dC[1] ? "same" : "differs");
+                } else {
+                    LLAMA_LOG_WARN("IKF_CHAIN_BENCH DFT PASS: %d rounds x %d slots bit-identical (replay of the chained drafts: ids, n_acc, "
+                                   "positions, conv on both cards); C %.3f ms/round vs D (host-driven) %.3f ms/round\n", N, S,
+                                   tc_wall / N, td / N);
+                }
+            } else {
+                LLAMA_LOG_WARN("IKF_CHAIN_BENCH DFT FAIL: pass D did not complete\n");
+            }
+        }
+
+        // ---- DFT mode: chain_commit_host (sqC) vs the host path after pass D (sqD): n_past, hist, ends, step, valid snapshots ----
+        if (dft_on && cmt_ok) {
+            if (!ok) {
+                LLAMA_LOG_WARN("IKF_CHAIN_BENCH chain_commit_host: not compared (pass D did not complete)\n");
+            } else {
+                std::vector<Seq> sqD;
+                for (int s = 0; s < S; ++s) sqD.push_back(sq[(size_t) seqs[(size_t) s]]);
+                auto snap_set = [](const Seq & x) {
+                    std::vector<int32_t> v;
+                    for (int32_t p : x.snap_pos) if (p != -1) v.push_back(p);
+                    std::sort(v.begin(), v.end());
+                    return v;
+                };
+                char m[256] = "";
+                auto same = [&](int s) -> bool {
+                    const Seq & a = sqC[(size_t) s], & b = sqD[(size_t) s];
+                    const int q = seqs[(size_t) s];
+                    if (a.n_past != b.n_past) {
+                        snprintf(m, sizeof(m), "n_past slot %d (seq %d): C %d D %d", s, q, a.n_past, b.n_past);
+                        return false;
+                    }
+                    if (a.hist != b.hist) {
+                        size_t i = 0;
+                        while (i < a.hist.size() && i < b.hist.size() && a.hist[i] == b.hist[i]) ++i;
+                        snprintf(m, sizeof(m), "hist slot %d (seq %d): size C %zu D %zu, first difference at %zu", s, q, a.hist.size(),
+                                 b.hist.size(), i);
+                        return false;
+                    }
+                    if (a.ends != b.ends) {
+                        size_t i = 0;
+                        while (i < a.ends.size() && i < b.ends.size() && a.ends[i] == b.ends[i]) ++i;
+                        snprintf(m, sizeof(m), "ends slot %d (seq %d): size C %zu D %zu, first difference at %zu", s, q, a.ends.size(),
+                                 b.ends.size(), i);
+                        return false;
+                    }
+                    if (a.step_start != b.step_start) {
+                        snprintf(m, sizeof(m), "step_start slot %d (seq %d): C %d D %d", s, q, (int) a.step_start, (int) b.step_start);
+                        return false;
+                    }
+                    if (a.step_len != b.step_len) {
+                        snprintf(m, sizeof(m), "step_len slot %d (seq %d): C %d D %d", s, q, (int) a.step_len, (int) b.step_len);
+                        return false;
+                    }
+                    const std::vector<int32_t> va = snap_set(a), vb = snap_set(b);
+                    if (va != vb) {
+                        size_t i = 0;
+                        while (i < va.size() && i < vb.size() && va[i] == vb[i]) ++i;
+                        snprintf(m, sizeof(m), "valid snapshot positions slot %d (seq %d): C %zu D %zu, sorted first difference at index %zu "
+                                 "(C %d D %d, -1 = none)", s, q, va.size(), vb.size(), i, i < va.size() ? (int) va[i] : -1,
+                                 i < vb.size() ? (int) vb[i] : -1);
+                        return false;
+                    }
+                    return true;
+                };
+                bool eq = true;
+                for (int s = 0; eq && s < S; ++s) eq = same(s);
+                if (eq) {
+                    LLAMA_LOG_WARN("IKF_CHAIN_BENCH chain_commit_host: match\n");
+                } else {
+                    LLAMA_LOG_WARN("IKF_CHAIN_BENCH chain_commit_host: MISMATCH %s\n", m);
+                }
+            }
+        }
+
+        // ---- pass E (dft_on only): the session API (chain_begin / chain_step / chain_read / chain_end) from S0 with pass C's
+        // convention (inject_first, N rounds). Records, batch tokens, conv digests and the host state after chain_end must equal
+        // pass C's. The IKF_TP_PK window is padded as pass C pads it, and the session starts from the same flags and ids as C.
+        bool okE = ok && dft_on;
+        std::vector<int32_t> recE((size_t) N * S * RW, -3), drfE((size_t) N * Tc, -3);
+        uint64_t dE[2] = {};
+        std::vector<Seq> sqE;
+        double tE_wall = 0.0, tE_read = 0.0;
+        if (okE) {
+            static const bool pkE = [] {   // as pass C
+                const char * a = std::getenv("IKF_TP_PK"), * b = std::getenv("IKF_TP_STREAM");
+                return !(a && std::atoi(a) == 0) && !(b && std::atoi(b) != 0);
+            }();
+            const int padE = pkE ? (int) ((63 - (int) (tp2_pk_steps % 64) + 64) % 64) : 0;
+            bool needE = false;
+            for (int k = 1; pkE && k <= N; ++k) needE = needE || ((tp2_pk_steps + (unsigned long) k) % 64) == 63;
+            for (int i = 0; needE && okE && i < padE; ++i) {
+                okE = restore();
+                for (int s = 0; s < S; ++s) {
+                    btok[(size_t) (s * W)] = ids0[(size_t) (s * W + W - 1)];
+                    for (int j = 1; j < W; ++j) btok[(size_t) (s * W + j)] = btok[(size_t) (s * W)];
+                }
+                okE = okE && host_round(false, nacc);
+            }
+            // S0 again, with the batch's ids in ids_ring and its flags (chain_begin reads them, pass C sets them the same way)
+            okE = okE && restore() && tap_restore();
+            std::memcpy(ids_ring, ids0.data(), (size_t) Tc * sizeof(int32_t));
+            ids_ok = f0.ids_ok; dec_row0 = f0.dec_row0; ids_row0 = f0.ids_row0; ids_n = f0.ids_n; ids_half = f0.ids_half;
+            cur_seq = f0.cur_seq; cur_multi = f0.cur_multi; cur_segall = f0.cur_segall; rec_steps = f0.rec_steps;
+            cur_spill = f0.cur_spill; cur_segnt = f0.cur_segnt; cur_segfit = f0.cur_segfit; cur_stage = false;
+            LOG = LOG0;
+            lazy_on = false;
+            std::vector<int32_t> sE((size_t) S), aE((size_t) S), nE((size_t) S, -1);
+            for (int s = 0; s < S; ++s) {
+                sE[(size_t) s] = seqs[(size_t) s];
+                aE[(size_t) s] = ids0[(size_t) (s * W + W - 1)];
+            }
+            okE = okE && chain_begin(sE.data(), aE.data(), S, W, true, N);
+            // the reads: round r - 1 after the enqueue of round r, then the last one
+            auto read_one = [&](int r) -> bool {
+                const int32_t * rp = nullptr, * bp = nullptr;
+                const auto tr = clk::now();
+                const bool rk = chain_read(r, &rp, &bp);
+                tE_read += ms_since(tr);
+                if (!rk) return false;
+                std::memcpy(recE.data() + (size_t) r * S * RW, rp, (size_t) S * RW * sizeof(int32_t));
+                std::memcpy(drfE.data() + (size_t) r * Tc, bp, (size_t) Tc * sizeof(int32_t));
+                return true;
+            };
+            const auto tE0 = clk::now();
+            for (int r = 0; okE && r < N; ++r) {
+                okE = chain_step();
+                if (okE && r > 0) okE = read_one(r - 1);
+            }
+            if (okE) okE = read_one(N - 1);
+            if (chs.open) {
+                const bool endE = chain_end(nE.data());
+                okE = okE && endE;
+            }
+            tE_wall = ms_since(tE0);
+            if (okE) {
+                okE = digest(0, dE[0]) && digest(1, dE[1]);
+                for (int s = 0; s < S; ++s) sqE.push_back(sq[(size_t) seqs[(size_t) s]]);
+            }
+        }
+        if (okE) {
+            // first difference against pass C: records, batch tokens, conv digests, host state (n_past, hist, ends, steps, snapshots)
+            char m[256] = "";
+            size_t bi = recE.size();
+            for (size_t i = 0; i < recE.size(); ++i) {
+                if (recE[i] != recC[i]) { bi = i; break; }
+            }
+            {   // diagnostic: the first batch-token (draft) difference, independent of the record comparison
+                size_t d0 = drfE.size();
+                for (size_t i = 0; i < drfE.size(); ++i) {
+                    if (drfE[i] != drf[i]) { d0 = i; break; }
+                }
+                if (d0 < drfE.size()) {
+                    LLAMA_LOG_WARN("IKF_CHAIN_BENCH pass E note: first batch-token difference round %d row %d: E %d C %d\n",
+                                   (int) (d0 / Tc), (int) (d0 % Tc), drfE[d0], drf[d0]);
+                } else {
+                    LLAMA_LOG_WARN("IKF_CHAIN_BENCH pass E note: batch tokens (anchors + drafts) identical to pass C\n");
+                }
+            }
+            if (bi < recE.size()) {
+                const int r = (int) (bi / ((size_t) S * RW)), s = (int) ((bi / RW) % S), k = (int) (bi % RW);
+                if (k < 2) snprintf(m, sizeof(m), "round %d slot %d (seq %d) %s: E %d C %d", r, s, seqs[(size_t) s], k == 0 ? "n_acc" : "P",
+                                    recE[bi], recC[bi]);
+                else snprintf(m, sizeof(m), "round %d slot %d (seq %d) ids[%d]: E %d C %d", r, s, seqs[(size_t) s], k - 2, recE[bi], recC[bi]);
+            } else {
+                size_t di = drfE.size();
+                for (size_t i = 0; i < drfE.size(); ++i) {
+                    if (drfE[i] != drf[i]) { di = i; break; }
+                }
+                if (di < drfE.size()) {
+                    snprintf(m, sizeof(m), "batch tokens round %d row %d (slot %d): E %d C %d", (int) (di / Tc), (int) (di % Tc),
+                             (int) ((di % Tc) / W), drfE[di], drf[di]);
+                } else if (dE[0] != dC[0] || dE[1] != dC[1]) {
+                    snprintf(m, sizeof(m), "conv digests differ (device 0 %s, device 1 %s)", dE[0] == dC[0] ? "same" : "differs",
+                             dE[1] == dC[1] ? "same" : "differs");
+                } else {
+                    for (int s = 0; s < S && m[0] == '\0'; ++s) {
+                        const Seq & a = sqC[(size_t) s], & b = sqE[(size_t) s];
+                        const int q = seqs[(size_t) s];
+                        if (a.n_past != b.n_past) snprintf(m, sizeof(m), "n_past slot %d (seq %d): C %d E %d", s, q, a.n_past, b.n_past);
+                        else if (a.hist != b.hist) snprintf(m, sizeof(m), "hist slot %d (seq %d): size C %zu E %zu", s, q, a.hist.size(), b.hist.size());
+                        else if (a.ends != b.ends) snprintf(m, sizeof(m), "ends slot %d (seq %d): size C %zu E %zu", s, q, a.ends.size(), b.ends.size());
+                        else if (a.step_start != b.step_start || a.step_len != b.step_len)
+                            snprintf(m, sizeof(m), "step slot %d (seq %d): start C %d E %d, len C %d E %d", s, q, (int) a.step_start,
+                                     (int) b.step_start, (int) a.step_len, (int) b.step_len);
+                        else {
+                            std::vector<int32_t> va, vb;
+                            for (int32_t p : a.snap_pos) if (p != -1) va.push_back(p);
+                            for (int32_t p : b.snap_pos) if (p != -1) vb.push_back(p);
+                            std::sort(va.begin(), va.end());
+                            std::sort(vb.begin(), vb.end());
+                            if (va != vb) snprintf(m, sizeof(m), "valid snapshot positions slot %d (seq %d): C %zu E %zu", s, q, va.size(), vb.size());
+                        }
+                    }
+                }
+            }
+            LLAMA_LOG_WARN("IKF_CHAIN_BENCH pass E (session API): ok, %d rounds x %d slots, %.3f ms/round (host wall, first step to "
+                           "chain_end), %.3f ms/round host read (chain_read), conv digests %016llx / %016llx\n", N, S,
+                           tE_wall / N, tE_read / N, (unsigned long long) dE[0], (unsigned long long) dE[1]);
+            if (m[0] == '\0') {
+                LLAMA_LOG_WARN("IKF_CHAIN_BENCH pass E note: records, batch tokens, conv digests and host state identical to pass C\n");
+            } else {
+                LLAMA_LOG_WARN("IKF_CHAIN_BENCH pass E note: differs from pass C (drafter is not bit-deterministic between calls; "
+                               "informational, not a failure): %s\n", m);
+            }
+        } else if (dft_on) {
+            LLAMA_LOG_WARN("IKF_CHAIN_BENCH pass E (session API): FAILED (the session did not complete%s)\n",
+                           !ok ? ": pass C or D did not complete" : "");
+            LLAMA_LOG_WARN("IKF_CHAIN_BENCH SESSION FAIL: the session did not complete\n");
+        }
+
+        // ---- pass F (dft_on only): the session's own drafts (drfE) replayed host-driven from S0 (restore) must equal the session ----
+        if (okE) {
+            std::vector<int32_t> recF;
+            uint64_t dF[2] = {};
+            std::vector<Seq> sqF;
+            double tF = 0.0;
+            const bool okF = replay(drfE, recF, dF, sqF, tF);
+            if (anc_mr >= 0) {
+                LLAMA_LOG_WARN("IKF_CHAIN_BENCH pass F: session anchor differs from the host anchor (round %d slot %d); "
+                               "its drafts are replayed anyway\n", anc_mr, anc_ms);
+            }
+            int accF = 0;
+            for (size_t i = 0; i < recF.size(); i += RW) accF += std::max(0, recF[i]);
+            char mf[256] = "";
+            if (okF) {
+                size_t bf = recF.size();
+                for (size_t i = 0; i < recF.size(); ++i) {
+                    if (recF[i] != recE[i]) { bf = i; break; }
+                }
+                if (bf < recF.size()) {
+                    const int r = (int) (bf / ((size_t) S * RW)), s = (int) ((bf / RW) % S), k = (int) (bf % RW);
+                    if (k < 2) snprintf(mf, sizeof(mf), "round %d slot %d (seq %d) %s: F %d E %d", r, s, seqs[(size_t) s],
+                                        k == 0 ? "n_acc" : "P", recF[bf], recE[bf]);
+                    else snprintf(mf, sizeof(mf), "round %d slot %d (seq %d) ids[%d]: F %d E %d", r, s, seqs[(size_t) s], k - 2,
+                                  recF[bf], recE[bf]);
+                } else if (dF[0] != dE[0] || dF[1] != dE[1]) {
+                    snprintf(mf, sizeof(mf), "conv digests differ (device 0 %s, device 1 %s)", dF[0] == dE[0] ? "same" : "differs",
+                             dF[1] == dE[1] ? "same" : "differs");
+                } else {
+                    for (int s = 0; s < S && mf[0] == '\0'; ++s) {
+                        const Seq & a = sqE[(size_t) s], & b = sqF[(size_t) s];
+                        const int q = seqs[(size_t) s];
+                        if (a.n_past != b.n_past) snprintf(mf, sizeof(mf), "n_past slot %d (seq %d): E %d F %d", s, q, a.n_past, b.n_past);
+                        else if (a.hist != b.hist) snprintf(mf, sizeof(mf), "hist slot %d (seq %d): size E %zu F %zu", s, q, a.hist.size(), b.hist.size());
+                        else if (a.ends != b.ends) snprintf(mf, sizeof(mf), "ends slot %d (seq %d): size E %zu F %zu", s, q, a.ends.size(), b.ends.size());
+                        else if (a.step_start != b.step_start || a.step_len != b.step_len)
+                            snprintf(mf, sizeof(mf), "step slot %d (seq %d): start E %d F %d, len E %d F %d", s, q, (int) a.step_start,
+                                     (int) b.step_start, (int) a.step_len, (int) b.step_len);
+                    }
+                }
+            }
+            const bool passF = okF && mf[0] == '\0';
+            LLAMA_LOG_WARN("IKF_CHAIN_BENCH pass F (host-driven replay of the session's drafts): %s, %d rounds, %d of %d drafts accepted, "
+                           "%.3f ms/round (host wall, synced per round), conv digests %016llx / %016llx\n", passF ? "ok" : "FAILED", N, accF,
+                           N * S * (W - 1), N ? tF / N : 0.0, (unsigned long long) dF[0], (unsigned long long) dF[1]);
+            if (passF) {
+                LLAMA_LOG_WARN("IKF_CHAIN_BENCH SESSION PASS: %d rounds x %d slots bit-identical to the host-driven replay; "
+                               "session %.3f ms/round (host wall), %.3f ms/round host read\n", N, S, tE_wall / N, tE_read / N);
+            } else if (!okF) {
+                LLAMA_LOG_WARN("IKF_CHAIN_BENCH SESSION FAIL: pass F did not complete\n");
+            } else {
+                LLAMA_LOG_WARN("IKF_CHAIN_BENCH SESSION FAIL: %s\n", mf);
+            }
+        }
+
+        // ---- back to S0 for the caller ----
+        state_ok = restore() && (!dft_on || tap_restore()) && dev_enter(0) &&
+                   api.memcpy(LOG0, log_bk, (size_t) Tc * V * sizeof(float), 2, arenas[0].st) == 0 &&
+                   api.stream_sync(arenas[0].st) == 0;
+        std::memcpy(ids_ring, ids0.data(), (size_t) Tc * sizeof(int32_t));
+        lazy_src = f0.lazy_src; lazy_dst = f0.lazy_dst; lazy_n = f0.lazy_n; lazy_row0 = f0.lazy_row0; lazy_on = f0.lazy_on;
+        dev_rows_valid = f0.dev_rows_valid; scr_lazy = f0.scr_lazy; scr_lazy_done = f0.scr_lazy_done; scr_lazy_off = f0.scr_lazy_off;
+        ids_ok = f0.ids_ok; dec_row0 = f0.dec_row0; ids_row0 = f0.ids_row0; ids_n = f0.ids_n; ids_half = f0.ids_half;
+        cur_seq = f0.cur_seq; cur_multi = f0.cur_multi; cur_segall = f0.cur_segall; rec_steps = f0.rec_steps; cur_spill = f0.cur_spill;
+        cur_segnt = f0.cur_segnt; cur_segfit = f0.cur_segfit; cur_stage = false;
+        LOG = LOG0;
+        release();
+        state_ok = state_ok && set_view(0);
+        if (!state_ok) {
+            LLAMA_LOG_ERROR("IKF_CHAIN_BENCH: S0 restore failed: engine state lost\n");
+            { IKF_FALSE_AT(); return false; }
+        }
+        return true;
+    }
+
     // ---- state blob ----
     bool host_get(void * dst_host, const void * src_dev, size_t n, int dv = 0) {
         return dev_enter(dv) && api.memcpy(dst_host, src_dev, n, 1, arenas[dv].st) == 0 && api.stream_sync(arenas[dv].st) == 0;
@@ -7622,6 +9842,25 @@ std::unique_ptr<llama_inkling_fast> llama_inkling_fast::create(const llama_model
     if (void * fp = get("ikf_event_record")) s.api.ev_record = sym<bool (*)(void *, void *)>(fp);
     if (void * fp = get("ikf_event_wait")) s.api.ev_wait = sym<bool (*)(void *, void *)>(fp);
     if (void * fp = get("ikf_argmax_rows")) s.api.argmax_rows = sym<bool (*)(const float *, int, int, int32_t *, int32_t *, void *)>(fp);
+    // IKF_CHAIN (optional; null = the chain bench is off, logged when IKF_CHAIN_BENCH asks for it)
+    if (void * fp = get("ikf_hs_push")) s.api.hs_push = sym<bool (*)(const float *, int, int, int, int, void *, void *)>(fp);
+    if (void * fp = get("ikf_hs_merge")) s.api.hs_merge = sym<bool (*)(const float *, int, int, int, const void *, int32_t *, unsigned int *, void *)>(fp);
+    if (void * fp = get("ikf_hs_reset")) s.api.hs_reset = sym<bool (*)(void *)>(fp);
+    if (void * fp = get("ikf_chain_accept")) s.api.chain_accept = sym<bool (*)(const int32_t *, const int32_t *, int32_t *, const int32_t *, int, int, int, int, int32_t *, void *)>(fp);
+    if (void * fp = get("ikf_chain_build")) s.api.chain_build = sym<bool (*)(const int32_t *, int32_t *, int32_t *, const void *, size_t, uint16_t *, int32_t *, int, int, int, void *)>(fp);
+    if (void * fp = get("ikf_chain_rewind")) s.api.chain_rewind = sym<bool (*)(float *, const float *, float *, const int32_t *, size_t, int, int, int, int, void *)>(fp);
+    if (void * fp = get("ikf_chain_oracle")) s.api.chain_oracle = sym<bool (*)(int32_t *, const int32_t *, int, int, int, int, int, void *)>(fp);
+    if (void * fp = get("ikf_chain_tev_new")) s.api.chain_tev_new = sym<void * (*)(void)>(fp);
+    if (void * fp = get("ikf_chain_tev_ms")) s.api.chain_tev_ms = sym<int (*)(void *, void *, float *)>(fp);
+    if (void * fp = get("ikf_chain_host_map")) s.api.chain_host_map = sym<void * (*)(void *, size_t, int *)>(fp);
+    if (void * fp = get("ikf_chain_host_devptr")) s.api.chain_host_devptr = sym<void * (*)(void *)>(fp);
+    if (void * fp = get("ikf_chain_host_unmap")) s.api.chain_host_unmap = sym<void (*)(void *, int)>(fp);
+    if (void * fp = get("ikf_chain_keys")) s.api.chain_keys = sym<bool (*)(const int32_t *, const uint64_t *, int, int, uint64_t *, void *)>(fp);
+    if (void * fp = get("ikf_chain_sample")) {
+        s.api.chain_sample = sym<bool (*)(const float *, int64_t, int, int, const void *, const uint64_t *, int32_t *, void *)>(fp);
+    }
+    if (void * fp = get("ikf_gumbel_rows")) s.api.gumbel_rows = sym<bool (*)(const float *, int, int, const int32_t *, const float *, const uint64_t *, const int32_t *, int, int32_t *, void *)>(fp);
+    if (void * fp = get("ikf_reject_rows")) s.api.reject_rows = sym<bool (*)(const float *, int, int, const int32_t *, const float *, const uint64_t *, const int32_t *, const int32_t *, int, float *, void *)>(fp);
     if (void * fp = get("ikf_rt_event_sync")) s.api.ev_sync = sym<int (*)(void *)>(fp);
     if (void * fp = get("ikf_ml8_to_bf16")) s.api.ml8_to_bf16 = sym<bool (*)(const void *, int, int, uint16_t *, void *)>(fp);
     if (void * fp = get("ikf_ml8_quantize_bf16")) s.api.ml8_quantize = sym<bool (*)(const void *, int, int, void *, void *)>(fp);
@@ -7648,6 +9887,14 @@ std::unique_ptr<llama_inkling_fast> llama_inkling_fast::create(const llama_model
     if (void * fp = get("ikf_ctrl_fused")) s.api.ctrl_fused = sym<bool (*)(int, const float *, const float *, const float *, float *, float *, float *, const float * const *, const void * const *, const void * const *, const void * const *, int, const float *, float *, int64_t, float, int, int, int, void *)>(fp);
     IKF_BIND(route, bool (*)(const float *, const float *, int, int, float, int32_t *, float *, const uint8_t *, int64_t, const uint8_t *, int64_t, const uint8_t **, const uint8_t **, int, void *), "ikf_route");
     IKF_BIND(softcap, bool (*)(float *, int, int, float, int, void *), "ikf_softcap");
+    // IKF_HEAD_SCREEN (optional): absent kernels turn the screen off (screen_setup)
+    if (void * fp = get("ikfs_build")) s.api.scr_build = sym<bool (*)(const void *, int, int, void *, void *, void *, unsigned *, void *)>(fp);
+    if (void * fp = get("ikfs_xprep")) s.api.scr_xprep = sym<bool (*)(const float *, int, int, float *, unsigned *, int *, int *, void *)>(fp);
+    if (void * fp = get("ikfs_proxy")) s.api.scr_proxy = sym<bool (*)(const void *, const void *, const void *, const float *, const float *, int, int, int, float, float, void *, unsigned *, void *)>(fp);
+    if (void * fp = get("ikfs_cand")) s.api.scr_cand = sym<bool (*)(const void *, int, int, float, const unsigned *, int *, int *, int *, int *, void *)>(fp);
+    if (void * fp = get("ikfs_gather")) s.api.scr_gather = sym<bool (*)(const void *, int, int, const int *, const int *, void *, void *)>(fp);
+    if (void * fp = get("ikfs_argmax")) s.api.scr_argmax = sym<bool (*)(const float *, int, float, const int *, const int *, const int *, const int *, const float *, int, int *, int *, void *)>(fp);
+    if (void * fp = get("ikfs_rp")) s.api.scr_rp = sym<int (*)(void)>(fp);
     IKF_BIND(attn, bool (*)(const ikf_attn_args *, int, int, void *), "ikf_attn");
     IKF_BIND(attn_ws, size_t (*)(int, int, int, int), "ikf_attn_ws_bytes");
     // IKF_KV_SPILL (optional here; create refuses IKF_KV_SPILL_C1 when one is missing)
@@ -8937,6 +11184,18 @@ std::unique_ptr<llama_inkling_fast> llama_inkling_fast::create(const llama_model
                 s.dev_enter(0);
                 if (!s.ev_h2d_d1) return fail("argmax event allocation failed");
             }
+            if (s.api.gumbel_rows) {
+                s.GUM     = (int32_t *) s.dalloc((size_t) impl::gum_n * sizeof(int32_t));
+                s.gum_ring = (int32_t *) s.api.rt_host_malloc((size_t) impl::gum_n * sizeof(int32_t));
+                if (!s.GUM || !s.gum_ring) return fail("gumbel buffer allocation failed");
+                s.allocs.push_back({ s.gum_ring, true });
+            }
+            if (s.api.reject_rows) {
+                s.REJ      = (float *) s.dalloc((size_t) impl::gum_n * impl::rej_stride * sizeof(float));
+                s.rej_ring = (float *) s.api.rt_host_malloc((size_t) impl::gum_n * impl::rej_stride * sizeof(float));
+                if (!s.REJ || !s.rej_ring) return fail("reject buffer allocation failed");
+                s.allocs.push_back({ s.rej_ring, true });
+            }
             s.gpu_argmax = true;
             LLAMA_LOG_INFO("%s: IKF_GPU_ARGMAX=1: greedy ids on device, logits copied on request\n", __func__);
             if (want_pp) {
@@ -8967,6 +11226,9 @@ std::unique_ptr<llama_inkling_fast> llama_inkling_fast::create(const llama_model
             LLAMA_LOG_WARN("%s: IKF_PIPE needs IKF_GPU_ARGMAX=1: off\n", __func__);
         }
     }
+
+    // IKF_HEAD_SCREEN=1 (default off): exact screened greedy head (ik-screen.cu), after the gpu_argmax / pipe decisions
+    s.screen_setup();
 
     // P6b-2b: device-1 weights and scratch (split only; the default path skips this block). Device-0 buffers are final here:
     // the ML8 repacks and the head copy above are synced on the device-0 stream.
@@ -9007,6 +11269,7 @@ std::unique_ptr<llama_inkling_fast> llama_inkling_fast::create(const llama_model
     if (ikf_mem_log()) s.swa_stage_log();
     if (s.xs_on && !s.xs_build()) return fail("IKF_EXPERT_SPLIT: device-1 expert copies or buffers failed");
     if (s.tp_on && !s.tp_build(true)) return fail("IKF_TP: slice buffers, slots or expert copies failed");
+    if (s.tp2 && std::getenv("IKF_HEAD_SPLIT")) s.hs_setup();
     if (!s.tp_on && (s.tp_side & 0x18) && !s.tp_build((s.tp_side & 0x10) != 0)) return fail("IKF_TP_SIDE: TP buffers failed");
 
     if (s.two_card) {   // IKF_PIPE_MB=1: second micro-batch set (set 0 is the create() set)
@@ -9081,7 +11344,184 @@ bool llama_inkling_fast::gpu_argmax() const {
 
 void llama_inkling_fast::begin_decode() {
     p->lazy_on = false;   // the previous call's logits are not readable any more
+    p->dev_rows_valid = false;
     p->ids_n   = 0;
+}
+
+// WP_SAMPLE_GPU_GUMBEL: sampled ids of the held logit rows rows[k] (output rows), at temperature 1/inv_t[k]
+// WP_GUMBEL_STATS=1: gumbel_rows counters, logged every 1024 calls
+namespace {
+
+enum ikf_gum_reason : int {
+    GUM_OK = 0,
+    GUM_NOT_GPU_ARGMAX,
+    GUM_NOT_DEV_VALID,
+    GUM_NO_KERNEL,
+    GUM_BAD_N,
+    GUM_ROW_OUT_OF_RANGE,
+    GUM_LAUNCH_FAIL,
+    GUM_COPY_FAIL,
+    GUM_NO_CANDIDATE,
+    GUM_N_REASONS,
+};
+
+static bool ikf_gum_stats_on() {
+    static const bool on = [] {
+        const char * e = getenv("WP_GUMBEL_STATS");
+        return e != nullptr && atoi(e) != 0;
+    }();
+    return on;
+}
+
+struct ikf_gum_counters {
+    int    calls = 0, ok = 0;
+    int    fails[GUM_N_REASONS] = {};
+    double us = 0.0;
+};
+static ikf_gum_counters g_ikf_gum, g_ikf_rej;
+
+// one call per gumbel_rows; reason is set on every false return, us covers launch + copy + stream sync
+struct ikf_gum_stats_scope {
+    const bool on = ikf_gum_stats_on();
+    bool   rej    = false;   // reject_rows counters and log prefix
+    int    reason = GUM_OK;
+    double us     = 0.0;
+
+    ~ikf_gum_stats_scope() {
+        if (!on) {
+            return;
+        }
+        auto & g = rej ? g_ikf_rej : g_ikf_gum;
+        g.calls++;
+        g.us += us;
+        if (reason == GUM_OK) {
+            g.ok++;
+        } else {
+            g.fails[reason]++;
+        }
+        if (g.calls % 1024 == 0) {
+            LLAMA_LOG_INFO("%s calls=%d ok=%d us_per_call=%.1f fails: not_gpu_argmax=%d not_dev_valid=%d "
+                           "no_kernel=%d bad_n=%d row_out_of_range=%d launch_fail=%d copy_fail=%d no_candidate=%d\n",
+                           rej ? "IKF_REJECT_STATS" : "IKF_GUMBEL_STATS", g.calls, g.ok, g.us / g.calls, g.fails[GUM_NOT_GPU_ARGMAX], g.fails[GUM_NOT_DEV_VALID],
+                           g.fails[GUM_NO_KERNEL], g.fails[GUM_BAD_N], g.fails[GUM_ROW_OUT_OF_RANGE],
+                           g.fails[GUM_LAUNCH_FAIL], g.fails[GUM_COPY_FAIL], g.fails[GUM_NO_CANDIDATE]);
+        }
+    }
+};
+
+} // namespace
+
+bool llama_inkling_fast::gumbel_rows(const int64_t * rows, int n, const float * inv_t, const uint64_t * keys, const int32_t * ban,
+                                     int n_ban, int32_t * out) {
+    ikf_gum_stats_scope st;
+    impl & s = *p;
+    impl::batch_scope bscope(s);   // two or more engines: the whole call is one enqueue block (IKF_TOK_TRACE)
+    if (!s.gpu_argmax) {
+        st.reason = GUM_NOT_GPU_ARGMAX;
+        return false;
+    }
+    if (!s.dev_rows_valid) {
+        st.reason = GUM_NOT_DEV_VALID;
+        return false;
+    }
+    if (!s.api.gumbel_rows) {
+        st.reason = GUM_NO_KERNEL;
+        return false;
+    }
+    if (n <= 0 || n > impl::gum_n || n_ban < 0 || n_ban > impl::gum_n) {
+        st.reason = GUM_BAD_N;
+        return false;
+    }
+    int32_t loc[impl::gum_n];
+    for (int k = 0; k < n; ++k) {
+        if (rows[k] < s.lazy_row0 || rows[k] >= s.lazy_row0 + s.lazy_n) {
+            st.reason = GUM_ROW_OUT_OF_RANGE;
+            return false;
+        }
+        loc[k] = (int32_t) (rows[k] - s.lazy_row0);
+    }
+    if (!s.screen_ensure_lazy()) {
+        { IKF_FALSE_AT(); }
+        st.reason = GUM_LAUNCH_FAIL;
+        return false;
+    }
+    const auto t0 = std::chrono::steady_clock::now();
+    if (!s.api.gumbel_rows(s.lazy_src, s.V, n, loc, inv_t, keys, ban, n_ban, s.GUM, s.st)) {
+        { IKF_FALSE_AT(); }
+        st.reason = GUM_LAUNCH_FAIL;
+        return false;
+    }
+    if (s.api.memcpy(s.gum_ring, s.GUM, (size_t) n * sizeof(int32_t), 3, s.st) != 0 || s.api.stream_sync(s.st) != 0) {
+        { IKF_FALSE_AT(); }
+        st.reason = GUM_COPY_FAIL;
+        return false;
+    }
+    if (st.on) {
+        st.us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
+    }
+    for (int k = 0; k < n; ++k) {
+        if (s.gum_ring[k] < 0) {
+            st.reason = GUM_NO_CANDIDATE;   // no finite candidate: the caller takes the CPU path
+            return false;
+        }
+        out[k] = s.gum_ring[k];
+    }
+    return true;
+}
+
+// WP_SAMPLE_FAST_TEMP=3 rejection verify: out receives n * impl::rej_stride floats (layout at ikf_reject_k1)
+bool llama_inkling_fast::reject_rows(const int64_t * rows, int n, const float * inv_t, const uint64_t * keys, const int32_t * excl,
+                                     const int32_t * ban, int n_ban, float * out) {
+    ikf_gum_stats_scope st;
+    st.rej = true;
+    impl & s = *p;
+    impl::batch_scope bscope(s);   // two or more engines: the whole call is one enqueue block (IKF_TOK_TRACE)
+    if (!s.gpu_argmax) {
+        st.reason = GUM_NOT_GPU_ARGMAX;
+        return false;
+    }
+    if (!s.dev_rows_valid) {
+        st.reason = GUM_NOT_DEV_VALID;
+        return false;
+    }
+    if (!s.api.reject_rows) {
+        st.reason = GUM_NO_KERNEL;
+        return false;
+    }
+    if (n <= 0 || n > impl::gum_n || n_ban < 0 || n_ban > impl::gum_n) {
+        st.reason = GUM_BAD_N;
+        return false;
+    }
+    int32_t loc[impl::gum_n];
+    for (int k = 0; k < n; ++k) {
+        if (rows[k] < s.lazy_row0 || rows[k] >= s.lazy_row0 + s.lazy_n) {
+            st.reason = GUM_ROW_OUT_OF_RANGE;
+            return false;
+        }
+        loc[k] = (int32_t) (rows[k] - s.lazy_row0);
+    }
+    const size_t n_out = (size_t) n * impl::rej_stride;
+    if (!s.screen_ensure_lazy()) {
+        { IKF_FALSE_AT(); }
+        st.reason = GUM_LAUNCH_FAIL;
+        return false;
+    }
+    const auto t0 = std::chrono::steady_clock::now();
+    if (!s.api.reject_rows(s.lazy_src, s.V, n, loc, inv_t, keys, excl, ban, n_ban, s.REJ, s.st)) {
+        { IKF_FALSE_AT(); }
+        st.reason = GUM_LAUNCH_FAIL;
+        return false;
+    }
+    if (s.api.memcpy(s.rej_ring, s.REJ, n_out * sizeof(float), 3, s.st) != 0 || s.api.stream_sync(s.st) != 0) {
+        { IKF_FALSE_AT(); }
+        st.reason = GUM_COPY_FAIL;
+        return false;
+    }
+    if (st.on) {
+        st.us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
+    }
+    std::memcpy(out, s.rej_ring, n_out * sizeof(float));
+    return true;
 }
 
 bool llama_inkling_fast::materialize_logits() {
@@ -9104,6 +11544,9 @@ bool llama_inkling_fast::argmax_row(int64_t row, int32_t * id) {
         return false;
     }
     if (s.api.ev_sync(s.ev_ids[s.ids_half]) != 0) {
+        { IKF_FALSE_AT(); return false; }
+    }
+    if (s.scr_on && !s.screen_resolve((int) (row - s.ids_row0))) {
         { IKF_FALSE_AT(); return false; }
     }
     *id = s.ids_ring[(size_t) s.ids_half * IKF_MAX_CHUNK + (size_t) (row - s.ids_row0)];
@@ -9353,10 +11796,48 @@ bool llama_inkling_fast::decode(const llama_ubatch & ub, const std::vector<uint3
         }
         next_out = k1;
     }
+    // IKF_CHAIN_BENCH=N (M1 harness, default off): once per process, on the first eligible verify batch (a single chunk; see
+    // impl::chain_bench). The engine state, logits and ids of this call are restored before returning.
+    if (impl::chain_bench_rounds() > 0 && !g_chain_bench_done.load() && chunks.size() == 1 && out_row0 == s.dec_row0) {
+        if (!s.chain_bench_try(tseq.data(), Tall, out_tokens, logits)) { IKF_FALSE_AT(); return false; }
+    }
     if (step_timing_dec) {
         fprintf(stderr, "DSPARK_STEP_TIMING engine decode total chunks=%d dt=%.3f\n", (int) chunks.size(), dec_ms(t_dec0));
     }
     return true;
+}
+
+// IKF_CHAIN session (see impl::chain_begin): the server's rounds, one call each
+bool llama_inkling_fast::chain_begin(const int32_t * seqs, const int32_t * anchors, int S, int W) {
+    return p->chain_begin(seqs, anchors, S, W);
+}
+
+bool llama_inkling_fast::chain_set_sampling(int slot, float temp, int top_k, float top_p, float min_p, uint64_t seed) {
+    return p->chain_set_sampling(slot, temp, top_k, top_p, min_p, seed);
+}
+
+bool llama_inkling_fast::chain_step() {
+    return p->chain_step();
+}
+
+bool llama_inkling_fast::chain_read(int r, const int32_t ** rec, const int32_t ** btok) {
+    return p->chain_read(r, rec, btok);
+}
+
+bool llama_inkling_fast::chain_end(int32_t * out_npast, int32_t * out_anchor) {
+    return p->chain_end(out_npast, out_anchor);
+}
+
+int llama_inkling_fast::chain_last_error() const {
+    return p->chs_last_err;
+}
+
+bool llama_inkling_fast::chain_finish() {
+    return p->chain_finish();
+}
+
+int llama_inkling_fast::chain_rounds_left() const {
+    return p->chain_rounds_left();
 }
 
 // ---- state blob ----
@@ -9630,6 +12111,13 @@ bool llama_inkling_fast::sync_memory(llama_memory_i * mem, const llama_vocab & v
     return sync_memory_len(mem, vocab, n_batch, n_ubatch, n_pos_per_embd, seq, n_past(seq));
 }
 
+bool llama_inkling_fast::sync_memory_append(llama_memory_i * mem, const llama_vocab & vocab, uint32_t n_batch,
+                                            uint32_t n_ubatch, uint32_t n_pos_per_embd, llama_seq_id seq, llama_pos from) {
+    if (from <= 0) return sync_memory(mem, vocab, n_batch, n_ubatch, n_pos_per_embd, seq);
+    p->sync_from = from;
+    return sync_memory_len(mem, vocab, n_batch, n_ubatch, n_pos_per_embd, seq, n_past(seq));
+}
+
 bool llama_inkling_fast::sync_memory_len(llama_memory_i * mem, const llama_vocab & vocab, uint32_t n_batch,
                                          uint32_t n_ubatch, uint32_t n_pos_per_embd, llama_seq_id seq, llama_pos len) {
     impl & s = *p;
@@ -9640,14 +12128,19 @@ bool llama_inkling_fast::sync_memory_len(llama_memory_i * mem, const llama_vocab
     const std::vector<int32_t> & hist = s.sq[seq].hist;
     // metadata only: the memory is no_alloc, so clearing the sequence and the cell bookkeeping of init_batch / apply
     // are the same calls decode() makes, with the engine's own tokens and positions
-    if (s.n_seq == 1) {
+    // from > 0 (sync_memory_append): the memory already holds positions [0, from) of seq as the engine has them; add the rest
+    const llama_pos from = s.sync_from;
+    s.sync_from = 0;
+    if (from > 0) {
+        if (from > len || mem->seq_pos_max(seq) + 1 != from) return false;
+    } else if (s.n_seq == 1) {
         mem->clear(false);
     } else if (!mem->seq_rm(seq, -1, -1)) {
         return false;
     }
     const uint32_t n = (uint32_t) len;
     const uint32_t chunk = std::max<uint32_t>(1, std::min(n_batch, n_ubatch));
-    for (uint32_t done = 0; done < n;) {
+    for (uint32_t done = (uint32_t) std::max<llama_pos>(0, from); done < n;) {
         const uint32_t k = std::min(n - done, chunk);
         llama_batch_ext batch(k, 0, 0, s.n_seq, mem, vocab.n_tokens(), n_pos_per_embd);
         for (uint32_t i = 0; i < k; ++i) {

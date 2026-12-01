@@ -1,6 +1,7 @@
 // ml8.cu — GGML_TYPE_ML8_4 on-device repack for the HIP backend.
 // See ml8.cuh for the contract and motivation. MAD-223 Phase G.4.d.
 
+#include <execinfo.h>
 #include "ml8.cuh"
 #include "xgate.cuh"
 #include "ml8_3.cuh"       // ML8_3 in-place pack/unpack + dispatch (ml8_3_common.cu)
@@ -445,10 +446,12 @@ std::unordered_map<const void *, cache_entry_t>       g_ml8_cache;
 // lifetime, so the pointer is a valid key and lookups are a free hash hit on
 // the hot path (α/β run every token). Stale-pointer aliasing — a freed buffer's
 // address reused for a different weight — is handled by the invariant that
-// ggml_cuda_ml8_clear_cache() runs whenever a CUDA device buffer is freed
-// (wired into ggml_backend_cuda_buffer_free_buffer), so no entry outlives the
-// buffer its key points into. That also covers test-backend-ops, which frees
-// and recycles device buffers across cases.
+// ggml_cuda_ml8_clear_cache() runs whenever a CUDA device buffer that contains
+// a cached key is freed (ggml_cuda_ml8_cache_has_key_in_range, checked in
+// ggml_backend_cuda_buffer_free_buffer), so no entry outlives the buffer its
+// key points into. Buffers holding no cached key leave the caches intact. That
+// also covers test-backend-ops, which frees and recycles device buffers across
+// cases.
 std::mutex                                       g_ml8_fp8_cache_mu;
 std::unordered_map<const void *, cache_entry_t>  g_ml8_fp8_cache;
 
@@ -856,7 +859,14 @@ static void ml8_fp8_forget_converted_range(const void * base, size_t size) {
 #ifdef GGML_HIP_AITER
 static void ml8_expand_cache_clear_all(void);
 static void ml8_expand_prefetch_clear_all(void);
+static bool ml8_expand_cache_has_key_in_range(const void * base, size_t size);
+static bool ml8_expand_prefetch_has_state(void);
 #endif
+
+// [lo, hi) containment test for a cache key (a device weight pointer).
+static inline bool ml8_key_in_range(const void * p, const char * lo, const char * hi) {
+    return p != nullptr && (const char *) p >= lo && (const char *) p < hi;
+}
 
 void ggml_cuda_ml8_clear_cache(void) {
     {
@@ -900,6 +910,61 @@ void ggml_cuda_ml8_clear_cache(void) {
     // ml8_weight_repack_t* keys/values into the repack maps torn down above.
     ml8_expand_prefetch_clear_all();
 #endif
+}
+
+// True if any cached key lies in [base, base + size), i.e. the buffer being freed
+// holds a weight whose repack/view/radiance entries must be dropped. Keys are
+// weight device pointers, so a buffer with none of them cannot create an alias
+// and the caller may skip ggml_cuda_ml8_clear_cache() (which would re-pack every
+// ML8 weight). Each map is checked under its own mutex.
+// Caches that cannot be range-tested cheaply: the expand prefetch state keys on
+// ggml_tensor* (host memory), so it is treated as "hit" whenever it is non-empty
+// (see ml8_expand_prefetch_has_state).
+bool ggml_cuda_ml8_cache_has_key_in_range(const void * base, size_t size) {
+    const char * lo = (const char *) base;
+    const char * hi = lo + size;
+    {
+        std::lock_guard<std::mutex> lock(g_ml8_cache_mu);
+        for (const auto & kv : g_ml8_cache) {
+            if (ml8_key_in_range(kv.first, lo, hi)) { return true; }
+        }
+    }
+    {
+        std::lock_guard<std::mutex> lock(g_ml8_fp8_cache_mu);
+        for (const auto & kv : g_ml8_fp8_cache) {
+            if (ml8_key_in_range(kv.first, lo, hi)) { return true; }
+        }
+    }
+    {
+        std::lock_guard<std::mutex> lock(g_fp8_b128_cache_mu);
+        for (const auto & kv : g_fp8_b128_cache) {
+            if (ml8_key_in_range(kv.first, lo, hi)) { return true; }
+        }
+    }
+    {
+        std::lock_guard<std::mutex> lock(g_ml8_fp8_triton_view_mu);
+        for (const auto & kv : g_ml8_fp8_triton_view) {
+            if (ml8_key_in_range(kv.first, lo, hi)) { return true; }
+        }
+    }
+    {
+        std::lock_guard<std::mutex> lock(g_ml8_4_radiance_cache_mu);
+        for (const auto & kv : g_ml8_4_radiance_cache) {
+            if (ml8_key_in_range(kv.first, lo, hi)) { return true; }
+        }
+    }
+    if (ggml_cuda_ml8_3_radiance_cache_has_key_in_range(base, size)) {
+        return true;
+    }
+#ifdef GGML_HIP_AITER
+    if (ml8_expand_cache_has_key_in_range(base, size)) {
+        return true;
+    }
+    if (ml8_expand_prefetch_has_state()) {
+        return true;   // conservative: prefetch keys are ggml_tensor*, not range-testable
+    }
+#endif
+    return false;
 }
 
 // ─────────────────────────────────────────────────────────────────────
@@ -980,6 +1045,10 @@ enum {
     ML8_FP8_GEMM_LAYOUT_RDNA4  = 1,
 };
 
+// The RDNA4 layout's preshuffle (rdna4_preshuffle_b_ml8fp8) and its readers need K and N multiples of 16; a weight
+// outside that (e.g. a 200058-row LM head) packs in the TRITON layout instead of shuffling past its buffers.
+static int32_t ml8_fp8_layout_for(int64_t N, int64_t K);
+
 static int32_t ml8_fp8_gemm_current_layout() {
     static const int32_t layout = [] {
         const char * e = getenv("MT_ML8_FP8_GEMM");
@@ -994,6 +1063,11 @@ static int32_t ml8_fp8_gemm_current_layout() {
     return layout;
 }
 
+static int32_t ml8_fp8_layout_for(int64_t N, int64_t K) {
+    const int32_t l = ml8_fp8_gemm_current_layout();
+    return (l == ML8_FP8_GEMM_LAYOUT_RDNA4 && (N % 16 != 0 || K % 16 != 0)) ? (int32_t) ML8_FP8_GEMM_LAYOUT_TRITON : l;
+}
+
 // Pack the on-disk ML8_FP8 blocks into `dst_packed`/`dst_scale` according to
 // `layout`. Scale is always the straight fp16 [n_groups_k,N] copy (identical
 // bytes in both layouts); the weight bytes either land directly in `dst_packed`
@@ -1003,6 +1077,15 @@ static int32_t ml8_fp8_gemm_current_layout() {
 static void ml8_fp8_pack_for_layout(
     cudaStream_t stream, const uint8_t * staging, uint8_t * dst_packed, __half * dst_scale,
     int32_t N, int32_t K, int32_t n_groups_k, int32_t layout) {
+    // ML8_PACK_TRACE=1 (debug): name every pack with its caller stack (runtime re-packs of drafter weights, 2026-11-30)
+    static const bool pack_trace = [] { const char * e = std::getenv("ML8_PACK_TRACE"); return e && e[0] == '1'; }();
+    if (pack_trace) {
+        void * bt[12];
+        const int nb = backtrace(bt, 12);
+        fprintf(stderr, "ML8_PACK_TRACE N=%d K=%d staging=%p dst=%p layout=%d\n", N, K, (const void *) staging, (void *) dst_packed, layout);
+        backtrace_symbols_fd(bt, nb, 2);
+        fflush(stderr);
+    }
     constexpr int BLOCK_N = 64;
     const dim3 grid((N + BLOCK_N - 1) / BLOCK_N, n_groups_k, 1);
     const dim3 block(BLOCK_N, 1, 1);
@@ -1129,7 +1212,7 @@ static const ml8_weight_repack_t * ggml_cuda_ml8_fp8_get_or_repack(
         return nullptr;
     }
 
-    const int32_t layout = ml8_fp8_gemm_current_layout();
+    const int32_t layout = ml8_fp8_layout_for(N, K);
     ml8_fp8_pack_for_layout(
         stream, (const uint8_t *) w->data, (uint8_t *) d_b_fp8, d_b_scale,
         N, K, n_groups_k, layout);
@@ -1963,7 +2046,7 @@ void ggml_cuda_ml8_inplace_set(
         e.info.n_groups_k = n_groups_k;
         e.info.group_size = group_size;
         e.info.layout     = is_fp8_b128 ? fp8_b128_current_layout()
-                          : (t->type == GGML_TYPE_ML8_FP8) ? ml8_fp8_gemm_current_layout()
+                          : (t->type == GGML_TYPE_ML8_FP8) ? ml8_fp8_layout_for(N, K)
                           : is_ml8_4 ? ml8_4_layout_for_tensor(N)
                           : 0;
         e.type            = t->type;
@@ -3692,6 +3775,49 @@ static void ml8_expand_prefetch_clear_all(void) {
         st.last_w = nullptr;
         st.next_of.clear();
     }
+}
+
+// Range test for the expand cache: its entries and successor map are keyed on
+// the weight's device data pointer (w_data), so they are testable directly.
+static bool ml8_expand_cache_has_key_in_range(const void * base, size_t size) {
+    const char * lo = (const char *) base;
+    const char * hi = lo + size;
+    for (int d = 0; d < GGML_CUDA_MAX_DEVICES; d++) {
+        const ml8_expand_cache_state & st = g_ml8_expand_cache_states[d];
+        if (st.device < 0) {
+            continue;
+        }
+        if (ml8_key_in_range(st.last_w_data, lo, hi)) {
+            return true;
+        }
+        for (const auto & e : st.entries) {
+            if (ml8_key_in_range(e.w_data, lo, hi)) {
+                return true;
+            }
+        }
+        for (const auto & kv : st.next_of) {
+            if (ml8_key_in_range(kv.first, lo, hi) || ml8_key_in_range(kv.second.w_data, lo, hi)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+// Non-empty test for the expander prefetch state. Its keys are ggml_tensor*
+// (host memory, not a device pointer), so no range test is possible; the caller
+// treats any live prefetch state as a hit.
+static bool ml8_expand_prefetch_has_state(void) {
+    for (int d = 0; d < GGML_CUDA_MAX_DEVICES; d++) {
+        const ml8_expand_prefetch_state & st = g_ml8_expand_prefetch_states[d];
+        if (st.device < 0) {
+            continue;
+        }
+        if (st.last_w != nullptr || st.slot[0].w != nullptr || st.slot[1].w != nullptr || !st.next_of.empty()) {
+            return true;
+        }
+    }
+    return false;
 }
 
 // Shared tail of the MT_ML8_4_PREFILL_RADIANCE dispatch: given an already-
@@ -9131,14 +9257,63 @@ void ggml_cuda_op_fp8_mul_mat(
         GGML_ASSERT(stride_am_bytes == (int) a->ne[0]);
 
         // Optional split-K scratch for the M<=32 decode path (0 bytes = no split).
+        // Graph-safe: a HIP graph captured with this call bakes the scratch pointer in. A pool block can be freed and
+        // reallocated (a later, larger request grows the pool) before an older graph replays, which then writes through a
+        // freed pointer (page fault, 2026-11-29 DFlash2 ML8 drafter). So the scratch is a per-(device, stream) buffer that
+        // only grows and never frees a block a captured graph may still reference.
         const size_t sk = rdna4_gemm_ml8fp8_blockscale_scratch_bytes(M, N, K);
-        ggml_cuda_pool_alloc<uint8_t> sk_buf(ctx.pool());
-        if (sk) sk_buf.alloc(sk);
+        struct ml8_bs_scratch { std::vector<void *> blocks; size_t cap = 0; };
+        static std::mutex ml8_bs_scratch_mu;
+        static std::unordered_map<const void *, ml8_bs_scratch> ml8_bs_scratch_map;
+        void * sk_ptr = nullptr;
+        if (sk) {
+            std::lock_guard<std::mutex> lk(ml8_bs_scratch_mu);
+            ml8_bs_scratch & bs = ml8_bs_scratch_map[(const void *) stream];
+            if (bs.cap < sk) {
+                hipStreamCaptureStatus cs = hipStreamCaptureStatusNone;
+                (void) hipStreamIsCapturing(stream, &cs);
+                void * p = nullptr;
+                const size_t want = std::max(sk, (size_t) 4 << 20);   // 4 MiB covers every decode split-K plan seen
+                if (cs == hipStreamCaptureStatusNone && cudaMalloc(&p, want) == cudaSuccess) {
+                    bs.blocks.push_back(p);   // older blocks stay allocated: graphs captured earlier may reference them
+                    bs.cap = want;
+                }
+            }
+            if (bs.cap >= sk) {
+                sk_ptr = bs.blocks.back();
+            }
+        }
+        struct { void * get() const { return p; } void * p; } sk_buf{ sk_ptr };
+        const size_t sk_use = sk_ptr ? sk : 0;   // no scratch (e.g. first need hit inside a capture): unsplit path
 
+        // ML8_BS_TRACE=1 (debug, default off): log every blockscale call (weight, shape, pointers, the weight buffer's
+        // range, in-place vs cache-copy) and sync after it outside stream capture, so an async fault names its call.
+        static const bool bs_trace = [] { const char * e = std::getenv("ML8_BS_TRACE"); return e && e[0] == '1'; }();
+        if (bs_trace) {
+            const char * bb = w->buffer ? (const char *) ggml_backend_buffer_get_base(w->buffer) : nullptr;
+            const size_t bsz = w->buffer ? ggml_backend_buffer_get_size(w->buffer) : 0;
+            fprintf(stderr, "ML8_BS_TRACE w=%s M=%d N=%d K=%d inplace=%d b_packed=%p b_scale=%p w.data=%p w.nbytes=%zu "
+                    "buf=[%p,+%zu] a=%p a.nbytes=%zu dst=%p dst.nbytes=%zu scratch=%p sk=%zu\n",
+                    w->name, M, N, K, (int) (repack->b_packed == w->data), repack->b_packed, repack->b_scale, w->data,
+                    ggml_nbytes(w), (const void *) bb, bsz, a->data, ggml_nbytes(a), dst->data, ggml_nbytes(dst),
+                    (void *) sk_buf.get(), sk);
+        }
         const hipError_t rc = rdna4_gemm_ml8fp8_blockscale_ex(
             a->data, stride_am_bytes, repack->b_packed, repack->b_scale,
-            (float *) dst->data, M, N, K, sk_buf.get(), sk, stream);
+            (float *) dst->data, M, N, K, sk_buf.get(), sk_use, stream);
         GGML_ASSERT(rc == hipSuccess && "rdna4_gemm_ml8fp8_blockscale_ex dispatch failed");
+        if (bs_trace) {
+            hipStreamCaptureStatus cs = hipStreamCaptureStatusNone;
+            (void) hipStreamIsCapturing(stream, &cs);
+            if (cs == hipStreamCaptureStatusNone) {
+                const hipError_t se = hipStreamSynchronize(stream);
+                if (se != hipSuccess) {
+                    fprintf(stderr, "ML8_BS_TRACE FAULT after w=%s M=%d N=%d K=%d: %s\n", w->name, M, N, K, hipGetErrorString(se));
+                    fflush(stderr);
+                    GGML_ABORT("ML8_BS_TRACE: blockscale fault");
+                }
+            }
+        }
         return;
     }
 
@@ -10184,6 +10359,7 @@ extern "C" GGML_BACKEND_API bool ggml_cuda_ml8_4_pack_device(const void * src, v
 void ggml_cuda_ml8_repack_blocks(cudaStream_t, const void *, void *, float *, int32_t, int32_t, int32_t) { GGML_ABORT("ggml_cuda_ml8_repack_blocks: HIP only (unreachable on CUDA: ml8 inplace/quant paths are gated off)"); }
 const ml8_weight_repack_t * ggml_cuda_ml8_get_or_repack(ggml_backend_cuda_context &, const ggml_tensor *) { return nullptr; }
 void ggml_cuda_ml8_clear_cache(void) {}
+bool ggml_cuda_ml8_cache_has_key_in_range(const void *, size_t) { return true; }
 void ggml_cuda_ml8_prewarm_for_capture(int, cudaStream_t) {}
 bool ggml_cuda_ml8_inplace_eligible(const ggml_tensor *) { return false; }
 size_t ggml_cuda_ml8_inplace_alloc_size(const ggml_tensor *) { return 0; }

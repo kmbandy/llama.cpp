@@ -19,6 +19,7 @@
 #include <string.h>
 #include <mutex>
 #include <unordered_map>
+#include <vector>
 
 #include "dspark-fast.h"
 #include "../aiter-integration/turbo_fp8_data/qwen35_4b_bs256_centroids.h"
@@ -1200,7 +1201,8 @@ static bool df_alloc(const dspark_fast_args * a) {
     const int nsplit = df_vr_scr() ? df_split_cap() : DF_AMAXS;   // legacy: DF_AMAXS splits
     const int srows  = df_vr_scr() ? a->n_blk * a->W : DSPARK_FAST_MAX_T;   // rows this step uses
     if (!s.ready) {
-        if (!df_check(hipStreamCreateWithFlags(&s.st, hipStreamNonBlocking), "stream create")) {
+        // s.st may already exist (dspark_fast_stream_current creates it before the state is ready)
+        if (s.st == nullptr && !df_check(hipStreamCreateWithFlags(&s.st, hipStreamNonBlocking), "stream create")) {
             return false;
         }
         s.E = E; s.ff = ff; s.N = N; s.R = R; s.QD = QD; s.KD = KD;
@@ -1437,6 +1439,66 @@ static ikf_seg df_seg(const void * W, int rows, int K, const float * x, int x_ld
 
 } // namespace
 
+// MAD-LAB DSPARK_SIM_DUMP (debug): shortlist ids (<prefix>.slids) and per-row drafter logits (<prefix>.dft)
+static const char * df_sim_prefix() {
+    static const char * p = getenv("DSPARK_SIM_DUMP");
+    return p && *p ? p : nullptr;
+}
+
+struct DfSimState {
+    bool init = false;
+    int  call = 0;                 // draft calls so far
+    FILE * f  = nullptr;           // <prefix>.dft
+    std::vector<int32_t> ids;      // shortlist index -> token id (host copy of sl_ids)
+    std::vector<float>   fb;       // sl_fold_b (host copy)
+};
+static DfSimState g_df_sim;
+
+// markov position i: logits z = softcap(base[r] + bias[b] + fb) per block b (r = b*W + i), after df_argmax_k(i)
+static void df_sim_dump_markov(const DfState & s, const dspark_fast_args * a, int i, float cap, int call) {
+    const char * pre = df_sim_prefix();
+    DfSimState & g = g_df_sim;
+    const int W = a->W, N = a->N, n_blk = a->n_blk;
+    char path[1024];
+    if (!g.init) {
+        g.init = true;
+        g.ids.resize(N);
+        g.fb.resize(N);
+        (void) hipMemcpy(g.ids.data(), a->sl_ids, sizeof(int32_t) * N, hipMemcpyDeviceToHost);
+        (void) hipMemcpy(g.fb.data(), a->sl_fold_b, sizeof(float) * N, hipMemcpyDeviceToHost);
+        snprintf(path, sizeof(path), "%s.slids", pre);
+        if (FILE * fs = fopen(path, "wb")) {
+            fwrite(g.ids.data(), sizeof(int32_t), N, fs);
+            fclose(fs);
+        }
+        snprintf(path, sizeof(path), "%s.dft", pre);
+        g.f = fopen(path, "ab");
+    }
+    if (g.f == nullptr) {
+        return;
+    }
+    (void) hipStreamSynchronize(s.st);
+    std::vector<float> base(N), bias(N), z(N);
+    for (int b = 0; b < n_blk; ++b) {
+        const int r = b * W + i;
+        int32_t out_id = -1;
+        (void) hipMemcpy(base.data(), s.base + (size_t) r * N, sizeof(float) * N, hipMemcpyDeviceToHost);
+        (void) hipMemcpy(bias.data(), s.bias + (size_t) b * N, sizeof(float) * N, hipMemcpyDeviceToHost);
+        (void) hipMemcpy(&out_id, s.d_out + r, sizeof(int32_t), hipMemcpyDeviceToHost);
+        for (int v = 0; v < N; ++v) {
+            float zv = base[v] + bias[v] + g.fb[v];
+            if (cap > 0.0f) {
+                zv = tanhf(zv * (1.0f / cap)) * cap;
+            }
+            z[v] = zv;
+        }
+        const int32_t hdr[8] = { 0x44465431, call, b, i, a->h_pos != nullptr ? a->h_pos[r] : -1, N, out_id, W };
+        fwrite(hdr, sizeof(int32_t), 8, g.f);
+        fwrite(z.data(), sizeof(float), N, g.f);
+    }
+    fflush(g.f);
+}
+
 extern "C" int dspark_fast_run(const dspark_fast_args * a) {
     const int dv = rfp_dev_slot();
     if (dv < 0) return -1;
@@ -1655,6 +1717,8 @@ extern "C" int dspark_fast_run(const dspark_fast_args * a) {
 
     // markov chain, positions 1..W-1 (sequential)
     const float cap = a->softcap;
+    const bool sim = df_sim_prefix() != nullptr;
+    const int sim_call = sim ? g_df_sim.call++ : -1;
     for (int i = 1; i < W; ++i) {
         ikf_seg jo = df_seg(s.W_sw, DF_JOUT, 2 * R, s.z2, 2 * R, s.J, DF_JOUT, 0, df_ml8_on(), st);
         if (!df_gemv(&jo, 1, n_blk)) { return -10; }
@@ -1663,6 +1727,9 @@ extern "C" int dspark_fast_run(const dspark_fast_args * a) {
         if (!df_gemv(&fo, 1, n_blk)) { return -11; }
         df_argmax_k<<<n_blk, 1024, 0, st>>>(s.base, s.bias, a->sl_fold_b, a->sl_ids, a->markov_w1, W, i, R, N, cap,
                 s.z2, s.d_out, s.margin);
+        if (sim) {
+            df_sim_dump_markov(s, a, i, cap, sim_call);
+        }
     }
 
     // results back
@@ -1684,6 +1751,153 @@ extern "C" int dspark_fast_run(const dspark_fast_args * a) {
     ok = ok && df_check(hipMemcpyAsync(a->h_out_margin, s.margin, sizeof(float) * T, hipMemcpyDeviceToHost, st), "down margin");
     ok = ok && df_check(hipStreamSynchronize(st), "sync");
     return ok ? 0 : -12;
+}
+
+// ---- async draft step (dspark_fast_run_async) ------------------------------------------------------------------------
+// The launch sequence of dspark_fast_run with every per-round input read from d (device). Enqueue only: no upload,
+// no readback, no sync. Same kernels, same order, same stream. Unsupported here: the ml8 shadows (a->kv_ml8), the
+// ATT3 check, the sim dump. The argmax kernels write the result straight into d->out_ids (rows i >= 1; row 0 is
+// never written, as in the sync path).
+static int df_draft_async_enqueue(const dspark_fast_args * a, const dspark_fast_dev_in * d, DfState & s) {
+    const int T  = a->n_blk * a->W;
+    const int W  = a->W;
+    const int E  = a->E, R = a->R, ff = a->ff, N = a->N, nh = a->nh, nkv = a->nkv;
+    const int n_blk = a->n_blk;
+    hipStream_t st = s.st;
+    const float base = a->rope_base;
+    const float scale = a->kq_scale;
+    static const bool att3_on = [] { const char * e = getenv("DSPARK_FAST_ATT3"); return e && atoi(e) != 0; }();
+    static const bool attn_old = [] { const char * e = getenv("DSPARK_FAST_ATTN_OLD"); return e && atoi(e) != 0; }();
+
+    // embed (+ norm of layer 0): anchor rows and the anchor embedding rows come from the device inputs
+    df_embed_k<<<T, DF_BLK, 0, st>>>(d->anchor, a->tok_embd, a->tok_embd_f32, d->tok_rows, a->h_tok_norm ? s.d_tok_norm : a->tok_norm, a->mask_embd,
+            (const float *) a->layer[0].attn_norm, a->markov_w1, s.xres, s.xn, s.z2, W, E, R, a->eps);
+    if (!df_check(hipGetLastError(), "async embed")) {
+        return -4;
+    }
+
+    for (int l = 0; l < a->n_layer; ++l) {
+        const dspark_fast_layer & L = a->layer[l];
+        const int kind = L.is_swa ? 1 : 0;
+        ikf_seg qkv[3] = {
+            df_seg(L.wq, nh * a->hd, E, s.xn, E, s.qb, nh * a->hd, 0, df_ml8_on(), st),
+            df_seg(L.wk, nkv * a->hd, E, s.xn, E, s.kb, nkv * a->hd, 0, df_ml8_on(), st),
+            df_seg(L.wv, nkv * a->hd, E, s.xn, E, s.vb, nkv * a->hd, 0, df_ml8_on(), st),
+        };
+        if (!df_gemv(qkv, 3, T)) { return -5; }
+        df_qkv_prep2_k<<<dim3(T, nh + nkv), DF_HD, 0, st>>>(s.qb, s.kb, s.vb, (const float *) L.q_norm, (const float *) L.k_norm,
+                d->pos, nh, nkv, a->eps, base, s.qr, s.kblk, s.vblk);
+        if (!attn_old && W * (nh / nkv) <= DF_AMAXR && nh % nkv == 0) {
+            // nsplit from the host bound of the max committed count (same clamp as the sync path)
+            const int nt_max = d->nt_max_bound[kind] + W;
+            const int split_cap = df_split_cap();
+            int nsplit = (nt_max + 511) / 512;
+            nsplit = nsplit < 1 ? 1 : nsplit > split_cap ? split_cap : nsplit;
+            const bool use3 = att3_on && W * (nh / nkv) <= 16;
+            const __half * kf16 = L.kv_ml8 ? nullptr : (const __half *) L.k_cache;
+            const __half * vf16 = L.kv_ml8 ? nullptr : (const __half *) L.v_cache;
+            const uint8_t * kc8 = L.kv_ml8 ? (const uint8_t *) L.k_cache : nullptr;
+            const uint8_t * vc8 = L.kv_ml8 ? (const uint8_t *) L.v_cache : nullptr;
+            auto launch_att = [&](bool three) {
+                if (three) {
+                    df_attn3_k<<<dim3(n_blk, nkv, nsplit), DF_BLK, 0, st>>>(s.qr, s.kblk, s.vblk, d->pos,
+                            kf16, vf16, L.cache_row_halves, d->cell[kind],
+                            d->cpos[kind], d->cnt[kind], df_cap_of(a, kind), L.is_swa, a->n_swa, W, nh, nkv, scale, nsplit, s.ao,
+                            s.att_pm, s.att_pl, s.att_pacc, nullptr, nullptr, s.d_lut,
+                            L.kv_ml8, kc8, vc8, L.cache_row_bytes, L.lut_k, L.lut_v);
+                } else {
+                    df_attn2_k<<<dim3(n_blk, nkv, nsplit), DF_BLK, 0, st>>>(s.qr, s.kblk, s.vblk, d->pos,
+                            kf16, vf16, L.cache_row_halves, d->cell[kind],
+                            d->cpos[kind], d->cnt[kind], df_cap_of(a, kind), L.is_swa, a->n_swa, W, nh, nkv, scale, nsplit, s.ao,
+                            s.att_pm, s.att_pl, s.att_pacc, nullptr, nullptr, s.d_lut,
+                            L.kv_ml8, kc8, vc8, L.cache_row_bytes, L.lut_k, L.lut_v);
+                }
+                if (nsplit > 1) {
+                    df_attn2_comb_k<<<T * nh, DF_HD, 0, st>>>(nsplit, s.att_pm, s.att_pl, s.att_pacc, s.ao);
+                }
+            };
+            launch_att(use3);
+        } else {
+            if (L.kv_ml8) { return -30; }   // df_attn_k reads the f16 cache only (no ml8 path)
+            df_attn_k<<<dim3(T, nh), DF_BLK, 0, st>>>(s.qr, s.kblk, s.vblk, d->pos, (const __half *) L.k_cache,
+                    (const __half *) L.v_cache, L.cache_row_halves, d->cell[kind], d->cpos[kind], d->cnt[kind],
+                    df_cap_of(a, kind), L.is_swa, a->n_swa, W, nh, nkv, scale, s.ao);
+        }
+        // wo, residual into xres
+        ikf_seg wo = df_seg(L.wo, E, nh * a->hd, s.ao, nh * a->hd, s.xres, E, 1, df_ml8_on(), st);
+        if (!df_gemv(&wo, 1, T)) { return -6; }
+        // ffn
+        df_rms_k<<<T, DF_BLK, 0, st>>>(s.xres, (const float *) L.ffn_norm, s.xn, E, a->eps);
+        ikf_seg gu[2] = {
+            df_seg(L.ffn_gate, ff, E, s.xn, E, s.g, ff, 0, df_ml8_on(), st),
+            df_seg(L.ffn_up,   ff, E, s.xn, E, s.u, ff, 0, df_ml8_on(), st),
+        };
+        if (!df_gemv(gu, 2, T)) { return -7; }
+        df_silu_mul_k<<<(unsigned) (((int64_t) T * ff + DF_BLK - 1) / DF_BLK), DF_BLK, 0, st>>>(s.g, s.u, s.hh, (int64_t) T * ff);
+        ikf_seg dn = df_seg(L.ffn_down, E, ff, s.hh, ff, s.xres, E, 1, df_ml8_on(), st);
+        if (!df_gemv(&dn, 1, T)) { return -8; }
+        if (l + 1 < a->n_layer) {
+            df_rms_k<<<T, DF_BLK, 0, st>>>(s.xres, (const float *) a->layer[l + 1].attn_norm, s.xn, E, a->eps);
+        }
+    }
+
+    // head: f_rnn rows from the device ring slots
+    df_head_k<<<T, DF_BLK, 0, st>>>(s.xres, a->output_norm, a->ring, d->ring_idx, a->dflare_norm, W, E, a->eps, s.H, s.fpad);
+    ikf_seg head[3] = {
+        df_seg(a->sl_out_w, N, E, s.H, E, s.base, N, 0, df_head_ml8_on(), st),
+        df_seg(s.W_h, DF_JOUT, E, s.H, E, s.PH, DF_JOUT, 0, df_ml8_on(), st),
+        df_seg(s.W_f, DF_JOUT, E, s.fpad, E, s.PF, DF_JOUT, 0, df_ml8_on(), st),
+    };
+    if (!df_gemv(head, 3, T)) { return -9; }
+
+    // markov chain, positions 1..W-1 (sequential), result into the caller's buffer
+    const float cap = a->softcap;
+    for (int i = 1; i < W; ++i) {
+        ikf_seg jo = df_seg(s.W_sw, DF_JOUT, 2 * R, s.z2, 2 * R, s.J, DF_JOUT, 0, df_ml8_on(), st);
+        if (!df_gemv(&jo, 1, n_blk)) { return -10; }
+        df_gate_k<<<n_blk, DF_BLK, 0, st>>>(s.J, a->joint_b, s.PH, s.PF, s.z2, s.lat, W, i, R);
+        ikf_seg fo = df_seg(a->sl_fold_w, N, R, s.lat, R, s.bias, N, 0, df_ml8_on(), st);
+        if (!df_gemv(&fo, 1, n_blk)) { return -11; }
+        df_argmax_k<<<n_blk, 1024, 0, st>>>(s.base, s.bias, a->sl_fold_b, a->sl_ids, a->markov_w1, W, i, R, N, cap,
+                s.z2, d->out_ids, s.margin);
+    }
+    return df_check(hipGetLastError(), "async draft") ? 0 : -12;
+}
+
+extern "C" int dspark_fast_run_async(const dspark_fast_args * a, const dspark_fast_dev_in * d) {
+    // checked before the lock: nothing is enqueued and no event is recorded for these
+    if (a == nullptr || d == nullptr || d->ev_done == nullptr || a->kv_ml8 != 0 ||
+            d->anchor == nullptr || d->tok_rows == nullptr || d->pos == nullptr || d->ring_idx == nullptr ||
+            d->out_ids == nullptr || d->cell[0] == nullptr || d->cell[1] == nullptr || d->cpos[0] == nullptr ||
+            d->cpos[1] == nullptr || d->cnt[0] == nullptr || d->cnt[1] == nullptr) {
+        return -1;
+    }
+    const int dv = rfp_dev_slot();
+    if (dv < 0) return -1;
+    DfCallGuard guard(dv);
+    DfState & s = g_df_dev[dv];
+    if (a->n_blk <= 0 || a->W < 1 || a->n_blk * a->W > DF_T || a->n_layer <= 0 ||
+            a->n_layer > DSPARK_FAST_MAX_LAYERS || a->hd != DF_HD || a->R != 256 || a->E <= 0 || a->N <= 0) {
+        return -1;
+    }
+    // one-time setup (scratch / weights / state; may sync, see dspark-fast.h)
+    if (!df_alloc(a) || !df_repack_joint(a)) {
+        return -2;
+    }
+    if (a->h_tok_norm && !s.tok_norm_up) {
+        // constant weight, uploaded once from pageable host memory (synchronous, first call only)
+        if (!df_check(hipMemcpy(s.d_tok_norm, a->h_tok_norm, sizeof(float) * (size_t) a->E, hipMemcpyHostToDevice), "async tok norm (setup)")) {
+            return -3;
+        }
+        s.tok_norm_up = true;
+    }
+    guard.arm(s.st);   // device order: after the device's last token event, before any drafter launch
+    int rc = (d->ev_wait != nullptr && !df_check(hipStreamWaitEvent(s.st, (hipEvent_t) d->ev_wait, 0), "async wait")) ? -4
+           : df_draft_async_enqueue(a, d, s);
+    if (!df_check(hipEventRecord((hipEvent_t) d->ev_done, s.st), "async done event") && rc == 0) {
+        rc = -5;
+    }
+    return rc;
 }
 
 // ---- DSPARK_FAST_INJ ------------------------------------------------------------------------------------------
@@ -2048,12 +2262,123 @@ extern "C" int dspark_fast_inject_run(const dspark_fast_inj_args * a) {
     return 0;
 }
 
+// ---- async injection (dspark_fast_inject_async): dspark_fast_inject_run with device inputs, enqueue only ----------------
+static int inj_async_enqueue(const dspark_fast_inj_args * a, const dspark_fast_inj_dev_in * d, InjState & s) {
+    const int T = DSPARK_INJ_MAX_T, E = a->E, L = a->n_layer, KD = a->nkv * a->hd, n = a->n;
+    hipStream_t st = s.st;
+    const bool ml8 = a->layer[0].kv_ml8 != 0;
+    InjLayerPtrs lp{};
+    InjKvLayer lk{};
+    InjKvMl8 lm{};
+    ikf_seg segs[2 * DSPARK_FAST_MAX_LAYERS];
+    const bool gemm_ml8 = df_ml8_on();   // no check mode here
+    for (int il = 0; il < L; ++il) {
+        const dspark_fast_inj_layer & ly = a->layer[il];
+        lp.dflare[il] = ly.dflare_norm;
+        lk.k_norm[il] = ly.k_norm;
+        lk.kc[il] = (__half *) ly.k_cache;
+        lk.vc[il] = (__half *) ly.v_cache;
+        lk.rh[il] = ly.cache_row_halves;
+        lk.swa[il] = ly.is_swa;
+        lm.k_norm[il] = ly.k_norm;
+        lm.kc[il] = (uint8_t *) ly.k_cache;
+        lm.vc[il] = (uint8_t *) ly.v_cache;
+        lm.rb[il] = ly.cache_row_bytes;
+        lm.swa[il] = ly.is_swa;
+        lm.lut_k[il] = ly.lut_k;
+        lm.lut_v[il] = ly.lut_v;
+        const float * cx = s.c + (size_t) il * T * E;
+        segs[2 * il]     = df_seg(ly.wk, KD, E, cx, E, s.kcur + (size_t) il * T * KD, KD, 0, gemm_ml8, st);
+        segs[2 * il + 1] = df_seg(ly.wv, KD, E, cx, E, s.vcur + (size_t) il * T * KD, KD, 0, gemm_ml8, st);
+    }
+    // per-token rows / ring slots / cells come from the device inputs; check = 0 (no err writes)
+    inj_mix_k<<<dim3(n, L + 1), DF_BLK, 0, st>>>(a->taps, a->taps_ld, d->rows, a->fuse_w, a->n_taps, L, E, a->eps, lp,
+            s.c, a->ring, d->ring_idx, 0, s.d_err);
+    for (int s0 = 0; s0 < 2 * L; s0 += IKF_MAX_SEG) {
+        const int ns = 2 * L - s0 < IKF_MAX_SEG ? 2 * L - s0 : IKF_MAX_SEG;
+        if (!df_segs_ok(segs + s0, ns) || !ikf_gemv_multi(segs + s0, ns, n, st)) return -5;
+    }
+    if (ml8) {
+        inj_kv_ml8_k<<<dim3(n, L, a->nkv / 2), DF_BLK, 0, st>>>(s.kcur, s.vcur, d->pos, d->cell[0], d->cell[1], a->nkv,
+                a->eps, a->rope_base, lm, 0, s.d_err);
+    } else {
+        inj_kv_k<<<dim3(n, L), DF_HD, 0, st>>>(s.kcur, s.vcur, d->pos, d->cell[0], d->cell[1], a->nkv, a->eps,
+                a->rope_base, lk, 0, s.d_err);
+    }
+    return df_check(hipGetLastError(), "inj async launch") ? 0 : -6;
+}
+
+extern "C" int dspark_fast_inject_async(const dspark_fast_inj_args * a, const dspark_fast_inj_dev_in * d) {
+    // checked before the lock: nothing is enqueued and no event is recorded for these
+    if (a == nullptr || d == nullptr || d->ev_done == nullptr || a->check != 0 || d->rows == nullptr ||
+            d->pos == nullptr || d->cell[0] == nullptr || d->cell[1] == nullptr || d->ring_idx == nullptr) {
+        return -1;
+    }
+    const int dv = rfp_dev_slot();
+    if (dv < 0) return -1;
+    DfCallGuard guard(dv);
+    InjState & s = g_inj_dev[dv];
+    if (a->n <= 0 || a->n > DSPARK_INJ_MAX_T || a->hd != DF_HD || a->n_layer <= 0 ||
+            a->n_layer > DSPARK_FAST_MAX_LAYERS || a->n_taps < 1 || a->n_taps > 8 || a->E <= 0) {
+        return -1;
+    }
+    const int T = DSPARK_INJ_MAX_T, E = a->E, L = a->n_layer, KD = a->nkv * a->hd;
+    if (!s.ready) {   // one-time buffers, exactly as dspark_fast_inject_run (its per-call inputs too: it may run later)
+        bool ok = df_check(hipStreamCreateWithFlags(&s.st, hipStreamNonBlocking), "inj stream");
+        ok = ok && df_malloc(&s.c, (size_t) L * T * E, "inj c");
+        ok = ok && df_malloc(&s.kcur, (size_t) L * T * KD, "inj k");
+        ok = ok && df_malloc(&s.vcur, (size_t) L * T * KD, "inj v");
+        ok = ok && df_malloc(&s.d_rows, (size_t) T, "inj rows");
+        ok = ok && df_malloc(&s.d_pos, (size_t) T, "inj pos");
+        ok = ok && df_malloc(&s.d_cell[0], (size_t) T, "inj cell0");
+        ok = ok && df_malloc(&s.d_cell[1], (size_t) T, "inj cell1");
+        ok = ok && df_malloc(&s.d_ring, (size_t) T, "inj ring");
+        ok = ok && df_malloc(&s.d_err, (size_t) INJ_ERR_WORDS, "inj err");
+        if (!ok) return -2;
+        s.E = E; s.L = L; s.KD = KD; s.ready = true;
+    }
+    if (s.E != E || s.L != L || s.KD != KD) return -3;
+    const bool ml8 = a->layer[0].kv_ml8 != 0;
+    for (int il = 0; il < L; ++il) {
+        if ((a->layer[il].kv_ml8 != 0) != ml8) return -7;
+    }
+    if (ml8 && (a->nkv % 2) != 0) return -8;
+    guard.arm(s.st);   // device order: after the device's last token event, before any drafter launch
+    int rc = (d->ev_wait != nullptr && !df_check(hipStreamWaitEvent(s.st, (hipEvent_t) d->ev_wait, 0), "inj async wait")) ? -4
+           : inj_async_enqueue(a, d, s);
+    if (!df_check(hipEventRecord((hipEvent_t) d->ev_done, s.st), "inj async done event") && rc == 0) {
+        rc = -9;
+    }
+    return rc;
+}
+
+// the drafter stream of the current device (state created on demand; the stream is nonblocking)
+extern "C" void * dspark_fast_stream_current(void) {
+    const int dv = rfp_dev_slot();
+    if (dv < 0) return nullptr;
+    std::lock_guard<std::mutex> lk(g_df_mtx);
+    DfState & s = g_df_dev[dv];
+    if (s.st == nullptr && !df_check(hipStreamCreateWithFlags(&s.st, hipStreamNonBlocking), "stream create")) {
+        return nullptr;
+    }
+    return (void *) s.st;
+}
+
 extern "C" void * dspark_fast_proc_address(const char * name) {
     if (name != nullptr && strcmp(name, "dspark_fast_run") == 0) {
         return (void *) &dspark_fast_run;
     }
     if (name != nullptr && strcmp(name, "dspark_fast_inject_run") == 0) {
         return (void *) &dspark_fast_inject_run;
+    }
+    if (name != nullptr && strcmp(name, "dspark_fast_run_async") == 0) {
+        return (void *) &dspark_fast_run_async;
+    }
+    if (name != nullptr && strcmp(name, "dspark_fast_inject_async") == 0) {
+        return (void *) &dspark_fast_inject_async;
+    }
+    if (name != nullptr && strcmp(name, "dspark_fast_stream_current") == 0) {
+        return (void *) &dspark_fast_stream_current;
     }
     return nullptr;
 }

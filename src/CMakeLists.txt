@@ -84,6 +84,7 @@ set(LLAMA_CORE_SOURCES
     llama-nvfp4-radiance.cpp
     llama-inkling-fast.cpp
     llama-dspark-fast.cpp
+    llama-dflash2-fast.cpp
     llama-pipeline.cpp
     llama-pipeline-gguf.cpp
     llama-weight-pager.cpp

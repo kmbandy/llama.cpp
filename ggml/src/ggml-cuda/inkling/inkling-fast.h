@@ -256,7 +256,9 @@ struct ikf_attn_args {
     const int32_t * ms;                // multi-sequence table (see IKF_MS_T) or null: token t reads cache rows of
                                        // sequence ms[t] (rows ms[t]*cap ..)
     int multi;                         // host: 1 = the batch holds more than one sequence (per-token kernels)
-    int seg_all;                       // host: 1 = every segment has GQA * len <= 16 (IKF_ATT_FUSE: no SKIPFIT launch)
+    int seg_all;                       // host: 1 = every segment has GQA * len <= 16 * seg_nt (IKF_ATT_FUSE: no SKIPFIT launch)
+    int seg_nt;                        // host: query tiles (16 rows each) per kv head of the shard segment kernel, 1..3
+                                       // (ceil(GQA * longest segment / 16)); 0 or 1 = the 16-row kernel. Shard (4 kv heads) only
     const struct ikf_attn_prep_args * prep;   // IKF_ATT_PREPFOLD: this visit's prep (folded into the seg kernel, or run
                                        // by ikf_attn before it); null: none
     int kv_hpb;                        // split entry points only: kv heads per ml8 block, 0 or 2 = the block layout of

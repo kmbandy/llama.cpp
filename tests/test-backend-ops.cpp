@@ -15091,6 +15091,20 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             }
         }
 
+        // Inkling-2-Mini DFlash2 drafter (2026-11-29, page-fault hunt): every ML8_FP8 (K, N) of the drafter graph, draft
+        // block / inject / prefill row counts. Includes the padded 201024-row head and the unaligned 200058-row head.
+        {
+            const std::pair<int64_t, int64_t> kn_pairs[] = {
+                {2304, 4096}, {2304, 1024}, {4096, 2304}, {2304, 6912}, {6912, 2304},
+                {9216, 2304}, {2304, 576}, {2304, 256}, {2304, 201024}, {2304, 200058},
+            };
+            for (int64_t m : {1, 2, 3, 4, 5, 7, 8, 9, 16, 64}) {
+                for (const auto & kn : kn_pairs) {
+                    test_cases.emplace_back(new test_fp8_mul_mat(kn.first, kn.second, m, GGML_TYPE_ML8_FP8));
+                }
+            }
+        }
+
         // ML8_FP8 with N % 16 != 0, N <= 16: the small-N kernel (qwen38-next hc_*_inject is [10240 -> 4])
         for (int64_t m : {1, 3, 6, 64, 3337}) {
             test_cases.emplace_back(new test_fp8_mul_mat(10240, 4, m, GGML_TYPE_ML8_FP8));

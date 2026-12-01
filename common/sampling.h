@@ -71,12 +71,20 @@ struct llama_sampler * common_sampler_get(const struct common_sampler * gsmpl);
 llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_context * ctx, int idx, bool grammar_first = false);
 
 // exact top-k over raw logits: fills out with the same k (id, logit) pairs, in the same order, as
-// llama_token_data_array_partial_sort_inplace on the full vocab array. Returns false if k is out of range (k <= 0 or k > 128 or k >= n)
-bool common_sampler_topk_select(const float * logits, int n, int k, std::vector<llama_token_data> & out);
+// llama_token_data_array_partial_sort_inplace on the full vocab array (with LLAMA_GPU_TOPK>0, its canonical id order
+// for ties). masks: ids carrying a -inf bias, left out. Returns false if k is out of range (k <= 0 or k > 128 or
+// k + n_masks >= n)
+bool common_sampler_topk_select(const float * logits, int n, int k, std::vector<llama_token_data> & out,
+                                const llama_token * masks = nullptr, int n_masks = 0);
 
 // caller-side eligibility for the GPU top-K candidate path (LLAMA_GPU_TOPK); e.g. clear it for decision-label
 // requests. Default: allowed. Only affects the top-k fast path.
 void common_sampler_set_gpu_topk_allowed(struct common_sampler * gsmpl, bool allowed);
+
+// caller-side eligibility for the WP_SAMPLE_FAST_TEMP path (pure temperature, no candidate array). Clear it for any
+// caller that reads common_sampler_get_candidates() after sampling (e.g. draft-model q distributions); the fast path
+// aborts in common_sampler_get_candidates() if it is still in effect. Default: allowed (if eligible at creation).
+void common_sampler_set_fast_temp_allowed(struct common_sampler * gsmpl, bool allowed);
 
 // generalized version of common_sampler_sample
 //

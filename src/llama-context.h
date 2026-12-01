@@ -495,8 +495,22 @@ private:
 
 public:
     llama_token get_argmax_ith(int32_t i);
+    bool        get_gumbel_rows(const int32_t * idx, int32_t n, const float * inv_temp, const uint64_t * keys,
+                                const llama_token * ban, int32_t n_ban, llama_token * out);
+    bool        get_reject_rows(const int32_t * idx, int32_t n, const float * inv_temp, const uint64_t * keys,
+                                const llama_token * excl, const llama_token * ban, int32_t n_ban, float * out);
     float       get_dspark_conf_ith(int32_t i); // DSPARK_PROXY_CONF: -1 when not produced
     int32_t     get_topk_ith(int32_t i, llama_token * ids, float * vals, int32_t n);
+
+    // IKF_CHAIN session (RDNA4_INKLING_FAST): the engine's chain API, false / 0 when there is no engine (see llama.h)
+    bool        chain_begin(const llama_seq_id * seqs, const llama_token * anchors, int32_t n_slots, int32_t width);
+    bool        chain_set_sampling(int32_t slot, float temp, int32_t top_k, float top_p, float min_p, uint64_t seed);
+    bool        chain_step();
+    bool        chain_read(int32_t round, const int32_t ** rec, const int32_t ** btok);
+    int32_t     chain_rounds_left();
+    bool        chain_end(llama_pos * out_n_past, llama_token * out_anchor);
+    int32_t     chain_last_error() const;
+    bool        chain_finish();
 
 private:
 

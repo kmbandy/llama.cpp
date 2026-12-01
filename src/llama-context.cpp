@@ -3679,6 +3679,47 @@ float llama_context::get_dspark_conf_ith(int32_t i) {
     }
 }
 
+bool llama_context::get_gumbel_rows(const int32_t * idx, int32_t n, const float * inv_temp, const uint64_t * keys,
+                                    const llama_token * ban, int32_t n_ban, llama_token * out) {
+    if (!inkling_fast || !inkling_fast->gpu_argmax()) {
+        return false;
+    }
+    try {
+        output_reorder();
+        std::vector<int64_t> rows(n);
+        for (int32_t k = 0; k < n; ++k) {
+            rows[k] = output_resolve_row(idx[k]);
+        }
+        std::vector<int32_t> ids(n);
+        if (!inkling_fast->gumbel_rows(rows.data(), n, inv_temp, keys, ban, n_ban, ids.data())) {
+            return false;
+        }
+        for (int32_t k = 0; k < n; ++k) {
+            out[k] = (llama_token) ids[k];
+        }
+        return true;
+    } catch (const std::exception &) {
+        return false;
+    }
+}
+
+bool llama_context::get_reject_rows(const int32_t * idx, int32_t n, const float * inv_temp, const uint64_t * keys,
+                                    const llama_token * excl, const llama_token * ban, int32_t n_ban, float * out) {
+    if (!inkling_fast || !inkling_fast->gpu_argmax()) {
+        return false;
+    }
+    try {
+        output_reorder();
+        std::vector<int64_t> rows(n);
+        for (int32_t k = 0; k < n; ++k) {
+            rows[k] = output_resolve_row(idx[k]);
+        }
+        return inkling_fast->reject_rows(rows.data(), n, inv_temp, keys, excl, ban, n_ban, out);
+    } catch (const std::exception &) {
+        return false;
+    }
+}
+
 llama_token llama_context::get_argmax_ith(int32_t i) {
     // RDNA4_INKLING_FAST (IKF_GPU_ARGMAX): the engine's greedy id of this output row. NULL (not produced) sends the caller
     // to the logits, which the engine copies on request.
@@ -11375,6 +11416,132 @@ llama_token llama_get_argmax_ith(llama_context * ctx, int32_t i) {
     ctx->synchronize();
 
     return ctx->get_argmax_ith(i);
+}
+
+// IKF_CHAIN session: the engine's chain API (see llama.h)
+bool llama_context::chain_begin(const llama_seq_id * seqs, const llama_token * anchors, int32_t n_slots, int32_t width) {
+    if (!inkling_fast || seqs == nullptr || n_slots <= 0) {
+        return false;
+    }
+    // the engine applies a memory seq_rm (the server's rollback after accept) lazily at its next decode: take each
+    // sequence to the memory's committed length first, so the chain starts at the committed position
+    for (int32_t i = 0; i < n_slots; ++i) {
+        const llama_pos len = memory ? std::max<llama_pos>(0, memory->seq_pos_max(seqs[i]) + 1) : 0;
+        if (!inkling_fast->sync_to(seqs[i], len)) {
+            LLAMA_LOG_WARN("%s: sequence %d cannot take length %d (engine at %d)\n", __func__, (int) seqs[i], (int) len,
+                           (int) inkling_fast->n_past(seqs[i]));
+            return false;
+        }
+    }
+    return inkling_fast->chain_begin(seqs, anchors, n_slots, width);
+}
+
+bool llama_context::chain_set_sampling(int32_t slot, float temp, int32_t top_k, float top_p, float min_p, uint64_t seed) {
+    return inkling_fast && inkling_fast->chain_set_sampling((int) slot, temp, (int) top_k, top_p, min_p, seed);
+}
+
+bool llama_context::chain_step() {
+    return inkling_fast && inkling_fast->chain_step();
+}
+
+bool llama_context::chain_read(int32_t round, const int32_t ** rec, const int32_t ** btok) {
+    return inkling_fast && inkling_fast->chain_read(round, rec, btok);
+}
+
+int32_t llama_context::chain_rounds_left() {
+    return inkling_fast ? inkling_fast->chain_rounds_left() : 0;
+}
+
+bool llama_context::chain_end(llama_pos * out_n_past, llama_token * out_anchor) {
+    if (!inkling_fast) {
+        return false;
+    }
+    const int64_t t0 = ggml_time_us();
+    bool ok = inkling_fast->chain_end(out_n_past, out_anchor);
+    const int64_t t1 = ggml_time_us();
+    // the chain writes no ggml cells: every sequence's cell metadata follows the engine's committed length
+    // append only the session's positions: the memory still holds every sequence up to where the session began (a sequence
+    // the session did not touch is unchanged and skipped)
+    for (int sq = 0; sq < inkling_fast->n_seq(); ++sq) {
+        const llama_pos have = memory ? memory->seq_pos_max(sq) + 1 : 0;
+        if (have == inkling_fast->n_past(sq)) continue;
+        bool r = have > 0 && have < inkling_fast->n_past(sq) &&
+                 inkling_fast->sync_memory_append(memory.get(), model.vocab, cparams.n_batch, cparams.n_ubatch,
+                                                  model.hparams.n_pos_per_embd(), sq, have);
+        if (!r) {
+            r = inkling_fast->sync_memory(memory.get(), model.vocab, cparams.n_batch, cparams.n_ubatch,
+                                          model.hparams.n_pos_per_embd(), sq);
+        }
+        ok = r && ok;
+    }
+    LLAMA_LOG_WARN("%s: engine chain_end %.1f ms, memory sync of %d sequences %.1f ms\n", __func__, (t1 - t0) / 1e3,
+                   inkling_fast->n_seq(), (ggml_time_us() - t1) / 1e3);
+    // as decode(): the previous call's outputs are no longer readable
+    inkling_fast->begin_decode();
+    wp_lazy_logits.pending = false;
+    wp_argmax_valid        = false;
+    wp_topk_valid          = false;
+    return ok;
+}
+
+int32_t llama_context::chain_last_error() const {
+    return inkling_fast ? inkling_fast->chain_last_error() : -1;
+}
+
+bool llama_context::chain_finish() {
+    return inkling_fast && inkling_fast->chain_finish();
+}
+
+bool llama_chain_begin(llama_context * ctx, const llama_seq_id * seqs, const llama_token * anchors, int32_t n_slots, int32_t width) {
+    return ctx->chain_begin(seqs, anchors, n_slots, width);
+}
+
+bool llama_chain_set_sampling(llama_context * ctx, int32_t slot, float temp, int32_t top_k, float top_p, float min_p, uint64_t seed) {
+    return ctx->chain_set_sampling(slot, temp, top_k, top_p, min_p, seed);
+}
+
+bool llama_chain_step(llama_context * ctx) {
+    return ctx->chain_step();
+}
+
+bool llama_chain_read(llama_context * ctx, int32_t round, const int32_t ** rec, const int32_t ** btok) {
+    return ctx->chain_read(round, rec, btok);
+}
+
+int32_t llama_chain_rounds_left(llama_context * ctx) {
+    return ctx->chain_rounds_left();
+}
+
+bool llama_chain_end(llama_context * ctx, llama_pos * out_n_past, llama_token * out_anchor) {
+    return ctx->chain_end(out_n_past, out_anchor);
+}
+
+int32_t llama_chain_last_error(llama_context * ctx) {
+    return ctx->chain_last_error();
+}
+
+bool llama_chain_finish(llama_context * ctx) {
+    return ctx->chain_finish();
+}
+
+int32_t llama_sample_gumbel_rows(llama_context * ctx, const int32_t * idx, int32_t n, const float * inv_temp, const uint64_t * keys,
+                                 const llama_token * ban, int32_t n_ban, llama_token * out) {
+    if (n <= 0 || n_ban < 0) {
+        return 0;
+    }
+    ctx->synchronize();
+
+    return ctx->get_gumbel_rows(idx, n, inv_temp, keys, ban, n_ban, out) ? n : 0;
+}
+
+int32_t llama_sample_reject_rows(llama_context * ctx, const int32_t * idx, int32_t n, const float * inv_temp, const uint64_t * keys,
+                                 const llama_token * excl, const llama_token * ban, int32_t n_ban, float * out) {
+    if (n <= 0 || n_ban < 0) {
+        return 0;
+    }
+    ctx->synchronize();
+
+    return ctx->get_reject_rows(idx, n, inv_temp, keys, excl, ban, n_ban, out) ? n : 0;
 }
 
 float llama_get_dspark_conf_ith(llama_context * ctx, int32_t i) {

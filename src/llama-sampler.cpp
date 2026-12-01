@@ -1433,6 +1433,28 @@ struct llama_sampler * llama_sampler_init_dist(uint32_t seed) {
     );
 }
 
+bool llama_sampler_chain_dist_uniform(struct llama_sampler * chain, double * out) {
+    if (chain == nullptr || out == nullptr || chain->iface != &llama_sampler_chain_i) {
+        return false;
+    }
+
+    auto * cctx = (llama_sampler_chain *) chain->ctx;
+    if (cctx->is_init || cctx->samplers.empty()) {
+        return false;
+    }
+
+    struct llama_sampler * last = cctx->samplers.back().ptr;
+    if (last == nullptr || last->iface != &llama_sampler_dist_i) {
+        return false;
+    }
+
+    // same draw as llama_sampler_dist_apply() performs before it reads any logit
+    auto * dctx = (llama_sampler_dist *) last->ctx;
+    std::uniform_real_distribution<double> dist(0.0f, 1.0f);
+    *out = dist(dctx->rng);
+    return true;
+}
+
 void llama_sampler_backend_begin(llama_sampler * sampler) {
     GGML_ASSERT(sampler != nullptr);
 

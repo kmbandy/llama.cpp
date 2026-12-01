@@ -26,6 +26,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <stdlib.h>
+#include <string.h>
 
 #include "ik-wire.cuh"
 #include "../allreduce-ml8.cuh"
@@ -979,8 +980,118 @@ __device__ __forceinline__ void ikf_ml4_decode_sum_lds(const ik_wire_unit * A, c
         for (int i = 0; i < 32; ++i) o[i] = __fadd_rn(va[i], vb[i]);
     }
 }
+// ---- IKF_TP_DECW=2: 8-bit wire (decode exchanges, T <= 32). Job j (192 values = 6 groups of 32): payload bytes [0, 12) = the 6
+// fp16 scales (group b at bytes 2b, 2b+1; scale = absmax / 448, rounded to fp16), [12, 204) = the 6 x 32 e4m3 codes (group b at
+// 12 + 32 b + i). 204 payload bytes in 14 units of 15 (bytes 204..209 zero) + the 8-bit seq in the top byte of word 3, as the
+// other wires: 224 B per 192 values = 1.167 B per value. Decode: out = dec(A) + dec(B) (__fadd_rn, operand order as ml8_4).
+constexpr int kF8U = 14, kF8JB = kF8U * 15;
+// e4m3 (1-4-3, bias 7, no inf, max 448 = 0x7e): round-to-nearest-even, saturating; software, no builtin
+__device__ __forceinline__ uint8_t ikf_e4m3_enc(float x) {
+    const uint32_t sign = (__float_as_uint(x) >> 24) & 0x80u;
+    const float a = fabsf(x);
+    if (!(a > 0.0f)) return (uint8_t) sign;                  // +-0 and NaN
+    if (a >= 448.0f) return (uint8_t) (sign | 0x7eu);        // saturate (also inf)
+    const uint32_t ua = __float_as_uint(a);
+    const int E = (int) (ua >> 23) - 120;                    // e4m3 exponent field (fp32 bias 127 -> e4m3 bias 7)
+    if (E >= 1) {
+        const uint32_t m = ua & 0x7fffffu, rem = m & 0xfffffu;
+        uint32_t c = ((uint32_t) E << 3) | (m >> 20);
+        if (rem > 0x80000u || (rem == 0x80000u && (c & 1u))) ++c;   // RNE; a mantissa carry rolls into the exponent
+        return (uint8_t) (sign | (c > 0x7eu ? 0x7eu : c));
+    }
+    // subnormal: unit 2^-9; q = 0..8 (8 is the code of 2^-6, the smallest normal)
+    return (uint8_t) (sign | (uint32_t) rintf(a * 512.0f));
+}
+__device__ __forceinline__ float ikf_e4m3_dec(uint32_t c) {
+    const uint32_t E = (c >> 3) & 15u, m = c & 7u;
+    const float v = E == 0 ? (float) m * (1.0f / 512.0f) : __uint_as_float(((E + 120u) << 23) | (m << 20));
+    return (c & 0x80u) ? -v : v;
+}
+// stage (LDS, >= nj * kF8JB bytes, = lv) holds each job's 204-byte payload; then 14 units per job with the seq byte
+__device__ __forceinline__ void ikf_f8_encode_range(const float * __restrict__ P, ik_wire_unit * S, int j0, int j1, unsigned seq8,
+                                                    uint8_t * stage, const float * __restrict__ dn, int k, int D) {
+    const int nj = j1 - j0;
+    for (int b = (int) threadIdx.x; b < nj * 6; b += (int) blockDim.x) {
+        const int jj = b / 6, jb = b % 6, j = j0 + jj;
+        float v[32];
+        if (dn) {
+            const int t = (192 * j) / D, col = (192 * j) % D + 32 * jb;
+#pragma unroll
+            for (int i = 0; i < 32; ++i) v[i] = 0.f;
+            for (int s_ = 0; s_ < k; ++s_) {
+                const float * r = dn + (size_t) (t * k + s_) * D + col;
+#pragma unroll
+                for (int i = 0; i < 32; ++i) v[i] += r[i];
+            }
+        } else {
+            const float * r = P + 192 * j + 32 * jb;
+#pragma unroll
+            for (int i = 0; i < 32; ++i) v[i] = r[i];
+        }
+        float amax = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 32; ++i) amax = fmaxf(amax, fabsf(v[i]));
+        const __half hs = __float2half(fminf(amax * (1.0f / 448.0f), 65504.0f));
+        const float d = __half2float(hs);
+        const float rd = d > 0.0f ? 1.0f / d : 0.0f;
+        uint8_t * st = stage + kF8JB * jj;
+        const uint16_t hb = __half_as_ushort(hs);
+        st[2 * jb] = (uint8_t) (hb & 0xffu);
+        st[2 * jb + 1] = (uint8_t) (hb >> 8);
+#pragma unroll
+        for (int i = 0; i < 32; ++i) st[12 + 32 * jb + i] = ikf_e4m3_enc(v[i] * rd);
+        if (jb == 0) for (int i = 204; i < kF8JB; ++i) st[i] = 0;
+    }
+    __syncthreads();
+    for (int it = (int) threadIdx.x; it < nj * kF8U; it += (int) blockDim.x) {
+        const int jj = it / kF8U, u = it % kF8U, j = j0 + jj;
+        const uint8_t * st = stage + kF8JB * jj + 15 * u;
+        uint32_t w[4];
+#pragma unroll
+        for (int q = 0; q < 4; ++q) {
+            uint32_t x = 0;
+#pragma unroll
+            for (int bb = 0; bb < 4; ++bb) {
+                const int n = 4 * q + bb;
+                if (n < 15) x |= (uint32_t) st[n] << (8 * bb);
+            }
+            w[q] = x;
+        }
+        w[3] |= (seq8 & 0xffu) << 24;
+        *(ik_wire_v4u *) (S + kF8U * j + u) = (ik_wire_v4u) { w[0], w[1], w[2], w[3] };
+    }
+}
+// 32 values of group b of job j: dec(code) * scale. Scale word = unit 0 (bytes 0..11); codes = payload bytes 12 + 32 b + i,
+// which lie in units ub .. ub + 3 (ub = n0 / 15; the clamp only touches units that hold no code of this group).
+__device__ __forceinline__ void ikf_f8_dec_group(const ik_wire_unit * U, int j, int b, float * v) {
+    const ik_wire_v4u s = ik_wire_load(U + kF8U * j);
+    const uint32_t hb = ikf_wbyte(s, 2 * b) | (ikf_wbyte(s, 2 * b + 1) << 8);
+    const float d = __half2float(__ushort_as_half((uint16_t) hb));
+    const int n0 = 12 + 32 * b, ub = n0 / 15;
+    ik_wire_v4u w[4];
+#pragma unroll
+    for (int q = 0; q < 4; ++q) w[q] = ik_wire_load(U + kF8U * j + min(ub + q, kF8U - 1));
+#pragma unroll
+    for (int i = 0; i < 32; ++i) {
+        const int n = n0 + i, ui = n / 15 - ub, bi = n % 15;
+        const uint32_t c = ikf_wbyte(ui == 0 ? w[0] : ui == 1 ? w[1] : ui == 2 ? w[2] : w[3], bi);
+        v[i] = ikf_e4m3_dec(c) * d;
+    }
+}
+// out[192 j + ...] = dec(A) + dec(B) for jobs [j0, j1): one thread per (job, 32-value group), as ikf_ml4_decode_sum
+__device__ __forceinline__ void ikf_f8_decode_sum(const ik_wire_unit * A, const ik_wire_unit * B, float * __restrict__ out, int j0, int j1) {
+    for (int it = (int) threadIdx.x; it < (j1 - j0) * 6; it += (int) blockDim.x) {
+        const int j = j0 + it / 6, b = it % 6;
+        float va[32], vb[32];
+        ikf_f8_dec_group(A, j, b, va);
+        ikf_f8_dec_group(B, j, b, vb);
+        float * o = out + 192 * j + 32 * b;
+#pragma unroll
+        for (int i = 0; i < 32; ++i) o[i] = __fadd_rn(va[i], vb[i]);
+    }
+}
 // device 0 (packed): as ikf_tp_xchg0_v2_kernel
-template <int CODEC>
+template <int CODEC, bool FB = false>
 __global__ void __launch_bounds__(256) ikf_tp_xchg0_pk_kernel(float * P, ik_wire_unit * S, const ik_wire_unit * M, float * out, int T,
                                                               int D, const unsigned * base, unsigned e, unsigned * err,
                                                               unsigned long long * xph, const float * dn, int k) {
@@ -993,11 +1104,19 @@ __global__ void __launch_bounds__(256) ikf_tp_xchg0_pk_kernel(float * P, ik_wire
     const unsigned seq8 = (base[0] >> 7) & 0xffu;
     const int J = T * (D / 192);
     const int j0 = (int) blockIdx.x * J / (int) gridDim.x, j1 = ((int) blockIdx.x + 1) * J / (int) gridDim.x;
-    constexpr unsigned UJ = CODEC == 1 ? (unsigned) kML4U : (unsigned) kPkU;
+    constexpr unsigned UJ = CODEC == 1 ? (unsigned) kML4U : CODEC == 2 ? (unsigned) kF8U : (unsigned) kPkU;
     const unsigned u0 = UJ * (unsigned) j0, nu = UJ * (unsigned) (j1 - j0);
     if constexpr (CODEC == 1) ikf_ml4_encode_range(P, S, j0, j1, seq8, (uint8_t *) lv, dn, k, D);
+    else if constexpr (CODEC == 2) ikf_f8_encode_range(P, S, j0, j1, seq8, (uint8_t *) lv, dn, k, D);
     else ikf_pk_encode_range(P, S, j0, j1, seq8, sc, rid, lv, dn, k, D);
-    __threadfence_system();   // device 0's units are read by device 1 over the link
+    if constexpr (FB) {
+        // prefill idiom (ikf_tp_pp_enc_kernel): every thread's stores to agent scope, barrier, one system release by thread 0
+        __threadfence();
+        __syncthreads();
+        if (threadIdx.x == 0) __threadfence_system();   // device 0's units are read by device 1 over the link
+    } else {
+        __threadfence_system();   // device 0's units are read by device 1 over the link
+    }
     __syncthreads();
     ikf_tp_stamp(xph, e, 1);
     ik_wire_v4u v[kTpMaxU];
@@ -1005,12 +1124,13 @@ __global__ void __launch_bounds__(256) ikf_tp_xchg0_pk_kernel(float * P, ik_wire
     if (__syncthreads_and(ok ? 1 : 0) == 0) return;
     ikf_tp_stamp(xph, e, 3);
     if constexpr (CODEC == 1) ikf_ml4_decode_sum(S, M, out, j0, j1);
+    else if constexpr (CODEC == 2) ikf_f8_decode_sum(S, M, out, j0, j1);
     else ikf_pk_decode_sum(S, M, out, j0, j1, dsa, dsb);
     __syncthreads();
     ikf_tp_stamp(xph, e, 5);
 }
 // device 1 (packed): as ikf_tp_xchg1_v2_kernel (encode, push half + poll half, decode)
-template <int CODEC>
+template <int CODEC, bool FB = false>
 __global__ void __launch_bounds__(256) ikf_tp_xchg1_pk_kernel(float * P, ik_wire_unit * S1, ik_wire_unit * M0, const ik_wire_unit * S0,
                                                               ik_wire_unit * R0, float * out, int T, int D, const unsigned * base,
                                                               unsigned e, unsigned * err, unsigned long long * xph, const float * dn,
@@ -1024,9 +1144,10 @@ __global__ void __launch_bounds__(256) ikf_tp_xchg1_pk_kernel(float * P, ik_wire
     const unsigned seq8 = (base[0] >> 7) & 0xffu;
     const int J = T * (D / 192);
     const int j0 = (int) blockIdx.x * J / (int) gridDim.x, j1 = ((int) blockIdx.x + 1) * J / (int) gridDim.x;
-    constexpr unsigned UJ = CODEC == 1 ? (unsigned) kML4U : (unsigned) kPkU;
+    constexpr unsigned UJ = CODEC == 1 ? (unsigned) kML4U : CODEC == 2 ? (unsigned) kF8U : (unsigned) kPkU;
     const unsigned u0 = UJ * (unsigned) j0, nu = UJ * (unsigned) (j1 - j0);
     if constexpr (CODEC == 1) ikf_ml4_encode_range(P, S1, j0, j1, seq8, (uint8_t *) lv, dn, k, D);
+    else if constexpr (CODEC == 2) ikf_f8_encode_range(P, S1, j0, j1, seq8, (uint8_t *) lv, dn, k, D);
     else ikf_pk_encode_range(P, S1, j0, j1, seq8, sc, rid, lv, dn, k, D);
     __syncthreads();
     ikf_tp_stamp(xph, e, 1);
@@ -1040,7 +1161,16 @@ __global__ void __launch_bounds__(256) ikf_tp_xchg1_pk_kernel(float * P, ik_wire
     const int ord = xord == 1 ? ((e & 1u) ? 0 : 1) : xord == 2 ? ((e & 1u) ? 2 : 1) : 0;
     auto push = [&](unsigned first, unsigned stride) {
         for (unsigned u = u0 + first; u < u0 + nu; u += stride) ((ik_wire_v4u *) M0)[u] = ((const ik_wire_v4u *) S1)[u];
-        __threadfence_system();
+        if constexpr (FB) {
+            // Each unit's seq tag validates it on the poll side, so ordering needs no system fence. Writing the stores out
+            // to M0 is still needed (M0 memory type not verified): one system fence per wave, not per thread. No barrier here
+            // (push runs in a divergent branch for ord 0).
+            __threadfence();
+            __builtin_amdgcn_wave_barrier();
+            if ((threadIdx.x & (warpSize - 1)) == 0) __threadfence_system();
+        } else {
+            __threadfence_system();
+        }
     };
     auto pull = [&](unsigned first, unsigned stride) -> bool {
         ik_wire_v4u v[kTpMaxU];
@@ -1072,6 +1202,7 @@ __global__ void __launch_bounds__(256) ikf_tp_xchg1_pk_kernel(float * P, ik_wire
     ikf_tp_stamp(xph, e, 3);
     ikf_tp_stamp(xph, e, 4);
     if constexpr (CODEC == 1) ikf_ml4_decode_sum(R0, S1, out, j0, j1);
+    else if constexpr (CODEC == 2) ikf_f8_decode_sum(R0, S1, out, j0, j1);
     else ikf_pk_decode_sum(R0, S1, out, j0, j1, dsa, dsb);
     __syncthreads();
     ikf_tp_stamp(xph, e, 5);
@@ -1366,7 +1497,11 @@ static int ikf_tp_pf_codec(int T) {
         const char * a = getenv("IKF_TP2_PF"), * b = getenv("IKF_TP_PFW");
         return a && atoi(a) == 1 && !(b && atoi(b) == 0);
     }();
-    return (on && T > 32) ? 1 : 0;
+    // IKF_TP_DECW=1: ml8_4 wire for decode exchanges too (fewer link bytes; lossy, A/B only); =2: 8-bit e4m3 wire (codec 2) for
+    // decode exchanges (T <= 32). Prefill (T > 32) ignores =2.
+    static const int decw = [] { const char * v = getenv("IKF_TP_DECW"); return v ? atoi(v) : 0; }();
+    if (T <= 32 && decw == 2) return 2;
+    return (on && T > 32) || decw == 1 ? 1 : 0;
 }
 static int ikf_tp_xchg_impl(int role, const float * P, void * s_own, void * m_buf, const void * peer_s0, void * r0, float * dA,
                             float * dB, float * out, int T, int D, const unsigned * base, unsigned e, unsigned * err, int nblk,
@@ -1391,9 +1526,18 @@ extern "C" int ikf_tp_xchg_moe(int role, const float * P, void * s_own, void * m
     }
     return ikf_tp_xchg_impl(role, P, s_own, m_buf, peer_s0, r0, dA, dB, out, T, D, base, e, err, nblk, xph, st, nullptr, 0, codec);
 }
+// IKF_PAD_K=n0:n1 (test only): n empty kernels before every decode exchange of role 0 / role 1 (dispatch-cost probe)
+__global__ void ikf_pad_empty_k(int x) { if (x == 12345 && threadIdx.x == 9999) asm volatile(""); }
+static void ikf_pad_launch(int role, int T, hipStream_t st) {
+    static const int np[2] = { [] { const char * v = getenv("IKF_PAD_K"); return v ? atoi(v) : 0; }(),
+                               [] { const char * v = getenv("IKF_PAD_K"); const char * c = v ? strchr(v, ':') : nullptr; return c ? atoi(c + 1) : 0; }() };
+    if (T > 32) return;
+    for (int i = 0; i < np[role & 1]; ++i) hipLaunchKernelGGL(ikf_pad_empty_k, dim3(1), dim3(64), 0, st, i);
+}
 static int ikf_tp_xchg_impl(int role, const float * P, void * s_own, void * m_buf, const void * peer_s0, void * r0, float * dA,
                             float * dB, float * out, int T, int D, const unsigned * base, unsigned e, unsigned * err, int nblk,
                             unsigned long long * xph, hipStream_t st, const float * dn, int k, int codec) {
+    ikf_pad_launch(role, T, st);
     if (!P || !s_own || !m_buf || !dA || !dB || !out || !base || !err || T < 1 || D < 192 || D % 192 != 0 || nblk < 1 ||
         nblk > 4096 || (role != 0 && role != 1) || (role == 1 && (!peer_s0 || !r0))) {
         return -1;
@@ -1407,24 +1551,63 @@ static int ikf_tp_xchg_impl(int role, const float * P, void * s_own, void * m_bu
     }();
     if (pk && !xv1) {   // packed wire: 20 units per job
         if ((J + nblk - 1) / nblk > kTpMaxJobs) return -1;
+        // IKF_TP_DFENCE=1: FB=true variants (one system fence per block / per pushing wave, see the kernels)
+        static const bool dfence = [] { const char * v = getenv("IKF_TP_DFENCE"); return v && atoi(v) == 1; }();
+        // kernel names are parenthesized: the template argument list has a comma (hipLaunchKernelGGL macro)
         if (role == 0) {
-            if (codec == 1)
-                hipLaunchKernelGGL(ikf_tp_xchg0_pk_kernel<1>, dim3((unsigned) nblk), dim3(256), 0, st, (float *) P, (ik_wire_unit *) s_own,
-                                   (const ik_wire_unit *) m_buf, out, T, D, base, e, err, xph, dn, k);
-            else
-                hipLaunchKernelGGL(ikf_tp_xchg0_pk_kernel<0>, dim3((unsigned) nblk), dim3(256), 0, st, (float *) P, (ik_wire_unit *) s_own,
-                                   (const ik_wire_unit *) m_buf, out, T, D, base, e, err, xph, dn, k);
+            if (codec == 2) {
+                if (dfence)
+                    hipLaunchKernelGGL((ikf_tp_xchg0_pk_kernel<2, true>), dim3((unsigned) nblk), dim3(256), 0, st, (float *) P, (ik_wire_unit *) s_own,
+                                       (const ik_wire_unit *) m_buf, out, T, D, base, e, err, xph, dn, k);
+                else
+                    hipLaunchKernelGGL((ikf_tp_xchg0_pk_kernel<2, false>), dim3((unsigned) nblk), dim3(256), 0, st, (float *) P, (ik_wire_unit *) s_own,
+                                       (const ik_wire_unit *) m_buf, out, T, D, base, e, err, xph, dn, k);
+            } else if (codec == 1) {
+                if (dfence)
+                    hipLaunchKernelGGL((ikf_tp_xchg0_pk_kernel<1, true>), dim3((unsigned) nblk), dim3(256), 0, st, (float *) P, (ik_wire_unit *) s_own,
+                                       (const ik_wire_unit *) m_buf, out, T, D, base, e, err, xph, dn, k);
+                else
+                    hipLaunchKernelGGL((ikf_tp_xchg0_pk_kernel<1, false>), dim3((unsigned) nblk), dim3(256), 0, st, (float *) P, (ik_wire_unit *) s_own,
+                                       (const ik_wire_unit *) m_buf, out, T, D, base, e, err, xph, dn, k);
+            } else {
+                if (dfence)
+                    hipLaunchKernelGGL((ikf_tp_xchg0_pk_kernel<0, true>), dim3((unsigned) nblk), dim3(256), 0, st, (float *) P, (ik_wire_unit *) s_own,
+                                       (const ik_wire_unit *) m_buf, out, T, D, base, e, err, xph, dn, k);
+                else
+                    hipLaunchKernelGGL((ikf_tp_xchg0_pk_kernel<0, false>), dim3((unsigned) nblk), dim3(256), 0, st, (float *) P, (ik_wire_unit *) s_own,
+                                       (const ik_wire_unit *) m_buf, out, T, D, base, e, err, xph, dn, k);
+            }
         } else {
             static const int xord = [] { const char * v = getenv("IKF_TP_XORD"); const int x = v ? atoi(v) : 0; return x == 1 || x == 2 ? x : 0; }();
             if ((25u * (unsigned) ((J + nblk - 1) / nblk)) > 256u * kTpMaxU) return -1;
-            if (codec == 1)
-                hipLaunchKernelGGL(ikf_tp_xchg1_pk_kernel<1>, dim3((unsigned) nblk), dim3(256), 0, st, (float *) P, (ik_wire_unit *) s_own,
-                                   (ik_wire_unit *) m_buf, (const ik_wire_unit *) peer_s0, (ik_wire_unit *) r0, out, T, D, base, e,
-                                   err, xph, dn, k, xord);
-            else
-                hipLaunchKernelGGL(ikf_tp_xchg1_pk_kernel<0>, dim3((unsigned) nblk), dim3(256), 0, st, (float *) P, (ik_wire_unit *) s_own,
-                                   (ik_wire_unit *) m_buf, (const ik_wire_unit *) peer_s0, (ik_wire_unit *) r0, out, T, D, base, e,
-                                   err, xph, dn, k, xord);
+            if (codec == 2) {
+                if (dfence)
+                    hipLaunchKernelGGL((ikf_tp_xchg1_pk_kernel<2, true>), dim3((unsigned) nblk), dim3(256), 0, st, (float *) P, (ik_wire_unit *) s_own,
+                                       (ik_wire_unit *) m_buf, (const ik_wire_unit *) peer_s0, (ik_wire_unit *) r0, out, T, D, base, e,
+                                       err, xph, dn, k, xord);
+                else
+                    hipLaunchKernelGGL((ikf_tp_xchg1_pk_kernel<2, false>), dim3((unsigned) nblk), dim3(256), 0, st, (float *) P, (ik_wire_unit *) s_own,
+                                       (ik_wire_unit *) m_buf, (const ik_wire_unit *) peer_s0, (ik_wire_unit *) r0, out, T, D, base, e,
+                                       err, xph, dn, k, xord);
+            } else if (codec == 1) {
+                if (dfence)
+                    hipLaunchKernelGGL((ikf_tp_xchg1_pk_kernel<1, true>), dim3((unsigned) nblk), dim3(256), 0, st, (float *) P, (ik_wire_unit *) s_own,
+                                       (ik_wire_unit *) m_buf, (const ik_wire_unit *) peer_s0, (ik_wire_unit *) r0, out, T, D, base, e,
+                                       err, xph, dn, k, xord);
+                else
+                    hipLaunchKernelGGL((ikf_tp_xchg1_pk_kernel<1, false>), dim3((unsigned) nblk), dim3(256), 0, st, (float *) P, (ik_wire_unit *) s_own,
+                                       (ik_wire_unit *) m_buf, (const ik_wire_unit *) peer_s0, (ik_wire_unit *) r0, out, T, D, base, e,
+                                       err, xph, dn, k, xord);
+            } else {
+                if (dfence)
+                    hipLaunchKernelGGL((ikf_tp_xchg1_pk_kernel<0, true>), dim3((unsigned) nblk), dim3(256), 0, st, (float *) P, (ik_wire_unit *) s_own,
+                                       (ik_wire_unit *) m_buf, (const ik_wire_unit *) peer_s0, (ik_wire_unit *) r0, out, T, D, base, e,
+                                       err, xph, dn, k, xord);
+                else
+                    hipLaunchKernelGGL((ikf_tp_xchg1_pk_kernel<0, false>), dim3((unsigned) nblk), dim3(256), 0, st, (float *) P, (ik_wire_unit *) s_own,
+                                       (ik_wire_unit *) m_buf, (const ik_wire_unit *) peer_s0, (ik_wire_unit *) r0, out, T, D, base, e,
+                                       err, xph, dn, k, xord);
+            }
         }
         return hipGetLastError() == hipSuccess ? 0 : -1;
     }

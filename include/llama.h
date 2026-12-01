@@ -1472,11 +1472,68 @@ extern "C" {
     // first index on ties). LLAMA_TOKEN_NULL when not available for this output.
     LLAMA_API llama_token llama_get_argmax_ith(struct llama_context * ctx, int32_t i);
 
+    // WP_SAMPLE_GPU_GUMBEL: exact temperature sample of output rows idx[k] (temperature 1/inv_temp[k], stream key keys[k],
+    // banned ids never win). Writes out[k]; returns n on success, 0 when not available (the caller samples on the host)
+    LLAMA_API int32_t llama_sample_gumbel_rows(struct llama_context * ctx, const int32_t * idx, int32_t n, const float * inv_temp,
+                                               const uint64_t * keys, const llama_token * ban, int32_t n_ban, llama_token * out);
+
+    // WP_SAMPLE_FAST_TEMP=3 rejection verify: for output rows idx[k] (temperature 1/inv_temp[k], stream key keys[k]) writes
+    // out[k * 35 ...]: [0] log-sum-exp of the scaled logits (banned ids excluded), [1] best Gumbel score over the ids not in
+    // excl[k*16 ...], [2] that best id's int32 bits (-1 if none), [3 + 2e] raw logit of excl[k*16 + e] (-inf if none),
+    // [4 + 2e] its Gumbel noise. excl entries < 0 are padding. Returns n on success, 0 when not available
+    LLAMA_API int32_t llama_sample_reject_rows(struct llama_context * ctx, const int32_t * idx, int32_t n, const float * inv_temp,
+                                               const uint64_t * keys, const llama_token * excl, const llama_token * ban,
+                                               int32_t n_ban, float * out);
+
     // DSPARK_PROXY_CONF=<p>: softmax probability of output i's argmax id (same graph, same row). -1 when not produced
     LLAMA_API float llama_get_dspark_conf_ith(struct llama_context * ctx, int32_t i);
 
     // DSPARK_PROXY_CONF: out[i] = llama_get_dspark_conf_ith(ctx, i) for i in [0, n), one synchronize for all rows
     LLAMA_API void llama_get_dspark_conf(struct llama_context * ctx, float * out, int32_t n);
+
+    // DSpark chained drafter (bench, IKF_CHAIN_BENCH_DFT): the target / drafter context pair, and the f_rnn ring slot
+    // of each (seq, pos) the engine has written. ring_slot returns the slot of the largest pos' <= pos, -1 if none.
+    LLAMA_API void llama_dspark_chain_attach(struct llama_context * ctx_tgt, struct llama_context * ctx_dft);
+    LLAMA_API void llama_dspark_chain_set_ring_slot(llama_seq_id seq_id, llama_pos pos, int32_t slot);
+    LLAMA_API int32_t llama_dspark_chain_ring_slot(llama_seq_id seq_id, llama_pos pos);
+
+    // DSpark chain commit-back: handle of the chain made by the last successful llama_dspark_chain_setup (NULL if none)
+    // and the chain slot of seq_id (-1 if none). Setup, round and free are in src/llama-dspark-fast.h.
+    struct llama_dspark_chain;
+    LLAMA_API struct llama_dspark_chain * llama_dspark_chain_current(void);
+    LLAMA_API int32_t llama_dspark_chain_slot_of(struct llama_dspark_chain * c, llama_seq_id seq_id);
+    // inject only: the window of the last accept (prep first = 0, inject, no draft). ev_done is required.
+    LLAMA_API bool llama_dspark_chain_flush(struct llama_dspark_chain * c, void * ev_wait, void * ev_done);
+    // synchronous. P[s]: committed length of slot s (>= Pd[s]), toks[s]: token ids of [Pd[s], P[s]).
+    // out_frnn_row_ok (nullable): [S] set to 1 for each slot that committed. Metadata of the base and SWA caches only.
+    LLAMA_API bool llama_dspark_chain_commit(struct llama_dspark_chain * c, const int32_t * P, const int32_t * const * toks,
+                                             int32_t * out_frnn_row_ok);
+    // synchronous. Copies the f_rnn row of position pos_last of slot s into f_rnn ring row dst_slot.
+    LLAMA_API bool llama_dspark_chain_copy_frnn(struct llama_dspark_chain * c, int32_t s, int32_t pos_last, int32_t dst_slot);
+    // forget the recorded (pos -> ring slot) entries of seq_id with pos >= pos_from
+    LLAMA_API void llama_dspark_chain_clear_ring_slots(llama_seq_id seq_id, llama_pos pos_from);
+
+    // IKF_CHAIN session (device-chained speculative rounds, RDNA4_INKLING_FAST engine). Server order per round group:
+    //   llama_chain_begin  (the last decode was the n_slots x width verify batch of these seqs in this order; its accept and
+    //                       rewind are applied and the drafter has injected that batch and rolled back to n_past)
+    //   llama_chain_step   while llama_chain_rounds_left > 0 (each call enqueues one round)
+    //   llama_chain_read   in round order (rec: [n_slots][width + 2] = n_acc, P, ids[width]; btok: [n_slots * width])
+    //   llama_chain_end    drains, commits the host state, commits the drafter; out_n_past / out_anchor: [n_slots]
+    //   common_speculative_chain_adopt for every slot, then llama_chain_finish (frees the drafter chain).
+    // Nothing else may read the last decode's outputs between begin and end. false / -1 when the engine is absent or refused.
+    LLAMA_API bool    llama_chain_begin(struct llama_context * ctx, const llama_seq_id * seqs, const llama_token * anchors,
+                                        int32_t n_slots, int32_t width);
+    // sampler of slot `slot` (index in the seqs of the next llama_chain_begin); temp <= 0 is greedy. Set every slot before
+    // llama_chain_begin; cleared at llama_chain_end / llama_chain_finish. false when refused (session open, bad params).
+    LLAMA_API bool    llama_chain_set_sampling(struct llama_context * ctx, int32_t slot, float temp, int32_t top_k, float top_p,
+                                               float min_p, uint64_t seed);
+    LLAMA_API bool    llama_chain_step(struct llama_context * ctx);
+    LLAMA_API bool    llama_chain_read(struct llama_context * ctx, int32_t round, const int32_t ** rec, const int32_t ** btok);
+    LLAMA_API int32_t llama_chain_rounds_left(struct llama_context * ctx);
+    LLAMA_API bool    llama_chain_end(struct llama_context * ctx, llama_pos * out_n_past, llama_token * out_anchor);
+    // class of the last llama_chain_end: 0 ok, 1 target/device failed, 2 target committed but the drafter commit failed; -1 no engine
+    LLAMA_API int32_t llama_chain_last_error(struct llama_context * ctx);
+    LLAMA_API bool    llama_chain_finish(struct llama_context * ctx);
 
     // LLAMA_GPU_TOPK: the graph's top-Kc candidates of output i, as ids and their exact logits (unordered).
     // Writes min(n, Kc) entries when ids and vals are non-null. Returns Kc, or 0 when not available for this
@@ -1743,6 +1800,11 @@ extern "C" {
 
     // the total number of samplers in the chain
     LLAMA_API int32_t                llama_sampler_chain_n  (const struct llama_sampler * chain);
+
+    // draws one uniform value in [0, 1) from the RNG of the chain's last sampler, exactly as its dist
+    // sampler's apply does (one std::uniform_real_distribution<double> draw). Returns false, without
+    // drawing, if the chain is not a CPU chain whose last sampler is dist.
+    LLAMA_API bool                   llama_sampler_chain_dist_uniform(struct llama_sampler * chain, double * out);
 
     // after removing a sampler, the chain will no longer own it, and it will not be freed when the chain is freed
     LLAMA_API struct llama_sampler * llama_sampler_chain_remove(   struct llama_sampler * chain, int32_t i);

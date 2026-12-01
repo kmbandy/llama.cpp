@@ -33,6 +33,7 @@
 #include "reasoning-budget.h"
 #include "speculative.h"
 #include "spec-adapt.h"
+#include "spec-alloc.h"
 #include "wp-spec-timers.h"
 #include "mtmd.h"
 #include "mtmd-helper.h"
@@ -111,6 +112,35 @@ static bool server_spec_full_clone() {
 // is deprecated in favor of running const-shape unpadded. Neither var set,
 // or WP_SPEC_CONST_WIDTH=0 -> width 0 -> byte-identical to the pre-existing
 // off path either way.
+// IKF_CHAIN=1: device-chained speculative rounds (update_slots() -> ikf_chain_try_begin()). Read once.
+static bool ikf_chain_env() {
+    static const bool s_on = [] {
+        const char * e = std::getenv("IKF_CHAIN");
+        return e != nullptr && std::atoi(e) == 1;
+    }();
+    return s_on;
+}
+
+// DSPARK_NMAX_ADAPT=<hi>:<theta>[:<alpha>] (with DSPARK_NMAX_SOLO=<lo>): a single generating slot drafts <hi> tokens while the
+// EMA (rate alpha, default 0.15) of "the first 3 drafts of a round were all accepted" is above theta (down again below
+// theta - 0.15), else <lo>. Fed by normal verify rounds and IKF_CHAIN rounds; a chain session whose width no longer matches
+// (after >= 16 read rounds) ends so the next session starts at the new width. Unset: off.
+struct server_nmax_adapt_cfg { int32_t hi = 0; int32_t lo = 0; float theta = 0.0f; float alpha = 0.15f; };
+static const server_nmax_adapt_cfg & server_nmax_adapt() {
+    static const server_nmax_adapt_cfg c = [] {
+        server_nmax_adapt_cfg r;
+        const char * e = std::getenv("DSPARK_NMAX_ADAPT");
+        const char * l = std::getenv("DSPARK_NMAX_SOLO");
+        if (!e || !l) return r;
+        float th = 0.0f, al = 0.15f; int hi = 0;
+        const int n = sscanf(e, "%d:%f:%f", &hi, &th, &al);
+        if (n < 2 || hi < 1 || atoi(l) < 1 || hi == atoi(l)) return r;
+        r.hi = hi; r.lo = atoi(l); r.theta = th; r.alpha = n >= 3 ? al : 0.15f;
+        return r;
+    }();
+    return c;
+}
+
 static int32_t server_spec_const_width() {
     static const int32_t width = [] {
         const char * value = std::getenv("WP_SPEC_CONST_WIDTH");
@@ -587,6 +617,121 @@ static void server_route_dump_acc(int seq, size_t n_accepted) {
     }
 }
 
+// MAD-LAB DSPARK_SIM_DUMP (debug): target logits at the verify rows (<prefix>.tgt), accept counts (<prefix>.acc)
+static const char * server_sim_prefix() {
+    static const char * p = std::getenv("DSPARK_SIM_DUMP");
+    return p && *p ? p : nullptr;
+}
+
+static int g_server_sim_verify = -1;   // verify counter, shared by .tgt and .acc
+
+static void server_sim_dump_tgt(llama_context * ctx, const std::vector<int32_t> & idxs, const llama_tokens & draft) {
+    const char * pre = server_sim_prefix();
+    if (pre == nullptr) {
+        return;
+    }
+    static std::vector<int32_t> slids;
+    static FILE * f = nullptr;
+    static bool warned = false;
+    const int verify_idx = ++g_server_sim_verify;
+    if (slids.empty()) {
+        char path[1024];
+        snprintf(path, sizeof(path), "%s.slids", pre);
+        if (FILE * fs = std::fopen(path, "rb")) {
+            fseek(fs, 0, SEEK_END);
+            const long sz = ftell(fs);
+            fseek(fs, 0, SEEK_SET);
+            slids.resize(sz > 0 ? (size_t) sz / sizeof(int32_t) : 0);
+            const size_t got = slids.empty() ? 0 : fread(slids.data(), sizeof(int32_t), slids.size(), fs);
+            slids.resize(got);
+            fclose(fs);
+        }
+        if (slids.empty()) {
+            return;   // no shortlist dump yet: skip this step
+        }
+    }
+    if (f == nullptr) {
+        char path[1024];
+        snprintf(path, sizeof(path), "%s.tgt", pre);
+        f = std::fopen(path, "ab");
+    }
+    if (f == nullptr) {
+        return;
+    }
+
+    const llama_model * model = llama_get_model(ctx);
+    const int32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model));
+    const int32_t N = (int32_t) slids.size();
+    const int32_t K = std::min<int32_t>(64, n_vocab);
+    const float Ts[4] = { 0.6f, 0.7f, 0.8f, 1.0f };
+
+    for (size_t k = 0; k < idxs.size(); ++k) {
+        const float * lg = llama_get_logits_ith(ctx, idxs[k]);
+        if (lg == nullptr) {
+            if (!warned) {
+                fprintf(stderr, "DSPARK_SIM_DUMP: null target logits at verify row %zu, skipping\n", k);
+                warned = true;
+            }
+            continue;
+        }
+
+        float m = -INFINITY;
+        for (int32_t v = 0; v < n_vocab; ++v) {
+            m = std::max(m, lg[v]);
+        }
+        float lse[4];
+        for (int t = 0; t < 4; ++t) {
+            double sum = 0.0;
+            for (int32_t v = 0; v < n_vocab; ++v) {
+                sum += std::exp((double) (lg[v] - m) / Ts[t]);
+            }
+            lse[t] = (float) ((double) m / Ts[t] + std::log(sum));
+        }
+
+        std::vector<int32_t> order(n_vocab);
+        for (int32_t v = 0; v < n_vocab; ++v) {
+            order[v] = v;
+        }
+        std::partial_sort(order.begin(), order.begin() + K, order.end(), [&](int32_t x, int32_t y) {
+            return lg[x] > lg[y] || (lg[x] == lg[y] && x < y);
+        });
+
+        const int32_t hdr[8] = { 0x54475431, verify_idx, (int32_t) k, -1, n_vocab,
+                k < draft.size() ? (int32_t) draft[k] : -1, (int32_t) draft.size(), N };
+        fwrite(hdr, sizeof(int32_t), 8, f);
+        fwrite(lse, sizeof(float), 4, f);
+        for (int32_t j = 0; j < 64; ++j) {
+            const int32_t id = j < K ? order[j] : -1;
+            const float   lv = j < K ? lg[id]   : -INFINITY;
+            fwrite(&id, sizeof(int32_t), 1, f);
+            fwrite(&lv, sizeof(float), 1, f);
+        }
+        std::vector<float> zs(N);
+        for (int32_t j = 0; j < N; ++j) {
+            const int32_t id = slids[j];
+            zs[j] = id >= 0 && id < n_vocab ? lg[id] : NAN;
+        }
+        fwrite(zs.data(), sizeof(float), N, f);
+    }
+    fflush(f);
+}
+
+static void server_sim_dump_acc(size_t n_draft, size_t n_accepted) {
+    if (server_sim_prefix() == nullptr) {
+        return;
+    }
+    static FILE * f = nullptr;
+    if (f == nullptr) {
+        char path[1024];
+        snprintf(path, sizeof(path), "%s.acc", server_sim_prefix());
+        f = std::fopen(path, "ab");
+    }
+    if (f) {
+        fprintf(f, "%d %zu %zu\n", g_server_sim_verify, n_draft, n_accepted);
+        fflush(f);
+    }
+}
+
 // synthetic draft verification for benchmarking - accept draft tokens at random instead of by match with the target
 // on replay the draft was already accepted before a context checkpoint restore, so repeat the same decisions
 static std::vector<llama_token> server_sample_and_accept_synth(
@@ -974,6 +1119,20 @@ struct server_slot {
 
     // draft candidates per token in spec_draft; only draft-simple and draft-mtp fill it
     std::vector<std::vector<llama_token_data>> spec_draft_q;
+    // MAD-LAB: DFlash2 fast drafter per-row top probability of spec_draft (DFLASH2_ALLOC); empty when not filled
+    std::vector<float> spec_draft_conf;
+    // DSPARK_NMAX_ADAPT state: EMA of full acceptance of the first 3 drafts, current choice, draft size of the last verify
+    float   adapt_e3      = 0.0f;
+    bool    adapt_hi      = false;
+    int32_t adapt_last_nd = 0;
+
+    void adapt_note(int32_t n_acc, int32_t n_draft) {
+        const auto & c = server_nmax_adapt();
+        if (c.hi <= 0 || n_draft < 3) return;
+        adapt_e3 += c.alpha * ((n_acc >= 3 ? 1.0f : 0.0f) - adapt_e3);
+        if (!adapt_hi && adapt_e3 > c.theta) adapt_hi = true;
+        else if (adapt_hi && adapt_e3 < c.theta - 0.15f) adapt_hi = false;
+    }
     llama_tokens spec_prompt;
     std::vector<int32_t> spec_i_batch;
     common_prompt_checkpoint spec_ckpt;
@@ -1150,6 +1309,7 @@ struct server_slot {
 
         spec_is_replay = false;
         spec_dynw_has_ema = false; // new request: no accept history yet
+        adapt_e3 = 0.0f; adapt_hi = false; adapt_last_nd = 0;
         spec_dynw_ema     = 0.0f;
         snap_ckpt_pending = false;
         snap_ckpt_deferred = false;
@@ -6691,6 +6851,431 @@ private:
     // state touched from both threads: queue_results.send (mutex-protected), metrics (metrics_mtx_),
     // queue_tasks.yield_to_queue (A only; B runs inline via yield_or_run), wp_step_stats (diagnostic
     // only, unsynchronized -- do not enable WP_STEP_STATS together with dual-stream).
+    // IKF_CHAIN: device-chained greedy DSpark rounds for all generating slots (stream A only).
+    // Entered from update_slots() after a normal full-width verify tick; while active, one round is stepped per tick
+    // and read back one tick late (one round stays in flight). See ikf_chain_exit() for the teardown.
+    struct ikf_chain_state {
+        bool    verify_ok    = false; // the last pre_decode() built a full-width verify batch with nothing else in it
+        int32_t verify_width = 0;     // n_max + 1
+        std::vector<llama_seq_id> verify_seqs; // stream slot ids of that verify batch, ascending
+
+        bool    active     = false;
+        bool    stop_req   = false;   // a slot stopped in a read round: exit at the end of this tick
+        int32_t n_slots    = 0;
+        int32_t width      = 0;
+        int32_t stepped    = 0;
+        int32_t read       = 0;
+        int32_t n_emitted  = 0;
+        int32_t backoff    = 0;       // ticks to skip before the next llama_chain_begin() try
+        bool    disabled   = false;   // a session end failed: chain mode is off for the rest of the process
+        int64_t t_begin_us = 0;
+        std::vector<server_slot *> slots;
+        std::vector<int>           task_ids; // task id of each chain slot, a changed id means the slot was reused
+        std::vector<llama_seq_id>  seqs;
+        std::vector<llama_token>   anchors;
+        std::vector<char>          stopped;
+    };
+    ikf_chain_state ikf_chain;
+
+    bool ikf_chain_slot_alive(int32_t i) {
+        const server_slot & s = *ikf_chain.slots[i];
+        return s.is_processing() && s.task && s.task->id == ikf_chain.task_ids[i];
+    }
+
+    bool ikf_chain_all_alive() {
+        for (int32_t i = 0; i < ikf_chain.n_slots; ++i) {
+            if (!ikf_chain_slot_alive(i)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    // a slot that is processing but not part of the chain (a new request was assigned to it): the chain must end so the
+    // normal loop can serve it (its prompt is not processed while the chain owns the ticks)
+    bool ikf_chain_outsider() {
+        for (const server_slot & s : slots) {
+            if (!s.is_processing()) continue;
+            bool in = false;
+            for (int32_t i = 0; i < ikf_chain.n_slots && !in; ++i) in = ikf_chain.slots[i] == &s;
+            if (!in) return true;
+        }
+        return false;
+    }
+
+    // process one read round r for every chain slot: commit the round's tokens, then emit ids[0..n]
+    bool ikf_chain_read_round(int32_t r) {
+        auto & c = ikf_chain;
+        const int32_t S = c.n_slots;
+        const int32_t W = c.width;
+
+        const int32_t * rec  = nullptr;
+        const int32_t * btok = nullptr;
+        if (!llama_chain_read(ctx_tgt, r, &rec, &btok)) {
+            SRV_ERR("IKF_CHAIN: llama_chain_read(%d) failed\n", r);
+            return false;
+        }
+
+        for (int32_t i = 0; i < S; ++i) {
+            if (!ikf_chain_slot_alive(i)) {
+                continue;
+            }
+
+            const int32_t * ri  = rec + (size_t) i * (W + 2);
+            const int32_t   n   = ri[0];
+            const int32_t * ids = ri + 2;
+            if (n < 0 || n >= W) {
+                SRV_ERR("IKF_CHAIN: round %d slot %d: n_acc %d out of range\n", r, i, (int) n);
+                return false;
+            }
+
+            server_slot & slot = *c.slots[i];
+
+            // anchor + accepted drafts are in the KV now (positions P..P+n), as the normal path adds them before emitting
+            const llama_token * committed = btok + (size_t) i * W;
+            slot.prompt.tokens.insert(std::vector<llama_token>(committed, committed + n + 1));
+
+            slot.stats.n_draft_tokens      += W - 1;
+            slot.stats.n_draft_accepted    += n;
+            slot.stats.n_draft_verif_steps += 1;
+            slot.adapt_note(n, W - 1);
+
+            if (c.stopped[i]) {
+                continue;
+            }
+
+            for (int32_t j = 0; j <= n; ++j) {
+                completion_token_output result;
+
+                result.tok          = ids[j];
+                result.text_to_send = common_token_to_piece(slot.ctx_tgt, result.tok, params_base.special ||
+                    slot.task->params.sampling.preserved_tokens.find(result.tok) != slot.task->params.sampling.preserved_tokens.end());
+                result.prob         = 1.0f;
+
+                slot.stats.n_gen += 1;
+                if (slot.stats.n_gen == 1) {
+                    slot.stats.update_prompt_last();
+                }
+                slot.stats.update_gen_last();
+                c.n_emitted++;
+
+                if (!process_token(result, slot)) {
+                    c.stopped[i] = 1;
+                    c.stop_req   = true;
+                    break;
+                }
+            }
+
+            if (!c.stopped[i]) {
+                slot.sampled = ids[n];
+            }
+        }
+
+        return true;
+    }
+
+    // stop the chain: drain the enqueued rounds, commit the device state, adopt the drafter state, finish the stopped slots
+    void ikf_chain_exit(const char * reason, bool drain) {
+        auto & c = ikf_chain;
+        const int32_t S = c.n_slots;
+
+        bool ok = true;
+        if (drain) {
+            while (c.read < c.stepped) {
+                if (!ikf_chain_read_round(c.read)) {
+                    ok = false;
+                    break;
+                }
+                c.read++;
+            }
+        }
+
+        std::vector<llama_pos>   n_past(S, 0);
+        std::vector<llama_token> anch(S, LLAMA_TOKEN_NULL);
+        const int64_t t_e0 = ggml_time_us();
+        const bool end_ok = llama_chain_end(ctx_tgt, n_past.data(), anch.data());
+        const int64_t t_e1 = ggml_time_us();
+        // 0 ok, 1 target/device failed, 2 target committed but the drafter commit failed
+        const int32_t end_err = end_ok ? 0 : llama_chain_last_error(ctx_tgt);
+        if (!end_ok) {
+            SRV_ERR("IKF_CHAIN: llama_chain_end failed (%s, class %d)\n", reason, (int) end_err);
+            ok = false;
+            c.disabled = true;
+            SRV_WRN("IKF_CHAIN disabled after a failed session end (class %d)\n", (int) end_err);
+        }
+
+        bool warned = false;
+        for (int32_t i = 0; i < S; ++i) {
+            if (!ikf_chain_slot_alive(i)) {
+                continue;
+            }
+            server_slot & slot = *c.slots[i];
+
+            // class 2 (drafter-only failure) is NOT recoverable in place: the drafter cache is missing the session's positions
+            // and its next injection is rejected (positions must be contiguous), so it is treated like class 1 below.
+            // A real fallback must keep the drafter positions contiguous (metadata commit even when the K/V copy fails).
+            if (false && end_err == 2 && slot.prompt.tokens.pos_next() == n_past[i]) {
+                // the target is committed: keep the slot on the normal path, drop the drafter's f_rnn map of the seq
+                if (!warned) {
+                    SRV_WRN("IKF_CHAIN: drafter commit failed at session end (class %d): slots continue on the normal path\n", 2);
+                    warned = true;
+                }
+                slot.sampled = anch[i];
+                common_speculative_reset(stream_a.spec, slot.stream_slot_idx);
+                continue;
+            }
+
+            if (!end_ok || slot.prompt.tokens.pos_next() != n_past[i]) {
+                SLT_ERR(slot, "IKF_CHAIN: state mismatch (prompt pos_next %d, chain n_past %d, end %d): releasing the slot\n",
+                        (int) slot.prompt.tokens.pos_next(), (int) n_past[i], (int) end_ok);
+                ok = false;
+                send_error(slot, "IKF_CHAIN state mismatch", ERROR_TYPE_SERVER);
+                slot.release();
+                continue;
+            }
+
+            slot.sampled = anch[i];
+            if (!common_speculative_chain_adopt(stream_a.spec, slot.stream_slot_idx, n_past[i], anch[i])) {
+                SLT_WRN(slot, "IKF_CHAIN: drafter state adopt failed (P %d)\n", (int) n_past[i]);
+            }
+        }
+
+        const int64_t t_e2 = ggml_time_us();
+        llama_chain_finish(ctx_tgt);
+        SRV_INF("IKF_CHAIN exit timing: chain_end %.1f ms, adopt %.1f ms, finish %.1f ms, last begin %.1f ms\n",
+                (t_e1 - t_e0) / 1e3, (t_e2 - t_e1) / 1e3, (ggml_time_us() - t_e2) / 1e3, ikf_t_begin / 1e3);
+
+        for (int32_t i = 0; i < S; ++i) {
+            if (c.stopped[i] && ikf_chain_slot_alive(i)) {
+                server_slot & slot = *c.slots[i];
+                slot.print_timings();
+                send_final_response(slot);
+                slot.release();
+            }
+        }
+
+        const double ms_per_round = c.read > 0 ? (ggml_time_us() - c.t_begin_us) / 1000.0 / c.read : 0.0;
+        SRV_INF("IKF_CHAIN timing: %lld ticks, step %.3f ms/tick, read+process %.3f ms/tick, between ticks %.3f ms/tick\n",
+                (long long) ikf_n_ticks, ikf_n_ticks ? ikf_t_step / 1e3 / ikf_n_ticks : 0.0, ikf_n_ticks ? ikf_t_read / 1e3 / ikf_n_ticks : 0.0,
+                ikf_n_ticks > 1 ? ikf_t_gap / 1e3 / (ikf_n_ticks - 1) : 0.0);
+        ikf_t_step = ikf_t_read = ikf_t_gap = ikf_t_last = ikf_n_ticks = 0;
+        SRV_INF("IKF_CHAIN exit: reason=%s ok=%d rounds=%d (stepped %d) tokens=%d, %.3f ms/round (host wall)\n",
+                reason, (int) ok, c.read, c.stepped, c.n_emitted, ms_per_round);
+
+        c.active   = false;
+        c.stop_req = false;
+        c.verify_ok = false;
+        c.stepped  = 0;
+        c.read     = 0;
+        c.n_emitted = 0;
+        c.slots.clear();
+        c.task_ids.clear();
+        c.seqs.clear();
+        c.anchors.clear();
+        c.stopped.clear();
+    }
+
+    // one chain step: enqueue a round, read the one that is two rounds old (if any)
+    // per-tick phase timing of the chain (us), logged at exit
+    int64_t ikf_t_begin = 0;
+    int64_t ikf_t_step = 0, ikf_t_read = 0, ikf_t_gap = 0, ikf_t_last = 0, ikf_n_ticks = 0;
+
+    void ikf_chain_step() {
+        auto & c = ikf_chain;
+        const int64_t t0 = ggml_time_us();
+        if (ikf_t_last > 0) ikf_t_gap += t0 - ikf_t_last;
+        ikf_n_ticks++;
+
+        if (!ikf_chain_all_alive()) {
+            ikf_chain_exit("a chain slot was released by a task", true);
+            return;
+        }
+        if (ikf_chain_outsider()) {
+            ikf_chain_exit("a new request took a slot", true);
+            return;
+        }
+
+        if (!llama_chain_step(ctx_tgt)) {
+            ikf_chain_exit("llama_chain_step failed", true);
+            return;
+        }
+        c.stepped++;
+        const int64_t t1 = ggml_time_us();
+        ikf_t_step += t1 - t0;
+
+        if (c.stepped - c.read >= 2) {
+            if (!ikf_chain_read_round(c.read)) {
+                ikf_chain_exit("llama_chain_read failed", true);
+                return;
+            }
+            c.read++;
+        }
+        ikf_t_read += ggml_time_us() - t1;
+        ikf_t_last = ggml_time_us();
+
+        const auto & ad = server_nmax_adapt();
+        if (c.stop_req) {
+            ikf_chain_exit("a slot stopped", true);
+        } else if (ad.hi > 0 && c.n_slots == 1 && c.read >= 16 && c.width != 1 + (c.slots[0]->adapt_hi ? ad.hi : ad.lo)) {
+            ikf_chain_exit("adaptive width change", true);
+        } else if (llama_chain_rounds_left(ctx_tgt) <= 0) {
+            ikf_chain_exit("no rounds left", true);
+        }
+    }
+
+    // sampled chain slots: the device sampler (ikf_chain_sample) draws with the default llama chain only for these knobs
+    static bool ikf_chain_samp_ok(const common_params_sampling & sp) {
+        static const std::vector<enum common_sampler_type> def_samplers = common_params_sampling{}.samplers;
+        if (sp.top_k < 1 || sp.top_k > 128 || !(sp.top_p > 0.0f && sp.top_p <= 1.0f) || !(sp.min_p >= 0.0f && sp.min_p < 1.0f)) {
+            return false;
+        }
+        if (sp.typ_p < 1.0f || sp.xtc_probability != 0.0f || sp.top_n_sigma > 0.0f || sp.dynatemp_range > 0.0f) {
+            return false;
+        }
+        if (sp.adaptive_target >= 0.0f || sp.ignore_eos || !sp.logit_bias.empty() || sp.samplers != def_samplers) {
+            return false;
+        }
+        return true;
+    }
+
+    // enter chain mode if this tick may be chained; returns true when the chain is active after this call
+    bool ikf_chain_try_begin() {
+        auto & c = ikf_chain;
+
+        if (c.disabled) {
+            return false;
+        }
+        if (c.backoff > 0) {
+            c.backoff--;
+            return false;
+        }
+        if (!c.verify_ok || c.verify_seqs.empty() || stream_b.ctx_tgt != nullptr || stream_a.spec == nullptr || stream_a.ctx_dft == nullptr) {
+            return false;
+        }
+
+        // every processing slot must be plain and in the last verify batch. A slot with temp > 0 is sampled on device (needs
+        // ikf_chain_samp_ok); a session with any sampled slot applies that check to every slot.
+        bool any_sampled = false;
+        for (server_slot * s : stream_a.slots) {
+            any_sampled = any_sampled || (s->is_processing() && s->task && s->task->params.sampling.temp > 0.0f);
+        }
+        int32_t n_proc = 0;
+        for (server_slot * s : stream_a.slots) {
+            if (!s->is_processing()) {
+                continue;
+            }
+            n_proc++;
+            if (s->state != SLOT_STATE_GENERATING || s->audio_stream || s->audio_wait || !s->task ||
+                    s->task->is_parent() || s->task->is_child() ||
+                    s->task->type == SERVER_TASK_TYPE_TTS || s->task->type == SERVER_TASK_TYPE_REALTIME) {
+                return false;
+            }
+            const auto & sp = s->task->params.sampling;
+            if (sp.n_probs > 0 || sp.mirostat != 0 || sp.penalty_repeat != 1.0f ||
+                    sp.penalty_freq != 0.0f || sp.penalty_present != 0.0f || sp.dry_multiplier != 0.0f ||
+                    sp.grammar.type != COMMON_GRAMMAR_TYPE_NONE) {
+                return false;
+            }
+            if ((sp.temp > 0.0f || any_sampled) && !ikf_chain_samp_ok(sp)) {
+                return false;
+            }
+            // an active reasoning budget is enforced by the host sampler (counting / forcing the end of thinking): the chain
+            // bypasses it, so such a slot stays on the normal path until its budget state is done (or it has none)
+            if (const llama_sampler * rb = s->smpl ? common_sampler_get_rbudget(s->smpl.get()) : nullptr) {
+                if (common_reasoning_budget_get_state(rb) != REASONING_BUDGET_DONE) {
+                    return false;
+                }
+            }
+        }
+        if (n_proc != (int32_t) c.verify_seqs.size()) {
+            return false;
+        }
+
+        const int32_t n_max = common_speculative_n_max(stream_a.spec);
+        const int32_t W     = c.verify_width;
+        if (W <= 1 || W > n_max + 1) {
+            return false;
+        }
+
+        c.slots.clear();
+        c.task_ids.clear();
+        c.seqs.clear();
+        c.anchors.clear();
+        for (llama_seq_id q : c.verify_seqs) {
+            server_slot * found = nullptr;
+            for (server_slot * s : stream_a.slots) {
+                if (s->is_processing() && s->stream_slot_idx == q) {
+                    found = s;
+                }
+            }
+            if (found == nullptr || found->sampled == LLAMA_TOKEN_NULL) {
+                return false;
+            }
+            c.slots.push_back(found);
+            c.task_ids.push_back(found->task->id);
+            c.seqs.push_back(q);
+            c.anchors.push_back(found->sampled);
+        }
+
+        const int32_t S = (int32_t) c.seqs.size();
+
+        // the sampler of every slot (temp 0 = greedy); a request seed reproduces its draws, else a fresh random seed
+        bool samp_ok = true;
+        for (int32_t i = 0; i < S && samp_ok; ++i) {
+            const auto & sp = c.slots[i]->task->params.sampling;
+            uint64_t seed = 0;
+            if (sp.temp > 0.0f) {
+                if (sp.seed != LLAMA_DEFAULT_SEED) {
+                    seed = sp.seed;
+                } else {
+                    const uint64_t hi = std::random_device{}();
+                    seed = (hi << 32) | (uint64_t) std::random_device{}();
+                }
+            }
+            const float temp = sp.temp > 0.0f ? sp.temp : 0.0f;
+            samp_ok = llama_chain_set_sampling(ctx_tgt, i, temp, sp.top_k, sp.top_p, sp.min_p, seed);
+        }
+
+        const int64_t t_b0 = ggml_time_us();
+        const bool b_ok = samp_ok && llama_chain_begin(ctx_tgt, c.seqs.data(), c.anchors.data(), S, W);
+        ikf_t_begin = ggml_time_us() - t_b0;
+        if (!b_ok) {
+            static bool warned = false;
+            if (!warned) {
+                warned = true;
+                SRV_WRN("IKF_CHAIN: llama_chain_begin refused (S=%d, W=%d): staying on the normal path\n", S, W);
+            }
+            c.backoff  = 1;   // refusals are cheap (no room in the IKF_TP_PK window, shape): retry after the next normal tick
+            c.slots.clear();
+            c.task_ids.clear();
+            c.seqs.clear();
+            c.anchors.clear();
+            return false;
+        }
+
+        c.active     = true;
+        c.n_slots    = S;
+        c.width      = W;
+        c.stepped    = 0;
+        c.read       = 0;
+        c.n_emitted  = 0;
+        c.stop_req   = false;
+        c.verify_ok  = false;
+        c.stopped.assign(S, 0);
+        c.t_begin_us = ggml_time_us();
+
+        const int32_t rounds = llama_chain_rounds_left(ctx_tgt);
+        if (rounds < 4) {
+            SRV_INF("IKF_CHAIN enter: S=%d W=%d rounds=%d: not enough room, ending at once\n", S, W, rounds);
+            c.backoff = 1;
+            ikf_chain_exit("no room", true);
+            return false;
+        }
+
+        SRV_INF("IKF_CHAIN enter: S=%d W=%d rounds=%d\n", S, W, rounds);
+        return true;
+    }
+
     void update_slots() {
         // flushes the responses deferred by the last post_decode() on every exit of this call (an idle tick has no decode)
         struct deferred_send_flush {
@@ -6759,6 +7344,14 @@ private:
                 server_task task(SERVER_TASK_TYPE_NEXT_RESPONSE);
                 task.id = queue_tasks.get_new_id();
                 queue_tasks.post(std::move(task));
+            }
+        }
+
+        // IKF_CHAIN: while chained, the chain drives these slots; pre_decode/decode/post_decode do not run
+        if (ikf_chain_env()) {
+            if (ikf_chain.active || ikf_chain_try_begin()) {
+                ikf_chain_step();
+                return;
             }
         }
 
@@ -7249,6 +7842,9 @@ private:
         // fail to compile (slot becomes server_slot*), which is exactly how
         // the two direct-index sites below were found and fixed.
         std::vector<server_slot *> & slots = stream.slots;
+        if (ikf_chain_env() && &stream == &stream_a) {
+            ikf_chain.verify_ok = false; // set again below if this tick builds a full-width verify batch
+        }
 
         // apply context-shift if needed
         // TODO: simplify and improve
@@ -7428,6 +8024,7 @@ private:
 
                     // stale candidates: a replay never reads them, a new draft refills them
                     slot.spec_draft_q.clear();
+                    slot.spec_draft_conf.clear();
 
                     if (!slot.spec_draft.empty()) {
                         // we have a previous (partial) draft to reuse
@@ -7464,6 +8061,9 @@ private:
                             /* .temp     = */ slot.task->params.sampling.temp,
                             /* .seed     = */ slot.task->params.sampling.seed,
                         };
+                        common_speculative_get_draft_params(spec, slot.stream_slot_idx).result_conf = &slot.spec_draft_conf;
+                        common_speculative_get_draft_params(spec, slot.stream_slot_idx).n_solo =
+                                (server_nmax_adapt().hi > 0 && slot.adapt_hi) ? server_nmax_adapt().hi : 0;
 
                         // MAD-LAB: ask the drafter to sample its chain when the request can be verified
                         // by speculative sampling (temp > 0, plain sampler chain); greedy otherwise.
@@ -7492,7 +8092,7 @@ private:
                     common_speculative_draft(spec); // MAD-LAB: spec is now a raw ptr
                 });
             }
-            if (common_spec_adapt_get().on) {
+            if (common_spec_adapt_get().on && !common_spec_alloc_get().on) {
                 srv_step_scope t_adapt("adapt_plan");
                 // DSPARK_ADAPT: global (all slots) draft-length selection, after the batched draft call
                 auto & adapt = common_spec_adapt_get();
@@ -7531,6 +8131,44 @@ private:
                     s->spec_dynw_truncate((size_t) server_spec_busy_nmax());
                 }
             }
+            if (common_spec_alloc_get().on) {
+                // DFLASH2_ALLOC: verify width from the drafter's per-row confidences (greedy fast path only)
+                auto & alloc = common_spec_alloc_get();
+                std::vector<server_slot *> qual;
+                std::vector<const std::vector<float> *> confs;
+                std::vector<int> caps;
+                int npast_max = 0;   // DFLASH2_ALLOC regime: context position of the deepest drafting slot
+                for (auto * s : drafting) {
+                    if (s->spec_draft.empty()) {
+                        continue;
+                    }
+                    caps.push_back((int) s->spec_draft.size());
+                    npast_max = std::max(npast_max, (int) s->prompt.n_tokens());
+                    // greedy drafts only: a sampled draft (draft q present) keeps the stochastic verify path
+                    if (s->spec_draft_conf.size() != s->spec_draft.size() ||
+                            !s->spec_draft_q.empty() || s->spec_dspark_q.n() > 0) {
+                        continue;
+                    }
+                    qual.push_back(s);
+                    confs.push_back(&s->spec_draft_conf);
+                }
+                if (qual.size() >= 2) {
+                    // one common width for all drafting slots: equal verify rows per sequence -> one merged verify batch
+                    const int k = alloc.choose_common(confs, caps, npast_max);
+                    for (auto * s : drafting) {
+                        if (s->spec_draft.empty()) {
+                            continue;
+                        }
+                        s->spec_dynw_truncate((size_t) k); // 0 -> plain decode for all slots
+                        s->spec_draft_conf.resize(std::min(s->spec_draft_conf.size(), (size_t) k));
+                    }
+                } else if (qual.size() == 1) {
+                    auto * s = qual[0];
+                    const int k = alloc.choose(s->spec_draft_conf.data(), (int) s->spec_draft_conf.size(), (int) s->prompt.n_tokens());
+                    s->spec_dynw_truncate((size_t) k); // 0 -> plain decode for that slot
+                    s->spec_draft_conf.resize(std::min(s->spec_draft_conf.size(), (size_t) k));
+                }
+            }
             if (wp_step_stats_enabled()) {
                 auto & st = wp_step_stats();
                 st.tick_draft_ns += (uint64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -7553,6 +8191,7 @@ private:
             auto & ckpt  = slot.spec_ckpt;
 
             slot.stats.n_draft_tokens += draft.size();
+            slot.adapt_last_nd = (int32_t) draft.size();
 
             // TODO: avoid restoring the draft context and re-evaluating the drafted tokens when not needed [TAG_SPEC_AVOID_DRAFT_REEVAL]
             const bool use_ckpt_dft_full = ctx_dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
@@ -7655,6 +8294,26 @@ private:
             for (server_slot * slot : admitted_gen) {
                 slot->handle_last_sampled_token(batch);
             }
+        }
+        if (ikf_chain_env() && &stream == &stream_a) {
+            // IKF_CHAIN: remember the verify shape for ikf_chain_try_begin(); full = W rows for every slot, nothing else
+            const int32_t n_max_ikf = stream.spec != nullptr ? common_speculative_n_max(stream.spec) : 0;
+            bool full = stream.spec != nullptr && n_max_ikf > 0 && !admitted_gen.empty() &&
+                    (int32_t) batch.size() == pending_rows;
+            ikf_chain.verify_seqs.clear();
+            // the width actually verified (n_max + 1, or less when the drafter caps it, e.g. DSPARK_NMAX_SOLO for one slot);
+            // every slot must have the same width
+            int32_t w_ikf = 0;
+            for (const server_slot * slot : admitted_gen) {
+                ikf_chain.verify_seqs.push_back(slot->stream_slot_idx);
+                const int32_t w = 1 + std::max(spec_const_width, (int32_t) slot->spec_draft.size());
+                if (slot->spec_draft.empty() || (w_ikf != 0 && w != w_ikf) || w > n_max_ikf + 1) {
+                    full = false;
+                }
+                w_ikf = w;
+            }
+            ikf_chain.verify_width = w_ikf;
+            ikf_chain.verify_ok    = full;
         }
         if (wp_step_stats_enabled()) {
             wp_step_stats().tick_sub.admit_ns += (uint64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -8841,6 +9500,12 @@ private:
             common_spec_adapt_get().observe_step(batch_view.n_tokens,
                     std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - adapt_t_step0).count());
         }
+        if (ret == 0 && has_output && common_spec_alloc_get().on && off == 0 && batch_view.n_tokens <= 8 &&
+                (size_t) batch_view.n_tokens == (size_t) batch.size()) {
+            // DFLASH2_ALLOC: decode-sized step (no prompt chunk) -> C(T) table, T = verified rows
+            common_spec_alloc_get().observe_step(batch_view.n_tokens,
+                    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - adapt_t_step0).count());
+        }
 
         if (wp_pp && ret == 0) {
             auto & st = stream.wp_pp_stats;
@@ -9503,6 +10168,9 @@ private:
                 const bool use_stoch    = synth_probs.empty() && (stoch_replay || stoch_round);
                 std::vector<float> accept_probs;
 
+                // MAD-LAB DSPARK_SIM_DUMP: target logits at the verify rows (debug, no-op when unset)
+                server_sim_dump_tgt(slot.ctx_tgt, spec_i_batch, slot.spec_draft);
+
                 // upstream #27694: drafters that fill no distribution fall back to sample-and-match
                 const bool use_rejection = !use_stoch && slot.use_spec_rejection() && !slot.spec_draft_q.empty();
 
@@ -9548,6 +10216,7 @@ private:
 
                 GGML_ASSERT(accepted.size() >= 1);
                 server_route_dump_acc(slot.stream_slot_idx, accepted.size() - 1);
+                server_sim_dump_acc(n_draft, accepted.size());
 
                 // WP_SPEC_DYNW: a replay round re-runs an already judged prefix, so observe only real rounds
                 if (server_spec_dynw_enabled() && !slot.spec_is_replay) {
@@ -9556,6 +10225,25 @@ private:
                 if (common_spec_adapt_get().on && !slot.spec_is_replay) {
                     common_spec_adapt_get().observe_verify(slot.stream_slot_idx, (int) n_draft, (int) accepted.size() - 1);
                 }
+                if (common_spec_alloc_get().on && !slot.spec_is_replay && slot.spec_draft_conf.size() == n_draft) {
+                    common_spec_alloc_get().observe(slot.spec_draft_conf.data(), (int) n_draft, (int) accepted.size() - 1);
+                }
+                // DFLASH2_ALLOC_TRACE=1: one line per verified round (seq, n_past, draft confidences, accepted drafts) for
+                // offline width-policy simulation
+                {
+                    static const bool trace = [] { const char * e = std::getenv("DFLASH2_ALLOC_TRACE"); return e && e[0] == '1'; }();
+                    if (trace && !slot.spec_is_replay && slot.spec_draft_conf.size() == n_draft && n_draft > 0) {
+                        std::string cs;
+                        for (size_t i = 0; i < n_draft; ++i) {
+                            char b[16];
+                            snprintf(b, sizeof(b), "%s%.4f", i ? "," : "", slot.spec_draft_conf[i]);
+                            cs += b;
+                        }
+                        fprintf(stderr, "DF2TRACE seq=%d npast=%d n=%d acc=%d conf=%s\n", (int) slot.stream_slot_idx,
+                                (int) slot.prompt.n_tokens(), (int) n_draft, (int) accepted.size() - 1, cs.c_str());
+                    }
+                }
+                slot.spec_draft_conf.clear();
 
                 // WP_HINT_TRACE type 7 ACCEPT record (no-op unless tracing is on). flags bit2 = replay round.
                 if (llama_hint_trace_enabled(slot.ctx_tgt)) {
@@ -9698,6 +10386,7 @@ private:
             // update how many tokens out of those tested were accepted
             slot.stats.n_draft_accepted += n_accepted;
             slot.stats.n_draft_verif_steps += 1;
+            slot.adapt_note((int32_t) n_accepted, slot.adapt_last_nd);
 
             auto & n_accepted_per_pos = slot.n_accepted_per_pos;
             if (n_accepted_per_pos.empty()) {

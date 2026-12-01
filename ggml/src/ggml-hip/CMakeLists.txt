@@ -99,6 +99,11 @@ list(APPEND GGML_SOURCES_ROCM ${GGML_SOURCES_ROCM_RFP})
 # dspark_fast_proc_address (ggml-cuda.cu). Needs a cmake reconfigure: the file(GLOB) above only runs at configure time.
 file(GLOB   GGML_SOURCES_ROCM_DSPARK_FAST "../ggml-cuda/dspark-fast/*.cu")
 list(APPEND GGML_SOURCES_ROCM ${GGML_SOURCES_ROCM_DSPARK_FAST})
+
+# dflash2-fast/: DFlash 2 drafter block kernels and whole-step draft / context entry points on the inkling engine
+# GEMV. Exposed through dflash2_fast_proc_address (ggml-cuda.cu). Needs a cmake reconfigure (file(GLOB) at configure time).
+file(GLOB   GGML_SOURCES_ROCM_DFLASH2_FAST "../ggml-cuda/dflash2-fast/*.cu")
+list(APPEND GGML_SOURCES_ROCM ${GGML_SOURCES_ROCM_DFLASH2_FAST})
 add_compile_definitions(GGML_HIP_INKLING=1)
 # ml8-4 fused MoE op kernels (GGML_OP_ML8_MOE_FFN, ggml-cuda/ml8-moe/). HIP-only (hip_runtime.h), so
 # they are added here and not to ggml-cuda/CMakeLists.txt, whose CUDA build would not compile them.

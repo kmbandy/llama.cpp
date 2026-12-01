@@ -134,6 +134,14 @@ struct common_speculative_draft_params {
     float                         dspark_temp = 0.0f;
     uint64_t                      noise_seed  = 0;
     common_speculative_draft_q *  dspark_q    = nullptr;
+
+    // MAD-LAB: DFlash2 fast drafter only: per-row top probability of result (filled when the engine drafted the row),
+    // left untouched otherwise. Consumed by DFLASH2_ALLOC (common/spec-alloc.h).
+    std::vector<float> *          result_conf = nullptr;
+
+    // MAD-LAB: DSpark solo draft cap for this sequence (> 0 overrides DSPARK_NMAX_SOLO; 0 = the env cap). Set by the server's
+    // DSPARK_NMAX_ADAPT acceptance rule.
+    int32_t                       n_solo      = 0;
 };
 
 common_speculative_draft_params & common_speculative_get_draft_params(common_speculative * spec, llama_seq_id seq_id);
@@ -210,6 +218,8 @@ common_speculative_wp_prefill_call_stats common_speculative_wp_prefill_last_call
 
 // informs the speculative context that n_accepted tokens were accepted by the target model
 void common_speculative_accept(common_speculative * spec, llama_seq_id, uint16_t n_accepted);
+// IKF_CHAIN: adopt the drafter state a device-chained session committed for seq (length P, next anchor bonus)
+bool common_speculative_chain_adopt(common_speculative * spec, llama_seq_id seq_id, llama_pos P, llama_token bonus);
 
 // (optional) get/set internal state
 bool common_speculative_get_state(common_speculative * spec, llama_seq_id seq_id, std::vector<uint8_t> & data);

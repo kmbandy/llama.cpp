@@ -50,3 +50,25 @@ bool llama_dspark_fast_inj_skip_graph(const llama_model * dm, int32_t n_tokens);
 // Returns false on any unsupported layout or device error (the caller aborts when the graph skipped the work).
 bool llama_dspark_fast_inject(llama_context * ctx_dft, const llama_context * ctx_tgt, int32_t n, const int32_t * rows,
                               const llama_pos * pos, const llama_seq_id * seq, const int64_t * ring_idx);
+
+// ---- DSpark chained drafter (bench) -------------------------------------------------------------------------------------
+// Runs the draft and inject from device-resident per-round inputs. Setup is one-time and synchronous. Round r: prep
+// (r > 0: inject of the previous verify window), draft, output into CTL. Everything is enqueued on the drafter stream.
+struct llama_dspark_chain;
+struct llama_dspark_chain_cfg {
+    int32_t S, W, rounds;
+    const int32_t * seq;        // [S] host
+    const int32_t * Pd;         // [S] host
+    const int32_t * ring_slot0; // [S] host: host f_rnn ring slot of position Pd-1, -1 none
+    const int32_t * ctl;        // device CTL (device 0, read in place)
+    const uint16_t * emb_bf16; size_t emb_stride_elems;  // device-0 bf16 token embedding table (target tok_embd copy)
+    void * stream;              // optional: stream for setup copies (nullptr = drafter stream)
+};
+// nullptr on any unsupported config (logged)
+llama_dspark_chain * llama_dspark_chain_setup(const llama_dspark_chain_cfg & cfg);
+bool llama_dspark_chain_round(llama_dspark_chain * c, int r, void * ev_wait, void * ev_done);
+// synchronous read of the sticky error word (after a run)
+int32_t llama_dspark_chain_err(llama_dspark_chain * c);
+void llama_dspark_chain_free(llama_dspark_chain * c);
+// the pair given to llama_dspark_chain_attach
+bool llama_dspark_chain_get(llama_context ** ctx_tgt, llama_context ** ctx_dft);

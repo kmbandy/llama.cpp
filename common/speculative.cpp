@@ -16,6 +16,7 @@
 #include "../src/llama-ext.h" // staging API: llama_set_embeddings_nextn / llama_get_embeddings_nextn_ith (used by MTP)
 
 #include "../src/llama-dspark-fast.h"
+#include "../src/llama-dflash2-fast.h"
 #include "../src/llama-graph.h"
 #include "../src/llama-model.h"
 
@@ -104,6 +105,16 @@ static int32_t dspark_drafter_decode(llama_context * ctx, const llama_batch & ba
 // DSPARK_DEV_PATH=1 (item 1): the injection rows are not gathered on the host. Each batch entry i is row rows[i] of the
 // target's layer input device buffer (ctx_other), read by the injection graph (build_inp_target_features). The entry's
 // seq, pos and output flag are those of the host-side batch `b`, which is kept as the bookkeeping for the f_rnn readback.
+// IKF_CHAIN_BENCH_DFT: attaches the context pair and mirrors the f_rnn ring slots for the chained drafter (bench only)
+static bool dspark_chain_bench_env() {
+    static const bool s_chain = [](){
+        const char * e = std::getenv("IKF_CHAIN");
+        return e != nullptr && std::atoi(e) == 1;
+    }();
+    const char * e = std::getenv("IKF_CHAIN_BENCH_DFT");
+    return s_chain || (e != nullptr && std::atoi(e) != 0);
+}
+
 static bool dspark_dev_path_env() {
     static const bool s_on = [](){
         const char * e = std::getenv("DSPARK_DEV_PATH");
@@ -580,6 +591,9 @@ struct common_speculative_impl {
 
     // true if this implementation requires the target context to extract pre-norm embeddings
     virtual bool need_embd_nextn() const { return false; }
+
+    // (optional) after a chain session committed seq_id to length P: re-point the f_rnn row state at P - 1
+    virtual bool chain_adopt(llama_seq_id /*seq_id*/, llama_pos /*P*/) { return false; }
 
     virtual bool get_draft_capture(
             llama_seq_id /*seq_id*/, const float *& /*embeddings*/, int32_t & /*n_embd*/) const {
@@ -1337,6 +1351,33 @@ struct common_speculative_impl_draft_eagle3 : public common_speculative_impl {
 };
 
 // DFlash: block-diffusion drafting with a draft-side KV cache injection
+// DFlash2 drafts per block: the engine's whole-step output width (block rows 1..7)
+constexpr int32_t NMASK_DFLASH2 = 7;
+
+// DFLASH2_FAST_CHECK: fast vs ggml greedy drafts. Per draft call the counts accumulate over the drafting slots; the
+// first 3 calls log verbosely, then a running agreement rate every 256 calls.
+struct dflash2_check_acc {
+    int64_t positions = 0; // draft positions compared
+    int64_t agree     = 0; // positions where the fast and ggml drafts are equal
+    int64_t prefix    = 0; // positions inside each slot's leading run of equal drafts
+    int32_t slots     = 0;
+};
+
+static void dflash2_check_log(const dflash2_check_acc & a) {
+    static int64_t calls = 0, tot_pos = 0, tot_agree = 0;
+    ++calls;
+    tot_pos   += a.positions;
+    tot_agree += a.agree;
+    if (calls <= 3) {
+        LOG_INF("DFLASH2_FAST_CHECK call %lld: slots %d, positions %lld, agree %lld (prefix %lld)\n",
+                (long long) calls, (int) a.slots, (long long) a.positions, (long long) a.agree, (long long) a.prefix);
+    } else if (calls % 256 == 0) {
+        LOG_INF("DFLASH2_FAST_CHECK running: calls %lld, positions %lld, agree %lld (%.2f%%)\n",
+                (long long) calls, (long long) tot_pos, (long long) tot_agree,
+                tot_pos > 0 ? 100.0 * (double) tot_agree / (double) tot_pos : 0.0);
+    }
+}
+
 struct common_speculative_impl_draft_dflash : public common_speculative_impl {
     common_params_speculative_draft params;
 
@@ -1392,6 +1433,14 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
     bool    is_mrope       = false;
     int32_t selector_top_k = 0;
     int32_t prefill_tail = 0;
+
+    // DFLASH2_FAST (src/llama-dflash2-fast.cpp): context K/V and the draft step on the engine kernels. Set once in the
+    // constructor (env, DFlash2 head, fused encoder, <= 4 slots, greedy drafting); dflash2_fast_failed turns it off
+    // for the rest of the run after a device error that left context rows out of the ggml cache.
+    bool dflash2_fast        = false;
+    bool dflash2_fast_failed = false;
+    // a chunk's ggml injection was skipped: the ggml drafter cache is short, so the ggml draft is no longer valid
+    bool dflash2_ggml_kv_skipped = false;
 
     int32_t prompt_tail() const override { return prefill_tail; }
 
@@ -1552,11 +1601,70 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                 frnn_inj_idx[r.row] = r.slot;
             }
         }
+        if (dspark_chain_bench_env()) {
+            for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) frnn_slot.size(); ++seq_id) {
+                for (const auto & kv : frnn_slot[seq_id]) {
+                    llama_dspark_chain_set_ring_slot(seq_id, kv.first, kv.second);
+                }
+            }
+        }
+    }
+
+    // a chain session committed seq_id to length P (llama_dspark_chain_commit, then the flush): release the entries at
+    // pos >= P, and give P - 1 a ring slot holding its private f_rnn row. The caller sets the draft position after this.
+    bool chain_adopt(llama_seq_id seq_id, llama_pos P) override {
+        if (!frnn_dev || P < 1 || seq_id < 0 || seq_id >= (llama_seq_id) frnn_slot.size()) {
+            return false;
+        }
+        llama_dspark_chain * chain = llama_dspark_chain_current();
+        const int32_t s = llama_dspark_chain_slot_of(chain, seq_id);
+        if (s < 0) {
+            return false;
+        }
+
+        auto & m = frnn_slot[seq_id];
+        frnn_dev_release(seq_id, m.lower_bound(P));
+
+        // the slot is picked before anything else changes, so a refused copy leaves the entries as they are
+        auto f = m.find(P - 1);
+        int32_t slot = -1;
+        if (f != m.end()) {
+            slot = f->second;
+        } else {
+            if (frnn_free[seq_id].empty()) {
+                return false;
+            }
+            slot = frnn_free[seq_id].back();
+        }
+        if (!llama_dspark_chain_copy_frnn(chain, s, (int32_t) (P - 1), slot)) {
+            return false;
+        }
+
+        if (f == m.end()) {
+            frnn_free[seq_id].pop_back();
+            m[P - 1] = slot;
+            const size_t keep = (size_t) 2 * block_size;
+            while (m.size() > keep) {
+                frnn_free[seq_id].push_back(m.begin()->second);
+                m.erase(m.begin());
+            }
+        }
+
+        llama_dspark_chain_clear_ring_slots(seq_id, P);
+        if (dspark_chain_bench_env()) {
+            llama_dspark_chain_set_ring_slot(seq_id, P - 1, slot);
+        }
+
+        // the hints were drafted from the old tail; they no longer follow the adopted anchor
+        prev_draft_toks.clear();
+        prev_draft_conf.clear();
+        return true;
     }
 
     // MAD-LAB D2b: Inkling rnn_hidden DSpark drafter (markov head in-graph, no confidence head).
     // The f_rnn input is the raw tap mix of each sequence's last committed token (position pos0 - 1).
     bool is_rnn_hidden = false;
+    bool is_embd_norm_target = false; // Inkling-2 DFlash2: raw visit tap ids on a whole-model target
     // per sequence: injected position -> raw f_rnn mix row (n_embd_dec floats)
     std::vector<std::map<llama_pos, std::vector<float>>> frnn_rows;
     std::vector<float>        frnn_host; // [n_blocks][n_embd_dec] handed to llama_dspark_set_frnn()
@@ -1746,6 +1854,11 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             char head_type[32] = {};
             is_rnn_hidden = llama_model_meta_val_str(model_dft, "dflash.markov_head_type", head_type, sizeof(head_type)) >= 0 &&
                             std::strcmp(head_type, "rnn_hidden") == 0;
+        }
+        {
+            char embd_norm[8] = {};
+            is_embd_norm_target = llama_model_meta_val_str(model_dft, "dflash.embd_norm_target", embd_norm, sizeof(embd_norm)) >= 0 &&
+                                  std::strcmp(embd_norm, "true") == 0;
         }
         services_mode = !llama_model_has_output_head(model_dft) && llama_model_has_dspark_markov(model_dft) && !is_rnn_hidden;
         n_vocab_dft   = llama_vocab_n_tokens(llama_model_get_vocab(model_dft));
@@ -1970,7 +2083,17 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         // with the numbers that explain it. The server catches this and runs without
         // speculative decoding rather than dying.
         // rnn_hidden taps are visit ids (up to 48) on a single-process target: no band to check
-        if (!is_rnn_hidden) {
+        if (is_embd_norm_target) {
+            const llama_model * model_tgt = llama_get_model(ctx_tgt);
+            int32_t band_first = 0;
+            int32_t band_last  = 0;
+            llama_model_pipeline_band(model_tgt, &band_first, &band_last);
+            if (band_first != 0 || band_last != llama_model_n_layer(model_tgt) - 1) {
+                throw std::runtime_error(string_format(
+                    "%s: the draft taps visit ids (raw) and needs a whole-model target, but this process owns only target layers [%d, %d]",
+                    __func__, band_first, band_last));
+            }
+        } else if (!is_rnn_hidden) {
             const llama_model * model_tgt = llama_get_model(ctx_tgt);
 
             int32_t band_first = 0;
@@ -2059,12 +2182,38 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             }
         }
 
+        // DFLASH2_FAST: the context K/V reads the target's layer inputs from the device buffer (llama_dflash2_fast_context),
+        // so arm it here. The host copies stay armed as well (the ggml path and DFLASH2_FAST_CHECK read them). Greedy only:
+        // the probabilistic and p_min paths need the ggml lattice, so they keep the ggml drafter whole.
+        dflash2_fast = is_dflash2 && llama_dflash2_fast_enabled() && n_seq <= LLAMA_DFLASH2_FAST_MAX_SEQ &&
+                       fused_enc && !services_mode && !is_mrope && !wp_dsph_on() && !common_speculative_capture_enabled() &&
+                       !this->params.probabilistic && !(this->params.p_min > 0.0f);
+        if (dflash2_fast) {
+            llama_set_embeddings_layer_inp_dev(ctx_tgt, true);
+            // armed taps are not copied to the host, so the ggml injection (check mode / fallback) reads device rows too
+            if (!dev_path && llama_supports_embd_row(ctx_dft)) {
+                dev_path   = true;
+                dev_inject = common_batch(ctx_dft);
+            } else if (!dev_path) {
+                llama_set_embeddings_layer_inp_dev(ctx_tgt, false);
+                dflash2_fast = false;
+                LOG_WRN("%s: DFLASH2_FAST=1 but the drafter cannot read the target device buffer, disabled\n", __func__);
+            }
+        }
+        if (dflash2_fast) {
+            LOG_WRN("%s: DFLASH2_FAST=1: context K/V and draft step on the engine kernels%s\n", __func__,
+                    llama_dflash2_fast_check_enabled() ? " (check mode: ggml path also runs)" : "");
+        }
+
         // DSPARK_DEV_PATH=1 with rnn_hidden (item 2): the f_rnn rows stay on the device, in a ring of 2*block_size + 1 slots
         // per sequence, plus one zero slot and one dump slot. Falls back to the host map (readback) if the ring cannot be made.
         if (dev_path && is_rnn_hidden) {
             frnn_slots_per_seq = 2 * block_size + 1;
             const int64_t cap = (int64_t) n_seq * frnn_slots_per_seq + 2;
             if (llama_dspark_frnn_ring_init(ctx_dft, n_embd_dec, cap)) {
+                if (dspark_chain_bench_env()) {
+                    llama_dspark_chain_attach(this->params.ctx_tgt, ctx_dft);
+                }
                 frnn_dev       = true;
                 frnn_zero_slot = (int32_t) (cap - 2);
                 frnn_dump_slot = (int32_t) (cap - 1);
@@ -2398,6 +2547,28 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             for (int32_t offset = 0; offset < n_rows; offset += n_ubatch) {
                 const int32_t n_chunk = std::min(n_ubatch, n_rows - offset);
 
+                // DFLASH2_FAST: the chunk's context rows go to the engine K/V ring, read from the target's layer-input
+                // device buffer (rows = target batch indices, the rows the host gather below reads). A written chunk skips
+                // the ggml injection; DFLASH2_FAST_CHECK keeps it so both caches fill. A failure after a skipped chunk
+                // leaves the ggml cache short, so the draft step stops drafting for the rest of the run (see draft()).
+                if (dflash2_fast && !dflash2_fast_failed) {
+                    std::vector<int32_t> d2_rows(n_chunk), d2_pos(n_chunk), d2_seq(n_chunk, (int32_t) seq_id);
+                    for (int32_t i = 0; i < n_chunk; ++i) {
+                        d2_rows[i] = i_batch_beg[seq_id] + offset + i;
+                        d2_pos[i]  = batch_in.pos[d2_rows[i]];
+                    }
+                    if (llama_dflash2_fast_context(ctx_dft, ctx_tgt, n_chunk, d2_rows.data(), d2_pos.data(), d2_seq.data())) {
+                        if (!llama_dflash2_fast_check_enabled()) {
+                            dflash2_ggml_kv_skipped = true;
+                            continue;
+                        }
+                    } else {
+                        dflash2_fast_failed = true;
+                        LOG_WRN("%s: DFLASH2_FAST: context write failed (seq %d, pos %d); drafting stops on the engine path for this run\n",
+                                __func__, (int) seq_id, (int) d2_pos[0]);
+                    }
+                }
+
                 // MAD-LAB 2026-09-07 / upstream ggml-org#27310: gather this chunk's target
                 // features, interleaved by extract layer. On the FUSED path they go
                 // straight into batch_inject.embd and llama_decode() below runs
@@ -2629,7 +2800,8 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
 
             const int32_t n = (int32_t) dp.pos0;
 
-            const int32_t n_draft = (nmax_solo > 0 && n_drafting == 1) ? std::min<int32_t>(params.n_max, nmax_solo) : params.n_max;
+            const int32_t solo_cap = dp.n_solo > 0 ? dp.n_solo : nmax_solo;
+            const int32_t n_draft = (solo_cap > 0 && n_drafting == 1) ? std::min<int32_t>(params.n_max, solo_cap) : params.n_max;
 
             const int32_t n_block_tokens = n_draft + (is_dspark && sample_from_anchor ? 0 : 1);
             const int32_t const_shape_width = wp_ds4_const_shape_width();
@@ -2946,6 +3118,39 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             llama_dspark_set_frnn(ctx_dft, frnn_host.data(), frnn_seq.data(), n_embd_dec, n_blk);
         }
 
+        // DFLASH2_FAST: the whole draft step (anchor embed, drafter layers, LM head, selector walk) on the engine kernels,
+        // one call for every slot. Slot s is ring slot s, so the call always covers slots 0 .. n_seq-1: a non-drafting
+        // slot rides along at its committed position, its block rows land past that position where the next context
+        // write overwrites them. Anchor = the block's first batch row (dp.id_last), position = its batch position.
+        const bool d2_check   = llama_dflash2_fast_check_enabled();
+        bool d2_fast_ok       = false;
+        bool d2_no_draft      = false;   // the ggml cache is short and the engine did not draft: no drafts this step
+        const size_t d2_n = dflash2_fast ? (size_t) n_seq * NMASK_DFLASH2 : 0;
+        std::vector<int32_t> d2_drafts(d2_n, 0);
+        std::vector<float>   d2_prob(d2_n, 0.0f);
+        if (dflash2_fast && !dflash2_fast_failed) {
+            std::vector<int32_t> d2_anchor((size_t) n_seq, 0), d2_pos((size_t) n_seq, 0);
+            for (llama_seq_id s = 0; s < (llama_seq_id) n_seq; ++s) {
+                if (i_block_beg[s] >= 0) {
+                    d2_anchor[s] = batch.token[i_block_beg[s]];
+                    d2_pos[s]    = batch.pos[i_block_beg[s]];
+                } else {
+                    d2_pos[s] = std::max<int32_t>(0, dparams[s].pos0);
+                }
+            }
+            d2_fast_ok = llama_dflash2_fast_draft(ctx_dft, params.ctx_tgt, n_seq, d2_anchor.data(), d2_pos.data(),
+                                                  d2_drafts.data(), d2_prob.data());
+            if (!d2_fast_ok) {
+                // a failed engine step is not retried: with check off the ggml cache may be short (see the context hook)
+                dflash2_fast_failed = true;
+                LOG_WRN("%s: DFLASH2_FAST: draft step failed; drafting stops on the engine path for this run\n", __func__);
+            }
+        }
+        d2_no_draft = dflash2_ggml_kv_skipped && !d2_check && !d2_fast_ok;
+        const bool d2_fast_only = d2_fast_ok && !d2_check;
+        dflash2_check_acc d2_stats;
+        d2_stats.slots = n_seq;
+
         // decode all sequence's noise block in a single batch
         tm_noise.reset();
         if (trace_hidden) {
@@ -3018,8 +3223,30 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             return;
         }
 
+        if (d2_no_draft) {
+            // DFLASH2_FAST skipped the ggml context rows and the engine did not draft: no drafts this step
+            static bool d2_warned = false;
+            if (!d2_warned) {
+                d2_warned = true;
+                LOG_WRN("%s: DFLASH2_FAST: engine draft unavailable after skipped context rows, no drafts for this run\n", __func__);
+            }
+            if (noise_armed) {
+                llama_dspark_set_noise(ctx_dft, nullptr, nullptr, nullptr, 0, 0, 0);
+            }
+            batch.embd = nullptr;
+            for (auto & dp : dparams) {
+                if (dp.drafting && dp.result) {
+                    dp.result->clear();
+                }
+                if (dp.drafting && dp.result_q) {
+                    dp.result_q->clear();
+                }
+            }
+            return;
+        }
+
         int ret = 0;
-        if (!fast_only) {
+        if (!fast_only && !d2_fast_only) {
             wp_spec_timers::scope tm_dec(wp_spec_timers::PH_DRAFT_DECODE);
             ret = dspark_drafter_decode(ctx_dft, batch);
         }
@@ -3266,6 +3493,28 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                 slot_conf.assign((size_t) n_block_tokens, 1.0f);
             }
 
+            if (d2_fast_ok && !d2_check) {
+                // DFLASH2_FAST: the engine's greedy drafts (block rows 1 .. n_take), the lattice walk is skipped
+                result.clear();
+                if (dp.result_conf) {
+                    dp.result_conf->clear();
+                }
+                const int32_t n_take = std::min<int32_t>(NMASK_DFLASH2, n_block[seq_id] - 1);
+                for (int32_t i = 0; i < n_take; ++i) {
+                    result.push_back((llama_token) d2_drafts[(size_t) seq_id * NMASK_DFLASH2 + i]);
+                    if (dp.result_conf) {
+                        dp.result_conf->push_back(d2_prob[(size_t) seq_id * NMASK_DFLASH2 + i]);
+                    }
+                }
+                if (result.size() < (size_t) params.n_min) {
+                    result.clear();
+                    if (dp.result_conf) {
+                        dp.result_conf->clear();
+                    }
+                }
+                continue;
+            }
+
             if (is_dflash2 || is_lilicorr) {
                 // Both DFlash and LiliCorr greedily walk the candidate lattice.
                 const float * lattice = nullptr;
@@ -3345,6 +3594,24 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                     result.clear();
                     if (sample) {
                         dp.result_q->clear();
+                    }
+                }
+                if (d2_fast_ok && d2_check) {
+                    // DFLASH2_FAST_CHECK: engine drafts vs this ggml walk (ggml drafts are the ones used)
+                    const int32_t n_take = std::min<int32_t>(NMASK_DFLASH2, n_block[seq_id] - 1);
+                    bool in_prefix = true;
+                    for (int32_t i = 0; i < n_take; ++i) {
+                        const bool same = i < (int32_t) result.size() &&
+                                          result[i] == (llama_token) d2_drafts[(size_t) seq_id * NMASK_DFLASH2 + i];
+                        d2_stats.positions++;
+                        if (same) {
+                            d2_stats.agree++;
+                            if (in_prefix) {
+                                d2_stats.prefix++;
+                            }
+                        } else {
+                            in_prefix = false;
+                        }
                     }
                 }
                 continue;
@@ -3689,6 +3956,10 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         // predicted half of the hint, with the whole draft decode as lead.
         prev_draft_toks = draft_toks;
         prev_draft_conf = draft_confs;
+
+        if (d2_fast_ok && d2_check) {
+            dflash2_check_log(d2_stats);
+        }
 
         // MAD-LAB / WP_DSPARK_DEBUG: draft-call counter (instrumentation only).
         dbg_n_draft++;
@@ -6518,6 +6789,25 @@ void common_speculative_accept(common_speculative * spec, llama_seq_id seq_id, u
             impl_other->accept(seq_id, n_accepted, true);
         }
     }
+}
+
+bool common_speculative_chain_adopt(common_speculative * spec, llama_seq_id seq_id, llama_pos P, llama_token bonus) {
+    if (spec == nullptr || seq_id < 0 || seq_id >= (llama_seq_id) spec->dparams.size() || P < 1) {
+        return false;
+    }
+
+    for (auto & impl : spec->impls) {
+        if (!impl->chain_adopt(seq_id, P)) {
+            continue;
+        }
+
+        auto & dp = spec->dparams[seq_id];
+        dp.pos0    = P;
+        dp.id_last = bonus;
+        return true;
+    }
+
+    return false;
 }
 
 // TODO: support the case of more than one speculative implementations having a state

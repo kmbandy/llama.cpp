@@ -52,6 +52,35 @@ public:
     bool materialize_logits();
     bool sync();
     bool argmax_row(int64_t row, int32_t * id);
+    // IKF_CHAIN session (engine side of the device-chained speculative round; impl::chain_begin in llama-inkling-fast.cpp).
+    // chain_begin: S slots (seqs[s], anchors[s]) of W verify rows each, from the state the last decode left, which must be a
+    // graphed two-card verify batch of exactly S x W rows (anchors[s] = its id after row s*W+W-1, seqs[s] at n_past). Enqueues
+    // the drafts of round 0. chain_step: enqueues one round (verify, accept, record, rewind, the next round's drafts); false
+    // past the session's rounds, or when round r - CH_RING has not been read yet. chain_read(r): waits for round r and returns
+    // its records (S x (W + 2) ints per round: n_acc, P, ids[W] per slot) and batch tokens (S x W ints) from pinned ring memory,
+    // valid until round r + CH_RING is enqueued. Rounds are read in order. chain_end: drains both cards and the drafter,
+    // reads the unread rounds, commits the host state of all rounds, releases the drafter chain and restores the engine's
+    // lazy / batch flags; out_npast (optional, S ints) receives each slot's committed n_past. Up to 62 rounds per session.
+    // Server path: chain_end also commits the drafter (last window, committed tokens) and keeps its chain alive; out_anchor
+    // (optional, S ints) receives each slot's next token to feed. chain_finish (after the drafter adopted every slot) frees it.
+    // chain_begin is refused until then. The caller guarantees the state chain_begin documents (llama-inkling-fast.cpp).
+    bool chain_begin(const int32_t * seqs, const int32_t * anchors, int S, int W);
+    // chain_set_sampling: sampler of slot `slot` of the next chain_begin (temp > 0: sampled, else greedy). Refused while a
+    // session is open. Cleared at chain_end / chain_finish. Sampled rounds draw each row with ikf_chain_sample.
+    bool chain_set_sampling(int slot, float temp, int top_k, float top_p, float min_p, uint64_t seed);
+    bool chain_step();
+    bool chain_read(int r, const int32_t ** rec, const int32_t ** btok);
+    bool chain_end(int32_t * out_npast, int32_t * out_anchor = nullptr);
+    // class of the last chain_end: 0 ok, 1 target/device failed, 2 target committed but the drafter commit failed
+    int chain_last_error() const;
+    bool chain_finish();
+    int chain_rounds_left() const;
+    // WP_SAMPLE_GPU_GUMBEL: exact temperature samples of the held logit rows rows[k] (false if not held or unavailable)
+    bool gumbel_rows(const int64_t * rows, int n, const float * inv_t, const uint64_t * keys, const int32_t * ban, int n_ban,
+                     int32_t * out);
+    // WP_SAMPLE_FAST_TEMP=3 rejection verify: per held row lse, best Gumbel candidate and excl[k*16+e] scores (out: n * 35)
+    bool reject_rows(const int64_t * rows, int n, const float * inv_t, const uint64_t * keys, const int32_t * excl,
+                     const int32_t * ban, int n_ban, float * out);
 
     // Forget all positions of every sequence (the next decode of a sequence must start at 0).
     void reset();
@@ -85,6 +114,8 @@ public:
 
     // Same for the first len positions (0 <= len <= n_past(seq)): fallback for a partial seq_rm on an engine-owned
     // memory whose recurrent half cannot be truncated in place (see llama_memory_recurrent::set_no_storage_rollback).
+    bool sync_memory_append(llama_memory_i * mem, const llama_vocab & vocab, uint32_t n_batch, uint32_t n_ubatch,
+                            uint32_t n_pos_per_embd, llama_seq_id seq, llama_pos from);   // memory holds [0, from) already
     bool sync_memory_len(llama_memory_i * mem, const llama_vocab & vocab, uint32_t n_batch, uint32_t n_ubatch,
                          uint32_t n_pos_per_embd, llama_seq_id seq, llama_pos len);
 

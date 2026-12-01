@@ -107,6 +107,12 @@ const ml8_weight_repack_t * ggml_cuda_ml8_get_or_repack(
 // normal backend teardown path (the OS reclaims VRAM at process exit).
 void ggml_cuda_ml8_clear_cache(void);
 
+// True if any cached repack/view/radiance/expand key (a weight device pointer) lies in
+// [base, base + size). Used by the device buffer free path so ggml_cuda_ml8_clear_cache()
+// runs only when the freed buffer holds a cached weight. Returns true when a cache cannot be
+// range-tested (see ml8.cu).
+bool ggml_cuda_ml8_cache_has_key_in_range(const void * base, size_t size);
+
 // Call on a NON-capturing stream right before cudaStreamBeginCapture of a
 // graph that contains ML8 ops: warms the per-(device,stream) scratch the
 // decode GEMMs would otherwise be unable to allocate mid-capture (their

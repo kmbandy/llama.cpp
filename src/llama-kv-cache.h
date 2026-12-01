@@ -198,6 +198,8 @@ public:
     int32_t dspark_fast_cells(llama_seq_id seq_id, llama_pos pos_lt, int32_t cap, int32_t * cells, int32_t * pos) const;
     // number of cells dspark_fast_cells() would return for seq_id and pos_lt
     int32_t dspark_fast_cells_count(llama_seq_id seq_id, llama_pos pos_lt) const;
+    // DSpark chain: up to n empty cells, from the highest index down (single stream). Returns the count found.
+    int32_t dspark_free_cells_top(int32_t n, int32_t * out) const;
     // DSPARK_FAST_INJ: cell / pos / seq of every token of the last applied ubatch (apply_ubatch, stream 0 order)
     const std::vector<int32_t> & dspark_last_idx() const { return dsf_last_idx; }
     const std::vector<int32_t> & dspark_last_pos() const { return dsf_last_pos; }
@@ -207,6 +209,11 @@ public:
     void dspark_dirty_enable() { if (!dsf_dirty_on) { dsf_dirty_on = true; dsf_dirty.clear(); for (uint32_t i = 0; i < get_size(); ++i) dsf_dirty.push_back((int32_t) i); } }
     std::vector<int32_t> & dspark_dirty() { return dsf_dirty; }
     uint32_t dspark_fast_cell_count() const;
+    // DSpark chain commit (single stream): n tokens of seq_id at pos / tok go into the given empty, distinct cells.
+    // Metadata only (K/V is written by the caller). Returns false, with nothing changed, on any precondition failure.
+    bool dspark_commit_cells(llama_seq_id seq_id, int32_t n, const llama_pos * pos, const llama_token * tok, const int32_t * cells);
+    // same, but the cells are found by find_slot(); the chosen cells are written to out_cells[0..n)
+    bool dspark_alloc_commit_cells(llama_seq_id seq_id, int32_t n, const llama_pos * pos, const llama_token * tok, int32_t * out_cells);
 
     const llama_kv_cells & get_cells(llama_seq_id seq_id) const;
 

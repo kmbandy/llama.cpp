@@ -113,6 +113,9 @@ void llama_model_dflash::load_arch_hparams(llama_model_loader & ml) {
     ml.get_key(LLM_KV_DFLASH_CONV_GROUP_SIZE,  hparams.dflash_conv_group_size,  false);
     ml.get_key(LLM_KV_DFLASH_SELECTOR_RANK,    hparams.dflash_selector_rank,    false);
     ml.get_key(LLM_KV_DFLASH_SELECTOR_TOP_K,   hparams.dflash_selector_top_k,   false);
+    ml.get_key(LLM_KV_DFLASH_SELECTOR_SOFTCAP_AFTER, hparams.dflash_selector_softcap_after, false);
+    ml.get_key(LLM_KV_DFLASH_VALID_VOCAB_SIZE, hparams.dflash_valid_vocab_size, false);
+    ml.get_key(LLM_KV_DFLASH_EMBD_NORM_TARGET, hparams.dflash_embd_norm_target, false);
     const bool has_lilicorr = ml.get_key(LLM_KV_LILICORR_HIDDEN_SIZE, hparams.lilicorr_hidden_size, false);
     ml.get_key(LLM_KV_LILICORR_CANDIDATE_TOPK, hparams.lilicorr_candidate_topk, has_lilicorr);
     ml.get_key(LLM_KV_LILICORR_NUM_HEADS,      hparams.lilicorr_num_heads,      has_lilicorr);
@@ -145,8 +148,16 @@ void llama_model_dflash::load_arch_hparams(llama_model_loader & ml) {
         }
     }
 
-    if (!ml.get_arr(LLM_KV_TARGET_LAYERS, target_layer_ids, false) &&
-            !(hparams.dflash_rnn_hidden && ml.get_arr(LLM_KV_TARGET_LAYER_IDS_RAW, target_layer_ids, false))) {
+    // Inkling-2 drafters (embd_norm_target) carry RAW visit ids and prefer them over the shifted list
+    bool has_taps;
+    if (hparams.dflash_embd_norm_target) {
+        has_taps = ml.get_arr(LLM_KV_TARGET_LAYER_IDS_RAW, target_layer_ids, false) ||
+                   ml.get_arr(LLM_KV_TARGET_LAYERS, target_layer_ids, false);
+    } else {
+        has_taps = ml.get_arr(LLM_KV_TARGET_LAYERS, target_layer_ids, false) ||
+                   (hparams.dflash_rnn_hidden && ml.get_arr(LLM_KV_TARGET_LAYER_IDS_RAW, target_layer_ids, false));
+    }
+    if (!has_taps) {
         throw std::runtime_error("DFlash model requires 'target_layers' in GGUF metadata");
     }
 
@@ -445,7 +456,17 @@ void llama_model_dflash::load_arch_tensors(llama_model_loader &) {
 
     // optional: reduced-vocab drafts ship their own lm head, full-vocab drafts can share the target's via ctx_other
     // a draft with its own embeddings + head references no target tensors and can run on devices the target does not use (e.g. -devd with a tensor-split target)
-    output   = create_tensor(tn(LLM_TENSOR_OUTPUT,     "weight"), { n_embd, n_vocab_draft }, TENSOR_NOT_REQUIRED);
+    // Inkling DFlash2 (valid_vocab_size set): an own head may keep the target's padded row count (201024 >= n_vocab);
+    // the padded columns are masked before the candidate top-k, and the row count stays 16-aligned for ML8_FP8
+    int64_t n_vocab_head = n_vocab_draft;
+    if (hparams.dflash_valid_vocab_size > 0) {
+        if (const struct ggml_tensor * om = ml->get_tensor_meta(tn(LLM_TENSOR_OUTPUT, "weight").str().c_str())) {
+            if (om->ne[1] >= n_vocab_draft) {
+                n_vocab_head = om->ne[1];
+            }
+        }
+    }
+    output   = create_tensor(tn(LLM_TENSOR_OUTPUT,     "weight"), { n_embd, n_vocab_head }, TENSOR_NOT_REQUIRED);
 
     if (hparams.n_lora_kv > 0) {
         const int64_t kv_lora_rank      = hparams.n_lora_kv;
@@ -1375,9 +1396,159 @@ static ggml_tensor * build_dflash2_conv(
     return result;
 }
 
+// fills the vocab mask [n_vocab, 1]: 0 for ids < n_vocab_unpadded, -inf above ([D5])
+class llm_graph_input_inkling_vocab_mask : public llm_graph_input_i {
+public:
+    llm_graph_input_inkling_vocab_mask(ggml_tensor * mask, int64_t n_vocab_unpadded)
+        : mask(mask), n_vocab_unpadded(n_vocab_unpadded) {}
+
+    void set_input(const llama_ubatch * ubatch) override {
+        GGML_UNUSED(ubatch);
+        if (mask->buffer == nullptr) {
+            return;
+        }
+        std::vector<float> v((size_t) mask->ne[0], 0.0f);
+        for (int64_t i = n_vocab_unpadded; i < mask->ne[0]; ++i) {
+            v[(size_t) i] = -INFINITY;
+        }
+        ggml_backend_tensor_set(mask, v.data(), 0, v.size()*sizeof(float));
+    }
+
+    bool can_reuse(const llm_graph_params & params) override {
+        GGML_UNUSED(params);
+        return true;
+    }
+
+    ggml_tensor * mask;
+    int64_t       n_vocab_unpadded;
+};
+
+// forward declarations of the DSpark shortlist helpers (defined with the DSpark shortlist below)
+static void dspark_shortlist_gather(const ggml_tensor * src, ggml_tensor * dst, const std::vector<int32_t> & ids,
+        size_t row_bytes);
+static std::vector<int32_t> dspark_shortlist_read(const std::string & path, int64_t take, int64_t vocab,
+        const char * tag = "DSPARK_SHORTLIST");
+
+// ---------------------------------------------------------------------------------------------
+// DFLASH2_SHORTLIST=<ranked id file> (DFlash2 selector head): the head logits run over the first DFLASH2_SHORTLIST_N
+// usable ids of the file (default 32768), sorted ascending. The row count is padded to a multiple of 16 (ML8_FP8 GPU
+// GEMM layout) by repeating the last id; the pad rows get -INFINITY in `mask`, added before top_k. The shortlist top_k
+// maps back to real vocab ids through `ids`.
+struct dflash2_shortlist_state {
+    std::string          spec;
+    const llama_model *  draft = nullptr;
+    const ggml_tensor *  head  = nullptr;
+    ggml_context *       ctx   = nullptr;
+    ggml_backend_buffer_t buf  = nullptr;
+    ggml_tensor *        out_w = nullptr; // [n_embd, n_pad] head rows (head type)
+    ggml_tensor *        ids   = nullptr; // I32 [1, n_pad] real vocab id of each shortlist row
+    ggml_tensor *        mask  = nullptr; // F32 [n_pad] 0 for real rows, -INFINITY for pad rows
+    int64_t              n     = 0;
+    int64_t              n_pad = 0;
+};
+
+static dflash2_shortlist_state g_dflash2_sl;
+static std::mutex              g_dflash2_sl_mu;
+
+static void dflash2_shortlist_free(dflash2_shortlist_state & s) {
+    if (s.buf) {
+        ggml_backend_buffer_free(s.buf);
+    }
+    if (s.ctx) {
+        ggml_free(s.ctx);
+    }
+    s = dflash2_shortlist_state{};
+}
+
+static const dflash2_shortlist_state & dflash2_shortlist_get(const llama_model & model, const ggml_tensor * head) {
+    const char * path  = std::getenv("DFLASH2_SHORTLIST");
+    const char * n_env = std::getenv("DFLASH2_SHORTLIST_N");
+    const int64_t take = n_env != nullptr && n_env[0] != '\0' ? std::atoll(n_env) : 32768;
+    if (take <= 0) {
+        throw std::runtime_error("DFLASH2_SHORTLIST_N must be positive");
+    }
+    if (model.d2t != nullptr) {
+        throw std::runtime_error("DFLASH2_SHORTLIST: reduced draft vocab (d2t) is not supported");
+    }
+    const std::string spec = std::string(path) + "#" + std::to_string(take);
+
+    std::lock_guard<std::mutex> lock(g_dflash2_sl_mu);
+    if (g_dflash2_sl.ctx != nullptr && g_dflash2_sl.spec == spec && g_dflash2_sl.draft == &model &&
+            g_dflash2_sl.head == head) {
+        return g_dflash2_sl;
+    }
+    dflash2_shortlist_free(g_dflash2_sl);
+
+    int64_t vocab = head->ne[1];
+    if (model.hparams.dflash_valid_vocab_size > 0) {
+        vocab = std::min<int64_t>(vocab, (int64_t) model.hparams.dflash_valid_vocab_size);
+    }
+    const std::vector<int32_t> ids = dspark_shortlist_read(path, take, vocab, "DFLASH2_SHORTLIST");
+    const int64_t N     = (int64_t) ids.size();
+    const int64_t N_pad = (N + 15) / 16 * 16;
+
+    if (head->buffer == nullptr) {
+        throw std::runtime_error("DFLASH2_SHORTLIST: head weight has no buffer");
+    }
+
+    ggml_init_params ip = {
+        /*.mem_size   =*/ ggml_tensor_overhead() * 8 + 1024,
+        /*.mem_buffer =*/ nullptr,
+        /*.no_alloc   =*/ true,
+    };
+    ggml_context * ctx = ggml_init(ip);
+    if (ctx == nullptr) {
+        throw std::runtime_error("DFLASH2_SHORTLIST: ggml_init failed");
+    }
+
+    dflash2_shortlist_state s;
+    s.spec  = spec;
+    s.draft = &model;
+    s.head  = head;
+    s.ctx   = ctx;
+    s.n     = N;
+    s.n_pad = N_pad;
+    s.out_w = ggml_new_tensor_2d(ctx, head->type, head->ne[0], N_pad);
+    s.ids   = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 1, N_pad);
+    s.mask  = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, N_pad);
+
+    s.buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx, ggml_backend_buffer_get_type(head->buffer));
+    if (s.buf == nullptr) {
+        dflash2_shortlist_free(s);
+        throw std::runtime_error("DFLASH2_SHORTLIST: cannot allocate the shortlist head on the drafter device");
+    }
+
+    try {
+        const size_t head_row = ggml_row_size(head->type, head->ne[0]);
+        if ((size_t) head->nb[1] != head_row) {
+            throw std::runtime_error("DFLASH2_SHORTLIST: head weight is not contiguous");
+        }
+        std::vector<int32_t> ids_pad(ids);
+        ids_pad.resize((size_t) N_pad, ids.back());
+        dspark_shortlist_gather(head, s.out_w, ids_pad, head_row);
+        ggml_backend_tensor_set(s.ids, ids_pad.data(), 0, ids_pad.size() * sizeof(int32_t));
+
+        std::vector<float> mask((size_t) N_pad, 0.0f);
+        for (int64_t k = N; k < N_pad; ++k) {
+            mask[(size_t) k] = -INFINITY;
+        }
+        ggml_backend_tensor_set(s.mask, mask.data(), 0, mask.size() * sizeof(float));
+    } catch (...) {
+        dflash2_shortlist_free(s);
+        throw;
+    }
+
+    LLAMA_LOG_INFO("%s: DFLASH2_SHORTLIST: N=%lld (padded %lld) from %s\n",
+            __func__, (long long) N, (long long) N_pad, path);
+    g_dflash2_sl = std::move(s);
+    return g_dflash2_sl;
+}
+
 // DFlash2 selector: top-k candidates per block position plus the pairwise
 // transition scores, packed into the nextn output slot for the CPU-side walk.
-static void build_dflash2_selector(llm_graph_context & g, const llama_model & model, ggml_tensor * tokens) {
+// logits: [n_vocab, n_tokens] full head, or [n_pad, n_tokens] shortlist rows when ids is set (ids: I32 [1, n_pad] real id per row)
+static void build_dflash2_selector(llm_graph_context & g, const llama_model & model, ggml_tensor * tokens,
+        ggml_tensor * logits, ggml_tensor * ids) {
     ggml_context * ctx0 = g.ctx0;
     auto         & res  = g.res;
 
@@ -1389,7 +1560,8 @@ static void build_dflash2_selector(llm_graph_context & g, const llama_model & mo
     const int64_t rank     = hparams.dflash_selector_rank;
     const int64_t n_blocks = g.ubatch.n_seqs_unq;
     GGML_ASSERT(n_blocks > 0 && n_tokens % n_blocks == 0);
-    GGML_ASSERT(res->t_logits->ne[1] == n_tokens);
+    GGML_ASSERT(logits->ne[1] == n_tokens);
+    GGML_ASSERT(logits->ne[0] >= top_k);
     if (!tokens) {
         return;
     }
@@ -1398,10 +1570,15 @@ static void build_dflash2_selector(llm_graph_context & g, const llama_model & mo
     const int64_t block_size = std::min<int64_t>(tokens_per_block, hparams.dflash_block_size);
     const int64_t row_used   = top_k + top_k * top_k;
 
-    ggml_tensor * candidates  = ggml_top_k(ctx0, res->t_logits, top_k);
-    ggml_tensor * logits_rows = ggml_reshape_3d(ctx0, res->t_logits, 1, res->t_logits->ne[0], n_tokens);
+    ggml_tensor * candidates  = ggml_top_k(ctx0, logits, top_k);
+    ggml_tensor * logits_rows = ggml_reshape_3d(ctx0, logits, 1, logits->ne[0], n_tokens);
     ggml_tensor * unary       = ggml_reshape_2d(ctx0,
             ggml_get_rows(ctx0, logits_rows, candidates), top_k, n_tokens);
+    if (ids) {
+        // shortlist index -> real vocab id, same op as the DSpark chain (ggml_get_rows over sl->ids)
+        candidates = ggml_reshape_2d(ctx0,
+                ggml_get_rows(ctx0, ids, ggml_reshape_1d(ctx0, candidates, top_k * n_tokens)), top_k, n_tokens);
+    }
     ggml_tensor * gate        = g.build_lora_mm(model.dflash_selector_hidden, res->t_embd);
 
     // Everything below indexes [.., tokens_per_block, n_blocks]: the block
@@ -1437,6 +1614,10 @@ static void build_dflash2_selector(llm_graph_context & g, const llama_model & mo
         }
         ggml_tensor * unary_bcast = ggml_reshape_4d(ctx0, unary_run, top_k, 1, n_pos, n_blocks);
         score = ggml_add(ctx0, score, ggml_repeat(ctx0, unary_bcast, score));
+        if (hparams.dflash_selector_softcap_after && hparams.f_final_logit_softcapping > 0.0f) {
+            const float cap = hparams.f_final_logit_softcapping;
+            score = ggml_scale(ctx0, ggml_tanh(ctx0, ggml_scale(ctx0, score, 1.0f / cap)), cap);
+        }
 
         ggml_tensor * row = ggml_concat(ctx0,
                 ggml_cast(ctx0, cand_run, GGML_TYPE_F32),
@@ -1869,6 +2050,13 @@ llama_model_dflash::graph<false>::graph(const llm_graph_params & params) : llm_g
         ggml_build_forward_expand(gf, inp_tokens);
     }
 
+    // Inkling-2 DFlash2: draft inputs are embed_norm(target token_embd), anchor and mask rows alike
+    if (hparams.dflash_embd_norm_target && !dspark_services) {
+        GGML_ASSERT(cparams.ctx_other != nullptr);
+        const auto * model_other = llama_get_model(cparams.ctx_other);
+        GGML_ASSERT(model_other->tok_norm != nullptr && "embd_norm_target requires the target token_embd_norm");
+        inpL = ggml_mul(ctx0, ggml_rms_norm(ctx0, inpL, model_other->hparams.f_norm_rms_eps), model_other->tok_norm);
+    }
     if (hparams.f_embedding_scale != 0.0f) {
         inpL = ggml_scale(ctx0, inpL, hparams.f_embedding_scale);
     }
@@ -2077,16 +2265,38 @@ llama_model_dflash::graph<false>::graph(const llm_graph_params & params) : llm_g
     // n_tokens); only cap rows for plain DFlash1/DSpark exports, which have no
     // selector and read logits through the sampler instead. Keep this predicate
     // in lockstep with llama-context.cpp's output_reserve() cap_logit_rows.
+    // DFLASH2_SHORTLIST: the head runs over the shortlist rows (see dflash2_shortlist_get)
+    const dflash2_shortlist_state * sl2 = nullptr;
+    if (model.dflash_selector_hidden) {
+        const char * sl_env = std::getenv("DFLASH2_SHORTLIST");
+        if (sl_env != nullptr && sl_env[0] != '\0') {
+            if (model.dspark_markov_w1 != nullptr) {
+                throw std::runtime_error("DFLASH2_SHORTLIST does not support the DSpark markov head");
+            }
+            sl2 = &dflash2_shortlist_get(model, output);
+        }
+    }
+
     if (!model.dflash_selector_hidden) {
         cur = cap_lm_head_rows(cur);
     }
-    if (output_reg != nullptr) {
-        cur = build_ml8_or_mul_mat(ctx0, *output_reg, output, cur, &ml8_fp8b128_qrot_memo);
+    ggml_tensor *        head_w   = sl2 != nullptr ? sl2->out_w : output;
+    const ml8_registry * head_reg = output_reg;
+    ml8_registry         sl_reg;
+    if (sl2 != nullptr && output_reg != nullptr) {
+        // the shortlist rows keep the head's rotation/AWQ sidecars (they act on the input dim, not on the rows)
+        if (const ml8_sidecars * sc = output_reg->find(output)) {
+            sl_reg.register_weight(sl2->out_w, *sc);
+        }
+        head_reg = &sl_reg;
+    }
+    if (head_reg != nullptr) {
+        cur = build_ml8_or_mul_mat(ctx0, *head_reg, head_w, cur, &ml8_fp8b128_qrot_memo);
         if (output_s) {
             cur = ggml_mul(ctx0, cur, output_s);
         }
     } else {
-        cur = build_lora_mm(output, cur, output_s);
+        cur = build_lora_mm(head_w, cur, output_s);
     }
 
     // DFlash2 feeds these logits to the selector, so they need the target's output
@@ -2095,10 +2305,19 @@ llama_model_dflash::graph<false>::graph(const llm_graph_params & params) : llm_g
         if (hparams.f_logit_scale != 0.0f) {
             cur = ggml_scale(ctx0, cur, hparams.f_logit_scale);
         }
-        if (hparams.f_final_logit_softcapping > 0.0f) {
+        if (hparams.f_final_logit_softcapping > 0.0f && !hparams.dflash_selector_softcap_after) {
             cur = ggml_scale(ctx0, cur, 1.0f / hparams.f_final_logit_softcapping);
             cur = ggml_tanh(ctx0, cur);
             cur = ggml_scale(ctx0, cur, hparams.f_final_logit_softcapping);
+        }
+        if (sl2 != nullptr) {
+            // shortlist ids are all below the valid vocab; only the pad rows need masking
+            cur = ggml_add(ctx0, cur, ggml_reshape_2d(ctx0, sl2->mask, sl2->n_pad, 1));
+        } else if (hparams.dflash_valid_vocab_size > 0 && (int64_t) hparams.dflash_valid_vocab_size < cur->ne[0]) {
+            ggml_tensor * vmask = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, cur->ne[0], 1);
+            ggml_set_input(vmask);
+            res->add_input(std::make_unique<llm_graph_input_inkling_vocab_mask>(vmask, hparams.dflash_valid_vocab_size));
+            cur = ggml_add(ctx0, cur, vmask);
         }
     }
 
@@ -2118,7 +2337,8 @@ llama_model_dflash::graph<false>::graph(const llm_graph_params & params) : llm_g
         cur = ggml_reshape_2d(ctx0, cur, n_vocab, n_outputs);
     }
     cb(cur, "result_output", -1);
-    res->t_logits = cur;
+    // DFLASH2_SHORTLIST: no [n_vocab, n_tokens] logits tensor, the host readback copies n_vocab per row
+    res->t_logits = sl2 != nullptr ? nullptr : cur;
 
     // DSpark: bias the draft logits with the Markov head
     if (model.dspark_markov_w1) {
@@ -2126,7 +2346,8 @@ llama_model_dflash::graph<false>::graph(const llm_graph_params & params) : llm_g
     }
 
     if (model.dflash_selector_hidden) {
-        build_dflash2_selector(*this, model, inp_tokens);
+        build_dflash2_selector(*this, model, inp_tokens, sl2 != nullptr ? cur : res->t_logits,
+                sl2 != nullptr ? sl2->ids : nullptr);
     } else if (model.lilicorr_pass_hidden_proj && ubatch.embd_state && n_tokens == (int64_t) hparams.dflash_block_size * ubatch.n_seqs_unq) {
         build_lilicorr_scores(*this, model, tok_embd, inp_anchor);
     }
@@ -2614,10 +2835,11 @@ static void dspark_shortlist_gather(const ggml_tensor * src, ggml_tensor * dst, 
 }
 
 // first `take` entries of the ranked file, keeping those below `vocab`, sorted and unique
-static std::vector<int32_t> dspark_shortlist_read(const std::string & path, int64_t take, int64_t vocab) {
+static std::vector<int32_t> dspark_shortlist_read(const std::string & path, int64_t take, int64_t vocab,
+        const char * tag) {
     std::ifstream f(path);
     if (!f) {
-        throw std::runtime_error("DSPARK_SHORTLIST: cannot open " + path);
+        throw std::runtime_error(std::string(tag) + ": cannot open " + path);
     }
     std::vector<int32_t> ids;
     int64_t v = 0;
@@ -2629,7 +2851,7 @@ static std::vector<int32_t> dspark_shortlist_read(const std::string & path, int6
     std::sort(ids.begin(), ids.end());
     ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
     if (ids.empty()) {
-        throw std::runtime_error("DSPARK_SHORTLIST: no usable ids in " + path);
+        throw std::runtime_error(std::string(tag) + ": no usable ids in " + path);
     }
     return ids;
 }
@@ -2777,33 +2999,6 @@ bool llama_dspark_fast_shortlist(const llama_model * draft, const llama_model * 
 // decode. The injection graph exposes that raw mix for every committed token in res->t_embd (row = token).
 // OPEN CONTRACT: the host must copy the row of the last committed token of each sequence into the tensor.
 // ---------------------------------------------------------------------------------------------
-
-// fills the vocab mask [n_vocab, 1]: 0 for ids < n_vocab_unpadded, -inf above ([D5])
-class llm_graph_input_inkling_vocab_mask : public llm_graph_input_i {
-public:
-    llm_graph_input_inkling_vocab_mask(ggml_tensor * mask, int64_t n_vocab_unpadded)
-        : mask(mask), n_vocab_unpadded(n_vocab_unpadded) {}
-
-    void set_input(const llama_ubatch * ubatch) override {
-        GGML_UNUSED(ubatch);
-        if (mask->buffer == nullptr) {
-            return;
-        }
-        std::vector<float> v((size_t) mask->ne[0], 0.0f);
-        for (int64_t i = n_vocab_unpadded; i < mask->ne[0]; ++i) {
-            v[(size_t) i] = -INFINITY;
-        }
-        ggml_backend_tensor_set(mask, v.data(), 0, v.size()*sizeof(float));
-    }
-
-    bool can_reuse(const llm_graph_params & params) override {
-        GGML_UNUSED(params);
-        return true;
-    }
-
-    ggml_tensor * mask;
-    int64_t       n_vocab_unpadded;
-};
 
 // per-request f_rnn input ([D4] contract above): block b of the ubatch gets the row the host registered for its
 // sequence via llama_dspark_set_frnn() (cparams.dspark_state), zeros if none.

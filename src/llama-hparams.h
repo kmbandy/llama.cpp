@@ -313,6 +313,12 @@ struct llama_hparams {
     uint32_t dflash_conv_group_size  = 0;
     uint32_t dflash_selector_rank    = 0;
     uint32_t dflash_selector_top_k   = 0;
+    // Inkling-2 DFlash2: softcap the full edge score, not the unary logits (after_correction)
+    bool     dflash_selector_softcap_after = false;
+    // candidates are restricted to ids < this (0 = no limit)
+    uint32_t dflash_valid_vocab_size = 0;
+    // draft input embeddings are embed_norm(target token_embd) (Inkling-2)
+    bool     dflash_embd_norm_target = false;
     // Inkling-2 DSpark drafter (markov_head_type == "rnn_hidden"): rank of the rnn state, 0 = not this variant
     uint32_t dflash_markov_rank      = 0;
     bool     dflash_rnn_hidden       = false;

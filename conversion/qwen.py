@@ -877,9 +877,16 @@ class DFlashModel(Qwen3Model):
             )
         with open(self.target_model_dir / "config.json", "r", encoding="utf-8") as f:
             target_config = json.load(f)
+        from .inkling2 import _is_inkling2
+        # Inkling-2 target: raw visit tap ids, trimmed vocab, sliced selector tables (see set_gguf_parameters)
+        self.target_is_inkling = _is_inkling2(self.target_model_dir)
+        if self.target_is_inkling:
+            self.inkling_eos_token_id = target_config["eos_token_id"]
         if "text_config" in target_config:
             target_config = {**target_config, **target_config["text_config"]}
         self.target_vocab_size = target_config["vocab_size"]
+        if self.target_is_inkling:
+            self.inkling_unpadded_vocab_size = target_config["unpadded_vocab_size"]
 
     def set_vocab(self):
         logger.info(f"DFlash: Using tokenizer from target model: {self.target_model_dir}")
@@ -897,6 +904,9 @@ class DFlashModel(Qwen3Model):
         if target_cls is not type(self):
             if target_arch == "NemotronHForCausalLM":
                 setattr(self, "is_moe", "num_experts_per_tok" in target_hparams)
+            if self.target_is_inkling:
+                # the drafter config carries no eos; the Inkling vocab writer reads it from hparams
+                self.hparams = {**self.hparams, "eos_token_id": self.inkling_eos_token_id}
             target_cls.set_vocab(self)  # ty: ignore[missing-attribute]
         else:
             super().set_vocab()
@@ -906,6 +916,13 @@ class DFlashModel(Qwen3Model):
         mask_token_id = self.hparams.get("dflash_config", {}).get("mask_token_id")
         if mask_token_id is not None:
             self.gguf_writer.add_mask_token_id(mask_token_id)
+
+    def get_vocab_base(self):
+        tokens, types, pre = super().get_vocab_base()
+        if self.target_is_inkling:
+            n = self.inkling_unpadded_vocab_size
+            return tokens[:n], types[:n], pre
+        return tokens, types, pre
 
     def set_gguf_parameters(self):
         super().set_gguf_parameters()
@@ -927,6 +944,10 @@ class DFlashModel(Qwen3Model):
             self.gguf_writer.add_conv_group_size(int(dflash_config["conv_group_size"]))
             self.gguf_writer.add_selector_rank(int(dflash_config["selector_rank"]))
             self.gguf_writer.add_selector_top_k(int(dflash_config["selector_top_k"]))
+        if self.target_is_inkling:
+            self.gguf_writer.add_selector_softcap_after(dflash_config.get("selector_softcap_mode") == "after_correction")
+            self.gguf_writer.add_valid_vocab_size(self.inkling_unpadded_vocab_size)
+            self.gguf_writer.add_embd_norm_target(True)
 
         output_multiplier = dflash_config.get(
             "output_multiplier", self.hparams.get("output_multiplier")
@@ -951,7 +972,11 @@ class DFlashModel(Qwen3Model):
             self.gguf_writer.add_embedding_scale(float(embedding_scale))
 
         target_layer_ids = dflash_config.get("target_layer_ids", self.hparams.get("target_layer_ids", []))
-        if target_layer_ids:
+        if target_layer_ids and self.target_is_inkling:
+            # Inkling taps are visit ids (0..48), written raw: no +1 shift and no target_layers
+            self.gguf_writer.add_array(gguf.Keys.LLM.TARGET_LAYER_IDS_RAW.format(arch=self.gguf_writer.arch),
+                                       [int(i) for i in target_layer_ids])
+        elif target_layer_ids:
             extract_layer_ids = [i + 1 for i in target_layer_ids]
             self.gguf_writer.add_target_layers(extract_layer_ids)
 
@@ -1058,6 +1083,13 @@ class DFlashModel(Qwen3Model):
     )
 
     def modify_tensors(self, data_torch: Tensor, name: str, bid: int | None) -> Iterable[tuple[str, Tensor]]:
+        if self.target_is_inkling:
+            # the Inkling drafter ships unprefixed names; the tensor map expects "model."
+            if not name.startswith("model."):
+                name = "model." + name
+            if name.endswith((".candidate_selector.predecessor_codebook", ".candidate_selector.successor_codebook")):
+                # rows past the unpadded vocab are storage padding and never selected
+                data_torch = data_torch[: self.inkling_unpadded_vocab_size]
         if name == "model.embed_tokens.weight" and not self.hparams.get("has_embed_tokens", True):
             return
 

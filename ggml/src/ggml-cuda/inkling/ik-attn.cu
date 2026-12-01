@@ -253,7 +253,7 @@ static bool ikf_t1_wmma();
 // IKF_TP=2 (P8 G3): decode kernels of a kv-head SHARD (NKV < 8 kv heads per card, HPB 2: ml8_4 rows of NKV / 2 blocks).
 // Same bodies as the 8-head kernels above, instantiated for NKV, block = 32 * NKV threads (one wave per kv head), and the
 // sequence offset from the shard's row size. ikf_attn_launch picks them by n_head_kv.
-template <int TT, int SC, bool SKIPFIT, int NKV>
+template <int TT, int SC, bool SKIPFIT, int NKV, int SKIPNT = 1>
 __global__ void __launch_bounds__(32 * NKV)
 ikf_attn_dec_ml8_nkv_kernel(const float * __restrict__ q, const float * __restrict__ r, const float * __restrict__ rel_bias,
                             const uint8_t * __restrict__ kc, const uint8_t * __restrict__ vc,
@@ -263,11 +263,12 @@ ikf_attn_dec_ml8_nkv_kernel(const float * __restrict__ q, const float * __restri
                             const int32_t * __restrict__ ms,
                         int k_lo, int k_hi) {
     __shared__ ikf_attn_dec_ml8_lds<TT, SC, NKV, 2> s;
-    ikf_attn_dec_ml8_body<TT, SC, SKIPFIT, NKV, 2>(ikf_attn_dec_ml8_args{q, r, rel_bias, kc, vc, lut_k, lut_v, pos, ws_acc, ws_ml, T, cap, is_swa, window, extent, n_head, kps, scale, ms, k_lo, k_hi}, rfp_vb_hw(), s);
+    ikf_attn_dec_ml8_body<TT, SC, SKIPFIT, NKV, 2, SKIPNT>(ikf_attn_dec_ml8_args{q, r, rel_bias, kc, vc, lut_k, lut_v, pos, ws_acc, ws_ml, T, cap, is_swa, window, extent, n_head, kps, scale, ms, k_lo, k_hi}, rfp_vb_hw(), s);
 }
 
-template <int SC, int NKV>
-__global__ void __launch_bounds__(32 * NKV)
+// NT 16-row query tiles per kv head: 32 * NKV * NT threads (wave = (nt, kv head), g = wv % NKV, nt = wv / NKV)
+template <int NT, int SC, int NKV>
+__global__ void __launch_bounds__(32 * NKV * NT)
 ikf_attn_dec_wmma_nkv_kernel(const float * __restrict__ q, const float * __restrict__ r, const float * __restrict__ rel_bias,
                              const uint8_t * __restrict__ kc, const uint8_t * __restrict__ vc,
                              const uint8_t * __restrict__ lut_k, const uint8_t * __restrict__ lut_v,
@@ -276,11 +277,13 @@ ikf_attn_dec_wmma_nkv_kernel(const float * __restrict__ q, const float * __restr
                              const int32_t * __restrict__ ms,
                         int k_lo, int k_hi) {
     __shared__ ikf_attn_dec_wmma_lds<SC, NKV, 2> s;
-    ikf_attn_dec_wmma_body<1, SC, NKV, 2>(ikf_attn_dec_wmma_args{q, r, rel_bias, kc, vc, lut_k, lut_v, pos, ws_acc, ws_ml, T, cap, is_swa, window, extent, n_head, kps, scale, ms, k_lo, k_hi}, rfp_vb_hw(), s);
+    ikf_attn_dec_wmma_body<NT, SC, NKV, 2>(ikf_attn_dec_wmma_args{q, r, rel_bias, kc, vc, lut_k, lut_v, pos, ws_acc, ws_ml, T, cap, is_swa, window, extent, n_head, kps, scale, ms, k_lo, k_hi}, rfp_vb_hw(), s);
 }
 
-template <int SC, bool FUSE, int NKV>
-__global__ void __launch_bounds__(32 * NKV)
+// NT (1..3) 16-row query tiles per kv head: a segment with GQA * len <= 16 * NT runs (32 * NKV * NT threads, one wave per
+// (tile, kv head), the body of ikf_attn_dec_wmma_nkv_kernel). Longer segments are left to the per-token kernel.
+template <int SC, bool FUSE, int NKV, int ABL = 0, int NT = 1>
+__global__ void __launch_bounds__(32 * NKV * NT)
 ikf_attn_seg_wmma_nkv_kernel(const float * __restrict__ q, const float * __restrict__ r, const float * __restrict__ rel_bias,
                              const uint8_t * __restrict__ kc, const uint8_t * __restrict__ vc,
                              const uint8_t * __restrict__ lut_k, const uint8_t * __restrict__ lut_v,
@@ -292,14 +295,88 @@ ikf_attn_seg_wmma_nkv_kernel(const float * __restrict__ q, const float * __restr
     __shared__ ikf_attn_dec_wmma_lds<SC, NKV, 2> s;
     const int t  = blockIdx.y;
     const int g0 = ms[IKF_MS_T + t], gn = ms[2 * IKF_MS_T + t];
-    if (g0 != t || gn * IKF_GQA > 16) return;   // block-uniform: no barrier before this point
+    if (g0 != t || gn * IKF_GQA > 16 * NT) return;   // block-uniform: no barrier before this point (fits: GQA * len <= 16 * NT)
     const size_t off = (size_t) ms[t] * cap * ikf_ml8_row<NKV, SC, 2>::ROW;
     ikf_attn_dec_wmma_args ar{q, r, rel_bias, kc, vc, lut_k, lut_v, pos, ws_acc, ws_ml, T, cap, is_swa, window, extent, n_head, kps, scale, ms, k_lo, k_hi};
     if (FUSE) ikf_attn_seg_fuse_kps(ar, pos, g0, gn, is_swa, window, (int) gridDim.x);
-    ikf_attn_wmma_seg_body<1, SC, NKV, 2>(ar, kc + off, vc + off, g0, gn, rfp_vb_hw(), s);
+    ikf_attn_wmma_seg_body<NT, SC, NKV, 2, ABL>(ar, kc + off, vc + off, g0, gn, rfp_vb_hw(), s);
 }
 
 // shard launch (ml8_4 KV, decode shapes): the 8-head launch's branches with the NKV kernels (no PREPFOLD / LASTCOMB / T1_V2)
+#include "ik-attn-direct.cuh"   // after ikf_attn_seg_fuse_kps (used by the direct kernel)
+template <int SC, int NKV>
+__global__ void __launch_bounds__(32 * NKV)
+ikf_attn_dec_wmma_nkv_lc_kernel(const float * __restrict__ q, const float * __restrict__ r, const float * __restrict__ rel_bias,
+                                const uint8_t * __restrict__ kc, const uint8_t * __restrict__ vc,
+                                const uint8_t * __restrict__ lut_k, const uint8_t * __restrict__ lut_v,
+                                const int32_t * __restrict__ pos, float * __restrict__ ws_acc, float * __restrict__ ws_ml,
+                                int T, int cap, int is_swa, int window, int extent, int n_head, int kps, float scale,
+                                const int32_t * __restrict__ ms,
+                                int k_lo, int k_hi,
+                                const float * __restrict__ sink, const float * __restrict__ gate, float * __restrict__ out, int skipz);
+
+// IKF_ATT_LASTCOMB_DEC=1 (host env, read once; default off): the single-sequence WMMA decode split of ikf_attn_launch_nkv
+// (shard, n_head_kv 4, !multi, GQA * T <= 16, not the T = 1 ml8 path) combines in its last split block, and the separate
+// ikf_attn_combine_kernel launch is skipped (ikf_attn). Not while recording (rfp_rec_active) and not with KV spill args.
+static bool ikf_lastcomb_dec_on() {
+    static const bool v = [] { const char * e = getenv("IKF_ATT_LASTCOMB_DEC"); return e && atoi(e) != 0; }();
+    return v;
+}
+// IKF_ATT_NKV_MT=0 (host env, read once; default on): single-sequence shard decode with 16 < GQA * T <= 48 runs the WMMA
+// split with NT = ceil(GQA * T / 16) query tiles per kv head. Off: those T use the per-token ml8 kernel (A/B).
+static bool ikf_nkv_mt_on() {
+    static const bool v = [] { const char * e = getenv("IKF_ATT_NKV_MT"); return !(e && atoi(e) == 0); }();
+    return v;
+}
+// multiProcessorCount of the current device, cached per device (0 = unknown: the path is not taken)
+static int ikf_cu_count() {
+    static int cus[16] = {};
+    int dev = 0;
+    if (hipGetDevice(&dev) != hipSuccess || dev < 0 || dev >= 16) return 0;
+    if (cus[dev] == 0) {
+        int v = 0;
+        if (hipDeviceGetAttribute(&v, hipDeviceAttributeMultiprocessorCount, dev) != hipSuccess) v = 0;
+        cus[dev] = v;
+    }
+    return cus[dev];
+}
+// T is the batch T of ikf_attn (multi = 0), a->n_head_kv == 4 (ikf_attn_launch_nkv is only called for the shard's 4 kv heads).
+// ns <= multiProcessorCount: the spin in ikf_attn_dec_wmma_nkv_lc_kernel needs all ns blocks resident (else the separate combine).
+static bool ikf_lc_dec_applies(const struct ikf_attn_args * a, int T, int ns) {
+    return ikf_lastcomb_dec_on() && a->n_head_kv == 4 && !a->multi && IKF_GQA * T <= 16 && (T > 1 || ikf_t1_wmma()) &&
+           !rfp_rec_active() && !(a->k_lo > 0 || a->k_hi > 0 || a->x_acc != nullptr) && ns >= 1 && ns <= ikf_cu_count();   // NOT more: the decode kernel LDS allows ~1 block per WGP (32 on gfx1201); ns=33 deadlocked the grid barrier (2026-11-30)
+}
+
+// multi-sequence shard segment kernels with NT query tiles (NT = a->seg_nt on the host, see llama-inkling-fast.cpp cur_segnt):
+// the segment WMMA kernel of the segments with GQA * len <= 16 * NT, and the per-token fallback that skips exactly those
+template <int SC, int NKV, int NT>
+static void ikf_attn_seg_nt_launch(const struct ikf_attn_args * a, int T, dim3 grid, const uint8_t * kc, const uint8_t * vc,
+                                   int is_swa, int kps, float * ws_acc, float * ws_ml, bool fuse, hipStream_t st) {
+    if (fuse) ikf_attn_seg_wmma_nkv_kernel<SC, true, NKV, 0, NT><<<grid, 32 * NKV * NT, 0, st>>>(a->q, a->r, a->rel_bias, kc, vc,
+                  a->k_lut, a->v_lut, a->pos, ws_acc, ws_ml, T, a->cap, is_swa, a->window, a->extent, a->n_head, kps, a->scale, a->ms, a->k_lo, a->k_hi);
+    else      ikf_attn_seg_wmma_nkv_kernel<SC, false, NKV, 0, NT><<<grid, 32 * NKV * NT, 0, st>>>(a->q, a->r, a->rel_bias, kc, vc,
+                  a->k_lut, a->v_lut, a->pos, ws_acc, ws_ml, T, a->cap, is_swa, a->window, a->extent, a->n_head, kps, a->scale, a->ms, a->k_lo, a->k_hi);
+}
+template <int SC, int NKV, int NT>
+static void ikf_attn_seg_nt_fallback(const struct ikf_attn_args * a, int T, dim3 grid, const uint8_t * kc, const uint8_t * vc,
+                                     int is_swa, int kps, float * ws_acc, float * ws_ml, hipStream_t st) {
+    ikf_attn_dec_ml8_nkv_kernel<1, SC, true, NKV, NT><<<grid, 32 * NKV, 0, st>>>(a->q, a->r, a->rel_bias, kc, vc, a->k_lut,
+        a->v_lut, a->pos, ws_acc, ws_ml, T, a->cap, is_swa, a->window, a->extent, a->n_head, kps, a->scale, a->ms, a->k_lo, a->k_hi);
+}
+template <int SC, int NKV>
+static void ikf_attn_seg_nt_dispatch(const struct ikf_attn_args * a, int T, int snt, dim3 grid, const uint8_t * kc, const uint8_t * vc,
+                                     int is_swa, int kps, float * ws_acc, float * ws_ml, bool fuse, bool fallback, hipStream_t st) {
+    if (!fallback) {
+        if (snt == 3)      ikf_attn_seg_nt_launch<SC, NKV, 3>(a, T, grid, kc, vc, is_swa, kps, ws_acc, ws_ml, fuse, st);
+        else if (snt == 2) ikf_attn_seg_nt_launch<SC, NKV, 2>(a, T, grid, kc, vc, is_swa, kps, ws_acc, ws_ml, fuse, st);
+        else               ikf_attn_seg_nt_launch<SC, NKV, 1>(a, T, grid, kc, vc, is_swa, kps, ws_acc, ws_ml, fuse, st);
+    } else {
+        if (snt == 3)      ikf_attn_seg_nt_fallback<SC, NKV, 3>(a, T, grid, kc, vc, is_swa, kps, ws_acc, ws_ml, st);
+        else if (snt == 2) ikf_attn_seg_nt_fallback<SC, NKV, 2>(a, T, grid, kc, vc, is_swa, kps, ws_acc, ws_ml, st);
+        else               ikf_attn_seg_nt_fallback<SC, NKV, 1>(a, T, grid, kc, vc, is_swa, kps, ws_acc, ws_ml, st);
+    }
+}
+
 template <int SC, int NKV>
 static void ikf_attn_launch_nkv(const struct ikf_attn_args * a, int T, int ns, int kps, float * ws_acc, float * ws_ml,
                                 hipStream_t st, bool nf) {
@@ -308,25 +385,83 @@ static void ikf_attn_launch_nkv(const struct ikf_attn_args * a, int T, int ns, i
     const dim3 grid(ns, T);
     if (a->multi && a->ms && ikf_slotw()) {
         const bool fuse = !nf && ikf_fuse();
-        if (fuse) ikf_attn_seg_wmma_nkv_kernel<SC, true, NKV><<<grid, 32 * NKV, 0, st>>>(a->q, a->r, a->rel_bias, kc, vc,
-                      a->k_lut, a->v_lut, a->pos, ws_acc, ws_ml, T, a->cap, is_swa, a->window, a->extent, a->n_head, kps, a->scale, a->ms, a->k_lo, a->k_hi);
-        else      ikf_attn_seg_wmma_nkv_kernel<SC, false, NKV><<<grid, 32 * NKV, 0, st>>>(a->q, a->r, a->rel_bias, kc, vc,
-                      a->k_lut, a->v_lut, a->pos, ws_acc, ws_ml, T, a->cap, is_swa, a->window, a->extent, a->n_head, kps, a->scale, a->ms, a->k_lo, a->k_hi);
-        if (!(fuse && a->seg_all)) {
-            ikf_attn_dec_ml8_nkv_kernel<1, SC, true, NKV><<<grid, 32 * NKV, 0, st>>>(a->q, a->r, a->rel_bias, kc, vc, a->k_lut,
-                a->v_lut, a->pos, ws_acc, ws_ml, T, a->cap, is_swa, a->window, a->extent, a->n_head, kps, a->scale, a->ms, a->k_lo, a->k_hi);
+        static const int abl = [] { const char * e = getenv("IKF_ATT_ABL"); return e ? atoi(e) : 0; }();
+        // IKF_ATT_DIRECT=1 (needs IKF_ATT_ABL=0): LDS-free segment kernel (ik-attn-direct.cuh) in place of the WMMA segment kernel. Default off.
+        static const int direct = [] { const char * e = getenv("IKF_ATT_DIRECT"); return e ? atoi(e) : 0; }();
+        // IKF_ATT_DIRECT_PADLDS=<bytes>: reserve unused dynamic LDS per block to cap occupancy (measurement only)
+        static const int dir_pad = [] { const char * e = getenv("IKF_ATT_DIRECT_PADLDS"); return e ? atoi(e) : 0; }();
+        // IKF_ATT_DIRECT_ABL=<bit>: timing ablations of the direct kernel, wrong output by design, full layers only
+        static const int dir_abl = [] { const char * e = getenv("IKF_ATT_DIRECT_ABL"); return e ? atoi(e) : 0; }();
+        // segment tiles NT = a->seg_nt (host: ceil(3 * longest segment / 16), 1..3; the host also sets 1 under IKF_RUNNER,
+        // IKF_ATT_NKV_MT=0, IKF_ATT_ABL / IKF_ATT_DIRECT, and seg_all is computed for the same NT). The ablation / direct
+        // kernels keep NT = 1 here as well.
+        const int snt = (abl == 0 && direct == 0 && ikf_nkv_mt_on()) ? min(max(a->seg_nt, 1), 3) : 1;
+#define IKF_ABL_LAUNCH(A) ikf_attn_seg_wmma_nkv_kernel<SC, true, NKV, A><<<grid, 32 * NKV, 0, st>>>(a->q, a->r, a->rel_bias, kc, vc, \
+                      a->k_lut, a->v_lut, a->pos, ws_acc, ws_ml, T, a->cap, is_swa, a->window, a->extent, a->n_head, kps, a->scale, a->ms, a->k_lo, a->k_hi)
+        if (fuse && abl != 0 && !is_swa) {   // IKF_ATT_ABL (timing ablations, full layers only): wrong output by design
+            switch (abl) {
+                case 1: IKF_ABL_LAUNCH(1); break;   case 2: IKF_ABL_LAUNCH(2); break;   case 3: IKF_ABL_LAUNCH(3); break;
+                case 4: IKF_ABL_LAUNCH(4); break;   case 8: IKF_ABL_LAUNCH(8); break;   case 7: IKF_ABL_LAUNCH(7); break;
+                case 13: IKF_ABL_LAUNCH(13); break; case 16: IKF_ABL_LAUNCH(16); break;
+                case 32: IKF_ABL_LAUNCH(32); break;
+                default: IKF_ABL_LAUNCH(0); break;
+            }
+        } else {
+#undef IKF_ABL_LAUNCH
+            bool launched = false;
+            if constexpr (SC == 2) {   // direct kernel static_asserts SC == 2: never instantiate it otherwise
+                if (direct != 0 && abl == 0) {
+#define IKF_DIR_ABL_LAUNCH(A) ikf_attn_seg_direct_nkv_kernel<SC, true, NKV, A><<<grid, 32 * NKV, (size_t) dir_pad, st>>>(a->q, a->r, a->rel_bias, kc, vc, \
+                                  a->k_lut, a->v_lut, a->pos, ws_acc, ws_ml, T, a->cap, is_swa, a->window, a->extent, a->n_head, kps, a->scale, a->ms, a->k_lo, a->k_hi)
+                    // IKF_ATT_DIRECT_ABL (timing ablations, full layers only): the ablated kernel is an extra launch BEFORE the
+                    // normal one; the normal launch below always runs and overwrites ws_acc / ws_ml in the same stream.
+                    if (fuse && dir_abl != 0 && !is_swa) {
+                        switch (dir_abl) {
+                            case 1: IKF_DIR_ABL_LAUNCH(1); break;   case 2: IKF_DIR_ABL_LAUNCH(2); break;
+                            case 4: IKF_DIR_ABL_LAUNCH(4); break;   case 8: IKF_DIR_ABL_LAUNCH(8); break;
+                            case 16: IKF_DIR_ABL_LAUNCH(16); break; case 32: IKF_DIR_ABL_LAUNCH(32); break;
+                            default: break;
+                        }
+                    }
+                    if (fuse) ikf_attn_seg_direct_nkv_kernel<SC, true, NKV><<<grid, 32 * NKV, (size_t) dir_pad, st>>>(a->q, a->r, a->rel_bias, kc, vc,
+                                  a->k_lut, a->v_lut, a->pos, ws_acc, ws_ml, T, a->cap, is_swa, a->window, a->extent, a->n_head, kps, a->scale, a->ms, a->k_lo, a->k_hi);
+                    else      ikf_attn_seg_direct_nkv_kernel<SC, false, NKV><<<grid, 32 * NKV, (size_t) dir_pad, st>>>(a->q, a->r, a->rel_bias, kc, vc,
+                                  a->k_lut, a->v_lut, a->pos, ws_acc, ws_ml, T, a->cap, is_swa, a->window, a->extent, a->n_head, kps, a->scale, a->ms, a->k_lo, a->k_hi);
+#undef IKF_DIR_ABL_LAUNCH
+                    launched = true;
+                }
+            }
+            if (!launched) ikf_attn_seg_nt_dispatch<SC, NKV>(a, T, snt, grid, kc, vc, is_swa, kps, ws_acc, ws_ml, fuse, false, st);
+        }
+        if (!(fuse && a->seg_all)) {   // the per-token fallback skips the segments the segment kernel took (GQA * len <= 16 * snt)
+            ikf_attn_seg_nt_dispatch<SC, NKV>(a, T, snt, grid, kc, vc, is_swa, kps, ws_acc, ws_ml, fuse, true, st);
         }
         return;
     }
-    if (a->multi || (T == 1 && !ikf_t1_wmma()) || IKF_GQA * T > 16) {
+    // single sequence: NT = ceil(GQA * T / 16) query tiles per kv head (NT 1 for GQA * T <= 16; NT <= 3 for T <= 16)
+    const int NT = (IKF_GQA * T + 15) / 16;
+    if (a->multi || (T == 1 && !ikf_t1_wmma()) || NT > (ikf_nkv_mt_on() ? 3 : 1)) {
         // one block row per token (per-token sequence through ms)
         ikf_attn_dec_ml8_nkv_kernel<1, SC, false, NKV><<<grid, 32 * NKV, 0, st>>>(a->q, a->r, a->rel_bias, kc, vc, a->k_lut,
             a->v_lut, a->pos, ws_acc, ws_ml, T, a->cap, is_swa, a->window, a->extent, a->n_head, kps, a->scale, a->ms, a->k_lo, a->k_hi);
         return;
     }
-    // single sequence, GQA * T <= 16: one WMMA tile per kv head
-    ikf_attn_dec_wmma_nkv_kernel<SC, NKV><<<ns, 32 * NKV, 0, st>>>(a->q, a->r, a->rel_bias, kc, vc, a->k_lut, a->v_lut,
-        a->pos, ws_acc, ws_ml, T, a->cap, is_swa, a->window, a->extent, a->n_head, kps, a->scale, a->ms, a->k_lo, a->k_hi);
+    // WMMA: NT tiles per kv head, one 32-lane wave per (tile, kv head), 32 * NKV * NT threads
+    if (NT == 1 && !nf && ikf_lc_dec_applies(a, T, ns)) {   // IKF_ATT_LASTCOMB_DEC: the split blocks combine (ikf_attn skips the separate combine)
+        ikf_attn_dec_wmma_nkv_lc_kernel<SC, NKV><<<ns, 32 * NKV, 0, st>>>(a->q, a->r, a->rel_bias, kc, vc, a->k_lut, a->v_lut,
+            a->pos, ws_acc, ws_ml, T, a->cap, is_swa, a->window, a->extent, a->n_head, kps, a->scale, a->ms, a->k_lo, a->k_hi,
+            a->sink, a->gate, a->out, ikf_fuse() ? 1 : 0);
+        return;
+    }
+    if (NT == 1)
+        ikf_attn_dec_wmma_nkv_kernel<1, SC, NKV><<<ns, 32 * NKV, 0, st>>>(a->q, a->r, a->rel_bias, kc, vc, a->k_lut, a->v_lut,
+            a->pos, ws_acc, ws_ml, T, a->cap, is_swa, a->window, a->extent, a->n_head, kps, a->scale, a->ms, a->k_lo, a->k_hi);
+    else if (NT == 2)
+        ikf_attn_dec_wmma_nkv_kernel<2, SC, NKV><<<ns, 32 * NKV * 2, 0, st>>>(a->q, a->r, a->rel_bias, kc, vc, a->k_lut, a->v_lut,
+            a->pos, ws_acc, ws_ml, T, a->cap, is_swa, a->window, a->extent, a->n_head, kps, a->scale, a->ms, a->k_lo, a->k_hi);
+    else
+        ikf_attn_dec_wmma_nkv_kernel<3, SC, NKV><<<ns, 32 * NKV * 3, 0, st>>>(a->q, a->r, a->rel_bias, kc, vc, a->k_lut, a->v_lut,
+            a->pos, ws_acc, ws_ml, T, a->cap, is_swa, a->window, a->extent, a->n_head, kps, a->scale, a->ms, a->k_lo, a->k_hi);
 }
 
 // LASTCOMB (IKF_ATT_LASTCOMB=1, needs IKF_ATT_FUSE): arrivals per segment leader (token index t, IKF_MS_T entries).
@@ -340,15 +475,13 @@ __device__ unsigned int ikf_attn_lc_ctr[IKF_MS_T];
 // per group of 32 splits, the groups added in order (the 512-thread version's warps: warps past ns add exact zeros);
 // num per dim = 16 partial sums (splits s = g, g + 16, ...) added in group order g = 0..15, then out = nn / den * sigmoid(gate).
 // skipz as in the combine (splits with zero weight add nothing). Needs ns <= IKF_DEC1_MAX_NS.
-__device__ __forceinline__ void ikf_attn_seg_wave_combine(const float * __restrict__ ws_acc, const float * __restrict__ ws_ml,
-                                                          const float * __restrict__ sink, const float * __restrict__ gate,
-                                                          float * __restrict__ out, int T, int n_head, int ns, int skipz,
-                                                          int g0, int gn) {
-    const int lane = threadIdx.x & 31, wv = threadIdx.x >> 5;
-    const int nu = gn * n_head;
+// One (t, h) unit of the wave combine, run by the wave whose lane index is `lane` (all 32 lanes call it, converged).
+__device__ __forceinline__ void ikf_attn_wave_combine_unit(const float * __restrict__ ws_acc, const float * __restrict__ ws_ml,
+                                                           const float * __restrict__ sink, const float * __restrict__ gate,
+                                                           float * __restrict__ out, int T, int n_head, int ns, int skipz,
+                                                           int t, int h, int lane) {
     const int nk = (ns + 31) >> 5;                       // groups of 32 splits
-    for (int u = wv; u < nu; u += 8) {
-        const int t = g0 + u / n_head, h = u % n_head;
+    {
         const float c = sink[(size_t) t * n_head + h];
         // pass 1: M = max(c, m_s)
         float mx = c;
@@ -399,6 +532,18 @@ __device__ __forceinline__ void ikf_attn_seg_wave_combine(const float * __restri
     }
 }
 
+// Units (t, h) = (g0 + u / n_head, u % n_head) for u = wv, wv + 8, ... (one wave each, 256-thread block).
+__device__ __forceinline__ void ikf_attn_seg_wave_combine(const float * __restrict__ ws_acc, const float * __restrict__ ws_ml,
+                                                          const float * __restrict__ sink, const float * __restrict__ gate,
+                                                          float * __restrict__ out, int T, int n_head, int ns, int skipz,
+                                                          int g0, int gn) {
+    const int lane = threadIdx.x & 31, wv = threadIdx.x >> 5;
+    const int nu = gn * n_head;
+    for (int u = wv; u < nu; u += 8) {
+        ikf_attn_wave_combine_unit(ws_acc, ws_ml, sink, gate, out, T, n_head, ns, skipz, g0 + u / n_head, u % n_head, lane);
+    }
+}
+
 // IKF_ATT_LASTCOMB=1 segment kernel: ikf_attn_seg_wmma_kernel<SC, true> plus the combine of its segment by the last split
 // block to arrive (see ikf_attn_lc_ctr). Covers the tokens of the segment only: the host runs it only when every token is
 // in a segment (seg_all) and then skips the separate combine launch.
@@ -433,6 +578,84 @@ ikf_attn_seg_wmma_lc_kernel(const float * __restrict__ q, const float * __restri
     __threadfence();                            // the other splits' partials are visible to this block
     ikf_attn_seg_wave_combine(ws_acc, ws_ml, sink, gate, out, T, n_head, ns, skipz, g0, gn);
     if (threadIdx.x == 0) ikf_attn_lc_ctr[g0] = 0u;
+}
+
+// IKF_ATT_LASTCOMB_DEC=1: the combine of the single-sequence WMMA decode split (ikf_attn_dec_wmma_nkv_kernel, shard, NKV kv
+// heads, T <= 5) is spread over ALL ns split blocks of the launch (one launch, no separate combine).
+//
+// Mapping: block s (blockIdx.x) runs ikf_attn_wmma_seg_body over all T tokens and all 3 * NKV query heads and writes the partials
+// ws_acc / ws_ml at ((s * T + t) * n_head + h) for every (t, h). So every unit (t, h) needs the partials of all ns blocks.
+// Units u = t * n_head + h (nu = T * n_head). Block b combines the units u = b + ns * i; its wave wv takes i = wv, wv + NKV, ...
+// Each unit is done by exactly one wave, with ikf_attn_wave_combine_unit (the same math as the LASTCOMB segment path).
+//
+// Protocol (per launch; the spin needs all ns blocks resident: the host only uses this path when ns <= multiProcessorCount):
+//   1. every block: partials written; __threadfence(); __syncthreads(); thread 0: arrival counter ikf_attn_dec_lc_arr += 1
+//      (acq_rel, agent scope).
+//   2. thread 0 spins (acquire load, agent scope, s_sleep) until arr == ns, bounded by kLcSpinTicks (2 s, wall_clock64 at 100 MHz);
+//      a timeout is counted in ikf_attn_dec_lc_timeouts and the block runs on (the same convention as ikf_post_mix_k: a timeout
+//      means the output is not trustworthy; it is counted so the host can see it). __syncthreads(); __threadfence().
+//   3. the block combines its units (above).
+//   4. __threadfence(); __syncthreads(); thread 0: departure counter ikf_attn_dec_lc_fin += 1 (acq_rel). The block that brings fin
+//      to ns resets arr = 0 and fin = 0 (relaxed stores).
+//
+// Race-free reset: a block reads arr only inside its step-2 spin, and it increments fin only after that spin (program order in
+// thread 0, the acq_rel RMW is a release for the spin's reads). The last finisher sees fin == ns, which means every block has
+// passed its last read of arr; the reset stores are ordered after its acq_rel RMW. Next launch: the kernel boundary orders the
+// resets before any new arrival. A block that timed out still increments fin, so the count always reaches ns (no hang).
+__device__ unsigned int ikf_attn_dec_lc_arr;
+__device__ unsigned int ikf_attn_dec_lc_fin;
+__device__ unsigned int ikf_attn_dec_lc_timeouts;
+constexpr unsigned long long kLcSpinTicks = 200000000ull;   // IKF_SPIN_TICKS (ik-small.cu): 2 s at the 100 MHz wall clock
+
+template <int SC, int NKV>
+__global__ void __launch_bounds__(32 * NKV)
+ikf_attn_dec_wmma_nkv_lc_kernel(const float * __restrict__ q, const float * __restrict__ r, const float * __restrict__ rel_bias,
+                                const uint8_t * __restrict__ kc, const uint8_t * __restrict__ vc,
+                                const uint8_t * __restrict__ lut_k, const uint8_t * __restrict__ lut_v,
+                                const int32_t * __restrict__ pos, float * __restrict__ ws_acc, float * __restrict__ ws_ml,
+                                int T, int cap, int is_swa, int window, int extent, int n_head, int kps, float scale,
+                                const int32_t * __restrict__ ms,
+                                int k_lo, int k_hi,
+                                const float * __restrict__ sink, const float * __restrict__ gate, float * __restrict__ out, int skipz) {
+    __shared__ ikf_attn_dec_wmma_lds<SC, NKV, 2> s;
+    const int ns = (int) gridDim.x, b = (int) blockIdx.x;
+    ikf_attn_dec_wmma_args ar{q, r, rel_bias, kc, vc, lut_k, lut_v, pos, ws_acc, ws_ml, T, cap, is_swa, window, extent, n_head, kps, scale, ms, k_lo, k_hi};
+    ikf_attn_dec_wmma_body<1, SC, NKV, 2>(ar, rfp_vb_hw(), s);   // no early exit in the body: every block writes its partials
+    // step 1: arrival
+    __threadfence();
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        __hip_atomic_fetch_add(&ikf_attn_dec_lc_arr, 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
+        // step 2: wait for all ns blocks (bounded)
+        const unsigned long long t0 = (unsigned long long) wall_clock64();
+        while (__hip_atomic_load(&ikf_attn_dec_lc_arr, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT) < (unsigned int) ns) {
+            if ((unsigned long long) wall_clock64() - t0 > kLcSpinTicks) {
+                __hip_atomic_fetch_add(&ikf_attn_dec_lc_timeouts, 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+                break;
+            }
+            __builtin_amdgcn_s_sleep(1);
+        }
+    }
+    __syncthreads();
+    __threadfence();
+    // step 3: units u = b + ns * i, wave wv takes i = wv, wv + NKV, ... (wave-uniform loop; one unit per wave at a time)
+    const int nu = T * n_head;
+    const int lane = threadIdx.x & 31, wv = threadIdx.x >> 5;
+    for (int i = wv; ; i += NKV) {
+        const int u = b + ns * i;
+        if (u >= nu) break;
+        ikf_attn_wave_combine_unit(ws_acc, ws_ml, sink, gate, out, T, n_head, ns, skipz, u / n_head, u % n_head, lane);
+    }
+    // step 4: departure; the last one resets both counters
+    __threadfence();
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        const unsigned int prev = __hip_atomic_fetch_add(&ikf_attn_dec_lc_fin, 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
+        if (prev + 1u == (unsigned int) ns) {
+            __hip_atomic_store(&ikf_attn_dec_lc_arr, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+            __hip_atomic_store(&ikf_attn_dec_lc_fin, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -663,7 +886,7 @@ static bool ikf_slotw() {
     return v;
 }
 // IKF_ATT_FUSE=1 (needs IKF_ATT_SLOTW=1): device-side keys per split in the segment kernel, combine skips empty
-// splits, and no per-token SKIPFIT launch when the host sets seg_all (every segment has GQA * len <= 16).
+// splits, and no per-token SKIPFIT launch when the host sets seg_all (every segment has GQA * len <= 16 * seg_nt).
 static bool ikf_fuse() {
     static const bool v = [] { const char * e = getenv("IKF_ATT_FUSE"); return e && atoi(e) != 0; }();
     return v;
@@ -681,7 +904,7 @@ static bool ikf_lastcomb_on() {
     return v;
 }
 static bool ikf_lc_applies(const struct ikf_attn_args * a, int ml8, bool dec) {
-    return ikf_lastcomb_on() && ikf_fuse() && ikf_slotw() && ml8 && dec && a->multi && a->ms && a->seg_all &&
+    return ikf_lastcomb_on() && ikf_fuse() && ikf_slotw() && ml8 && dec && a->multi && a->ms && a->seg_all && a->seg_nt <= 1 &&
            !rfp_rec_active() && !ikf_spill_args(a);
 }
 
@@ -692,7 +915,7 @@ static bool ikf_prepfold_on() {
 }
 static bool ikf_pf_applies(const struct ikf_attn_args * a, int ml8, bool dec) {
     const ikf_attn_prep_args * p = a->prep;
-    return p && ikf_prepfold_on() && ikf_fuse() && ikf_slotw() && ml8 && dec && a->multi && a->ms && a->seg_all &&
+    return p && ikf_prepfold_on() && ikf_fuse() && ikf_slotw() && ml8 && dec && a->multi && a->ms && a->seg_all && a->seg_nt <= 1 &&
            !ikf_lastcomb_on() && !rfp_rec_active() && !ikf_spill_args(a) && p->c1 == 0 &&
            p->kv_fmt == IKF_KV_ML8_4 && p->kv_sc == 2 && p->kv_rot == 0 &&
            p->hd == IKF_HD && p->n_rel == IKF_NREL && p->n_head == a->n_head && p->n_head_kv == a->n_head_kv &&
@@ -915,6 +1138,8 @@ extern "C" bool ikf_attn(const struct ikf_attn_args * a_in, int T, int n_kv_max,
     }
     // IKF_ATT_LASTCOMB: the segment kernel wrote ATT (every token is in a segment, see ikf_lc_applies)
     if (ikf_lc_applies(a, ml8, dec)) return hipGetLastError() == hipSuccess;
+    // IKF_ATT_LASTCOMB_DEC: the shard decode split kernel wrote ATT (same condition as ikf_attn_launch_nkv's launch)
+    if (ml8 && dec && ikf_lc_dec_applies(a, T, ns)) return hipGetLastError() == hipSuccess;
     if (!dec) {
         ikf_attn_combine_pf_kernel<<<(T * a->n_head + IKF_CMBP_WAVES - 1) / IKF_CMBP_WAVES, IKF_CMBP_WAVES * 32, 0, st>>>(
             ws_acc, ws_ml, a->sink, a->gate, a->out, T, a->n_head, ns, a->x_acc, a->x_ml);
@@ -1139,10 +1364,19 @@ static bool ikf_part_prepare(const struct ikf_attn_args * a_in, int T, int n_kv_
     return true;
 }
 
-// part1 launches: the non-fused split kernels of ikf_attn (nf = 1), positive kps (no LIVEPLAN)
-static void ikf_part_launch(const ikf_part_ctx & c, int T, hipStream_t st) {
-    if (c.a.kv_sc == 1) ikf_attn_launch<1>(&c.a, T, c.ns, c.kps, c.ws_acc, c.ws_ml, 1, st, true);
-    else                ikf_attn_launch<2>(&c.a, T, c.ns, c.kps, c.ws_acc, c.ws_ml, 1, st, true);
+// part1 launches: the non-fused split kernels of ikf_attn (nf = 1), positive kps (no LIVEPLAN). live = true
+// (ikf_attn_partial over a spill range, IKF_ATT_SPILL_LIVE, default on): the host plan is sized by the spill capacity
+// (n_ctx - C1 rows) while only the rows above C1 written so far are live, so most splits were empty and a few did all
+// the keys serially; -kps lets the segment / per-token bodies spread the live keys over every split (multi-sequence
+// shard launches only: the single-sequence WMMA body reads kps as given)
+static void ikf_part_launch(const ikf_part_ctx & c, int T, hipStream_t st, bool live = false) {
+    const int kps = live ? -c.kps : c.kps;
+    if (c.a.kv_sc == 1) ikf_attn_launch<1>(&c.a, T, c.ns, kps, c.ws_acc, c.ws_ml, 1, st, true);
+    else                ikf_attn_launch<2>(&c.a, T, c.ns, kps, c.ws_acc, c.ws_ml, 1, st, true);
+}
+static bool ikf_spill_live_on() {
+    static const bool v = [] { const char * e = getenv("IKF_ATT_SPILL_LIVE"); return !(e && atoi(e) == 0); }();
+    return v;
 }
 
 // merge of all ns splits of (t, h) into one partial: acc relative to the merged max M, (M, l). Thread d owns dim d.
@@ -1202,7 +1436,8 @@ extern "C" bool ikf_attn_partial(const struct ikf_attn_args * a, int T, int n_kv
     if (!acc_out || !ml_out || (a && a->x_acc)) return false;
     ikf_part_ctx c;
     if (!ikf_part_prepare(a, T, n_kv_max, c)) return false;
-    ikf_part_launch(c, T, st);
+    const bool live = ikf_spill_live_on() && c.a.k_lo > 0 && c.a.multi && c.a.ms && c.a.n_head_kv == 4 && ikf_slotw();
+    ikf_part_launch(c, T, st, live);
     ikf_attn_merge_part_kernel<<<T * c.a.n_head, IKF_HD, 0, st>>>(c.ws_acc, c.ws_ml, T, c.a.n_head, c.ns, acc_out, ml_out);
     return hipGetLastError() == hipSuccess;
 }

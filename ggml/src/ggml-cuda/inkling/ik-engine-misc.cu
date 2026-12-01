@@ -102,9 +102,11 @@ __global__ void __launch_bounds__(256) ikf_argmax_k(const ikf_argmax_args a) {
     }
 }
 
-// IKF_ARGMAX_SPLIT=1: each row split over IKF_AMX_S blocks (float4 loads), partial (max, first index) per block, the
-// last block of a row combines the IKF_AMX_S partials. Same rule as ikf_argmax_k (larger value wins, ties to the lower
-// index, NaN never wins), so the same index. One block per row kept only 20 of 64 CUs busy on 20 x 201024 logits.
+// IKF_ARGMAX_SPLIT (default on; =0 disables): each row split over IKF_AMX_S blocks, partial (max, first index) per block,
+// the last block of a row combines the IKF_AMX_S partials. Handles unaligned rows and any V: the float4 body starts at the
+// first 16-byte boundary of the row; the 0-3 leading floats are scanned by block 0 and the 0-3 trailing floats by the last
+// block. Same rule as ikf_argmax_k (larger value wins, ties to the lower index, NaN and -inf never win, an all -inf/NaN
+// row returns 0), so the same index. One block per row kept only 20 of 64 CUs busy on 20 x 201024 logits.
 #define IKF_AMX_S 32
 __device__ float        ikf_amx_v[IKF_MAX_CHUNK * IKF_AMX_S];
 __device__ int          ikf_amx_i[IKF_MAX_CHUNK * IKF_AMX_S];
@@ -112,31 +114,39 @@ __device__ unsigned int ikf_amx_ctr[IKF_MAX_CHUNK];
 __device__ __forceinline__ void ikf_amx_take(float & bv, int & bi, float v, int i) {
     if (v > bv || (v == bv && i < bi)) { bv = v; bi = i; }
 }
+// Element update for the per-thread scan: as ikf_amx_take, but -inf never wins (ikf_argmax_k starts from best = -inf with
+// index 0x7fffffff and only takes v > best). With that guard the per-thread result is the unique (max value, min index)
+// over the elements visited, independent of visit order, so head / body / tail may be scanned in any order.
+__device__ __forceinline__ void ikf_amx_elem(float & bv, int & bi, float v, int i) {
+    if (v > bv || (v == bv && v > -__builtin_inff() && i < bi)) { bv = v; bi = i; }
+}
 __global__ void __launch_bounds__(256) ikf_argmax_split_k(const ikf_argmax_args a) {
     __shared__ float sv[256];
     __shared__ int   si[256];
     __shared__ int   s_last;
     const int c = blockIdx.x, row = blockIdx.y, t = threadIdx.x;
     const float * x = a.x + (size_t) row * (size_t) a.V;
-    const int V4 = a.V / 4;
+    // leading floats before the first 16-byte boundary of this row (x is 4-byte aligned, checked by the caller)
+    const int head = min(a.V, (int) ((4u - (((uintptr_t) x >> 2) & 3u)) & 3u));
+    const int V4 = (a.V - head) / 4;   // float4 body covers [head, head + 4*V4)
     const int per = (V4 + IKF_AMX_S - 1) / IKF_AMX_S;
     const int q0 = c * per, q1 = min(V4, q0 + per);
     float best = -__builtin_inff();
     int   bi   = 0x7fffffff;
-    const float4 * x4 = reinterpret_cast<const float4 *>(x);
+    const float4 * x4 = reinterpret_cast<const float4 *>(x + head);
     for (int q = q0 + t; q < q1; q += 256) {
         const float4 v = x4[q];
-        const int i0 = 4 * q;
-        if (v.x > best) { best = v.x; bi = i0; }
-        if (v.y > best) { best = v.y; bi = i0 + 1; }
-        if (v.z > best) { best = v.z; bi = i0 + 2; }
-        if (v.w > best) { best = v.w; bi = i0 + 3; }
+        const int i0 = head + 4 * q;
+        ikf_amx_elem(best, bi, v.x, i0);
+        ikf_amx_elem(best, bi, v.y, i0 + 1);
+        ikf_amx_elem(best, bi, v.z, i0 + 2);
+        ikf_amx_elem(best, bi, v.w, i0 + 3);
     }
-    if (c == IKF_AMX_S - 1) {   // tail elements past the last float4
-        for (int i = 4 * V4 + t; i < a.V; i += 256) {
-            const float v = x[i];
-            if (v > best) { best = v; bi = i; }
-        }
+    if (c == 0) {   // leading elements before the first 16-byte boundary
+        for (int i = t; i < head; i += 256) ikf_amx_elem(best, bi, x[i], i);
+    }
+    if (c == IKF_AMX_S - 1) {   // trailing elements past the last float4
+        for (int i = head + 4 * V4 + t; i < a.V; i += 256) ikf_amx_elem(best, bi, x[i], i);
     }
     sv[t] = best;
     si[t] = bi;
@@ -165,6 +175,235 @@ __global__ void __launch_bounds__(256) ikf_argmax_split_k(const ikf_argmax_args 
     __hip_atomic_store(&ikf_amx_ctr[row], 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
 }
 
+// Gumbel-max temperature sampling (WP_SAMPLE_GPU_GUMBEL): sample i ~ softmax(l/T) as argmax_i (l_i/T + G_i), G = -log(E),
+// E ~ Exp(1) from a counter-based 32-bit fmix hash per (key, i). Kernel 1: IKF_GUM_S blocks per row reduce a slice each.
+// Kernel 2: one thread per row combines the partials. Banned ids score -inf; NaN and -inf logits never win; ties to lower index.
+#define IKF_GUM_MAX_ROWS 32
+#define IKF_GUM_MAX_BAN  32
+#define IKF_GUM_S        32
+struct ikf_gumbel_args {
+    const float * x;                          // device base of the held logit rows
+    int32_t *     out;                        // device int32[n]; -1 if no finite candidate
+    int           V;
+    int           n_ban;
+    int32_t       rows[IKF_GUM_MAX_ROWS];     // local row index into x
+    float         inv_t[IKF_GUM_MAX_ROWS];
+    uint64_t      keys[IKF_GUM_MAX_ROWS];
+    int32_t       ban[IKF_GUM_MAX_BAN];
+};
+__device__ float ikf_gum_ps[IKF_GUM_MAX_ROWS * IKF_GUM_S];
+__device__ int   ikf_gum_pi[IKF_GUM_MAX_ROWS * IKF_GUM_S];
+
+__device__ __forceinline__ uint32_t ikf_fmix32(uint32_t h) {
+    h ^= h >> 16;
+    h *= 0x85EBCA6Bu;
+    h ^= h >> 13;
+    h *= 0xC2B2AE35u;
+    h ^= h >> 16;
+    return h;
+}
+
+__device__ __forceinline__ float ikf_gum_G(const uint64_t key, const int i) {
+    const uint32_t k0 = (uint32_t) key, k1 = (uint32_t) (key >> 32);
+    uint32_t h = (uint32_t) i * 0x9E3779B9u ^ k0;   // 32-bit counter hash of (key, i)
+    h = ikf_fmix32(h);
+    h ^= k1;
+    h = ikf_fmix32(h);
+    float v = ((float) h + 0.5f) * 2.3283064365386963e-10f;
+    v = v < 1.0f ? v : 0.99999994f;                              // keep v in (0,1): E stays finite
+    const float E = -log1pf(-v);
+    return -logf(E);
+}
+
+__device__ __forceinline__ float ikf_gum_score(const float l, const float inv_t, const uint64_t key, const int i) {
+    return l > -__builtin_inff() ? l * inv_t + ikf_gum_G(key, i) : -__builtin_inff();   // NaN and -inf fail the test
+}
+
+__global__ void __launch_bounds__(256) ikf_gumbel_k1(const ikf_gumbel_args a) {
+    __shared__ float sv[256];
+    __shared__ int   si[256];
+    const int c = blockIdx.x, k = blockIdx.y, t = threadIdx.x;
+    const float * x = a.x + (size_t) a.rows[k] * (size_t) a.V;
+    const int per = (a.V + IKF_GUM_S - 1) / IKF_GUM_S;
+    const int i0 = c * per, i1 = min(a.V, i0 + per);
+    const float inv_t = a.inv_t[k];
+    const uint64_t key = a.keys[k];
+    float best = -__builtin_inff();
+    int   bi   = 0x7fffffff;
+    for (int i = i0 + t; i < i1; i += 256) {
+        const float s = ikf_gum_score(x[i], inv_t, key, i);
+        if (s > best) {
+            bool banned = false;
+            for (int b = 0; b < a.n_ban; ++b) banned = banned || a.ban[b] == i;
+            if (!banned) {
+                best = s;
+                bi   = i;
+            }
+        }
+    }
+    sv[t] = best;
+    si[t] = bi;
+    __syncthreads();
+    for (int s2 = 128; s2 > 0; s2 >>= 1) {
+        if (t < s2) ikf_amx_take(sv[t], si[t], sv[t + s2], si[t + s2]);
+        __syncthreads();
+    }
+    if (t == 0) {
+        ikf_gum_ps[k * IKF_GUM_S + c] = sv[0];
+        ikf_gum_pi[k * IKF_GUM_S + c] = si[0];
+    }
+}
+
+__global__ void ikf_gumbel_k2(const ikf_gumbel_args a) {
+    const int k = blockIdx.x;
+    if (threadIdx.x != 0) {
+        return;
+    }
+    float bv = -__builtin_inff();
+    int   bj = 0x7fffffff;
+    for (int c = 0; c < IKF_GUM_S; ++c) {
+        ikf_amx_take(bv, bj, ikf_gum_ps[k * IKF_GUM_S + c], ikf_gum_pi[k * IKF_GUM_S + c]);
+    }
+    a.out[k] = bv == -__builtin_inff() ? -1 : bj;
+}
+
+// Speculative rejection verify (WP_SAMPLE_FAST_TEMP=3 with WP_SAMPLE_GPU_GUMBEL): per row k, over x[rows[k]][0..V),
+// scores v = l*inv_t for l finite and not banned. out[k*IKF_REJ_STRIDE + ...]:
+//   [0]  lse = log sum exp(v)
+//   [1]  best score = max over ids not in excl[k][] of v + G (Gumbel-max), -inf if none
+//   [2]  best id as int32 bits, -1 if none
+//   [3 + 2e] raw l_e of excl[k][e] (-inf if banned, non-finite or -1), [4 + 2e] G_e
+// Kernel 1: IKF_REJ_S blocks per row, per-block (max, sumexp) and best. Kernel 2: one block per row combines them.
+#define IKF_REJ_MAX_ROWS 32
+#define IKF_REJ_MAX_BAN  32
+#define IKF_REJ_EXCL     16
+#define IKF_REJ_S        32
+#define IKF_REJ_STRIDE   (3 + 2 * IKF_REJ_EXCL)
+struct ikf_reject_args {
+    float *       out;                                  // device float[n * IKF_REJ_STRIDE]
+    const float * x;
+    int           V;
+    int           n_ban;
+    int32_t       rows[IKF_REJ_MAX_ROWS];
+    float         inv_t[IKF_REJ_MAX_ROWS];
+    uint64_t      keys[IKF_REJ_MAX_ROWS];
+    int32_t       excl[IKF_REJ_MAX_ROWS * IKF_REJ_EXCL];   // -1 padded
+    int32_t       ban[IKF_REJ_MAX_BAN];
+};
+__device__ float ikf_rej_pm[IKF_REJ_MAX_ROWS * IKF_REJ_S];
+__device__ float ikf_rej_ps[IKF_REJ_MAX_ROWS * IKF_REJ_S];
+__device__ float ikf_rej_bs[IKF_REJ_MAX_ROWS * IKF_REJ_S];
+__device__ int   ikf_rej_bi[IKF_REJ_MAX_ROWS * IKF_REJ_S];
+
+// merge (m1, s1) into (m0, s0): s is the sum of exp(v - m); m = -inf means empty
+__device__ __forceinline__ void ikf_rej_merge(float & m0, float & s0, const float m1, const float s1) {
+    if (m1 == -__builtin_inff()) {
+        return;
+    }
+    if (m0 == -__builtin_inff()) {
+        m0 = m1;
+        s0 = s1;
+    } else if (m1 > m0) {
+        s0 = s0 * expf(m0 - m1) + s1;
+        m0 = m1;
+    } else {
+        s0 += s1 * expf(m1 - m0);
+    }
+}
+
+__global__ void __launch_bounds__(256) ikf_reject_k1(const ikf_reject_args a) {
+    __shared__ float sm[256];
+    __shared__ float ss[256];
+    __shared__ float sv[256];
+    __shared__ int   si[256];
+    const int c = blockIdx.x, k = blockIdx.y, t = threadIdx.x;
+    const float * x = a.x + (size_t) a.rows[k] * (size_t) a.V;
+    const int per = (a.V + IKF_REJ_S - 1) / IKF_REJ_S;
+    const int i0 = c * per, i1 = min(a.V, i0 + per);
+    const float inv_t = a.inv_t[k];
+    const uint64_t key = a.keys[k];
+    float m = -__builtin_inff(), s = 0.0f;
+    float best = -__builtin_inff();
+    int   bi   = 0x7fffffff;
+    for (int i = i0 + t; i < i1; i += 256) {
+        const float l = x[i];
+        if (!(l > -__builtin_inff())) {   // NaN and -inf: outside the sum and the draw
+            continue;
+        }
+        bool banned = false;
+        for (int b = 0; b < a.n_ban; ++b) banned = banned || a.ban[b] == i;
+        if (banned) {
+            continue;
+        }
+        const float v = l * inv_t;
+        if (v > m) {
+            s = s * expf(m - v) + 1.0f;
+            m = v;
+        } else {
+            s += expf(v - m);
+        }
+        const float sc = ikf_gum_score(l, inv_t, key, i);
+        if (sc > best) {
+            bool excluded = false;
+            for (int e = 0; e < IKF_REJ_EXCL; ++e) excluded = excluded || a.excl[k * IKF_REJ_EXCL + e] == i;
+            if (!excluded) {
+                best = sc;
+                bi   = i;
+            }
+        }
+    }
+    sm[t] = m;
+    ss[t] = s;
+    sv[t] = best;
+    si[t] = bi;
+    __syncthreads();
+    for (int s2 = 128; s2 > 0; s2 >>= 1) {
+        if (t < s2) {
+            ikf_rej_merge(sm[t], ss[t], sm[t + s2], ss[t + s2]);
+            ikf_amx_take(sv[t], si[t], sv[t + s2], si[t + s2]);
+        }
+        __syncthreads();
+    }
+    if (t == 0) {
+        ikf_rej_pm[k * IKF_REJ_S + c] = sm[0];
+        ikf_rej_ps[k * IKF_REJ_S + c] = ss[0];
+        ikf_rej_bs[k * IKF_REJ_S + c] = sv[0];
+        ikf_rej_bi[k * IKF_REJ_S + c] = si[0];
+    }
+}
+
+__global__ void ikf_reject_k2(const ikf_reject_args a) {
+    const int k = blockIdx.x, t = threadIdx.x;
+    const float * x = a.x + (size_t) a.rows[k] * (size_t) a.V;
+    if (t == 0) {
+        float m = -__builtin_inff(), s = 0.0f;
+        float bv = -__builtin_inff();
+        int   bj = 0x7fffffff;
+        for (int c = 0; c < IKF_REJ_S; ++c) {
+            ikf_rej_merge(m, s, ikf_rej_pm[k * IKF_REJ_S + c], ikf_rej_ps[k * IKF_REJ_S + c]);
+            ikf_amx_take(bv, bj, ikf_rej_bs[k * IKF_REJ_S + c], ikf_rej_bi[k * IKF_REJ_S + c]);
+        }
+        a.out[k * IKF_REJ_STRIDE + 0] = m > -__builtin_inff() ? m + logf(s) : -__builtin_inff();
+        a.out[k * IKF_REJ_STRIDE + 1] = bv;
+        a.out[k * IKF_REJ_STRIDE + 2] = __int_as_float(bv == -__builtin_inff() ? -1 : bj);
+    }
+    if (t < IKF_REJ_EXCL) {
+        const int32_t id = a.excl[k * IKF_REJ_EXCL + t];
+        float le = -__builtin_inff(), ge = 0.0f;
+        if (id >= 0 && id < a.V) {
+            const float l = x[id];
+            bool banned = false;
+            for (int b = 0; b < a.n_ban; ++b) banned = banned || a.ban[b] == id;
+            if (!banned && l > -__builtin_inff()) {
+                le = l;
+                ge = ikf_gum_G(a.keys[k], id);
+            }
+        }
+        a.out[k * IKF_REJ_STRIDE + 3 + 2 * t] = le;
+        a.out[k * IKF_REJ_STRIDE + 4 + 2 * t] = ge;
+    }
+}
+
 } // namespace
 
 extern "C" {
@@ -177,12 +416,65 @@ bool ikf_argmax_rows(const float * x, int n, int V, int32_t * out, int32_t * tok
         return false;
     }
     const ikf_argmax_args a{x, out, tok, V};
-    static const bool split = [] { const char * e = getenv("IKF_ARGMAX_SPLIT"); return e && atoi(e) == 1; }();
-    if (split && n <= IKF_MAX_CHUNK && V >= 4 * IKF_AMX_S * 256 && ((uintptr_t) x & 15) == 0 && (V % 4) == 0) {
+    static const bool split = [] { const char * e = getenv("IKF_ARGMAX_SPLIT"); return !e || atoi(e) != 0; }();
+    if (split && n <= IKF_MAX_CHUNK && V >= 4 * IKF_AMX_S * 256 && ((uintptr_t) x & 3) == 0) {
         hipLaunchKernelGGL(ikf_argmax_split_k, dim3(IKF_AMX_S, n), dim3(256), 0, st, a);
         return hipGetLastError() == hipSuccess;
     }
     hipLaunchKernelGGL(ikf_argmax_k, dim3(n), dim3(256), 0, st, a);
+    return hipGetLastError() == hipSuccess;
+}
+
+// Gumbel-max sample of the n rows x[rows[k]][0..V) at temperature 1/inv_t[k], stream key keys[k]; ban[] ids never win.
+// out[k] (device) = sampled id, or -1 if no finite candidate. Not recordable by the runner.
+bool ikf_gumbel_rows(const float * x, int V, int n, const int32_t * rows, const float * inv_t, const uint64_t * keys,
+                     const int32_t * ban, int n_ban, int32_t * out, hipStream_t st) {
+    if (n <= 0 || n > IKF_GUM_MAX_ROWS || V <= 0 || n_ban < 0 || n_ban > IKF_GUM_MAX_BAN || rfp_rec_active()) {
+        return false;
+    }
+    ikf_gumbel_args a{};
+    a.x     = x;
+    a.out   = out;
+    a.V     = V;
+    a.n_ban = n_ban;
+    for (int k = 0; k < n; ++k) {
+        a.rows[k]  = rows[k];
+        a.inv_t[k] = inv_t[k];
+        a.keys[k]  = keys[k];
+    }
+    for (int b = 0; b < n_ban; ++b) {
+        a.ban[b] = ban[b];
+    }
+    hipLaunchKernelGGL(ikf_gumbel_k1, dim3(IKF_GUM_S, n), dim3(256), 0, st, a);
+    hipLaunchKernelGGL(ikf_gumbel_k2, dim3(n), dim3(1), 0, st, a);
+    return hipGetLastError() == hipSuccess;
+}
+
+// Rejection verify rows (see ikf_reject_k1). excl[k*16 + e] are the q-support ids of row k (-1 padded), out receives
+// n * IKF_REJ_STRIDE floats (layout at ikf_reject_k1). Not recordable by the runner.
+bool ikf_reject_rows(const float * x, int V, int n, const int32_t * rows, const float * inv_t, const uint64_t * keys,
+                     const int32_t * excl, const int32_t * ban, int n_ban, float * out, hipStream_t st) {
+    if (n <= 0 || n > IKF_REJ_MAX_ROWS || V <= 0 || n_ban < 0 || n_ban > IKF_REJ_MAX_BAN || rfp_rec_active()) {
+        return false;
+    }
+    ikf_reject_args a{};
+    a.out   = out;
+    a.x     = x;
+    a.V     = V;
+    a.n_ban = n_ban;
+    for (int k = 0; k < n; ++k) {
+        a.rows[k]  = rows[k];
+        a.inv_t[k] = inv_t[k];
+        a.keys[k]  = keys[k];
+    }
+    for (int j = 0; j < n * IKF_REJ_EXCL; ++j) {
+        a.excl[j] = excl[j];
+    }
+    for (int b = 0; b < n_ban; ++b) {
+        a.ban[b] = ban[b];
+    }
+    hipLaunchKernelGGL(ikf_reject_k1, dim3(IKF_REJ_S, n), dim3(256), 0, st, a);
+    hipLaunchKernelGGL(ikf_reject_k2, dim3(n), dim3(IKF_REJ_EXCL), 0, st, a);
     return hipGetLastError() == hipSuccess;
 }
 
@@ -503,6 +795,18 @@ extern "C" void * ikf_event_new(void);                                 // ik-pre
 extern "C" void ikf_event_free(void * ev);                             // ik-prefetch.cu
 extern "C" bool ikf_event_record(void * ev, void * stream);            // ik-prefetch.cu
 extern "C" bool ikf_event_wait(void * ev, void * stream);              // ik-prefetch.cu
+// IKF_HEAD_SCREEN: exact screened greedy head (ik-screen.cu)
+extern "C" int ikfs_rp(void);
+extern "C" int ikfs_tc(void);
+extern "C" bool ikfs_build(const void * W, int V, int K, void * P4, void * S4, void * DM, unsigned * bad, hipStream_t st);
+extern "C" bool ikfs_xprep(const float * x, int Tc, int K, float * XS, unsigned * lenc, int * pool_n, int * ovf_pool, hipStream_t st);
+extern "C" bool ikfs_proxy(const void * P4, const void * S4, const void * DM, const float * x, const float * XS, int V, int K, int Tc,
+                           float cap, float eps, void * HI, unsigned * lenc, hipStream_t st);
+extern "C" bool ikfs_cand(const void * HI, int V, int Tc, float cap, const unsigned * lenc, int * pool_v, int * pool_t, int * pool_n,
+                          int * ovf_pool, hipStream_t st);
+extern "C" bool ikfs_gather(const void * W, int V, int K, const int * pool_v, const int * pool_n, void * WG, hipStream_t st);
+extern "C" bool ikfs_argmax(const float * YP, int Tc, float cap, const int * pool_v, const int * pool_t, const int * pool_n,
+                            const int * ovf_pool, const float * XS, int K, int * out, int * ovf, hipStream_t st);
 
 extern "C" bool ikf_ctrl_fused(int, const float *, const float *, const float *, float *, float *, float *,
                                const float * const *, const void * const *, const void * const *, const void * const *,
@@ -581,6 +885,35 @@ extern "C" int ikf_dma_copy(void * dst, const void * src, size_t bytes, int dep,
 extern "C" void * ikf_dma_alloc_fine(int dv, size_t bytes);
 extern "C" int ikf_dma_prof(int on, unsigned long long * freq);
 extern "C" int ikf_dma_copy_time(int i, unsigned long long * start, unsigned long long * end);
+// IKF_CHAIN (ik-chain.cu): device-chained speculative round kernels and the IKF_CHAIN_BENCH runtime helpers
+extern "C" bool ikf_chain_accept(const int32_t * ids, const int32_t * dft, int32_t * ctl, const int32_t * eog, int n_eog, int S,
+                                 int W, int sn_dec, int32_t * rec, hipStream_t st);
+extern "C" bool ikf_chain_build(const int32_t * ctl, int32_t * ms, int32_t * idx, const void * emb_src, size_t emb_stride,
+                                uint16_t * emb_dst, int32_t * dft, int S, int W, int D, hipStream_t st);
+extern "C" bool ikf_chain_rewind(float * conv, const float * steps, float * snap, const int32_t * ctl, size_t conv_seq, int n_tok,
+                                 int sn_tot, int W, int S, hipStream_t st);
+extern "C" bool ikf_hs_push(const float * L, int ld, int n, int off, int T, void * rec, void * stream);
+extern "C" bool ikf_hs_merge(const float * L, int ld, int n, int T, const void * rec, int32_t * out, unsigned int * err, void * stream);
+extern "C" bool ikf_hs_reset(void * stream);
+extern "C" bool ikf_chain_oracle(int32_t * ctl, const int32_t * truth, int truth_len, int r, int S, int W, int V, hipStream_t st);
+extern "C" void * ikf_chain_tev_new(void);
+extern "C" int ikf_chain_tev_ms(void * a, void * b, float * ms);
+extern "C" void * ikf_chain_host_map(void * p, size_t n, int * mode);
+extern "C" void * ikf_chain_host_devptr(void * h);
+extern "C" void ikf_chain_host_unmap(void * h, int mode);
+extern "C" bool ikf_chain_dft_prep(const int32_t * ctl, int S, int W, int first, const uint16_t * emb_bf16, size_t emb_stride_elems,
+                                   int E, const int32_t * Pd, const int32_t * n_snap, int cap0, int n_swa, int Rsz, int cap1,
+                                   int32_t * anchor, float * tok_rows, int32_t * pos, int32_t * ring_idx, int32_t * cnt0,
+                                   int32_t * swa_cell, int32_t * swa_cpos, int32_t * cnt1, const int32_t * resv, int R,
+                                   int32_t * inj_pos, int32_t * inj_cell0, int32_t * inj_cell1, int64_t * inj_ring,
+                                   int32_t * err, void * stream);
+extern "C" bool ikf_chain_rows_gather(void * dst, const void * src, const int32_t * src_rows, const int32_t * dst_rows, int n,
+                                      size_t row_bytes, void * stream);
+extern "C" bool ikf_chain_dft_out(int32_t * ctl, const int32_t * out_ids, int S, int W, void * stream);
+struct ikf_samp_params;
+extern "C" bool ikf_chain_sample(const float * logits, int64_t ld, int n_rows, int V, const ikf_samp_params * prm,
+                                 const uint64_t * keys, int32_t * out, void * stream);   // ik-chain.cu (device sampler)
+extern "C" bool ikf_chain_keys(const int32_t * ctl, const uint64_t * seeds, int S, int W, uint64_t * keys, void * stream);
 
 void * ikf_proc_address(const char * name) {
     // contract kernels (ik-gemv.cu, ik-attn.cu, ik-small.cu, ik-moe.cu)
@@ -661,6 +994,33 @@ void * ikf_proc_address(const char * name) {
     IKF_PROC(ikf_rt_stream_sync)
     IKF_PROC(ikf_rt_event_sync)
     IKF_PROC(ikf_argmax_rows)
+    IKF_PROC(ikf_gumbel_rows)
+    IKF_PROC(ikf_reject_rows)
+    IKF_PROC(ikf_chain_accept)
+    IKF_PROC(ikf_hs_push)
+    IKF_PROC(ikf_hs_merge)
+    IKF_PROC(ikf_hs_reset)
+    IKF_PROC(ikf_chain_build)
+    IKF_PROC(ikf_chain_rewind)
+    IKF_PROC(ikf_chain_oracle)
+    IKF_PROC(ikf_chain_tev_new)
+    IKF_PROC(ikf_chain_tev_ms)
+    IKF_PROC(ikf_chain_host_map)
+    IKF_PROC(ikf_chain_host_devptr)
+    IKF_PROC(ikf_chain_host_unmap)
+    IKF_PROC(ikf_chain_dft_prep)
+    IKF_PROC(ikf_chain_rows_gather)
+    IKF_PROC(ikf_chain_dft_out)
+    IKF_PROC(ikf_chain_sample)
+    IKF_PROC(ikf_chain_keys)
+    IKF_PROC(ikfs_rp)
+    IKF_PROC(ikfs_tc)
+    IKF_PROC(ikfs_build)
+    IKF_PROC(ikfs_xprep)
+    IKF_PROC(ikfs_proxy)
+    IKF_PROC(ikfs_cand)
+    IKF_PROC(ikfs_gather)
+    IKF_PROC(ikfs_argmax)
     IKF_PROC(ikf_rt_memcpy)
     IKF_PROC(ikf_rt_memcpy2d)
     IKF_PROC(ikf_rt_memset)

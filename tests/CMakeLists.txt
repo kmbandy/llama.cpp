@@ -465,6 +465,20 @@ if (GGML_HIP)
     find_package(hip REQUIRED)
     target_link_libraries(test-rfp-gemv-bench PRIVATE hip::host)
 endif()
+if (GGML_HIP)
+    # ikf_chain_sample (device top_k/top_p/min_p/temp/Gumbel sampler) vs the llama sampler chain. Needs the GPU:
+    # built but not registered with ctest. Run by hand (see the source header).
+    llama_build(test-ikf-chain-sample.cpp LINK llama ggml ggml-hip)
+    find_package(hip REQUIRED)
+    target_link_libraries(test-ikf-chain-sample PRIVATE hip::host)
+endif()
+if (GGML_HIP)
+    # ML8_4 decode v2 (rdna4_gemm_ml84_decode_v2) vs the engine ML8 GEMV (ikf_gemv_multi) on the Inkling/Qwen decode shapes.
+    # Needs the GPU: built but not registered with ctest. Run by hand (see the source header).
+    llama_build(bench-ml84-decode-v2.cpp LINK ggml ggml-hip)
+    find_package(hip REQUIRED)
+    target_link_libraries(bench-ml84-decode-v2 PRIVATE hip::host)
+endif()
 # LLM_FFN_SITU activation chain (llama-graph.cpp) on the CPU backend vs a scalar fp64 reference.
 llama_build_and_test(test-situ.cpp LINK ggml)
 llama_build_and_test(test-nvfp4-radiance-layout.cpp LINK ggml)

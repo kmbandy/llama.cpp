@@ -2713,11 +2713,25 @@ static void ggml_backend_cuda_device_active_count_dec(ggml_backend_dev_t dev);
 static void ggml_backend_cuda_buffer_free_buffer(ggml_backend_buffer_t buffer) {
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *)buffer->context;
     // The ml8 / ml8-fp8 weight-repack caches key on a weight's device pointer.
-    // Freeing this buffer invalidates any pointers into it, so drop the repack
-    // entries (and their separately-allocated repack buffers) to avoid serving
-    // a stale repack if the allocator later hands the same address to a
-    // different weight. Cheap no-op when no ml8 weights are in use.
-    ggml_cuda_ml8_clear_cache();
+    // If this buffer holds any cached key, its pointers become invalid on free, so
+    // drop the repack entries (and their separately-allocated repack buffers) to
+    // avoid serving a stale repack if the allocator later hands the same address to
+    // a different weight. Buffers that hold no cached key leave the caches intact:
+    // clearing them would force every ml8 weight to be re-packed (e.g. per-request
+    // compute/KV buffer frees under RDNA4_INKLING_FAST).
+    // WP_ML8_CLEAR_TRACE=1 (debug): one line per free showing whether the clear ran.
+    static const bool ml8_clear_trace = [] {
+        const char * e = getenv("WP_ML8_CLEAR_TRACE");
+        return e != nullptr && atoi(e) != 0;
+    }();
+    const bool ml8_clear_ran = ggml_cuda_ml8_cache_has_key_in_range(ctx->dev_ptr, buffer->size);
+    if (ml8_clear_ran) {
+        ggml_cuda_ml8_clear_cache();
+    }
+    if (ml8_clear_trace) {
+        fprintf(stderr, "[wp-ml8-clear] free dev_ptr=%p size=%zu clear=%d\n",
+                ctx->dev_ptr, buffer->size, ml8_clear_ran ? 1 : 0);
+    }
     // In-place ML8_FP8 weights live inside this buffer: drop their registry
     // entries (there is no separate allocation to free).
     ggml_cuda_ml8_inplace_forget_range(ctx->dev_ptr, buffer->size);
@@ -18866,6 +18880,7 @@ static void ggml_backend_cuda_set_input_backend(ggml_backend_t backend) {
 extern "C" void * ikf_proc_address(const char * name);
 extern "C" void * rfp_proc_address(const char * name);
 extern "C" void * dspark_fast_proc_address(const char * name);
+extern "C" void * dflash2_fast_proc_address(const char * name);
 #endif
 
 static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
@@ -18878,6 +18893,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
         return p;
     }
     if (void * p = dspark_fast_proc_address(name)) {
+        return p;
+    }
+    if (void * p = dflash2_fast_proc_address(name)) {
         return p;
     }
 #endif

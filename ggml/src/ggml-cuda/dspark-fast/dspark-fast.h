@@ -150,6 +150,39 @@ struct dspark_fast_inj_args {
 };
 int dspark_fast_inject_run(const struct dspark_fast_inj_args * a);
 
+// ---- Asynchronous entry points (device inputs, no H2D / D2H / host sync per call) ----------------------------------
+// Every per-round input is a DEVICE pointer. The call enqueues the same kernels as dspark_fast_run / _inject_run on the
+// drafter stream of the current device and returns without waiting. Ordering: the stream waits on ev_wait (if set)
+// before any work; ev_done (required) is recorded on the stream after the last kernel. Host-side one-time setup (weight
+// repack, ml8 weight quantize, shortlist init, the first tok_norm upload) may still run synchronously on the first call.
+// Returns 0 on success, nonzero if the call was not enqueued (bad args, unsupported mode, allocation failure).
+// Not supported in async mode: a->kv_ml8 (shadow / dirty path), the ATT3 check path, the sim dump, margins (not read
+// back), a->h_* per-round fields (ignored).
+struct dspark_fast_dev_in {
+    const int32_t * anchor;      // [n_blk]
+    const float   * tok_rows;    // [n_blk][E] f32 anchor embedding rows (always used; replaces tok_embd lookup)
+    const int32_t * pos;         // [n_blk*W]
+    const int32_t * ring_idx;    // [n_blk]
+    const int32_t * cell[2];     // [n_blk*cap_k[k]] per kind (0 base, 1 SWA)
+    const int32_t * cpos[2];     // same layout, positions
+    const int32_t * cnt[2];      // [n_blk]
+    int32_t         nt_max_bound[2]; // host upper bound of max cnt over blocks per kind: used ONLY to choose nsplit
+    int32_t       * out_ids;     // [n_blk*W] device; rows i>=1 written (row 0 untouched)
+    void          * ev_wait;     // hipEvent_t or nullptr: the drafter stream waits on it before any work
+    void          * ev_done;     // hipEvent_t (required): recorded on the drafter stream after the last kernel
+};
+int dspark_fast_run_async(const struct dspark_fast_args * a, const struct dspark_fast_dev_in * d);
+
+struct dspark_fast_inj_dev_in {
+    const int32_t * rows; const int32_t * pos; const int32_t * cell[2]; const int64_t * ring_idx; // [n] each
+    void * ev_wait; void * ev_done;
+};
+// same math as dspark_fast_inject_run; a->check must be 0; a->h_* per-token fields are ignored
+int dspark_fast_inject_async(const struct dspark_fast_inj_args * a, const struct dspark_fast_inj_dev_in * d);
+
+// hipStream_t (as void *) of the drafter stream of the current device; created on first use (nonblocking)
+void * dspark_fast_stream_current(void);
+
 // ggml_backend_reg_get_proc_address hook (ggml-cuda.cu, GGML_HIP_INKLING).
 void * dspark_fast_proc_address(const char * name);
 

@@ -117,4 +117,7 @@ llama_model_inkling2_loop::graph::graph(const llm_graph_params & params) : llama
         cur = build_layer(il, il, cur, blocks);
     }
     build_output(cur, blocks);
+    // the final normed state is also visit n_visits (DFlash2 taps); build_output stored it at n_layer()
+    const int n_visits = start + (int) m.n_passes*(end - start) + (m.n_phys - end);
+    res->t_layer_inp[n_visits] = res->t_layer_inp[hparams.n_layer()];
 }

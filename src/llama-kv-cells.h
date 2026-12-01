@@ -4,6 +4,7 @@
 #include "llama-cparams.h"
 
 #include <algorithm>
+#include <atomic>
 #include <bitset>
 #include <cassert>
 #include <cstdint>
@@ -71,6 +72,42 @@ struct llama_kv_rows_slice {
     llama_pos p_min = -1;
 };
 
+// per-sequence edit tracking of llama_kv_cells::seq_pos (dspark_fast_cells cache, llama-kv-cache.cpp).
+// llama_kv_seq_gen: a process-unique generation that changes on every reset and every copy or assignment of the cells
+// (so a cache never matches an index it was not built from). llama_kv_seq_mods: every removal from the index and every
+// insert at a position not above the current maximum records its position; an in-order append records nothing. A
+// cache that saw version v may keep its entries below min(positions recorded since v) and re-read the index above that
+// position; when more than llama_kv_seq_mods::N edits happened since v the ring no longer covers them and it rebuilds.
+struct llama_kv_seq_gen {
+    uint64_t v;
+    static uint64_t next() {
+        static std::atomic<uint64_t> c{ 1 };
+        return c.fetch_add(1, std::memory_order_relaxed);
+    }
+    llama_kv_seq_gen() : v(next()) {}
+    llama_kv_seq_gen(const llama_kv_seq_gen &) : v(next()) {}
+    llama_kv_seq_gen & operator=(const llama_kv_seq_gen &) { v = next(); return *this; }
+    void bump() { v = next(); }
+};
+
+struct llama_kv_seq_mods {
+    static constexpr uint32_t N = 64;
+    uint64_t  ver = 0;
+    llama_pos ring[N] = {};
+    void add(llama_pos p) { ring[ver % N] = p; ++ver; }
+    // lowest position edited in versions [since, ver); false when the ring no longer holds all of them
+    bool lo_since(uint64_t since, llama_pos & lo) const {
+        if (since > ver || ver - since > N) {
+            return false;
+        }
+        lo = std::numeric_limits<llama_pos>::max();
+        for (uint64_t v = since; v < ver; ++v) {
+            lo = std::min(lo, ring[v % N]);
+        }
+        return true;
+    }
+};
+
 // meta information about KV cells that can be part of multiple sequences at the same time
 // TODO: add unit tests
 class llama_kv_cells {
@@ -92,6 +129,7 @@ public:
         for (uint32_t s = 0; s < LLAMA_MAX_SEQ; ++s) {
             seq_pos[s].clear();
             std::fill(seq_bits[s].begin(), seq_bits[s].end(), 0);
+            seq_gen[s].bump();
         }
     }
 
@@ -408,6 +446,18 @@ public:
     }
 
     // the (pos, cell) pairs of sequence seq_id, ordered by position
+    // edit tracking of seq_pos_get(seq_id) (see llama_kv_seq_gen / llama_kv_seq_mods)
+    uint64_t seq_pos_gen(llama_seq_id seq_id) const {
+        assert(seq_id >= 0 && seq_id < LLAMA_MAX_SEQ);
+
+        return seq_gen[seq_id].v;
+    }
+    const llama_kv_seq_mods & seq_pos_mods(llama_seq_id seq_id) const {
+        assert(seq_id >= 0 && seq_id < LLAMA_MAX_SEQ);
+
+        return seq_mods[seq_id];
+    }
+
     const std::set<std::pair<llama_pos, uint32_t>> & seq_pos_get(llama_seq_id seq_id) const {
         assert(seq_id >= 0);
         assert(seq_id < LLAMA_MAX_SEQ);
@@ -697,17 +747,25 @@ private:
     // allocated on the first cell of the sequence, so the copies made by cp() never allocate it
     std::vector<uint64_t> seq_bits[LLAMA_MAX_SEQ];
 
+    // edit tracking of seq_pos[s]: generation bumped on reset (and copy), positions of removals / out-of-order inserts
+    llama_kv_seq_gen  seq_gen[LLAMA_MAX_SEQ];
+    llama_kv_seq_mods seq_mods[LLAMA_MAX_SEQ];
+
     // helper functions for updating `seq_pos` and `seq_bits`, once cell at a time:
 
     void seq_pos_dec(llama_seq_id s, uint32_t i) {
         const auto n = seq_pos[s].erase({ pos[i], i });
         assert(n == 1);
         GGML_UNUSED(n);
+        seq_mods[s].add(pos[i]);
 
         seq_bits[s][i/64] &= ~(1ull << (i%64));
     }
 
     void seq_pos_inc(llama_seq_id s, uint32_t i) {
+        if (!seq_pos[s].empty() && seq_pos[s].rbegin()->first >= pos[i]) {
+            seq_mods[s].add(pos[i]);   // not an in-order append
+        }
         seq_pos[s].insert({ pos[i], i });
 
         if (seq_bits[s].empty()) {

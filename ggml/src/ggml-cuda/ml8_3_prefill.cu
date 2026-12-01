@@ -232,6 +232,24 @@ void ggml_cuda_ml8_3_clear_radiance_cache(void) {
     g_ml83_cs_cache.clear();
 }
 
+// True if any radiance/colscale table key (the weight data pointer, first element of
+// the (w_data, lut) key) lies in [base, base + size). Both maps share g_ml83_rad_mu.
+bool ggml_cuda_ml8_3_radiance_cache_has_key_in_range(const void * base, size_t size) {
+    const char * lo = (const char *) base;
+    const char * hi = lo + size;
+    auto in_range = [lo, hi](const void * p) {
+        return p != nullptr && (const char *) p >= lo && (const char *) p < hi;
+    };
+    std::lock_guard<std::mutex> lock(g_ml83_rad_mu);
+    for (const auto & kv : g_ml83_rad_cache) {
+        if (in_range(kv.first.first)) { return true; }
+    }
+    for (const auto & kv : g_ml83_cs_cache) {
+        if (in_range(kv.first.first)) { return true; }
+    }
+    return false;
+}
+
 #ifdef GGML_USE_HIP
 // Radiance route. Returns false (no launch) if the table cannot be built or the GEMM declines.
 static bool ml83_prefill_radiance(

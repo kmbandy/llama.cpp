@@ -14,14 +14,18 @@
 #endif
 
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <random>
 #include <vector>
 
-static llama_sampler * make_chain(int32_t k, uint32_t seed) {
+static llama_sampler * make_chain(int32_t k, uint32_t seed, int n_vocab = 0, const std::vector<llama_logit_bias> * mask = nullptr) {
     llama_sampler * ch = llama_sampler_chain_init(llama_sampler_chain_default_params());
+    if (mask && !mask->empty()) {
+        llama_sampler_chain_add(ch, llama_sampler_init_logit_bias(n_vocab, (int32_t) mask->size(), mask->data()));
+    }
     llama_sampler_chain_add(ch, llama_sampler_init_top_k(k));
     llama_sampler_chain_add(ch, llama_sampler_init_temp(0.6f));
     llama_sampler_chain_add(ch, llama_sampler_init_top_p(0.95f, 0));
@@ -53,7 +57,7 @@ struct stats {
 // one draw: run both paths on the same logits and compare. returns false on mismatch
 static bool run_draw(llama_sampler * ch_old, llama_sampler * ch_new, const float * logits, int n, int k,
                      std::vector<llama_token_data> & cur_old, std::vector<llama_token_data> & cur_new,
-                     stats & st) {
+                     stats & st, const std::vector<llama_token> * masks = nullptr) {
     using clk = std::chrono::steady_clock;
 
     auto t0 = clk::now();
@@ -67,7 +71,8 @@ static bool run_draw(llama_sampler * ch_old, llama_sampler * ch_new, const float
     auto t2 = clk::now();
 
     auto t3 = clk::now();
-    const bool ok_sel = common_sampler_topk_select(logits, n, k, cur_new);
+    const bool ok_sel = masks ? common_sampler_topk_select(logits, n, k, cur_new, masks->data(), (int) masks->size())
+                              : common_sampler_topk_select(logits, n, k, cur_new);
     auto t4 = clk::now();
     if (!ok_sel) {
         std::fprintf(stderr, "select rejected n=%d k=%d\n", n, k);
@@ -183,6 +188,51 @@ int main(int argc, char ** argv) {
         std::printf("  new path (select + chain): %6.1f us/draw\n", st.t_new_us / st.draws);
         std::printf("  new select only:         %8.1f us/draw\n", st.t_sel_us / st.draws);
         std::printf("  speedup (old/new):       %8.2fx\n", st.t_old_us / st.t_new_us);
+    }
+
+
+    // 3) Inkling-2-Mini vocab, server default top_k=40, with -inf masks (ignore_eos's EOG ban, suppress tokens), the
+    //    masked ids placed among the top logits and at the start of the vocab (the heap's initial fill).
+    //    Canonical ties only: with LLAMA_GPU_TOPK<=0 the selection declines masked rows (the chain serves them)
+    const char * e_topk = std::getenv("LLAMA_GPU_TOPK");
+    if (e_topk != nullptr && std::atoi(e_topk) <= 0) {
+        std::vector<float> logits(1000, 0.0f);
+        std::vector<llama_token_data> out;
+        const llama_token m = 3;
+        if (common_sampler_topk_select(logits.data(), 1000, 40, out, &m, 1)) {
+            std::printf("legacy ties: masked selection should decline\n");
+            failures++;
+        } else {
+            std::printf("legacy ties: masked selection declines (chain path)\n");
+        }
+    } else {
+        const int n = 200058;
+        const int k = 40;
+        stats st;
+        for (uint32_t seed : seeds) {
+            std::mt19937 data_rng(seed ^ 0x51ed27u);
+            std::vector<llama_token> masks = { 0, 1, 3, 199999, 200057 };
+            std::vector<llama_logit_bias> mb;
+            for (llama_token m : masks) {
+                mb.push_back({ m, -INFINITY });
+            }
+            llama_sampler * ch_old = make_chain(k, seed, n, &mb);
+            llama_sampler * ch_new = make_chain(k, seed, n, &mb);
+            std::vector<llama_token_data> cur_old, cur_new;
+            std::vector<float> logits;
+            for (int t = 0; t < draws_big / 4; ++t) {
+                fill_logits(data_rng, logits, n, t % 4);
+                logits[1] = logits[3] = logits[199999] = 1e9f;   // masked tokens would win if not masked
+                if (!run_draw(ch_old, ch_new, logits.data(), n, k, cur_old, cur_new, st, &masks)) {
+                    failures++;
+                }
+            }
+            llama_sampler_free(ch_old);
+            llama_sampler_free(ch_new);
+        }
+        std::printf("inkling vocab n=%d k=%d masked: draws=%lld mismatches=%lld\n", n, k, st.draws, st.mismatch);
+        std::printf("  old path (fill + chain): %8.1f us/draw   new path: %6.1f us/draw   speedup %5.2fx\n",
+                    st.t_old_us / st.draws, st.t_new_us / st.draws, st.t_old_us / st.t_new_us);
     }
 
     if (failures != 0) {

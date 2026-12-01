@@ -67,6 +67,9 @@ bool ggml_cuda_ml8_3_mul_mat_supports_bf16_out(int64_t K, int64_t M);
 // ggml_cuda_ml8_clear_cache() on every device buffer teardown (ml8.cu).
 void ggml_cuda_ml8_3_clear_radiance_cache(void);
 
+// True if any radiance/colscale table's weight key lies in [base, base + size).
+bool ggml_cuda_ml8_3_radiance_cache_has_key_in_range(const void * base, size_t size);
+
 // supports_op for GGML_OP_ML8_MUL_MAT / GGML_OP_ML8_GET_ROWS with an ML8_3 weight.
 bool ggml_cuda_ml8_3_supports_op(int device, const ggml_tensor * op);
 
