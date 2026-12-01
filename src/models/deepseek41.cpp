@@ -786,9 +786,9 @@ void llama_model_deepseek41::graph::build_dspark_stages(const llama_model & mode
         cb(moe_out, "ffn_moe_out", il_m);
 
         ggml_tensor * ffn_shexp = build_ffn(shexp_after_issue(cur, il_m),
-                layer.ffn_up_shexp, nullptr, nullptr,
-                layer.ffn_gate_shexp, nullptr, nullptr,
-                layer.ffn_down_shexp, nullptr, nullptr,
+                layer.ffn_up_shexp, nullptr,
+                layer.ffn_gate_shexp, nullptr,
+                layer.ffn_down_shexp, nullptr,
                 nullptr, LLM_FFN_SILU, LLM_FFN_PAR, il_m);
         cb(ffn_shexp, "ffn_shexp", il_m);
 
@@ -846,6 +846,9 @@ void llama_model_deepseek41::graph::build_dspark_stages(const llama_model & mode
         // not this graph's -- a lookup here would miss and run a plain mul_mat
         // over rotated ml8 weights
         cur = build_ml8_or_mul_mat(ctx0, head_owner->ml8_reg, output, cur, &ml8_fp8b128_qrot_memo);
+        if (output_s == nullptr) {
+            output_s = head_owner->w_scales.get(output); // automatic .scale of the borrowed head
+        }
         if (output_s) {
             cur = ggml_mul(ctx0, cur, output_s);
         }
@@ -3195,7 +3198,7 @@ ggml_tensor * llama_model_deepseek41::graph::build_attention_v41(
         // Debug: build the dense path too, log how far the sparse output is from
         // it (last 64 token rows only, so prefill stays cheap), and carry the
         // dense output forward so every layer compares on the same inputs.
-        ggml_tensor * dense = build_attn_mha(q, get_k_all(), get_k_all(), nullptr, kq_mask, nullptr, layer.attn_sinks,
+        ggml_tensor * dense = build_attn_mha(q, get_k_all(), get_k_all(), kq_mask, nullptr, nullptr, nullptr, layer.attn_sinks,
                 nullptr, n_kv_max, kq_scale, il);
         GGML_ASSERT(ggml_nelements(dense) == ggml_nelements(out));
         const int64_t row  = n_embd_head * n_head;
@@ -3219,7 +3222,7 @@ ggml_tensor * llama_model_deepseek41::graph::build_attention_v41(
         out = dense;
     }
     if (!out) {
-        out = build_attn_mha(q, get_k_all(), get_k_all(), nullptr, kq_mask, nullptr, layer.attn_sinks,
+        out = build_attn_mha(q, get_k_all(), get_k_all(), kq_mask, nullptr, nullptr, nullptr, layer.attn_sinks,
                 nullptr, n_kv_max, kq_scale, il);
     }
     if (k_rot) {
@@ -3822,9 +3825,9 @@ llama_model_deepseek41::graph::graph(const llm_graph_params & params) :
             cb(moe_out, "ffn_moe_out", il);
 
             ggml_tensor * ffn_shexp = build_ffn(shexp_after_issue(cur, il),
-                    layer.ffn_up_shexp, nullptr, nullptr,
-                    layer.ffn_gate_shexp, nullptr, nullptr,
-                    layer.ffn_down_shexp, nullptr, nullptr,
+                    layer.ffn_up_shexp, nullptr,
+                    layer.ffn_gate_shexp, nullptr,
+                    layer.ffn_down_shexp, nullptr,
                     nullptr, LLM_FFN_SILU, LLM_FFN_PAR, il);
             cb(ffn_shexp, "ffn_shexp", il);
             ggml_build_forward_expand(gf, ffn_shexp);
@@ -4103,9 +4106,9 @@ llama_model_deepseek41::graph::graph(const llm_graph_params & params) :
         cb(moe_out, "ffn_moe_out", il);
 
         ggml_tensor * ffn_shexp = build_ffn(shexp_after_issue(cur, il),
-                layer.ffn_up_shexp, nullptr, nullptr,
-                layer.ffn_gate_shexp, nullptr, nullptr,
-                layer.ffn_down_shexp, nullptr, nullptr,
+                layer.ffn_up_shexp, nullptr,
+                layer.ffn_gate_shexp, nullptr,
+                layer.ffn_down_shexp, nullptr,
                 nullptr, LLM_FFN_SILU, LLM_FFN_PAR, il);
         cb(ffn_shexp, "ffn_shexp", il);
 

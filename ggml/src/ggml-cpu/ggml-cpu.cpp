@@ -398,6 +398,7 @@ static void ggml_backend_cpu_device_get_props(ggml_backend_dev_t dev, struct ggm
         /* .buffer_from_host_ptr  = */ true,
         /* .events                = */ false,
         /* .mmap_support          = */ true,
+        /* .fast_async_host_input = */ false,
     };
 }
 
@@ -458,14 +459,19 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
                 op->type != GGML_TYPE_TURBO4_FP8_BS256; // missing type_traits.from_float (ml8_4_kv needs the runtime LUT)
         case GGML_OP_MUL_MAT:
             if (ggml_get_op_params_i32(op, 1) == GGML_HINT_SRC0_IS_HADAMARD &&
-                src0->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32) {
-                return src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_F16;
+                src1->type != GGML_TYPE_F32 && src1->type != GGML_TYPE_F16) {
+                // the hinted matmul is an FWHT of src1 for every src0 type, which reads F32 or F16 only;
+                // with use_ref it takes the general path instead, so src1 has to pass the check below too
+                return false;
             }
-            // F16 or BF16 in src1 is widened into the F32 work buffer
-            return src1->type == GGML_TYPE_F32 ||
+            // F16 in src1 is widened into the F32 work buffer, BF16 is widened or converted to vec_dot_type
+            return src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_BF16 ||
                    src1->type == ggml_get_type_traits_cpu(src0->type)->vec_dot_type ||
-                   ((src1->type == GGML_TYPE_F16 || src1->type == GGML_TYPE_BF16) &&
-                    ggml_get_type_traits_cpu(src0->type)->vec_dot_type == GGML_TYPE_F32);
+                   (src1->type == GGML_TYPE_F16 && ggml_get_type_traits_cpu(src0->type)->vec_dot_type == GGML_TYPE_F32);
+        case GGML_OP_MUL_MAT_ID:
+            // src1 is converted to vec_dot_type from F32 or BF16 only
+            return src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_BF16 ||
+                   src1->type == ggml_get_type_traits_cpu(src0->type)->vec_dot_type;
         case GGML_OP_SOFT_MAX_BACK: {
             if (op->src[0]->type != GGML_TYPE_F32 || op->src[1]->type != GGML_TYPE_F32) {
                 return false;
@@ -506,6 +512,10 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
             // it is only ever built when a GPU backend consumes the slot.
             return false;
         case GGML_OP_FLASH_ATTN_EXT: {
+            // upstream: only an indexed bias (or none) is implemented
+            if (ggml_flash_attn_ext_has_bias(op) && !ggml_flash_attn_ext_bias_is_indexed(op)) {
+                return false;
+            }
             // the kernel needs K's dot product, the quantizer for K's vec_dot type and a V dequantizer
             const ggml_type k_type = src1->type;
             const ggml_type v_type = op->src[2]->type;
@@ -723,6 +733,9 @@ static void * ggml_backend_cpu_get_proc_address(ggml_backend_reg_t reg, const ch
     }
     if (strcmp(name, "ggml_threadpool_free") == 0) {
         return (void *)ggml_threadpool_free;
+    }
+    if (strcmp(name, "ggml_threadpool_pause") == 0) {
+        return (void *)ggml_threadpool_pause;
     }
     if (strcmp(name, "ggml_backend_cpu_set_threadpool") == 0) {
         return (void *)ggml_backend_cpu_set_threadpool;

@@ -359,18 +359,14 @@ if (GGML_HIP_R4D_HC)
         PROPERTIES COMPILE_OPTIONS "-O3;-Wno-unused-result")
 endif()
 
-file(GLOB   SRCS "../ggml-cuda/template-instances/fattn-tile*.cu")
-# dkq640 tile kernels exceed HIP local memory limit (67584 > 65536) at ncols=32
-list(FILTER SRCS EXCLUDE REGEX "dkq640")
-list(APPEND GGML_SOURCES_ROCM ${SRCS})
-file(GLOB   SRCS "../ggml-cuda/template-instances/fattn-mma*.cu")
-list(APPEND GGML_SOURCES_ROCM ${SRCS})
 file(GLOB   SRCS "../ggml-cuda/template-instances/mmq*.cu")
 list(APPEND GGML_SOURCES_ROCM ${SRCS})
 file(GLOB   SRCS "../ggml-cuda/template-instances/mmf*.cu")
 list(APPEND GGML_SOURCES_ROCM ${SRCS})
 
-ggml_cuda_fattn_vec_instances(${CMAKE_CURRENT_SOURCE_DIR}/../ggml-cuda SRCS)
+ggml_cuda_fattn_instances(${CMAKE_CURRENT_SOURCE_DIR}/../ggml-cuda SRCS)
+# fork: dkq640 tile kernels exceed HIP local memory limit (67584 > 65536) at ncols=32
+list(FILTER SRCS EXCLUDE REGEX "dkq640")
 list(APPEND GGML_SOURCES_ROCM ${SRCS})
 
 ggml_add_backend_library(ggml-hip
