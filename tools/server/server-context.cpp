@@ -1121,6 +1121,13 @@ struct server_slot {
     std::vector<std::vector<llama_token_data>> spec_draft_q;
     // MAD-LAB: DFlash2 fast drafter per-row top probability of spec_draft (DFLASH2_ALLOC); empty when not filled
     std::vector<float> spec_draft_conf;
+    // DFLASH2_LOOKUP state: the parked n-gram draft of this step, the source of the verified draft (1 = lookup) and the
+    // per-row accept counts of lookup drafts (this request; prior 0.3 per row)
+    llama_tokens spec_draft_lookup;
+    int          spec_src = 0;
+    double       lk_acc[8] = {}, lk_trl[8] = {};
+    void lk_probs(double * p) const { for (int i = 0; i < 8; ++i) p[i] = (lk_acc[i] + 0.6) / (lk_trl[i] + 2.0); }
+
     // DSPARK_NMAX_ADAPT state: EMA of full acceptance of the first 3 drafts, current choice, draft size of the last verify
     float   adapt_e3      = 0.0f;
     bool    adapt_hi      = false;
@@ -1310,6 +1317,8 @@ struct server_slot {
         spec_is_replay = false;
         spec_dynw_has_ema = false; // new request: no accept history yet
         adapt_e3 = 0.0f; adapt_hi = false; adapt_last_nd = 0;
+        spec_draft_lookup.clear(); spec_src = 0;
+        for (int i = 0; i < 8; ++i) { lk_acc[i] = 0.0; lk_trl[i] = 0.0; }
         spec_dynw_ema     = 0.0f;
         snap_ckpt_pending = false;
         snap_ckpt_deferred = false;
@@ -8062,6 +8071,9 @@ private:
                             /* .seed     = */ slot.task->params.sampling.seed,
                         };
                         common_speculative_get_draft_params(spec, slot.stream_slot_idx).result_conf = &slot.spec_draft_conf;
+                        slot.spec_draft_lookup.clear();
+                        slot.spec_src = 0;
+                        common_speculative_get_draft_params(spec, slot.stream_slot_idx).result_lookup = &slot.spec_draft_lookup;
                         common_speculative_get_draft_params(spec, slot.stream_slot_idx).n_solo =
                                 (server_nmax_adapt().hi > 0 && slot.adapt_hi) ? server_nmax_adapt().hi : 0;
 
@@ -8164,9 +8176,24 @@ private:
                     }
                 } else if (qual.size() == 1) {
                     auto * s = qual[0];
-                    const int k = alloc.choose(s->spec_draft_conf.data(), (int) s->spec_draft_conf.size(), (int) s->prompt.n_tokens());
-                    s->spec_dynw_truncate((size_t) k); // 0 -> plain decode for that slot
-                    s->spec_draft_conf.resize(std::min(s->spec_draft_conf.size(), (size_t) k));
+                    double r_d = 0.0;
+                    const int k = alloc.choose(s->spec_draft_conf.data(), (int) s->spec_draft_conf.size(), (int) s->prompt.n_tokens(), &r_d);
+                    // DFLASH2_LOOKUP: the parked lookup draft replaces the DFlash2 draft when its expected tokens per ms are higher
+                    int k_l = 0;
+                    double r_l = 0.0;
+                    if (!s->spec_draft_lookup.empty()) {
+                        double pl[8];
+                        s->lk_probs(pl);
+                        k_l = alloc.choose_lookup(pl, (int) std::min<size_t>(s->spec_draft_lookup.size(), 7), (int) s->prompt.n_tokens(), &r_l);
+                    }
+                    if (k_l > 0 && r_l > r_d) {
+                        s->spec_draft.assign(s->spec_draft_lookup.begin(), s->spec_draft_lookup.begin() + k_l);
+                        s->spec_draft_conf.clear();
+                        s->spec_src = 1;
+                    } else {
+                        s->spec_dynw_truncate((size_t) k); // 0 -> plain decode for that slot
+                        s->spec_draft_conf.resize(std::min(s->spec_draft_conf.size(), (size_t) k));
+                    }
                 }
             }
             if (wp_step_stats_enabled()) {
@@ -10224,6 +10251,13 @@ private:
                 }
                 if (common_spec_adapt_get().on && !slot.spec_is_replay) {
                     common_spec_adapt_get().observe_verify(slot.stream_slot_idx, (int) n_draft, (int) accepted.size() - 1);
+                }
+                if (slot.spec_src == 1 && !slot.spec_is_replay && n_draft > 0) {   // DFLASH2_LOOKUP: per-row accepts of the lookup draft
+                    const int na = (int) accepted.size() - 1;
+                    for (int i = 0; i <= std::min(na, (int) n_draft - 1) && i < 8; ++i) {
+                        slot.lk_trl[i] += 1.0;
+                        if (i < na) slot.lk_acc[i] += 1.0;
+                    }
                 }
                 if (common_spec_alloc_get().on && !slot.spec_is_replay && slot.spec_draft_conf.size() == n_draft) {
                     common_spec_alloc_get().observe(slot.spec_draft_conf.data(), (int) n_draft, (int) accepted.size() - 1);

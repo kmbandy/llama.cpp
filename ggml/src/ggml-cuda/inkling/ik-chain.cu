@@ -15,6 +15,8 @@
 //   [ANCH]  anchor of the next batch (== BONUS after an accept; host-set before the first round)
 //   [SNAP]  decode snapshot slot written by this round's rewind   [SNAPN] next decode snapshot slot (ring of sn_dec)
 //   [BASE]  position of truth[0] (oracle only)          [DRAFT + i] draft i of the next batch, i < W - 1
+//   [LK]    IKF_CHAIN_LOOKUP flag of the next batch: 1 drafts from the committed history (ikf_chain_lookup), 2 history length != P
+// Prompt-lookup history (IKF_CHAIN_LOOKUP, DFlash2 sessions): ikf_chain_hist appends each round's committed tokens after the accept.
 
 #include <hip/hip_runtime.h>
 #include <stdint.h>
@@ -31,6 +33,7 @@
 #define IKF_CH_SNAPN 6
 #define IKF_CH_BASE  7
 #define IKF_CH_DRAFT 8    // W - 1 <= IKF_CH_CTL - IKF_CH_DRAFT
+#define IKF_CH_LK    16   // IKF_CHAIN_LOOKUP flag of the next batch: 1 drafts from the history, 2 history length != P (no lookup)
 #define IKF_CH_MAX_EOG 256
 
 // per-row sampler parameters of ikf_chain_sample (mirrored in tests/test-ikf-chain-sample.cpp)
@@ -451,6 +454,79 @@ __global__ void __launch_bounds__(256) ikf_chain_keys_k(const int32_t * ctl, con
     keys[(size_t) s * W + i] = ikf_splitmix64(seeds[s] ^ ikf_splitmix64((uint64_t) (P + i)));
 }
 
+// ---- prompt lookup (IKF_CHAIN_LOOKUP): n-gram copy drafter over the committed history of the ring sequences ----
+// th[seq * cap + pos] = committed token at pos, len[seq] = committed length. For a slot with P = CTL[P] and anchor A = CTL[ANCH]
+// the virtual stream is V(i) = th[seq][i] for i < P and V(P) = A. Key = V(P-n .. P) (n + 1 tokens, the last n committed tokens
+// and the anchor). A candidate start m (m + n <= P - 1) matches when V(m .. m + n) == key; its match length is the backward
+// extension from the anchor (at least n + 1, capped at IKF_CH_LK_CAP). The most recent candidate with length >= min_match wins.
+// Drafts: draft i = V(m + n + 1 + i) for i < W - 1 while that index is <= P; the other draft words keep the drafter's values.
+#define IKF_CH_LK_CAP 64
+#define IKF_CH_LK_NT  1024
+
+// Appends the committed tokens of the round just accepted (grid S, 32 threads; after ikf_chain_accept): batch rows 0..NACC of
+// the slot (anchor and accepted drafts) at positions pold..pold + NACC, pold = P - 1 - NACC (accept moved P to P + 1 + NACC).
+// len[seq] = P. dft = the batch tokens of the round (DFT, S x W).
+__global__ void __launch_bounds__(32) ikf_chain_hist_k(const int32_t * ctl, const int32_t * dft, int32_t * th, int32_t * len,
+                                                       size_t cap, int W) {
+    const int s = blockIdx.x;
+    const int32_t * c = ctl + (size_t) s * IKF_CH_CTL;
+    const int seq = c[IKF_CH_SEQ], P = c[IKF_CH_P], nacc = c[IKF_CH_NACC];
+    const int pold = P - 1 - nacc;
+    for (int i = threadIdx.x; i <= nacc && i < W; i += 32) {
+        const int q = pold + i;
+        if (q >= 0 && (size_t) q < cap) th[(size_t) seq * cap + q] = dft[s * W + i];
+    }
+    if (threadIdx.x == 0) len[seq] = P;
+}
+
+// Lookup drafter (grid S, IKF_CH_LK_NT threads, one block per slot; after the drafter's evD, before ikf_chain_build).
+// cnt[0] counts the slots that drafted from the history, cnt[1] the slots whose history length != P.
+__global__ void __launch_bounds__(IKF_CH_LK_NT) ikf_chain_lookup_k(int32_t * ctl, const int32_t * th, const int32_t * len, size_t cap,
+                                                                    int W, int n, int min_match, int32_t * cnt) {
+    __shared__ int sb;
+    const int s = blockIdx.x, t = threadIdx.x;
+    int32_t * c = ctl + (size_t) s * IKF_CH_CTL;
+    const int seq = c[IKF_CH_SEQ], P = c[IKF_CH_P], anc = c[IKF_CH_ANCH];
+    if (t == 0) c[IKF_CH_LK] = 0;
+    if (P < n + 1 || anc < 0) return;   // block-uniform: no history to key on
+    if (len[seq] != P) {
+        if (t == 0) {
+            c[IKF_CH_LK] = 2;
+            atomicAdd(&cnt[1], 1);
+        }
+        return;
+    }
+    const int32_t * h = th + (size_t) seq * cap;
+    if (t == 0) sb = -1;
+    __syncthreads();
+    // most recent candidate first: each thread scans its own descending stride and stops at its first qualifying start
+    int best = -1;
+    for (int m = P - n - 1 - t; m >= 0; m -= IKF_CH_LK_NT) {
+        bool ok = true;
+        for (int k = 0; k <= n && ok; ++k) {
+            const int32_t want = k < n ? h[P - n + k] : anc;
+            ok = h[m + k] == want;
+        }
+        if (!ok) continue;
+        int l = n + 1;   // backward extension: V(m + n - j) == V(P - j) for j = l, capped
+        while (l < IKF_CH_LK_CAP && m + n - l >= 0 && P - l >= 0 && h[m + n - l] == h[P - l]) ++l;
+        if (l >= min_match) {
+            best = m;
+            break;
+        }
+    }
+    if (best >= 0) atomicMax(&sb, best);
+    __syncthreads();
+    if (t != 0 || sb < 0) return;
+    for (int i = 0; i < W - 1; ++i) {
+        const int f = sb + n + 1 + i;   // V(f): f < P is committed, f == P is the anchor
+        if (f > P) break;
+        c[IKF_CH_DRAFT + i] = f < P ? h[f] : anc;
+    }
+    c[IKF_CH_LK] = 1;
+    atomicAdd(&cnt[0], 1);
+}
+
 } // namespace
 
 extern "C" {
@@ -581,6 +657,29 @@ bool ikf_chain_dft_out(int32_t * ctl, const int32_t * out_ids, int S, int W, voi
         return false;
     }
     hipLaunchKernelGGL(ikf_chain_dft_out_k, dim3((unsigned) S), dim3(256), 0, (hipStream_t) stream, ctl, out_ids, W);
+    return hipGetLastError() == hipSuccess;
+}
+
+// IKF_CHAIN_LOOKUP history append (see ikf_chain_hist_k): th [4][cap] and len [4] device arrays (ring sequences). Call after
+// ikf_chain_accept of the round, with the round's batch tokens dft.
+bool ikf_chain_hist(const int32_t * ctl, const int32_t * dft, int32_t * th, int32_t * len, size_t cap, int S, int W, void * stream) {
+    if (!ctl || !dft || !th || !len || cap == 0 || S <= 0 || W < 2 || W - 1 > IKF_CH_LK - IKF_CH_DRAFT) {
+        return false;
+    }
+    hipLaunchKernelGGL(ikf_chain_hist_k, dim3((unsigned) S), dim3(32), 0, (hipStream_t) stream, ctl, dft, th, len, cap, W);
+    return hipGetLastError() == hipSuccess;
+}
+
+// IKF_CHAIN_LOOKUP drafter (see ikf_chain_lookup_k): n = key length (1..16), min_match = least backward match (1..IKF_CH_LK_CAP).
+// cnt: device int32 [2] (cumulative counters, zeroed by the caller). Call after the drafter round, before ikf_chain_build.
+bool ikf_chain_lookup(int32_t * ctl, const int32_t * th, const int32_t * len, size_t cap, int S, int W, int n, int min_match,
+                      int32_t * cnt, void * stream) {
+    if (!ctl || !th || !len || !cnt || cap == 0 || S <= 0 || W < 2 || W - 1 > IKF_CH_LK - IKF_CH_DRAFT || n < 1 || n > 16 ||
+        min_match < 1 || min_match > IKF_CH_LK_CAP) {
+        return false;
+    }
+    hipLaunchKernelGGL(ikf_chain_lookup_k, dim3((unsigned) S), dim3(IKF_CH_LK_NT), 0, (hipStream_t) stream, ctl, th, len, cap, W, n,
+                       min_match, cnt);
     return hipGetLastError() == hipSuccess;
 }
 

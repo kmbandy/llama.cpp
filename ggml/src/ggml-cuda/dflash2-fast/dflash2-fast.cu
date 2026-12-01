@@ -257,7 +257,7 @@ __global__ void __launch_bounds__(kThreads) dfl2_qk_kernel(const dflash2_fast_pa
         kn[t] = bf2f(p.k_norm[4 * lane + t]);
     }
     const uint16_t* row = p.qkv + size_t(r) * kQkvHeads * kHd;
-    const size_t kvb = (size_t(p.layer) * kv_stride(p) + seq) * 2 * kKv * size_t(p.ring) * kHd;
+    const size_t kvb = (size_t(p.layer) * kv_stride(p) + (p.seq_map ? p.seq_map[seq] : seq)) * 2 * kKv * size_t(p.ring) * kHd;
     const int slot = slot_of(pos, p.ring);
     for (int h = warp; h < kQkvHeads; h += 8) {
         float v[4];
@@ -304,7 +304,7 @@ __global__ void __launch_bounds__(kThreads) dfl2_attention_kernel(const dflash2_
     const int start = p.pos[seq], hi = start + kBlock;
     const int lo = max(0, start - p.window);
     const int rlo = max(0, start + j - p.window);
-    const size_t kvb = (size_t(p.layer) * kv_stride(p) + seq) * 2 * kKv * size_t(p.ring) * kHd;
+    const size_t kvb = (size_t(p.layer) * kv_stride(p) + (p.seq_map ? p.seq_map[seq] : seq)) * 2 * kKv * size_t(p.ring) * kHd;
     const uint16_t* Kh = p.kv + kvb + size_t(h) * p.ring * kHd;
     const uint16_t* Vh = p.kv + kvb + size_t(kKv + h) * p.ring * kHd;
 
@@ -847,7 +847,7 @@ struct DflState {
     uint16_t * hn = nullptr, * hp = nullptr, * arows = nullptr, * kv = nullptr;
     int64_t * cand = nullptr;
     int32_t * iota = nullptr, * anchor_ids = nullptr, * pos = nullptr, * drafts = nullptr;
-    int32_t * rows_d = nullptr, * pos_d = nullptr, * seq_d = nullptr;
+    int32_t * rows_d = nullptr, * pos_d = nullptr, * seq_d = nullptr, * seqmap = nullptr;
 };
 
 DflState g_dfl_dev[kDevSlots];
@@ -1627,7 +1627,7 @@ bool dfl_init(DflState & s) {
     ok = ok && dfl_alloc(&s.iota, kMaxSeq, nullptr) && dfl_alloc(&s.anchor_ids, kMaxSeq, nullptr) &&
          dfl_alloc(&s.pos, kMaxSeq, nullptr) && dfl_alloc(&s.drafts, kMaskRows, nullptr) &&
          dfl_alloc(&s.rows_d, kChunk, nullptr) && dfl_alloc(&s.pos_d, kChunk, nullptr) &&
-         dfl_alloc(&s.seq_d, kChunk, nullptr);
+         dfl_alloc(&s.seq_d, kChunk, nullptr) && dfl_alloc(&s.seqmap, kMaxSeq, nullptr);
     if (!ok) { dfl_fail(); return false; }
     const int32_t iota[kMaxSeq] = {0, 1, 2, 3};
     ok = hipMemcpy(s.iota, iota, sizeof(iota), hipMemcpyHostToDevice) == hipSuccess;
@@ -1658,33 +1658,16 @@ dflash2_fast_params dfl_params(const DflState & s, const dflash2_fast_weights * 
 }  // namespace
 
 // One draft step: FlashRT _draft_program for n_seq sequences (T = 8 * n_seq rows).
-extern "C" int dflash2_fast_draft_run(const dflash2_fast_draft_args * a) {
-    if (a == nullptr || a->weights == nullptr || a->n_seq < 1 || a->n_seq > kMaxSeq || a->anchor_rows == nullptr ||
-        a->anchor_ids == nullptr || a->pos == nullptr || a->out_drafts == nullptr || a->out_prob == nullptr ||
-        a->ring != kRing || a->window < 1 || a->window + kBlock > a->ring)
-        return DFLASH2_FAST_EINVAL;
-    const int dv = rfp_dev_slot();
-    if (dv < 0 || dv >= kDevSlots) return DFLASH2_FAST_EINVAL;
-    DflCallGuard guard(dv);
-    DflState & s = dfl_cur(dv);
-    if (!dfl_init(s)) return DFLASH2_FAST_EHIP;
-    guard.arm(s.st);
-    const dflash2_fast_weights * w = a->weights;
-    if (!dfl_prep(s, w)) return dfl_fail();
-
-    const int n = a->n_seq, T = n * kBlock, M = n * kMask;
+// Draft step body (embed .. select) of n sequences on s.st: inputs s.arows / s.anchor_ids / s.pos on the device, drafts in
+// s.drafts and probabilities in s.prob. Shared by dflash2_fast_draft_run (host inputs) and dflash2_fast_chain_run.
+static int dfl_draft_body(DflState & s, const dflash2_fast_weights * w, int n, int window, bool f32, const int32_t * seq_map) {
+    const int T = n * kBlock, M = n * kMask;
     hipStream_t st = s.st;
     void * sv = static_cast<void *>(st);
-    // DFLASH2_FAST_F32IO=1: the GEMV operands come from FP32 copies the kernels write (no converter launches)
-    const bool f32 = dfl_env_on("DFLASH2_FAST_F32IO");
-    if (hipMemcpyAsync(s.arows, a->anchor_rows, sizeof(uint16_t) * size_t(n) * kHidden, hipMemcpyHostToDevice, st) !=
-            hipSuccess ||
-        hipMemcpyAsync(s.anchor_ids, a->anchor_ids, sizeof(int32_t) * n, hipMemcpyHostToDevice, st) != hipSuccess ||
-        hipMemcpyAsync(s.pos, a->pos, sizeof(int32_t) * n, hipMemcpyHostToDevice, st) != hipSuccess)
-        return dfl_fail();
-
+    (void) T;
     // embed: the anchor row is arows[seq] (iota as the row index); the selector below takes the token ids
     dflash2_fast_params p = dfl_params(s, w, n);
+    p.seq_map = seq_map;
     p.anchor = s.iota;
     p.embed = s.arows;
     p.embed_norm = s.embed_norm;
@@ -1728,7 +1711,7 @@ extern "C" int dflash2_fast_draft_run(const dflash2_fast_draft_args * a) {
         q.k_norm = L.k_norm;
         q.q_out = s.q_out;
         if ((rc = dflash2_fast_qk(&q, sv)) != DFLASH2_FAST_OK) return rc;
-        q.window = a->window;
+        q.window = window;
         q.attn_out = s.att;
         q.att_f32 = f32 ? s.att32 : nullptr;
         if ((rc = dflash2_fast_attention(&q, sv)) != DFLASH2_FAST_OK) return rc;
@@ -1830,10 +1813,70 @@ extern "C" int dflash2_fast_draft_run(const dflash2_fast_draft_args * a) {
     se.drafts = s.drafts;
     if ((rc = dflash2_fast_select(&se, sv)) != DFLASH2_FAST_OK) return rc;
 
+    return DFLASH2_FAST_OK;
+}
+
+extern "C" int dflash2_fast_draft_run(const dflash2_fast_draft_args * a) {
+    if (a == nullptr || a->weights == nullptr || a->n_seq < 1 || a->n_seq > kMaxSeq || a->anchor_rows == nullptr ||
+        a->anchor_ids == nullptr || a->pos == nullptr || a->out_drafts == nullptr || a->out_prob == nullptr ||
+        a->ring != kRing || a->window < 1 || a->window + kBlock > a->ring)
+        return DFLASH2_FAST_EINVAL;
+    const int dv = rfp_dev_slot();
+    if (dv < 0 || dv >= kDevSlots) return DFLASH2_FAST_EINVAL;
+    DflCallGuard guard(dv);
+    DflState & s = dfl_cur(dv);
+    if (!dfl_init(s)) return DFLASH2_FAST_EHIP;
+    guard.arm(s.st);
+    const dflash2_fast_weights * w = a->weights;
+    if (!dfl_prep(s, w)) return dfl_fail();
+
+    const int n = a->n_seq, M = n * kMask;
+    hipStream_t st = s.st;
+    // DFLASH2_FAST_F32IO=1: the GEMV operands come from FP32 copies the kernels write (no converter launches)
+    const bool f32 = dfl_env_on("DFLASH2_FAST_F32IO");
+    if (hipMemcpyAsync(s.arows, a->anchor_rows, sizeof(uint16_t) * size_t(n) * kHidden, hipMemcpyHostToDevice, st) !=
+            hipSuccess ||
+        hipMemcpyAsync(s.anchor_ids, a->anchor_ids, sizeof(int32_t) * n, hipMemcpyHostToDevice, st) != hipSuccess ||
+        hipMemcpyAsync(s.pos, a->pos, sizeof(int32_t) * n, hipMemcpyHostToDevice, st) != hipSuccess)
+        return dfl_fail();
+
+    {
+        const int rcb = dfl_draft_body(s, w, n, a->window, f32, nullptr);
+        if (rcb != DFLASH2_FAST_OK) return rcb;
+    }
     if (hipMemcpyAsync(a->out_drafts, s.drafts, sizeof(int32_t) * M, hipMemcpyDeviceToHost, st) != hipSuccess ||
         hipMemcpyAsync(a->out_prob, s.prob, sizeof(float) * M, hipMemcpyDeviceToHost, st) != hipSuccess ||
         hipStreamSynchronize(st) != hipSuccess)
         return dfl_fail();
+    return DFLASH2_FAST_OK;
+}
+
+// One context chunk of m rows on s.st (rows / positions / sequences already in s.rows_d / s.pos_d / s.seq_d): features ->
+// fc -> hidden norm -> K / V of every layer -> the ring. Shared by dflash2_fast_ctx_run and dflash2_fast_chain_run.
+static int dfl_ctx_chunk(DflState & s, const dflash2_fast_weights * w, const float * taps, size_t taps_ld, int m) {
+    hipStream_t st = s.st;
+    DflKnorm kn{};
+    for (int l = 0; l < kLayers; ++l) kn.k[l] = s.lay[l].k_norm;
+    // features (BF16 values) -> fc -> hidden norm
+    dfl_ctx_gather_kernel<<<dim3((kFeat + kThreads - 1) / kThreads, m), dim3(kThreads), 0, st>>>(
+        taps, taps_ld, s.rows_d, s.feats);
+    if (!dfl_launched()) return dfl_fail();
+    ikf_seg g_fc = dfl_seg(s.fc, IKF_W_ML8, kHidden, kFeat, s.feats, kFeat, s.ctxh, kHidden);
+    if (!dfl_gemv(s, &g_fc, 1, m, st)) return dfl_fail();
+    dfl_rms_f32_kernel<<<dim3(m), dim3(kThreads), 0, st>>>(s.ctxh, s.hidden_norm, s.ctxn_f, w->eps);
+    if (!dfl_launched()) return dfl_fail();
+    // K / V projections of every layer (kvc [layer][kChunk][2 x 1024])
+    for (int l = 0; l < kLayers; ++l) {
+        float * kvc_l = s.kvc_f + size_t(l) * kChunk * 2 * kKvDim;
+        ikf_seg g_kv[2] = {
+            dfl_seg(s.lay[l].wk, IKF_W_ML8, kKvDim, kHidden, s.ctxn_f, kHidden, kvc_l, 2 * kKvDim),
+            dfl_seg(s.lay[l].wv, IKF_W_ML8, kKvDim, kHidden, s.ctxn_f, kHidden, kvc_l + kKvDim, 2 * kKvDim),
+        };
+        if (!dfl_gemv(s, g_kv, 2, m, st)) return dfl_fail();
+    }
+    dfl_ctx_rows_kernel<<<dim3(m, kLayers), dim3(kThreads), 0, st>>>(s.kvc_f, s.pos_d, s.seq_d, s.kv, kn, w->theta,
+                                                                      w->eps);
+    if (!dfl_launched()) return dfl_fail();
     return DFLASH2_FAST_OK;
 }
 
@@ -1862,28 +1905,77 @@ extern "C" int dflash2_fast_ctx_run(const dflash2_fast_ctx_args * a) {
             hipMemcpyAsync(s.pos_d, a->pos + c0, sizeof(int32_t) * m, hipMemcpyHostToDevice, st) != hipSuccess ||
             hipMemcpyAsync(s.seq_d, a->seq + c0, sizeof(int32_t) * m, hipMemcpyHostToDevice, st) != hipSuccess)
             return dfl_fail();
-        // features (BF16 values) -> fc -> hidden norm
-        dfl_ctx_gather_kernel<<<dim3((kFeat + kThreads - 1) / kThreads, m), dim3(kThreads), 0, st>>>(
-            a->taps, size_t(a->taps_ld), s.rows_d, s.feats);
-        if (!dfl_launched()) return dfl_fail();
-        ikf_seg g_fc = dfl_seg(s.fc, IKF_W_ML8, kHidden, kFeat, s.feats, kFeat, s.ctxh, kHidden);
-        if (!dfl_gemv(s, &g_fc, 1, m, st)) return dfl_fail();
-        dfl_rms_f32_kernel<<<dim3(m), dim3(kThreads), 0, st>>>(s.ctxh, s.hidden_norm, s.ctxn_f, w->eps);
-        if (!dfl_launched()) return dfl_fail();
-        // K / V projections of every layer (kvc [layer][kChunk][2 x 1024])
-        for (int l = 0; l < kLayers; ++l) {
-            float * kvc_l = s.kvc_f + size_t(l) * kChunk * 2 * kKvDim;
-            ikf_seg g_kv[2] = {
-                dfl_seg(s.lay[l].wk, IKF_W_ML8, kKvDim, kHidden, s.ctxn_f, kHidden, kvc_l, 2 * kKvDim),
-                dfl_seg(s.lay[l].wv, IKF_W_ML8, kKvDim, kHidden, s.ctxn_f, kHidden, kvc_l + kKvDim, 2 * kKvDim),
-            };
-            if (!dfl_gemv(s, g_kv, 2, m, st)) return dfl_fail();
+        {
+            const int rcc = dfl_ctx_chunk(s, w, a->taps, size_t(a->taps_ld), m);
+            if (rcc != DFLASH2_FAST_OK) return rcc;
         }
-        dfl_ctx_rows_kernel<<<dim3(m, kLayers), dim3(kThreads), 0, st>>>(s.kvc_f, s.pos_d, s.seq_d, s.kv, kn, w->theta,
-                                                                          w->eps);
-        if (!dfl_launched()) return dfl_fail();
     }
     if (hipStreamSynchronize(st) != hipSuccess) return dfl_fail();
+    return DFLASH2_FAST_OK;
+}
+
+
+// ---- IKF_CHAIN (dflash2_fast_chain_run) ----
+__global__ void dfl_chain_ctx_prep_kernel(const int32_t * ctl, int stride, int wseq, int W, int Tc, const int32_t * batch_pos,
+                                          int32_t * rows, int32_t * pos, int32_t * seq) {
+    for (int t = threadIdx.x; t < Tc; t += blockDim.x) {
+        rows[t] = t;
+        pos[t] = batch_pos[t];
+        seq[t] = ctl[(size_t) (t / W) * stride + wseq];
+    }
+}
+__global__ void dfl_chain_anchor_kernel(const int32_t * ctl, int stride, int wp, int wa, int wseq, const uint16_t * emb,
+                                        int64_t emb_stride, uint16_t * arows, int32_t * anchor_ids, int32_t * pos,
+                                        int32_t * seqmap) {
+    const int b = blockIdx.x;
+    const int A = ctl[(size_t) b * stride + wa];
+    const int Ac = A < 0 ? 0 : A;
+    if (threadIdx.x == 0) {
+        anchor_ids[b] = Ac;
+        pos[b] = ctl[(size_t) b * stride + wp];
+        seqmap[b] = ctl[(size_t) b * stride + wseq];
+    }
+    const uint16_t * src = emb + (size_t) Ac * (size_t) emb_stride;
+    for (int e = threadIdx.x; e < kHidden; e += blockDim.x) arows[(size_t) b * kHidden + e] = src[e];
+}
+__global__ void dfl_chain_out_kernel(int32_t * ctl, int stride, int wd, const int32_t * drafts, int W) {
+    const int b = blockIdx.x;
+    for (int i = 1 + threadIdx.x; i < W; i += blockDim.x) ctl[(size_t) b * stride + wd + i - 1] = drafts[b * kMask + i - 1];
+}
+
+extern "C" int dflash2_fast_chain_run(const dflash2_fast_chain_args * a) {
+    if (a == nullptr || a->weights == nullptr || a->S < 1 || a->S > kMaxSeq || a->W < 2 || a->W - 1 > kMask ||
+        a->S * a->W > kChunk || a->ctl == nullptr || a->taps == nullptr || a->taps_ld < kFeat || a->batch_pos == nullptr ||
+        (a->draft && a->emb == nullptr) || a->ring != kRing || a->window < 1 || a->window + kBlock > a->ring ||
+        a->ctl_draft + a->W - 1 > a->ctl_stride)
+        return DFLASH2_FAST_EINVAL;
+    const int dv = rfp_dev_slot();
+    if (dv < 0 || dv >= kDevSlots) return DFLASH2_FAST_EINVAL;
+    DflCallGuard guard(dv);
+    DflState & s = dfl_cur(dv);
+    if (!dfl_init(s)) return DFLASH2_FAST_EHIP;
+    hipStream_t st = s.st;
+    if (a->ev_wait && hipStreamWaitEvent(st, (hipEvent_t) a->ev_wait, 0) != hipSuccess) return dfl_fail();
+    guard.arm(st);
+    const dflash2_fast_weights * w = a->weights;
+    if (!dfl_prep(s, w)) return dfl_fail();
+    const int S = a->S, W = a->W, Tc = S * W;
+    dfl_chain_ctx_prep_kernel<<<dim3(1), dim3(64), 0, st>>>(a->ctl, a->ctl_stride, a->ctl_seq, W, Tc, a->batch_pos, s.rows_d,
+                                                            s.pos_d, s.seq_d);
+    if (!dfl_launched()) return dfl_fail();
+    int rc = dfl_ctx_chunk(s, w, a->taps, size_t(a->taps_ld), Tc);
+    if (rc != DFLASH2_FAST_OK) return rc;
+    if (a->draft) {
+        dfl_chain_anchor_kernel<<<dim3(S), dim3(kThreads), 0, st>>>(a->ctl, a->ctl_stride, a->ctl_p, a->ctl_anch, a->ctl_seq,
+                                                                     a->emb, a->emb_stride, s.arows, s.anchor_ids, s.pos,
+                                                                     s.seqmap);
+        if (!dfl_launched()) return dfl_fail();
+        rc = dfl_draft_body(s, w, S, a->window, dfl_env_on("DFLASH2_FAST_F32IO"), s.seqmap);
+        if (rc != DFLASH2_FAST_OK) return rc;
+        dfl_chain_out_kernel<<<dim3(S), dim3(64), 0, st>>>(a->ctl, a->ctl_stride, a->ctl_draft, s.drafts, W);
+        if (!dfl_launched()) return dfl_fail();
+    }
+    if (a->ev_done && hipEventRecord((hipEvent_t) a->ev_done, st) != hipSuccess) return dfl_fail();
     return DFLASH2_FAST_OK;
 }
 
@@ -1897,5 +1989,6 @@ extern "C" void * dflash2_fast_proc_address(const char * name) {
     if (strcmp(name, "dflash2_fast_draft_run") == 0) return (void *) &dflash2_fast_draft_run;
     if (strcmp(name, "dflash2_fast_ctx_run") == 0) return (void *) &dflash2_fast_ctx_run;
     if (strcmp(name, "dflash2_fast_reset") == 0) return (void *) &dflash2_fast_reset;
+    if (strcmp(name, "dflash2_fast_chain_run") == 0) return (void *) &dflash2_fast_chain_run;
     return nullptr;
 }

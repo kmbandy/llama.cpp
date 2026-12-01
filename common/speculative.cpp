@@ -1613,6 +1613,11 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
     // a chain session committed seq_id to length P (llama_dspark_chain_commit, then the flush): release the entries at
     // pos >= P, and give P - 1 a ring slot holding its private f_rnn row. The caller sets the draft position after this.
     bool chain_adopt(llama_seq_id seq_id, llama_pos P) override {
+        // DFlash2: the chained rounds wrote every verified row's context into the engine ring by position; the next normal
+        // step drafts from its own batch anchor, so there is no drafter state to adopt
+        if (is_dflash2 && dflash2_fast) {
+            return P >= 1 && seq_id >= 0;
+        }
         if (!frnn_dev || P < 1 || seq_id < 0 || seq_id >= (llama_seq_id) frnn_slot.size()) {
             return false;
         }
@@ -2203,6 +2208,14 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         if (dflash2_fast) {
             LOG_WRN("%s: DFLASH2_FAST=1: context K/V and draft step on the engine kernels%s\n", __func__,
                     llama_dflash2_fast_check_enabled() ? " (check mode: ggml path also runs)" : "");
+        }
+        // IKF_CHAIN=1: the engine's chained rounds run the DFlash2 drafter step on the device (llama_dflash2_chain_round)
+        if (dflash2_fast && !llama_dflash2_fast_check_enabled()) {
+            const char * ec = std::getenv("IKF_CHAIN");
+            if (ec && std::atoi(ec) == 1) {
+                llama_dflash2_chain_attach(this->params.ctx_tgt, ctx_dft);
+                LOG_WRN("%s: IKF_CHAIN=1: DFlash2 drafter attached to the device-chained rounds\n", __func__);
+            }
         }
 
         // DSPARK_DEV_PATH=1 with rnn_hidden (item 2): the f_rnn rows stay on the device, in a ring of 2*block_size + 1 slots
@@ -6677,11 +6690,31 @@ void common_speculative_draft(common_speculative * spec) {
         }
     }
 
+    static const bool lookup_priced = [] { const char * e = std::getenv("DFLASH2_LOOKUP"); return e && e[0] == '1'; }();
     for (auto & impl : spec->impls) {
         {
             common_time_meas tm(impl->t_draft_us, !impl->gen_perf);
             impl->draft(dparams);
             impl->n_call_draft++;
+        }
+
+        // DFLASH2_LOOKUP: park the n-gram draft (at most 7 tokens) and keep the slot drafting for the next impl
+        const bool is_ngram = impl->type == COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE || impl->type == COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K ||
+                              impl->type == COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V || impl->type == COMMON_SPECULATIVE_TYPE_NGRAM_MOD ||
+                              impl->type == COMMON_SPECULATIVE_TYPE_NGRAM_CACHE;
+        if (lookup_priced && is_ngram) {
+            for (auto & dp : dparams) {
+                if (!dp.drafting || dp.result == nullptr || dp.result->empty()) {
+                    continue;
+                }
+                if (dp.result_lookup) {
+                    *dp.result_lookup = std::move(*dp.result);
+                    if (dp.result_lookup->size() > 7) dp.result_lookup->resize(7);
+                }
+                dp.result->clear();
+                if (dp.result_q) dp.result_q->clear();
+            }
+            continue;
         }
 
         int n_drafting = 0;

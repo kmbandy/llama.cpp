@@ -196,7 +196,7 @@ struct common_spec_alloc {
 
     // choose the draft length for one slot from its per-row confidences conf[0..n). npast: slot context position.
     // Returns k in [0, n].
-    int choose(const float * conf, int n, int npast) {
+    int choose(const float * conf, int n, int npast, double * rate_out = nullptr) {
         n_round++;
         const double w = ctx_weight(npast);
         const double d = dcost_single(w);
@@ -224,6 +224,25 @@ struct common_spec_alloc {
         if (log && n_round % 64 == 0) {
             print_log();
         }
+        if (rate_out) *rate_out = r_best;
+        return k_best;
+    }
+
+    // DFLASH2_LOOKUP: a lookup draft of n tokens whose row i is accepted (given rows < i were) with chance p[i]; same cost
+    // model as choose (the drafter ran anyway). Returns k in [0, n] and its expected tokens per ms in rate_out.
+    int choose_lookup(const double * p, int n, int npast, double * rate_out) const {
+        const double w = ctx_weight(npast);
+        const double d = dcost_single(w);
+        double S = 1.0, E = 1.0;
+        int k_best = 0;
+        double r_best = E / (d + tcost_single(1, w));
+        for (int k = 1; k <= n; ++k) {
+            S *= p[k - 1];
+            E += S;
+            const double r = E / (d + tcost_single(1 + k, w));
+            if (r > r_best) { r_best = r; k_best = k; }
+        }
+        if (rate_out) *rate_out = r_best;
         return k_best;
     }
 

@@ -914,6 +914,10 @@ struct ikf_samp_params;
 extern "C" bool ikf_chain_sample(const float * logits, int64_t ld, int n_rows, int V, const ikf_samp_params * prm,
                                  const uint64_t * keys, int32_t * out, void * stream);   // ik-chain.cu (device sampler)
 extern "C" bool ikf_chain_keys(const int32_t * ctl, const uint64_t * seeds, int S, int W, uint64_t * keys, void * stream);
+extern "C" bool ikf_chain_hist(const int32_t * ctl, const int32_t * dft, int32_t * th, int32_t * len, size_t cap, int S, int W,
+                               void * stream);   // ik-chain.cu (IKF_CHAIN_LOOKUP)
+extern "C" bool ikf_chain_lookup(int32_t * ctl, const int32_t * th, const int32_t * len, size_t cap, int S, int W, int n,
+                                 int min_match, int32_t * cnt, void * stream);   // ik-chain.cu (IKF_CHAIN_LOOKUP)
 
 void * ikf_proc_address(const char * name) {
     // contract kernels (ik-gemv.cu, ik-attn.cu, ik-small.cu, ik-moe.cu)
@@ -1013,6 +1017,8 @@ void * ikf_proc_address(const char * name) {
     IKF_PROC(ikf_chain_dft_out)
     IKF_PROC(ikf_chain_sample)
     IKF_PROC(ikf_chain_keys)
+    IKF_PROC(ikf_chain_hist)
+    IKF_PROC(ikf_chain_lookup)
     IKF_PROC(ikfs_rp)
     IKF_PROC(ikfs_tc)
     IKF_PROC(ikfs_build)

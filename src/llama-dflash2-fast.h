@@ -29,3 +29,19 @@ bool llama_dflash2_fast_draft(llama_context * ctx_dft, llama_context * ctx_tgt, 
 // Returns false on any unsupported layout or device error.
 bool llama_dflash2_fast_context(llama_context * ctx_dft, llama_context * ctx_tgt, int32_t n,
                                 const int32_t * rows, const int32_t * pos, const int32_t * seq);
+
+// IKF_CHAIN with the DFlash2 drafter: the speculative impl attaches its contexts (IKF_CHAIN=1, DFLASH2_FAST=1); the engine
+// reads them back at chain_begin and runs one chained drafter step per round (dflash2_fast_chain_run: context write of the
+// verified batch rows, then the draft of slots 0 .. S-1 into the CTL draft words; no host sync).
+void llama_dflash2_chain_attach(llama_context * ctx_tgt, llama_context * ctx_dft);
+bool llama_dflash2_chain_get(llama_context ** ctx_tgt, llama_context ** ctx_dft);
+struct llama_dflash2_chain_round_args {
+    int32_t S, W;
+    int32_t * ctl; int32_t ctl_stride, ctl_seq, ctl_p, ctl_anch, ctl_draft;
+    const float * taps; int32_t taps_ld;
+    const int32_t * batch_pos;
+    const uint16_t * emb; int64_t emb_stride;
+    bool draft;
+    void * ev_wait, * ev_done;
+};
+bool llama_dflash2_chain_round(const llama_dflash2_chain_round_args & r);

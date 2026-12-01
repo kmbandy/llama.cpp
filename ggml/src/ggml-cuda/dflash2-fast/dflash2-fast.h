@@ -64,6 +64,7 @@ typedef struct dflash2_fast_params {
 
     // per sequence
     const int32_t * pos;        // [n_seq] block start = anchor position (ctx_write: target position after the step)
+    const int32_t * seq_map;    // qk / attention: [n_seq] ring sequence of block row seq (null: seq itself; IKF_CHAIN)
     const int32_t * count;      // [n_seq] ctx_write: accepted counts (null: 0)
     const int32_t * anchor;     // [n_seq] anchor token ids
 
@@ -219,6 +220,29 @@ typedef struct dflash2_fast_ctx_args {
     const int32_t * seq;          // host [n_rows] sequence of each context row (0 .. 3)
     int32_t ring;                 // KV ring slots: must equal DFLASH2_FAST_RING
 } dflash2_fast_ctx_args;
+
+// IKF_CHAIN: one chained drafter step with every input on the device and no host sync (stream-ordered behind ev_wait,
+// ev_done recorded behind it). Context: the S x W rows of the batch just verified (tap row t = s * W + i, position
+// batch_pos[t], sequence ctl[s][ctl_seq]) are written to the ring (every row: positions past the accepted prefix are at
+// or after the next anchor, which the drafter never attends, and the next verify overwrites them). draft != 0: then the
+// draft step of the S slots, slot s = ring sequence s (the caller guarantees ctl[s][ctl_seq] == s), anchor id
+// ctl[s][ctl_anch] at position ctl[s][ctl_p], its embedding row read from the bf16 token table emb (device-visible,
+// emb_stride elements per row); drafts 1 .. W-1 go to ctl[s][ctl_draft + i - 1]. Same kernels as the two calls above.
+typedef struct dflash2_fast_chain_args {
+    const dflash2_fast_weights * weights;
+    int32_t S, W;                 // slots (<= 4) and rows per slot (2 .. 8); S * W <= 32
+    int32_t * ctl;                // device [S][ctl_stride] control rows (IKF_CHAIN CTL)
+    int32_t ctl_stride, ctl_seq, ctl_p, ctl_anch, ctl_draft;
+    const float * taps;           // device FP32 tap buffer of the verified batch
+    int32_t taps_ld;
+    const int32_t * batch_pos;    // device [S * W] positions of the verified batch rows
+    const uint16_t * emb;         // device-visible bf16 token table
+    int64_t emb_stride;           // elements per token row
+    int32_t ring, window;
+    int32_t draft;                // 0: context write only (the session's last batch)
+    void * ev_wait, * ev_done;    // hipEvent_t (nullable)
+} dflash2_fast_chain_args;
+int dflash2_fast_chain_run(const dflash2_fast_chain_args * a);
 
 // Both run on the device of the calling thread (one state per device, one call at a time per process).
 // Each call syncs its own stream before it returns.

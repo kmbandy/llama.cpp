@@ -131,6 +131,7 @@ struct dflash2_state {
     ggml_backend_dev_t       dev = nullptr;
     void *                   fn_draft = nullptr;
     void *                   fn_ctx   = nullptr;
+    void *                   fn_chain = nullptr;
     int32_t                  mask_id  = -1;
     owned_mem                mem;
     dflash2_fast_weights     w{};
@@ -244,6 +245,7 @@ bool dflash2_build(dflash2_state & s, llama_context * ctx_dft, const llama_conte
     if (reg == nullptr) DFLASH2_REJECT("device backend registry");
     s.fn_draft = ggml_backend_reg_get_proc_address(reg, "dflash2_fast_draft_run");
     s.fn_ctx   = ggml_backend_reg_get_proc_address(reg, "dflash2_fast_ctx_run");
+    s.fn_chain = ggml_backend_reg_get_proc_address(reg, "dflash2_fast_chain_run");
     if (s.fn_draft == nullptr || s.fn_ctx == nullptr) DFLASH2_REJECT("engine entry points not exported (ggml-cuda dflash2-fast not built)");
 
     dflash2_fast_weights & w = s.w;
@@ -455,5 +457,47 @@ bool llama_dflash2_fast_context(llama_context * ctx_dft, llama_context * ctx_tgt
         return false;
     }
     dflash2_log_outcome(true, "context K/V");
+    return true;
+}
+
+static llama_context * g_chain_tgt = nullptr;
+static llama_context * g_chain_dft = nullptr;
+
+void llama_dflash2_chain_attach(llama_context * ctx_tgt, llama_context * ctx_dft) {
+    g_chain_tgt = ctx_tgt;
+    g_chain_dft = ctx_dft;
+}
+
+bool llama_dflash2_chain_get(llama_context ** ctx_tgt, llama_context ** ctx_dft) {
+    if (!g_chain_tgt || !g_chain_dft) return false;
+    if (ctx_tgt) *ctx_tgt = g_chain_tgt;
+    if (ctx_dft) *ctx_dft = g_chain_dft;
+    return true;
+}
+
+bool llama_dflash2_chain_round(const llama_dflash2_chain_round_args & r) {
+    if (!g_chain_tgt || !g_chain_dft) return false;
+    dflash2_state * s = dflash2_get(g_chain_dft, g_chain_tgt);
+    if (s == nullptr || s->fn_chain == nullptr) {
+        dflash2_log_outcome(false, "chain round (no state or no dflash2_fast_chain_run)");
+        return false;
+    }
+    dflash2_fast_chain_args a = {};
+    a.weights = &s->w;
+    a.S = r.S; a.W = r.W;
+    a.ctl = r.ctl; a.ctl_stride = r.ctl_stride; a.ctl_seq = r.ctl_seq; a.ctl_p = r.ctl_p; a.ctl_anch = r.ctl_anch;
+    a.ctl_draft = r.ctl_draft;
+    a.taps = r.taps; a.taps_ld = r.taps_ld;
+    a.batch_pos = r.batch_pos;
+    a.emb = r.emb; a.emb_stride = r.emb_stride;
+    a.ring = RING; a.window = WINDOW;
+    a.draft = r.draft ? 1 : 0;
+    a.ev_wait = r.ev_wait; a.ev_done = r.ev_done;
+    using chain_fn = int (*)(const dflash2_fast_chain_args *);
+    const int rc = reinterpret_cast<chain_fn>(s->fn_chain)(&a);
+    if (rc != 0) {
+        dflash2_log_outcome(false, "chain round");
+        return false;
+    }
     return true;
 }

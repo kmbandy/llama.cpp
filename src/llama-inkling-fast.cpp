@@ -11,6 +11,7 @@
 #include "llama-batch.h"
 #include "llama-context.h"
 #include "llama-dspark-fast.h"
+#include "llama-dflash2-fast.h"
 #include "llama-impl.h"
 #include "llama-memory.h"
 #include "llama-model.h"
@@ -455,6 +456,9 @@ struct Api {
     // prm, keys, out, stream); struct ChainSamp below has the layout of ikf_samp_params
     bool   (*chain_keys)(const int32_t *, const uint64_t *, int, int, uint64_t *, void *) = nullptr;
     bool   (*chain_sample)(const float *, int64_t, int, int, const void *, const uint64_t *, int32_t *, void *) = nullptr;
+    // IKF_CHAIN_LOOKUP (optional, ik-chain.cu): history append after the accept, and the prompt-lookup drafter
+    bool   (*chain_hist)(const int32_t *, const int32_t *, int32_t *, int32_t *, size_t, int, int, void *) = nullptr;
+    bool   (*chain_lookup)(int32_t *, const int32_t *, const int32_t *, size_t, int, int, int, int, int32_t *, void *) = nullptr;
 };
 
 template <typename F>
@@ -8150,6 +8154,7 @@ struct llama_inkling_fast::impl {
     };
     static constexpr int CH_SAMP_ROWS = 32;   // ikf_chain_sample: rows per call (IKF_SAMP_MAX_ROWS)
     static constexpr int CH_SAMP_V    = 32 * 8192;   // ikf_chain_sample: V <= IKF_SAMP_NB * IKF_SAMP_SLICE
+    static constexpr int CH_LK_CAP    = 64;          // ikf_chain_lookup: IKF_CH_LK_CAP (longest backward match, min_match bound)
     std::vector<ChainSampSlot> chs_samp;   // chain_set_sampling: slots of the next session (cleared at chain_close)
 
     struct ChainSess {
@@ -8171,6 +8176,7 @@ struct llama_inkling_fast::impl {
         void * emb_map = nullptr;
         int emb_mode = 0;
         llama_dspark_chain * dchain = nullptr;
+        bool dfl = false;                     // the drafter is DFlash2 (llama_dflash2_chain_round; no drafter commit)
         ggml_tensor * tap = nullptr;          // target layer-input tap buffer (device 0)
         size_t tap_row = 0;
         // device and pinned buffers: allocated once, reused by every session (owned by allocs; events by evs)
@@ -8178,6 +8184,10 @@ struct llama_inkling_fast::impl {
         int32_t * RECH = nullptr, * DRFH = nullptr;                                       // pinned host rings
         ChainSampDev * SPRM = nullptr;                                                    // device 0, sampled sessions only
         uint64_t * SEED = nullptr, * KEYS = nullptr;
+        // IKF_CHAIN_LOOKUP (DFlash2 sessions only): prompt-lookup drafts from the committed history of the ring sequences
+        bool lk = false;                                      // this session looks up its drafts (chain_begin)
+        int lk_n = 0, lk_min = 0;                             // key length (tokens before the anchor), least backward match
+        int32_t * LTH = nullptr, * LLEN = nullptr, * LKC = nullptr;   // device 0: history [4][n_ctx], lengths [4], counters [2]
         void * evA = nullptr, * evD = nullptr, * evB0 = nullptr, * evC1 = nullptr;
         void * evR[CH_RING] = {};
         std::vector<void *> evs;
@@ -8242,6 +8252,8 @@ struct llama_inkling_fast::impl {
         cur_stage = chs.cur_stage;
         chs.open = false;
         chs.sampled = false;
+        chs.dfl = false;
+        chs.lk = false;
         chs_samp.clear();
         dev_enter(view);
     }
@@ -8274,6 +8286,37 @@ struct llama_inkling_fast::impl {
                api.memcpy(chs.SEED, seed.data(), seed.size() * sizeof(uint64_t), 0, st0) == 0 && api.stream_sync(st0) == 0;
     }
 
+    // IKF_CHAIN_LOOKUP: device history of the ring sequences [4][n_ctx], their lengths and the counters; allocated once (false
+    // when the allocation or the lookup kernels are missing)
+    bool chain_lookup_alloc() {
+        if (!api.chain_hist || !api.chain_lookup || n_ctx <= 0) return false;
+        if (!chs.LTH && dev_enter(0)) chs.LTH = (int32_t *) dalloc_on(0, (size_t) 4 * n_ctx * sizeof(int32_t));
+        if (!chs.LLEN && dev_enter(0)) chs.LLEN = (int32_t *) dalloc_on(0, 4 * sizeof(int32_t));
+        if (!chs.LKC && dev_enter(0)) chs.LKC = (int32_t *) dalloc_on(0, 2 * sizeof(int32_t));
+        dev_enter(view);
+        return chs.LTH && chs.LLEN && chs.LKC;
+    }
+
+    // IKF_CHAIN_LOOKUP: at session begin, the committed history [0, n_past) of each slot's sequence (host hist, one H2D copy per
+    // slot), the lengths (= n_past) and the counters (zeroed). Sequences are ring sequences 0..3 (DFlash2 check in chain_begin).
+    bool chain_lookup_seed() {
+        void * st0 = arenas[0].st;
+        int32_t len_h[4] = { 0, 0, 0, 0 };
+        if (!dev_enter(0)) return false;
+        for (int s = 0; s < chs.S; ++s) {
+            const Seq & x = sq[(size_t) chs.seqs[(size_t) s]];
+            if (x.n_past < 0 || (int32_t) x.hist.size() != x.n_past || x.n_past > n_ctx) return false;
+            len_h[chs.seqs[(size_t) s]] = x.n_past;
+            if (x.n_past > 0 && api.memcpy(chs.LTH + (size_t) chs.seqs[(size_t) s] * n_ctx, x.hist.data(),
+                                           (size_t) x.n_past * sizeof(int32_t), 0, st0) != 0) {
+                return false;
+            }
+        }
+        const int32_t zero[2] = { 0, 0 };
+        return api.memcpy(chs.LLEN, len_h, sizeof(len_h), 0, st0) == 0 &&
+               api.memcpy(chs.LKC, zero, sizeof(zero), 0, st0) == 0 && api.stream_sync(st0) == 0;
+    }
+
     // ends the session's resources and restores the engine flags it set (also the begin failure path)
     void chain_release() {
         chain_free_drafter();
@@ -8295,7 +8338,7 @@ struct llama_inkling_fast::impl {
     // drafts of round p (drafter chain round p + off) and the device-0 batch of round p: the tap export (p > 0: the taps of verify
     // p - 1 into the drafter's buffer, as pass C's prep0), the drafter round, the build; the batch tokens go to the pinned ring
     // entry p % CH_RING (D2H, kind 3); evB0 behind them
-    bool chain_prep(int p) {
+    bool chain_prep(int p, bool draft = true) {
         void * st0 = arenas[0].st;
         if (!dev_enter(0)) return false;
         const int S = chs.S, W = chs.W, Tc = chs.Tc;
@@ -8310,6 +8353,28 @@ struct llama_inkling_fast::impl {
             return false;
         }
         const size_t k = (size_t) (p % CH_RING);
+        if (chs.dfl) {   // DFlash2: context write of the verified batch rows, then (draft) the drafts into the CTL draft words
+            llama_dflash2_chain_round_args ra{};
+            ra.S = S; ra.W = W;
+            ra.ctl = chs.CTL0; ra.ctl_stride = CH_CTL; ra.ctl_seq = CH_SEQ; ra.ctl_p = CH_P; ra.ctl_anch = CH_ANCH;
+            ra.ctl_draft = CH_DRAFT;
+            ra.taps = (const float *) chs.tap->data; ra.taps_ld = (int32_t) (chs.tap_row / sizeof(float));
+            ra.batch_pos = POS;
+            ra.emb = (const uint16_t *) chs.emb_d[0]; ra.emb_stride = (int64_t) (chs.emb_stride / sizeof(uint16_t));
+            ra.draft = draft;
+            ra.ev_wait = chs.evA; ra.ev_done = chs.evD;
+            bool okd = api.ev_record(chs.evA, st0) && llama_dflash2_chain_round(ra) && dev_enter(0) && api.ev_wait(chs.evD, st0);
+            // IKF_CHAIN_LOOKUP: the n-gram drafts of the slots whose history matches overwrite the drafter's draft words (before the
+            // build reads them); the history is current through the accept of the previous round (chain_step)
+            if (okd && draft && chs.lk) {
+                okd = api.chain_lookup(chs.CTL0, chs.LTH, chs.LLEN, (size_t) n_ctx, S, W, chs.lk_n, chs.lk_min, chs.LKC, st0);
+            }
+            if (okd && draft) {
+                okd = api.chain_build(chs.CTL0, MS, IDX, chs.emb_d[0], chs.emb_stride, EMB, chs.DFT0, S, W, D, st0) &&
+                      api.memcpy(chs.DRFH + k * Tc, chs.DFT0, (size_t) Tc * sizeof(int32_t), 3, st0) == 0;
+            }
+            return okd && api.ev_record(chs.evB0, st0);
+        }
         return api.ev_record(chs.evA, st0) && llama_dspark_chain_round(chs.dchain, p + chs.off, chs.evA, chs.evD) &&
                api.ev_wait(chs.evD, st0) &&
                api.chain_build(chs.CTL0, MS, IDX, chs.emb_d[0], chs.emb_stride, EMB, chs.DFT0, S, W, D, st0) &&
@@ -8462,7 +8527,31 @@ struct llama_inkling_fast::impl {
 
         // the drafter's layer-input tap buffer and the token table (as the bench's IKF_CHAIN_BENCH_DFT)
         llama_context * ctx_tgt = nullptr, * ctx_dft = nullptr;
-        const bool attached = llama_dspark_chain_get(&ctx_tgt, &ctx_dft) && ctx_tgt && ctx_dft;
+        const bool att_dsp = llama_dspark_chain_get(&ctx_tgt, &ctx_dft) && ctx_tgt && ctx_dft;
+        const bool att_dfl = !att_dsp && llama_dflash2_chain_get(&ctx_tgt, &ctx_dft) && ctx_tgt && ctx_dft;
+        const bool attached = att_dsp || att_dfl;
+        chs.dfl = att_dfl;
+        if (att_dfl) {   // DFlash2: slot s is ring sequence s; at most 7 drafts, 4 slots, 32 rows
+            bool okd = S <= 4 && W - 1 <= 7 && Tc <= 32 && !inject_first;
+            for (int s = 0; okd && s < S; ++s) okd = seqs[(size_t) s] >= 0 && seqs[(size_t) s] < 4;   // ring sequences 0..3
+            if (!okd) {
+                LLAMA_LOG_WARN("IKF_CHAIN session: DFlash2: S=%d W=%d Tc=%d seqs %d %d %d %d\n", S, W, Tc, S > 0 ? seqs[0] : -1,
+                               S > 1 ? seqs[1] : -1, S > 2 ? seqs[2] : -1, S > 3 ? seqs[3] : -1);
+                return fail("DFlash2 chain needs ring sequences 0..3, S <= 4, W <= 8");
+            }
+        }
+        // IKF_CHAIN_LOOKUP=1 (default off): prompt-lookup drafts, DFlash2 sessions only. Key length IKF_CHAIN_LOOKUP_N (default 3),
+        // least backward match IKF_CHAIN_LOOKUP_MIN (default 3, at most IKF_CH_LK_CAP). Unset: no allocation, no launch.
+        static const bool lk_env = [] { const char * e = std::getenv("IKF_CHAIN_LOOKUP"); return e && std::atoi(e) == 1; }();
+        static const int lk_n_env = [] { const char * e = std::getenv("IKF_CHAIN_LOOKUP_N"); return e ? std::atoi(e) : 3; }();
+        static const int lk_min_env = [] { const char * e = std::getenv("IKF_CHAIN_LOOKUP_MIN"); return e ? std::atoi(e) : 3; }();
+        chs.lk = false;
+        if (lk_env && att_dfl) {
+            chs.lk = chain_lookup_alloc();
+            if (!chs.lk) LLAMA_LOG_WARN("IKF_CHAIN session: IKF_CHAIN_LOOKUP off (kernels or device buffers missing)\n");
+            chs.lk_n = std::min(16, std::max(1, lk_n_env));
+            chs.lk_min = std::min(CH_LK_CAP, std::max(1, lk_min_env));
+        }
         chs.tap = attached ? ctx_tgt->get_layer_inp_dev() : nullptr;
         chs.tap_row = chs.tap ? chs.tap->nb[1] : 0;
         const bool shape = chs.tap && chs.tap->type == GGML_TYPE_F32 && chs.tap->data && chs.tap->ne[1] >= Tc &&
@@ -8518,9 +8607,13 @@ struct llama_inkling_fast::impl {
         cfg.emb_stride_elems = chs.emb_stride / sizeof(uint16_t);
         cfg.stream = nullptr;
         dev_enter(0);
-        chs.dchain = llama_dspark_chain_setup(cfg);
-        if (!chs.dchain) return fail("drafter chain setup");
+        if (!chs.dfl) {
+            chs.dchain = llama_dspark_chain_setup(cfg);
+            if (!chs.dchain) return fail("drafter chain setup");
+        }
 
+        // IKF_CHAIN_LOOKUP: the committed history the lookup of round 0 keys on (positions [0, n_past) of each slot)
+        if (chs.lk && !chain_lookup_seed()) return fail("lookup history upload");
         // round 0's drafts and the device-1 build (pass C's prep0(0) and side1(false, true))
         if (!chain_prep(0) || !chain_side1(false, true)) return fail("round 0 drafts");
         return true;
@@ -8552,11 +8645,13 @@ struct llama_inkling_fast::impl {
                                : api.argmax_rows(LOG, chs.Tc, V, IDS, nullptr, st0)) &&
              api.ev_wait(chs.evC1, st0) &&   // device 1 has copied CTL0 of the previous round: the accept may rewrite it
              api.chain_accept(IDS, chs.DFT0, chs.CTL0, chs.EOG0, chs.n_eog, chs.S, chs.W, sn_dec, chs.RECD + k * rec_n, st0) &&
+             // IKF_CHAIN_LOOKUP: the committed tokens of this round (anchor + accepted drafts) join the device history
+             (!chs.lk || api.chain_hist(chs.CTL0, chs.DFT0, chs.LTH, chs.LLEN, (size_t) n_ctx, chs.S, chs.W, st0)) &&
              api.memcpy(chs.RECH + k * rec_n, chs.RECD + k * rec_n, rec_n * sizeof(int32_t), 3, st0) == 0 &&
              api.ev_record(chs.evR[k], st0) &&
              api.chain_rewind(arenas[0].conv, arenas[0].steps, arenas[0].snap, chs.CTL0, arenas[0].conv_seq, n_tok, sn_tot(), chs.W,
                               chs.S, st0);
-        ok = ok && (more ? chain_prep(r + 1) : api.ev_record(chs.evB0, st0));
+        ok = ok && (more ? chain_prep(r + 1) : chs.dfl ? chain_prep(r + 1, false) : api.ev_record(chs.evB0, st0));
         ok = ok && chain_side1(true, more);
         if (!ok) {
             chs.failed = true;
@@ -8699,9 +8794,16 @@ struct llama_inkling_fast::impl {
         if (ok) tp2_pk_steps += (unsigned long) chs.next;
         const auto te3 = eclk::now();
         // no round ran: the taps still hold the batch the drafter injected before the session, nothing to commit
-        if (ok && !chs.inject_first && chs.next > 0) ok = chain_commit_drafter();
+        if (ok && !chs.inject_first && chs.next > 0 && !chs.dfl) ok = chain_commit_drafter();
         chs_last_err = ok ? 0 : (tgt_ok ? 2 : 1);
         const auto te4 = eclk::now();
+        if (synced && chs.lk) {   // IKF_CHAIN_LOOKUP: slot-rounds whose drafts came from the history (the device counters)
+            int32_t lkc[2] = { 0, 0 };
+            if (dev_enter(0) && api.memcpy(lkc, chs.LKC, sizeof(lkc), 1, st0) == 0 && api.stream_sync(st0) == 0) {
+                LLAMA_LOG_WARN("IKF_CHAIN_LOOKUP: %d of %d slot-rounds drafted from the history (%d length mismatches)\n", (int) lkc[0],
+                               chs.next * chs.S, (int) lkc[1]);
+            }
+        }
         if (!chs.inject_first) {
             LLAMA_LOG_WARN("IKF_CHAIN session: end timing: drain %.1f ms, reads+errs %.1f ms, commit host %.1f ms, commit drafter %.1f ms\n",
                            ems(te0, te1), ems(te1, te2), ems(te2, te3), ems(te3, te4));
@@ -9856,6 +9958,8 @@ std::unique_ptr<llama_inkling_fast> llama_inkling_fast::create(const llama_model
     if (void * fp = get("ikf_chain_host_devptr")) s.api.chain_host_devptr = sym<void * (*)(void *)>(fp);
     if (void * fp = get("ikf_chain_host_unmap")) s.api.chain_host_unmap = sym<void (*)(void *, int)>(fp);
     if (void * fp = get("ikf_chain_keys")) s.api.chain_keys = sym<bool (*)(const int32_t *, const uint64_t *, int, int, uint64_t *, void *)>(fp);
+    if (void * fp = get("ikf_chain_hist")) s.api.chain_hist = sym<bool (*)(const int32_t *, const int32_t *, int32_t *, int32_t *, size_t, int, int, void *)>(fp);
+    if (void * fp = get("ikf_chain_lookup")) s.api.chain_lookup = sym<bool (*)(int32_t *, const int32_t *, const int32_t *, size_t, int, int, int, int, int32_t *, void *)>(fp);
     if (void * fp = get("ikf_chain_sample")) {
         s.api.chain_sample = sym<bool (*)(const float *, int64_t, int, int, const void *, const uint64_t *, int32_t *, void *)>(fp);
     }

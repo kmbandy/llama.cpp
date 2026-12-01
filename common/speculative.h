@@ -139,6 +139,10 @@ struct common_speculative_draft_params {
     // left untouched otherwise. Consumed by DFLASH2_ALLOC (common/spec-alloc.h).
     std::vector<float> *          result_conf = nullptr;
 
+    // MAD-LAB: DFLASH2_LOOKUP=1 (priced prompt lookup): an n-gram impl's draft is parked here instead of ending the impl
+    // chain, so the next impl (DFlash2) drafts too; the server picks one of the two by expected tokens per ms.
+    llama_tokens *                result_lookup = nullptr;
+
     // MAD-LAB: DSpark solo draft cap for this sequence (> 0 overrides DSPARK_NMAX_SOLO; 0 = the env cap). Set by the server's
     // DSPARK_NMAX_ADAPT acceptance rule.
     int32_t                       n_solo      = 0;
