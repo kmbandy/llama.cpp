@@ -16,13 +16,15 @@ constexpr int32_t LLAMA_DFLASH2_FAST_MAX_SEQ = 4;
 bool llama_dflash2_fast_enabled();
 bool llama_dflash2_fast_check_enabled();
 
-// Draft step for n_seq sequences (n_seq <= 4). Drafting sequence s uses the engine's ring slot s, so the caller passes
-// every slot 0 .. n_seq-1 (non-drafting slots: any anchor, pos = their committed position). Row s * 7 + i of out_drafts
-// is draft i + 1 of slot s. out_drafts and out_prob hold n_seq * 7 entries each.
+// Draft step for n_seq sequences (n_seq <= 4). Without ring_seq, block s uses the engine's ring slot s, so the caller
+// passes every slot 0 .. n_seq-1 (non-drafting slots: any anchor, pos = their committed position). Row s * 7 + i of
+// out_drafts is draft i + 1 of slot s. out_drafts and out_prob hold n_seq * 7 entries each.
+// With ring_seq (distinct slots 0 .. 3), block b is ring slot ring_seq[b] and the rows are in block order: only the
+// drafting slots are computed, row b * 7 + i is draft i + 1 of ring_seq[b].
 // Returns false, with nothing launched or nothing written, when the configuration is unsupported or the device fails.
 bool llama_dflash2_fast_draft(llama_context * ctx_dft, llama_context * ctx_tgt, int32_t n_seq,
                               const int32_t * anchor_ids, const int32_t * anchor_pos,
-                              int32_t * out_drafts, float * out_prob);
+                              int32_t * out_drafts, float * out_prob, const int32_t * ring_seq = nullptr);
 
 // Context K/V writes for n rows: rows[i] is the target layer-input device row (batch index of the target decode, the
 // row of the target's layer_inp_dev buffer), pos[i] its position, seq[i] its sequence (0 .. 3).

@@ -1354,6 +1354,38 @@ struct common_speculative_impl_draft_eagle3 : public common_speculative_impl {
 // DFlash2 drafts per block: the engine's whole-step output width (block rows 1..7)
 constexpr int32_t NMASK_DFLASH2 = 7;
 
+// DFLASH2_FAST_COMPACT_CHECK: compacted (c_*, block b = slot c_seq[b]) vs full (f_*, slot s at s * NMASK) drafts
+static void dflash2_compact_check_log(int32_t n_c, const int32_t * c_seq, const int32_t * c_drafts, const float * c_prob,
+                                      const int32_t * f_drafts, const float * f_prob) {
+    int32_t n_diff = 0, first_b = -1, first_i = -1;
+    float   max_dp = 0.0f;
+    for (int32_t b = 0; b < n_c; ++b) {
+        for (int32_t i = 0; i < NMASK_DFLASH2; ++i) {
+            const size_t c = (size_t) b * NMASK_DFLASH2 + i;
+            const size_t f = (size_t) c_seq[b] * NMASK_DFLASH2 + i;
+            if (c_drafts[c] != f_drafts[f]) {
+                if (n_diff == 0) {
+                    first_b = b;
+                    first_i = i;
+                }
+                ++n_diff;
+            }
+            max_dp = std::max(max_dp, std::fabs(c_prob[c] - f_prob[f]));
+        }
+    }
+    if (first_b < 0) {
+        LOG_INF("DFLASH2_FAST_COMPACT_CHECK: slots %d, diff ids 0, first none, max abs prob diff %.9g\n",
+                (int) n_c, (double) max_dp);
+        return;
+    }
+    const size_t c = (size_t) first_b * NMASK_DFLASH2 + first_i;
+    const size_t f = (size_t) c_seq[first_b] * NMASK_DFLASH2 + first_i;
+    LOG_INF("DFLASH2_FAST_COMPACT_CHECK: slots %d, diff ids %d, first (slot %d, row %d, id_compact %d, id_full %d, "
+            "prob_compact %.9g, prob_full %.9g), max abs prob diff %.9g\n",
+            (int) n_c, (int) n_diff, (int) c_seq[first_b], (int) first_i, (int) c_drafts[c], (int) f_drafts[f],
+            (double) c_prob[c], (double) f_prob[f], (double) max_dp);
+}
+
 // DFLASH2_FAST_CHECK: fast vs ggml greedy drafts. Per draft call the counts accumulate over the drafting slots; the
 // first 3 calls log verbosely, then a running agreement rate every 256 calls.
 struct dflash2_check_acc {
@@ -3151,8 +3183,51 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                     d2_pos[s] = std::max<int32_t>(0, dparams[s].pos0);
                 }
             }
-            d2_fast_ok = llama_dflash2_fast_draft(ctx_dft, params.ctx_tgt, n_seq, d2_anchor.data(), d2_pos.data(),
-                                                  d2_drafts.data(), d2_prob.data());
+            // DFLASH2_FAST_COMPACT=1: the step computes only the drafting slots (i_block_beg >= 0); block b is ring slot
+            // c_seq[b], and its drafts are scattered back to that slot's rows. Default: every slot is computed.
+            static const bool d2_compact = [] { const char * e = std::getenv("DFLASH2_FAST_COMPACT"); return e != nullptr && std::atoi(e) != 0; }();
+            // DFLASH2_FAST_COMPACT_CHECK=N: the first N compacted calls with a drafting slot also run the full step
+            static const int32_t d2_compact_check_n = [] { const char * e = std::getenv("DFLASH2_FAST_COMPACT_CHECK"); return e != nullptr ? std::atoi(e) : 0; }();
+            static int32_t d2_compact_check_done = 0;
+            if (d2_compact) {
+                std::vector<int32_t> c_anchor, c_pos, c_seq;
+                for (llama_seq_id s = 0; s < (llama_seq_id) n_seq; ++s) {
+                    if (i_block_beg[s] >= 0) {
+                        c_anchor.push_back(d2_anchor[s]);
+                        c_pos.push_back(d2_pos[s]);
+                        c_seq.push_back((int32_t) s);
+                    }
+                }
+                const int32_t n_c = (int32_t) c_seq.size();
+                if (n_c == 0) {
+                    d2_fast_ok = true;   // no slot drafts: nothing to compute
+                } else {
+                    std::vector<int32_t> c_drafts((size_t) n_c * NMASK_DFLASH2, 0);
+                    std::vector<float>   c_prob  ((size_t) n_c * NMASK_DFLASH2, 0.0f);
+                    d2_fast_ok = llama_dflash2_fast_draft(ctx_dft, params.ctx_tgt, n_c, c_anchor.data(), c_pos.data(),
+                                                          c_drafts.data(), c_prob.data(), c_seq.data());
+                    for (int32_t b = 0; d2_fast_ok && b < n_c; ++b) {
+                        const size_t dst = (size_t) c_seq[b] * NMASK_DFLASH2;
+                        for (int32_t i = 0; i < NMASK_DFLASH2; ++i) {
+                            d2_drafts[dst + i] = c_drafts[(size_t) b * NMASK_DFLASH2 + i];
+                            d2_prob  [dst + i] = c_prob  [(size_t) b * NMASK_DFLASH2 + i];
+                        }
+                    }
+                    // check: the full step runs after the compacted one and its drafts are the ones used
+                    if (d2_fast_ok && d2_compact_check_done < d2_compact_check_n) {
+                        ++d2_compact_check_done;
+                        d2_fast_ok = llama_dflash2_fast_draft(ctx_dft, params.ctx_tgt, n_seq, d2_anchor.data(), d2_pos.data(),
+                                                              d2_drafts.data(), d2_prob.data());
+                        if (d2_fast_ok) {
+                            dflash2_compact_check_log(n_c, c_seq.data(), c_drafts.data(), c_prob.data(),
+                                                      d2_drafts.data(), d2_prob.data());
+                        }
+                    }
+                }
+            } else {
+                d2_fast_ok = llama_dflash2_fast_draft(ctx_dft, params.ctx_tgt, n_seq, d2_anchor.data(), d2_pos.data(),
+                                                      d2_drafts.data(), d2_prob.data());
+            }
             if (!d2_fast_ok) {
                 // a failed engine step is not retried: with check off the ggml cache may be short (see the context hook)
                 dflash2_fast_failed = true;

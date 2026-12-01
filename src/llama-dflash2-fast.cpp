@@ -356,10 +356,20 @@ void dflash2_log_outcome(bool ok, const char * what) {
 
 bool llama_dflash2_fast_draft(llama_context * ctx_dft, llama_context * ctx_tgt, int32_t n_seq,
                               const int32_t * anchor_ids, const int32_t * anchor_pos,
-                              int32_t * out_drafts, float * out_prob) {
+                              int32_t * out_drafts, float * out_prob, const int32_t * ring_seq) {
     if (n_seq < 1 || n_seq > DFLASH2_FAST_MAX_SEQ || anchor_ids == nullptr || anchor_pos == nullptr ||
             out_drafts == nullptr || out_prob == nullptr) {
         return false;
+    }
+    if (ring_seq != nullptr) {
+        uint32_t used = 0;
+        for (int32_t b = 0; b < n_seq; ++b) {
+            const int32_t r = ring_seq[b];
+            if (r < 0 || r >= DFLASH2_FAST_MAX_SEQ || (used & (1u << r))) {
+                return false;
+            }
+            used |= 1u << r;
+        }
     }
     dflash2_state * s = dflash2_get(ctx_dft, ctx_tgt);
     if (s == nullptr) {
@@ -397,6 +407,7 @@ bool llama_dflash2_fast_draft(llama_context * ctx_dft, llama_context * ctx_tgt, 
     a.out_prob    = out_prob;
     a.ring        = RING;
     a.window      = WINDOW;
+    a.ring_seq    = ring_seq;
 
     using draft_fn = int (*)(const dflash2_fast_draft_args *);
     const int rc = reinterpret_cast<draft_fn>(s->fn_draft)(&a);

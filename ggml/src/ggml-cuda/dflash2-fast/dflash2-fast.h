@@ -192,6 +192,8 @@ typedef struct dflash2_fast_weights {
 //     weights pointer. With the shortlist the FP4 copy is made of the shortlist rows. Off: unchanged.
 //   DFLASH2_FAST_HEAD_FP4_CHECK=1 (with HEAD_FP4): once per process, the first draft also runs the ML8 head and prints
 //     max |diff|, max |logit| and the top-1 agreement of each mask row. Keeps the ML8 head copy allocated.
+//   DFLASH2_FAST_HEAD_FP4_OLD=1 (with HEAD_FP4): the old dfl_head_fp4_kernel (per-lane x loads) instead of the staged
+//     kernel (x in LDS as bf16, T <= 8). Logits may differ from the old kernel in the last bits; top-1 must agree.
 //   DFLASH2_FAST_SPLITK: not implemented (see the report in dflash2-fast.cu).
 
 // One draft step (FlashRT _draft_program) for n_seq sequences. Block row j of sequence s is at position pos[s] + j.
@@ -205,6 +207,7 @@ typedef struct dflash2_fast_draft_args {
     float   * out_prob;           // host [n_seq][7] largest softmax probability of each mask row (output)
     int32_t   ring;               // KV ring slots: must equal DFLASH2_FAST_RING
     int32_t   window;             // attention: keys left of a query (2047); window + 8 <= ring
+    const int32_t * ring_seq;     // host [n_seq] ring slot of block s (0 .. 3, distinct); null: ring slot s
 } dflash2_fast_draft_args;
 
 // One context step (FlashRT _context_calls) for n_rows context rows; rows are processed in chunks of 32.

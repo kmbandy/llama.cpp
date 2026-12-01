@@ -399,6 +399,174 @@ __global__ void __launch_bounds__(kThreads) dfl2_attention_kernel(const dflash2_
     }
 }
 
+// ------------------------------------------------------------------------------------------------ attention, split-K
+// Flash decoding over the keys. Grid (S splits, 8 kv heads, n_seq), the thread map and the tile math of
+// dfl2_attention_kernel. Split sp of a sequence covers keys [lo + sp * kAttSplit, min(. + kAttSplit, hi)) and writes
+// the unnormalized partial of its 32 rows: pml = (m, l), with m the running max of the log2-domain scores, and
+// pacc = sum exp2(s - m) v. An empty split writes (-inf, 0, 0). dfl2_attn_combine_kernel merges the S partials by
+// log-sum-exp, which gives the same softmax as the single-pass kernel up to fp32 summation order.
+constexpr int kAttSplit = 256;   // keys per split (4 tiles of kAttKeys)
+
+// the 1024 (key, 16-byte part) items of a tile: 4 per thread, loaded to registers before they are stored to LDS
+__device__ __forceinline__ void attn_fetch(const uint16_t* Kh, const uint16_t* Vh, int ring, int k0, int k_end, int t,
+                                           uint4 (&kr)[4], uint4 (&vr)[4]) {
+    for (int q = 0; q < 4; ++q) {
+        const int i = t + q * kThreads, kk = i >> 4, part = i & 15, key = k0 + kk;
+        kr[q] = make_uint4(0u, 0u, 0u, 0u);
+        vr[q] = kr[q];
+        if (key < k_end) {
+            const size_t off = size_t(slot_of(key, ring)) * kHd + part * 8;
+            kr[q] = *reinterpret_cast<const uint4*>(Kh + off);
+            vr[q] = *reinterpret_cast<const uint4*>(Vh + off);
+        }
+    }
+}
+__device__ __forceinline__ void attn_store(uint16_t* ks, uint16_t* vs, int t, const uint4 (&kr)[4], const uint4 (&vr)[4]) {
+    for (int q = 0; q < 4; ++q) {
+        const int i = t + q * kThreads, kk = i >> 4, part = i & 15;
+        *reinterpret_cast<uint4*>(ks + kk * kAttLd + part * 8) = kr[q];
+        *reinterpret_cast<uint4*>(vs + kk * kAttLd + part * 8) = vr[q];
+    }
+}
+
+__global__ void __launch_bounds__(kThreads) dfl2_attn_split_kernel(const dflash2_fast_params p, float* pacc, float* pml,
+                                                                   int S) {
+    __shared__ __align__(16) uint16_t qs[kAttRows * kAttLd];
+    __shared__ __align__(16) uint16_t ks[kAttKeys * kAttLd];
+    __shared__ __align__(16) uint16_t vs[kAttKeys * kAttLd];
+    __shared__ float ps[kAttRows * kAttPLd];
+    const int sp = blockIdx.x, h = blockIdx.y, seq = blockIdx.z, t = threadIdx.x;
+    const int r = t >> 3, g = t & 7, j = r >> 2, a = r & 3;
+    const int start = p.pos[seq], hi = start + kBlock;
+    const int lo = max(0, start - p.window);
+    const int rlo = max(0, start + j - p.window);
+    const int k_begin = lo + sp * kAttSplit;
+    const int k_end = min(k_begin + kAttSplit, hi);
+    const size_t kvb = (size_t(p.layer) * kv_stride(p) + (p.seq_map ? p.seq_map[seq] : seq)) * 2 * kKv * size_t(p.ring) * kHd;
+    const uint16_t* Kh = p.kv + kvb + size_t(h) * p.ring * kHd;
+    const uint16_t* Vh = p.kv + kvb + size_t(kKv + h) * p.ring * kHd;
+    const size_t unit = (size_t(seq) * kKv + h) * S + sp;   // (sequence, kv head, split)
+
+    float acc[16];
+    for (int d = 0; d < 16; ++d) acc[d] = 0.0f;
+    float m = -INFINITY, l = 0.0f;
+
+    if (k_begin < k_end) {   // block-uniform
+        for (int i = t; i < kAttRows * 16; i += kThreads) {
+            const int rr = i >> 4, part = i & 15;
+            const int jj = rr >> 2, aa = rr & 3;
+            *reinterpret_cast<uint4*>(qs + rr * kAttLd + part * 8) =
+                *reinterpret_cast<const uint4*>(p.q_out + size_t(seq * kBlock + jj) * kQ * kHd + (kQ / kKv * h + aa) * kHd +
+                                                part * 8);
+        }
+        const float sl2 = 0.08838834764831845f * 1.4426950408889634f;   // 1 / sqrt(128) * log2(e)
+        uint4 kr[4], vr[4];
+        attn_fetch(Kh, Vh, p.ring, k_begin, k_end, t, kr, vr);
+
+        for (int k0 = k_begin; k0 < k_end; k0 += kAttKeys) {
+            __syncthreads();                              // previous tile's P @ V done; Q staged (first tile)
+            attn_store(ks, vs, t, kr, vr);
+            __syncthreads();
+            if (k0 + kAttKeys < k_end) attn_fetch(Kh, Vh, p.ring, k0 + kAttKeys, k_end, t, kr, vr);   // in flight
+
+            float sc[8];
+            float mt = -INFINITY;
+            for (int i = 0; i < 8; ++i) {
+                const int kk = g + 8 * i, key = k0 + kk;
+                float x = -INFINITY;
+                if (key >= rlo && key < k_end) {
+                    float dot = 0.0f;
+                    for (int d8 = 0; d8 < 16; ++d8)
+                        dot = dot8(dot, *reinterpret_cast<const uint4*>(qs + r * kAttLd + 8 * d8),
+                                   *reinterpret_cast<const uint4*>(ks + kk * kAttLd + 8 * d8));
+                    x = dot * sl2;
+                }
+                sc[i] = x;
+                mt = fmaxf(mt, x);
+            }
+            for (int o = 1; o <= 4; o <<= 1) mt = fmaxf(mt, __shfl_xor(mt, o, 32));
+            const float mn = fmaxf(m, mt);
+            const float mu = mn == -INFINITY ? 0.0f : mn;
+            const float alpha = exp2f(m - mu);
+            l *= alpha;
+            for (int d = 0; d < 16; ++d) acc[d] *= alpha;
+            float ls = 0.0f;
+            for (int i = 0; i < 8; ++i) {
+                const float pv = sc[i] == -INFINITY ? 0.0f : exp2f(sc[i] - mu);
+                ps[r * kAttPLd + g + 8 * i] = pv;
+                ls += pv;
+            }
+            for (int o = 1; o <= 4; o <<= 1) ls += __shfl_xor(ls, o, 32);
+            l += ls;
+            m = mn;
+            __syncthreads();
+            for (int kk = 0; kk < kAttKeys; ++kk) {
+                const float pk = ps[r * kAttPLd + kk];
+                const uint16_t* vrow = vs + kk * kAttLd + g * 16;
+                const uint4 v0 = *reinterpret_cast<const uint4*>(vrow);
+                const uint4 v1 = *reinterpret_cast<const uint4*>(vrow + 8);
+                acc[0] = fmaf(pk, lo_bf(v0.x), acc[0]);   acc[1] = fmaf(pk, hi_bf(v0.x), acc[1]);
+                acc[2] = fmaf(pk, lo_bf(v0.y), acc[2]);   acc[3] = fmaf(pk, hi_bf(v0.y), acc[3]);
+                acc[4] = fmaf(pk, lo_bf(v0.z), acc[4]);   acc[5] = fmaf(pk, hi_bf(v0.z), acc[5]);
+                acc[6] = fmaf(pk, lo_bf(v0.w), acc[6]);   acc[7] = fmaf(pk, hi_bf(v0.w), acc[7]);
+                acc[8] = fmaf(pk, lo_bf(v1.x), acc[8]);   acc[9] = fmaf(pk, hi_bf(v1.x), acc[9]);
+                acc[10] = fmaf(pk, lo_bf(v1.y), acc[10]); acc[11] = fmaf(pk, hi_bf(v1.y), acc[11]);
+                acc[12] = fmaf(pk, lo_bf(v1.z), acc[12]); acc[13] = fmaf(pk, hi_bf(v1.z), acc[13]);
+                acc[14] = fmaf(pk, lo_bf(v1.w), acc[14]); acc[15] = fmaf(pk, hi_bf(v1.w), acc[15]);
+            }
+        }
+    }
+
+    float* dst = pacc + (unit * kAttRows + r) * kHd + g * 16;
+    for (int d = 0; d < 16; d += 4)
+        *reinterpret_cast<float4*>(dst + d) = make_float4(acc[d], acc[d + 1], acc[d + 2], acc[d + 3]);
+    if (g == 0) {
+        pml[(unit * kAttRows + r) * 2] = m;
+        pml[(unit * kAttRows + r) * 2 + 1] = l;
+    }
+}
+
+// grid (8 kv heads, n_seq), 256 threads (the thread map of dfl2_attention_kernel): merges the S partials of each row
+__global__ void __launch_bounds__(kThreads) dfl2_attn_combine_kernel(const dflash2_fast_params p, const float* pacc,
+                                                                     const float* pml, int S) {
+    const int h = blockIdx.x, seq = blockIdx.y, t = threadIdx.x;
+    const int r = t >> 3, g = t & 7, j = r >> 2, a = r & 3;
+    const size_t base = (size_t(seq) * kKv + h) * S;
+    float M = -INFINITY;
+    for (int sp = 0; sp < S; ++sp) M = fmaxf(M, pml[((base + sp) * kAttRows + r) * 2]);
+    const float mu = M == -INFINITY ? 0.0f : M;
+    float L = 0.0f;
+    float acc[16];
+    for (int d = 0; d < 16; ++d) acc[d] = 0.0f;
+    for (int sp = 0; sp < S; ++sp) {
+        const size_t u = (base + sp) * kAttRows + r;
+        const float w = exp2f(pml[u * 2] - mu);   // 0 for an empty split (m = -inf)
+        L += w * pml[u * 2 + 1];
+        const float4* src = reinterpret_cast<const float4*>(pacc + u * kHd + g * 16);
+        for (int d4 = 0; d4 < 4; ++d4) {
+            const float4 v = src[d4];
+            acc[4 * d4 + 0] += w * v.x;
+            acc[4 * d4 + 1] += w * v.y;
+            acc[4 * d4 + 2] += w * v.z;
+            acc[4 * d4 + 3] += w * v.w;
+        }
+    }
+    // every row has at least its own key (start + j), so L > 0
+    const float inv = 1.0f / L;
+    uint4 o0, o1;
+    o0.x = pack_bf(acc[0] * inv, acc[1] * inv);   o0.y = pack_bf(acc[2] * inv, acc[3] * inv);
+    o0.z = pack_bf(acc[4] * inv, acc[5] * inv);   o0.w = pack_bf(acc[6] * inv, acc[7] * inv);
+    o1.x = pack_bf(acc[8] * inv, acc[9] * inv);   o1.y = pack_bf(acc[10] * inv, acc[11] * inv);
+    o1.z = pack_bf(acc[12] * inv, acc[13] * inv); o1.w = pack_bf(acc[14] * inv, acc[15] * inv);
+    uint16_t* dst = p.attn_out + (size_t(seq * kBlock + j) * kQ + kQ / kKv * h + a) * kHd + g * 16;
+    *reinterpret_cast<uint4*>(dst) = o0;
+    *reinterpret_cast<uint4*>(dst + 8) = o1;
+    if (p.att_f32) {
+        float* df = p.att_f32 + (size_t(seq * kBlock + j) * kQ + kQ / kKv * h + a) * kHd + g * 16;
+        for (int d = 0; d < 16; ++d) df[d] = rb(acc[d] * inv);
+    }
+}
+
 // ------------------------------------------------------------------------------------------------ silu
 // act[i] = bf16(silu(gu[gate]) * gu[up]) for the rows of all sequences; i = row-local (j * inter + c).
 __global__ void __launch_bounds__(kThreads) dfl2_silu_kernel(const dflash2_fast_params p) {
@@ -680,12 +848,112 @@ extern "C" int dflash2_fast_qk(const dflash2_fast_params* p, void* st) {
     return launch_status();
 }
 
+namespace {
+// per-device scratch for the split-K partials and the check output (grow only)
+void * g_att_part[16];
+size_t g_att_part_bytes[16];
+void * g_att_chk[16];
+size_t g_att_chk_bytes[16];
+int g_att_check_done = 0;
+
+bool dfl_att_scratch(void ** buf, size_t * have, size_t bytes) {
+    if (*have >= bytes) return true;
+    void * nb = nullptr;
+    if (hipMalloc(&nb, bytes) != hipSuccess) return false;
+    if (*buf) {
+        (void) hipDeviceSynchronize();
+        (void) hipFree(*buf);
+    }
+    *buf = nb;
+    *have = bytes;
+    return true;
+}
+
+float att_h_bf(uint16_t b) {
+    const uint32_t u = uint32_t(b) << 16;
+    float f;
+    memcpy(&f, &u, sizeof f);
+    return f;
+}
+
+void dfl_att_split_run(const dflash2_fast_params & p, float * pacc, float * pml, int S, hipStream_t s) {
+    dfl2_attn_split_kernel<<<dim3(S, kKv, p.n_seq), dim3(kThreads), 0, s>>>(p, pacc, pml, S);
+    dfl2_attn_combine_kernel<<<dim3(kKv, p.n_seq), dim3(kThreads), 0, s>>>(p, pacc, pml, S);
+}
+}  // namespace
+
+// DFLASH2_FAST_ATT_OLD=1: the single pass kernel (one workgroup per kv head and sequence).
+// DFLASH2_FAST_ATT_CHECK=N: the first N calls also run the old kernel and log the max abs diff of attn_out.
 extern "C" int dflash2_fast_attention(const dflash2_fast_params* p, void* st) {
     // the row span [start + j - window, start + 8) must not alias in the ring
     if (!block_ok(p) || !p->q_out || !p->attn_out || p->window <= 0 || p->ring < p->window + kBlock)
         return DFLASH2_FAST_EINVAL;
-    dfl2_attention_kernel<<<dim3(kKv, p->n_seq), dim3(kThreads), 0, static_cast<hipStream_t>(st)>>>(*p);
-    return launch_status();
+    hipStream_t s = static_cast<hipStream_t>(st);
+    static const bool use_old = [] {
+        const char * e = getenv("DFLASH2_FAST_ATT_OLD");
+        return e != nullptr && e[0] == '1';
+    }();
+    static const int check_n = [] {
+        const char * e = getenv("DFLASH2_FAST_ATT_CHECK");
+        return e != nullptr ? atoi(e) : 0;
+    }();
+    if (use_old) {
+        dfl2_attention_kernel<<<dim3(kKv, p->n_seq), dim3(kThreads), 0, s>>>(*p);
+        return launch_status();
+    }
+
+    int dev = 0;
+    if (hipGetDevice(&dev) != hipSuccess || dev < 0 || dev >= 16) return DFLASH2_FAST_EHIP;
+    const int S = (p->window + kBlock + kAttSplit - 1) / kAttSplit;   // splits cover [lo, hi): hi - lo <= window + 8
+    const size_t units = size_t(p->n_seq) * kKv * S;
+    const size_t acc_n = units * kAttRows * kHd, ml_n = units * kAttRows * 2;
+    if (!dfl_att_scratch(&g_att_part[dev], &g_att_part_bytes[dev], (acc_n + ml_n) * sizeof(float)))
+        return DFLASH2_FAST_EHIP;
+    float * pacc = static_cast<float *>(g_att_part[dev]);
+    float * pml = pacc + acc_n;
+
+    if (g_att_check_done >= check_n) {
+        dfl_att_split_run(*p, pacc, pml, S, s);
+        return launch_status();
+    }
+
+    // check: new kernel into attn_out, old kernel into a scratch copy, then compare the bf16 outputs
+    const size_t n_out = size_t(p->n_seq) * kBlock * kQ * kHd;
+    if (!dfl_att_scratch(&g_att_chk[dev], &g_att_chk_bytes[dev], n_out * sizeof(uint16_t)))
+        return DFLASH2_FAST_EHIP;
+    dfl_att_split_run(*p, pacc, pml, S, s);
+    int rc = launch_status();
+    if (rc != DFLASH2_FAST_OK) return rc;
+    dflash2_fast_params q = *p;
+    q.attn_out = static_cast<uint16_t *>(g_att_chk[dev]);
+    q.att_f32 = nullptr;
+    dfl2_attention_kernel<<<dim3(kKv, p->n_seq), dim3(kThreads), 0, s>>>(q);
+    if ((rc = launch_status()) != DFLASH2_FAST_OK) return rc;
+    if (hipStreamSynchronize(s) != hipSuccess) return DFLASH2_FAST_EHIP;
+    std::vector<uint16_t> a(n_out), b(n_out);
+    if (hipMemcpy(a.data(), p->attn_out, n_out * sizeof(uint16_t), hipMemcpyDeviceToHost) != hipSuccess ||
+        hipMemcpy(b.data(), g_att_chk[dev], n_out * sizeof(uint16_t), hipMemcpyDeviceToHost) != hipSuccess)
+        return DFLASH2_FAST_EHIP;
+    double max_diff = 0.0, max_ref = 0.0;
+    size_t worst = 0;
+    for (size_t i = 0; i < n_out; ++i) {
+        const double d = fabs(double(att_h_bf(a[i])) - double(att_h_bf(b[i])));
+        if (d > max_diff) {
+            max_diff = d;
+            worst = i;
+        }
+        const double v = fabs(double(att_h_bf(b[i])));
+        max_ref = v > max_ref ? v : max_ref;
+    }
+    // index = ((seq * kBlock + j) * kQ + qhead) * kHd + d
+    const size_t w_d = worst % kHd, w_q = (worst / kHd) % kQ, w_row = worst / (kHd * kQ);
+    fprintf(stderr,
+            "dflash2-fast: attention check %d: max abs diff %.3e (max abs ref %.3e, %zu values); worst row %zu "
+            "qhead %zu dim %zu: split %.6g old %.6g\n",
+            g_att_check_done + 1, max_diff, max_ref, n_out, w_row, w_q, w_d, double(att_h_bf(a[worst])),
+            double(att_h_bf(b[worst])));
+    ++g_att_check_done;
+    return DFLASH2_FAST_OK;
 }
 
 extern "C" int dflash2_fast_silu(const dflash2_fast_params* p, void* st) {
@@ -1062,6 +1330,109 @@ __global__ void __launch_bounds__(kThreads) dfl_head_fp4_kernel(const uint8_t * 
     }
 }
 
+// ---- NVFP4 head GEMV, staged (the default; DFLASH2_FAST_HEAD_FP4_OLD=1 keeps dfl_head_fp4_kernel). T <= 8.
+// One block per 128 rows (grid = ceil(rows / 128)), 8 waves. Wave w owns rows w * 16 .. +15 in 4 passes of 4 rows.
+// Lane (q = lane >> 3, c = lane & 7) handles row pass * 4 + q with 16-byte code chunk i * 8 + c of each 256-value
+// K tile (32 values). The block stages x[tt][k] once as bf16 in LDS (T * 2304 * 2 B, at most 36 KB). The 4 row
+// groups of a wave read the same x addresses (LDS broadcast). The e2m1 byte LUT is in LDS (2 KB).
+// Per 16-value group: f32 FMA sum of e2m1 * x, then one multiply by the E4M3 group scale. The row scale is applied
+// last, as in dfl_head_fp4_kernel. x is bf16-exact for the head (hnm holds rb / bf16 values), so staging is lossless.
+constexpr int kFp4SRows = 128;   // rows per block
+constexpr int kFp4SMaxT = 8;     // x staging size limit: 8 * 2304 bf16 = 36 KB of LDS
+
+template <int T>
+__global__ void __launch_bounds__(kThreads) dfl_head_fp4_staged_kernel(const uint8_t * codes, const uint8_t * gsc,
+                                                                       const float * rsc, int rows, const float * x,
+                                                                       int x_ld, float * y, int y_ld, int Tr) {
+    __shared__ __align__(16) uint16_t xs[T * kHidden];   // [tt][k], bf16
+    __shared__ float2 lut[256];                          // code byte -> {e2m1 low nibble, e2m1 high nibble}
+    const int t = threadIdx.x, lane = t & 31, wave = t >> 5;
+    const int q = lane >> 3, c = lane & 7;
+    for (int b = t; b < 256; b += kThreads) lut[b] = make_float2(e2m1_f(uint32_t(b) & 15u), e2m1_f(uint32_t(b) >> 4));
+    for (int i = t; i < T * kHidden / 4; i += kThreads) {   // 4 floats in, 4 bf16 out (8 B of LDS)
+        const int tt = i / (kHidden / 4), k = (i % (kHidden / 4)) * 4;
+        float4 v = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        if (tt < Tr) v = *reinterpret_cast<const float4 *>(x + size_t(tt) * x_ld + k);
+        uint2 p;
+        p.x = uint32_t(f2bf(v.x)) | (uint32_t(f2bf(v.y)) << 16);
+        p.y = uint32_t(f2bf(v.z)) | (uint32_t(f2bf(v.w)) << 16);
+        *reinterpret_cast<uint2 *>(xs + size_t(i) * 4) = p;
+    }
+    __syncthreads();   // x and LUT ready
+
+#pragma unroll
+    for (int pass = 0; pass < 4; ++pass) {
+        const int r = blockIdx.x * kFp4SRows + wave * 16 + pass * 4 + q;
+        const bool valid = r < rows;
+        const int rr = valid ? r : 0;      // invalid lanes load row 0 (never stored)
+        uint4 cw[kFp4Tiles];
+        uint16_t gw[kFp4Tiles];
+#pragma unroll
+        for (int i = 0; i < kFp4Tiles; ++i) {
+            const int ch = i * 8 + c;
+            cw[i] = *reinterpret_cast<const uint4 *>(codes + size_t(rr) * kFp4Bytes + ch * 16);
+            gw[i] = *reinterpret_cast<const uint16_t *>(gsc + size_t(rr) * kFp4Groups + ch * 2);
+        }
+
+        float acc[T];
+#pragma unroll
+        for (int tt = 0; tt < T; ++tt) acc[tt] = 0.0f;
+#pragma unroll
+        for (int i = 0; i < kFp4Tiles; ++i) {
+            const int ch = i * 8 + c;      // chunk: values ch * 32 .. +31
+            const uint32_t wd[4] = {cw[i].x, cw[i].y, cw[i].z, cw[i].w};
+            const uint32_t gsv = gw[i];
+            const float s0 = __builtin_amdgcn_cvt_f32_fp8(int(gsv), 0), s1 = __builtin_amdgcn_cvt_f32_fp8(int(gsv), 1);
+            float wv[32];                  // unscaled e2m1 values, wv[v] = chunk value v
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+#pragma unroll
+                for (int u = 0; u < 4; ++u) {
+                    const float2 p = lut[(wd[j] >> (8 * u)) & 0xffu];
+                    wv[8 * j + 2 * u] = p.x;
+                    wv[8 * j + 2 * u + 1] = p.y;
+                }
+            }
+#pragma unroll
+            for (int tt = 0; tt < T; ++tt) {
+                if (tt < Tr) {             // uniform
+                    const uint4 * xv = reinterpret_cast<const uint4 *>(xs + tt * kHidden + ch * 32);
+                    float xf[32];          // xf[v] = chunk value v of x row tt
+#pragma unroll
+                    for (int h = 0; h < 4; ++h) {
+                        const uint4 w4 = xv[h];
+                        xf[8 * h + 0] = lo_bf(w4.x);
+                        xf[8 * h + 1] = hi_bf(w4.x);
+                        xf[8 * h + 2] = lo_bf(w4.y);
+                        xf[8 * h + 3] = hi_bf(w4.y);
+                        xf[8 * h + 4] = lo_bf(w4.z);
+                        xf[8 * h + 5] = hi_bf(w4.z);
+                        xf[8 * h + 6] = lo_bf(w4.w);
+                        xf[8 * h + 7] = hi_bf(w4.w);
+                    }
+                    float p0 = 0.0f, p1 = 0.0f;   // group 0: values 0..15, group 1: 16..31
+#pragma unroll
+                    for (int v = 0; v < 16; ++v) p0 = fmaf(wv[v], xf[v], p0);
+#pragma unroll
+                    for (int v = 16; v < 32; ++v) p1 = fmaf(wv[v], xf[v], p1);
+                    acc[tt] = fmaf(p1, s1, fmaf(p0, s0, acc[tt]));
+                }
+            }
+        }
+        // reduce the 8 lanes of each row, apply the row scale, store rows tt < Tr
+#pragma unroll
+        for (int tt = 0; tt < T; ++tt) {
+            if (tt < Tr) {
+                float a = acc[tt];
+                a += __shfl_xor(a, 1, 32);
+                a += __shfl_xor(a, 2, 32);
+                a += __shfl_xor(a, 4, 32);
+                if (c == 0 && valid) y[size_t(tt) * y_ld + r] = a * rsc[r];
+            }
+        }
+    }
+}
+
 // feats[i][c] = bf16(taps[rows[i] * ld + c]), c < 9216 (fc K order)
 __global__ void __launch_bounds__(kThreads) dfl_ctx_gather_kernel(const float * taps, size_t ld, const int32_t * rows,
                                                                     float * feats) {
@@ -1403,8 +1774,26 @@ static bool dfl_head_fp4_run(const DflFp4Head & h, const float * x, int x_ld, fl
         h.codes, h.gs, h.rs, h.rows, x, x_ld, y, y_ld, Tr);
     return dfl_launched();
 }
+template <int T>
+static bool dfl_head_fp4_run_staged(const DflFp4Head & h, const float * x, int x_ld, float * y, int y_ld, int Tr,
+                                    hipStream_t st) {
+    dfl_head_fp4_staged_kernel<T><<<dim3((h.rows + kFp4SRows - 1) / kFp4SRows), dim3(kThreads), 0, st>>>(
+        h.codes, h.gs, h.rs, h.rows, x, x_ld, y, y_ld, Tr);
+    return dfl_launched();
+}
 bool dfl_head_fp4_gemv(const DflFp4Head & h, const float * x, int x_ld, float * y, int y_ld, int T, hipStream_t st) {
     if (T < 1 || T > kFp4MaxT || h.rows < 1 || !h.codes || !h.gs || !h.rs) return false;
+    static const bool old_kernel = dfl_env_on("DFLASH2_FAST_HEAD_FP4_OLD");   // read once per process
+    if (!old_kernel && T <= kFp4SMaxT) {
+        if (T <= 1) return dfl_head_fp4_run_staged<1>(h, x, x_ld, y, y_ld, T, st);
+        if (T <= 2) return dfl_head_fp4_run_staged<2>(h, x, x_ld, y, y_ld, T, st);
+        if (T <= 3) return dfl_head_fp4_run_staged<3>(h, x, x_ld, y, y_ld, T, st);
+        if (T <= 4) return dfl_head_fp4_run_staged<4>(h, x, x_ld, y, y_ld, T, st);
+        if (T <= 5) return dfl_head_fp4_run_staged<5>(h, x, x_ld, y, y_ld, T, st);
+        if (T <= 6) return dfl_head_fp4_run_staged<6>(h, x, x_ld, y, y_ld, T, st);
+        if (T <= 7) return dfl_head_fp4_run_staged<7>(h, x, x_ld, y, y_ld, T, st);
+        return dfl_head_fp4_run_staged<8>(h, x, x_ld, y, y_ld, T, st);
+    }
     if (T <= 1) return dfl_head_fp4_run<1>(h, x, x_ld, y, y_ld, T, st);
     if (T <= 2) return dfl_head_fp4_run<2>(h, x, x_ld, y, y_ld, T, st);
     if (T <= 3) return dfl_head_fp4_run<3>(h, x, x_ld, y, y_ld, T, st);
@@ -1839,9 +2228,16 @@ extern "C" int dflash2_fast_draft_run(const dflash2_fast_draft_args * a) {
         hipMemcpyAsync(s.anchor_ids, a->anchor_ids, sizeof(int32_t) * n, hipMemcpyHostToDevice, st) != hipSuccess ||
         hipMemcpyAsync(s.pos, a->pos, sizeof(int32_t) * n, hipMemcpyHostToDevice, st) != hipSuccess)
         return dfl_fail();
+    // ring_seq (compacted steps): block s reads and writes the KV ring of slot ring_seq[s]; null: slot s
+    const int32_t * seq_map = nullptr;
+    if (a->ring_seq != nullptr) {
+        if (hipMemcpyAsync(s.seqmap, a->ring_seq, sizeof(int32_t) * n, hipMemcpyHostToDevice, st) != hipSuccess)
+            return dfl_fail();
+        seq_map = s.seqmap;
+    }
 
     {
-        const int rcb = dfl_draft_body(s, w, n, a->window, f32, nullptr);
+        const int rcb = dfl_draft_body(s, w, n, a->window, f32, seq_map);
         if (rcb != DFLASH2_FAST_OK) return rcb;
     }
     if (hipMemcpyAsync(a->out_drafts, s.drafts, sizeof(int32_t) * M, hipMemcpyDeviceToHost, st) != hipSuccess ||
