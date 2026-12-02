@@ -27,8 +27,10 @@
 #include <condition_variable>
 #include <cstdlib>
 #include <cstring>
+#include <cstdint>
 #include <cstdio>
 #include <deque>
+#include <dlfcn.h>
 #include <map>
 #include <memory>
 #include <atomic>
@@ -223,6 +225,344 @@ struct ikf_attn_args {
     const float * x_acc;     // optional extra partial for the combine: [T][n_head][hd] f32, null = none
     const float * x_ml;      // its (m, l): [T][n_head][2] f32
 };
+
+// ---- IKF_PM4=1 (opt-in, default off): replay the batch graphs through libikpm4 ----
+// libikpm4 is an HSA tools library (loaded through HSA_TOOLS_LIB before the process starts). It records a graph exec's
+// kernel dispatches once and replays them as one PM4 indirect buffer on a private queue. One key per graph exec the
+// engine launches: key = mix(device ordinal, exec pointer, gen). gen counts the engine's graph_free calls, so an exec
+// address that is freed and reused by a new exec gets a new key (a stale recording is never replayed).
+// Per launch, by the library's key state:
+//   2 ready      ikpm4_replay on the stream; a replay returning <0 falls back to the plain graph launch
+//   0 unknown    (only if `rec`) record_begin, plain graph launch, record_end; -20 (pending) is polled at sync()
+//   1 pending    plain graph launch; polled at the engine's sync points until it resolves
+//   -1 unusable  plain graph launch
+// `rec` is false where the launch shares its host call with other device work (the TP2 worker thread, the TP2 side
+// graph): a recording window must hold exactly one launch. Those keys are only replayed once recorded elsewhere.
+// Off (IKF_PM4 unset or not 1): setup() returns at once, on is false, and launch() is the plain graph launch.
+// IKF_PM4_STAMP (needs IKF_PM4=1; works with IKF_PM4_DEVS=0): a GPU-clock stamp (ikpm4_stamp, 100 MHz) enqueued on
+// device index 1's stream around each plain graph launch of that device.
+//   1  before and after; pairs are read back by poll() into "plain gpu" (IKF_PM4_LOG=1 report)
+//   2  after only; written to a sink slot, never read back
+//   3  before only; written to a sink slot, never read back
+//   4  no kernel; the same mutex and ring-room check as 1, control for host-side overhead of stamped()
+struct ikf_pm4 {
+    using init_fn_t = int (*)(int);
+    using begin_fn_t = int (*)(uint64_t, void *);
+    using end_fn_t = int (*)(uint64_t);
+    using replay_fn_t = int (*)(uint64_t, void *);
+    using state_fn_t = int (*)(uint64_t);
+    using stats_fn_t = void (*)(void);
+    init_fn_t init = nullptr;
+    begin_fn_t rec_begin = nullptr;
+    end_fn_t rec_end = nullptr;
+    end_fn_t rec_poll = nullptr;
+    state_fn_t key_state = nullptr;
+    replay_fn_t replay = nullptr;
+    stats_fn_t lib_stats = nullptr;
+
+    // IKF_PM4_LOG=1 timings: host wall time in us of each call kind per arena index (count, sum, max); atomics because the
+    // TP2 worker thread launches device 1 too. Spans: host time from the device-1 launch start to the device-0 launch
+    // start of a TP2 batch, split by whether device 1 replayed in that span.
+    struct tacc {
+        std::atomic<uint64_t> n{ 0 }, sum{ 0 }, mx{ 0 };
+        void add(uint64_t us) {
+            n.fetch_add(1, std::memory_order_relaxed);
+            sum.fetch_add(us, std::memory_order_relaxed);
+            uint64_t c = mx.load(std::memory_order_relaxed);
+            while (us > c && !mx.compare_exchange_weak(c, us, std::memory_order_relaxed)) {}
+        }
+    };
+    tacc t_replay[2], t_plain[2], t_rec[2], span_rep, span_plain;
+    std::chrono::steady_clock::time_point span_t0;
+    uint64_t span_r0 = 0;
+
+    static uint64_t us_between(std::chrono::steady_clock::time_point a, std::chrono::steady_clock::time_point b) {
+        return (uint64_t) std::chrono::duration_cast<std::chrono::microseconds>(b - a).count();
+    }
+    // host time of one call when log is on (f returns int)
+    template <class G> int timed(tacc & a, G && f) {
+        if (!log) return f();
+        const auto t0 = std::chrono::steady_clock::now();
+        const int r = f();
+        a.add(us_between(t0, std::chrono::steady_clock::now()));
+        return r;
+    }
+    void span_begin(std::chrono::steady_clock::time_point t0) {
+        if (!log) return;
+        span_t0 = t0;
+        span_r0 = replays.load(std::memory_order_relaxed);
+    }
+    void span_end(std::chrono::steady_clock::time_point t1) {
+        if (!log) return;
+        const bool rep = replays.load(std::memory_order_relaxed) != span_r0;
+        (rep ? span_rep : span_plain).add(us_between(span_t0, t1));
+    }
+
+    bool on = false;        // IKF_PM4=1, every symbol resolved, at least one device initialised
+    bool log = false;       // IKF_PM4_LOG=1: counters every 1000 batches and at exit
+    uint64_t log_every = 1000;  // IKF_PM4_LOG_EVERY=<n>: batches between log reports (values <= 0 keep 1000)
+    int  n_dev = 0;
+    int  ord[2] = { 0, 0 };         // HIP device ordinals of the engine's arenas (index = arena index)
+    bool dev_ok[2] = { false, false };
+    uint64_t gen = 0;               // bumped by every engine graph_free (see key())
+    uint64_t batches = 0;           // run_graphed calls (main thread only)
+    std::vector<uint64_t> pend;     // keys recorded pending, polled by poll() (main thread only)
+    std::atomic<uint64_t> launches{ 0 }, replays{ 0 }, replay_fb{ 0 }, rec_started{ 0 }, rec_ready{ 0 }, rec_unusable{ 0 },
+                          rec_fail{ 0 };
+
+    // IKF_PM4_STAMP: (before, after) GPU-clock stamp pairs in a hipHostMalloc'd ring of kStampRing pairs. Issued by
+    // stamped() (any thread), read back in issue order by stamp_collect() (poll, main thread).
+    static constexpr uint64_t kStampRing = 1024;
+    using stamp_fn_t = int (*)(void *, uint64_t *);
+    using stamp_ring_fn_t = uint64_t * (*)(int);
+    stamp_fn_t stamp_call = nullptr;
+    stamp_ring_fn_t stamp_ring_alloc = nullptr;
+    int  stamp_mode = 0;            // IKF_PM4_STAMP value (1..4, see above)
+    bool stamp_on = false;          // IKF_PM4_STAMP in 1..4, symbols resolved, two devices
+    uint64_t * stamp_ring = nullptr;
+    mutable std::mutex stamp_mtx;
+    uint64_t stamp_issued = 0, stamp_done = 0, plain_bad = 0;   // under stamp_mtx
+    struct { uint64_t n = 0, sum = 0, mn = UINT64_MAX, mx = 0; } plain_gpu;   // under stamp_mtx; ticks (100 MHz)
+
+    ~ikf_pm4() {
+        if (g_exit == this) g_exit = nullptr;
+    }
+
+    // resolves the entry points and initialises each device; logs one line when IKF_PM4 is disabled
+    void setup(const int * ords, int n) {
+        const char * e = std::getenv("IKF_PM4");
+        if (!e || std::atoi(e) != 1) return;
+        log = [] { const char * l = std::getenv("IKF_PM4_LOG"); return l && std::atoi(l) == 1; }();
+        if (const char * le = std::getenv("IKF_PM4_LOG_EVERY"); le && std::atoll(le) > 0) log_every = (uint64_t) std::atoll(le);
+        if (!resolve()) return;
+        n_dev = std::min(n, 2);
+        // IKF_PM4_DEVS=<mask> (default 3): bit d selects engine device index d; other devices never reach the library
+        const char * m = std::getenv("IKF_PM4_DEVS");
+        const long mask = m && *m ? std::strtol(m, nullptr, 0) : 3;
+        for (int d = 0; d < n_dev; ++d) {
+            ord[d] = ords[d];
+            if (!((mask >> d) & 1)) continue;   // not in the mask: dev_ok stays false, launch() is plain
+            dev_ok[d] = init_once(init, ord[d]) == 0;
+            if (!dev_ok[d]) LLAMA_LOG_WARN("%s: IKF_PM4: ikpm4_init(device %d) failed: that device runs plain graph launches\n", __func__, ord[d]);
+            on = on || dev_ok[d];
+        }
+        const char * se = std::getenv("IKF_PM4_STAMP");
+        stamp_mode = se ? std::atoi(se) : 0;
+        stamp_on = stamp_mode >= 1 && stamp_mode <= 4 && n_dev > 1 && resolve_stamp();
+        if (!on && !stamp_on) return;
+        if (on) LLAMA_LOG_WARN("%s: IKF_PM4=1: batch graphs replayed through libikpm4 (%d device(s))\n", __func__, n_dev);
+        if (stamp_on) LLAMA_LOG_WARN("%s: IKF_PM4_STAMP=%d: plain graph launches of device index 1 stamped\n", __func__, stamp_mode);
+        if (log) {
+            g_exit = this;
+            static const bool reg = [] { std::atexit(ikf_pm4::at_exit); return true; }();
+            (void) reg;
+        }
+    }
+
+    // one batch of run_graphed (main thread)
+    void tick() {
+        if (!on && !stamp_on) return;
+        if (++batches % log_every == 0 && log) report("batch");
+    }
+
+    // the engine's graph_free: a new key for any exec the allocator may hand out again
+    void on_free() { ++gen; }
+
+    // the batch-graph launch of arena index dev; plain() is the engine's api.graph_launch(exec, stream)
+    template <class F>
+    int launch(int dev, const void * exec, void * s, bool rec, F && plain) {
+        if (!on || !exec || dev < 0 || dev >= n_dev || !dev_ok[dev]) return stamped(dev, s, plain);
+        launches.fetch_add(1, std::memory_order_relaxed);
+        const uint64_t k = key(dev, exec);
+        const int state = key_state(k);
+        if (state == 2) {
+            if (timed(t_replay[dev], [&] { return replay(k, s); }) >= 0) {
+                replays.fetch_add(1, std::memory_order_relaxed);
+                return 0;
+            }
+            replay_fb.fetch_add(1, std::memory_order_relaxed);
+            return timed(t_plain[dev], [&] { return stamped(dev, s, plain); });
+        }
+        if (state == 0 && rec) {
+            if (timed(t_rec[dev], [&] { return rec_begin(k, s); }) < 0) {   // a record is already active, or refused: plain
+                rec_fail.fetch_add(1, std::memory_order_relaxed);
+                return timed(t_plain[dev], [&] { return stamped(dev, s, plain); });
+            }
+            rec_started.fetch_add(1, std::memory_order_relaxed);
+            const int r = timed(t_plain[dev], [&] { return stamped(dev, s, plain); });
+            const int e = timed(t_rec[dev], [&] { return rec_end(k); });
+            if (e == 0) {
+                rec_ready.fetch_add(1, std::memory_order_relaxed);
+            } else if (e == -20) {
+                pend.push_back(k);
+            } else {
+                rec_unusable.fetch_add(1, std::memory_order_relaxed);
+            }
+            return r;
+        }
+        return timed(t_plain[dev], [&] { return stamped(dev, s, plain); });
+    }
+
+    // plain graph launch of device index 1 with IKF_PM4_STAMP: a stamp before and after it on stream s. Other devices, or a
+    // full ring (kStampRing pairs not yet read back), are the plain launch alone.
+    template <class F> int stamped(int dev, void * s, F & plain) {
+        if (!stamp_on || dev != 1 || !s) return plain();
+        if (stamp_mode == 4) {   // control: same lock and ring-room check, no kernel, nothing reserved
+            {
+                std::lock_guard<std::mutex> lk(stamp_mtx);
+                (void) (stamp_issued - stamp_done < kStampRing);
+            }
+            return plain();
+        }
+        if (stamp_mode == 2) {   // after only: sink slot, never collected (no reservation, so the ring never fills)
+            const int r = plain();
+            stamp_call(s, stamp_ring + 1);
+            return r;
+        }
+        if (stamp_mode == 3) {   // before only: sink slot, never collected
+            stamp_call(s, stamp_ring);
+            return plain();
+        }
+        bool got = false;
+        uint64_t i = 0;
+        {
+            std::lock_guard<std::mutex> lk(stamp_mtx);
+            if (stamp_issued - stamp_done < kStampRing) {
+                i = stamp_issued++;
+                got = true;
+            }
+        }
+        if (!got) return plain();
+        uint64_t * before = stamp_ring + 2 * (i % kStampRing);
+        stamp_call(s, before);
+        const int r = plain();
+        stamp_call(s, before + 1);
+        return r;
+    }
+
+    // reads back the stamp pairs completed so far (in issue order; stops at the first incomplete one) into plain_gpu
+    void stamp_collect() {
+        std::lock_guard<std::mutex> lk(stamp_mtx);
+        while (stamp_done < stamp_issued) {
+            volatile uint64_t * v = stamp_ring + 2 * (stamp_done % kStampRing);
+            const uint64_t b = v[0], a = v[1];
+            if (!b || !a) break;
+            if (a > b) {
+                const uint64_t d = a - b;
+                plain_gpu.n++;
+                plain_gpu.sum += d;
+                plain_gpu.mn = std::min(plain_gpu.mn, d);
+                plain_gpu.mx = std::max(plain_gpu.mx, d);
+            } else {
+                plain_bad++;
+            }
+            v[0] = 0;
+            v[1] = 0;
+            ++stamp_done;
+        }
+    }
+
+    // called at the engine's sync points (main thread): resolves pending recordings without blocking
+    void poll() {
+        if (stamp_on) stamp_collect();
+        if (pend.empty()) return;
+        for (size_t i = 0; i < pend.size();) {
+            const uint64_t k = pend[i];
+            if (rec_poll(k) == -20) {
+                ++i;
+                continue;
+            }
+            pend[i] = pend.back();
+            pend.pop_back();
+            if (key_state(k) == 2) {
+                rec_ready.fetch_add(1, std::memory_order_relaxed);
+            } else {
+                rec_unusable.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
+    }
+
+    void report(const char * why) const {
+        fprintf(stderr,
+                "IKF_PM4 %s: batches=%llu launches=%llu replays=%llu replay_fallbacks=%llu records_started=%llu "
+                "records_ready=%llu records_unusable=%llu records_no_window=%llu pending=%zu\n",
+                why, (unsigned long long) batches, (unsigned long long) launches.load(), (unsigned long long) replays.load(),
+                (unsigned long long) replay_fb.load(), (unsigned long long) rec_started.load(),
+                (unsigned long long) rec_ready.load(), (unsigned long long) rec_unusable.load(),
+                (unsigned long long) rec_fail.load(), pend.size());
+        if (log) timing_report();
+    }
+    void timing_report() const {
+        auto line = [](const char * what, int d, const tacc & a) {
+            const uint64_t n = a.n.load(), sum = a.sum.load();
+            fprintf(stderr, "IKF_PM4   %-14s dev%d n=%llu avg=%.1f us max=%llu us\n", what, d, (unsigned long long) n,
+                    n ? (double) sum / (double) n : 0.0, (unsigned long long) a.mx.load());
+        };
+        for (int d = 0; d < n_dev; ++d) {
+            line("replay", d, t_replay[d]);
+            line("plain", d, t_plain[d]);
+            line("record", d, t_rec[d]);
+        }
+        line("tp2 span rep", 1, span_rep);
+        line("tp2 span plain", 1, span_plain);
+        if (stamp_on) {
+            std::lock_guard<std::mutex> lk(stamp_mtx);
+            const double us = 100.0;   // 100 MHz ticks
+            fprintf(stderr, "IKF_PM4   plain gpu dev1 n=%llu avg=%.1f us min=%.1f us max=%.1f us bad=%llu\n",
+                    (unsigned long long) plain_gpu.n, plain_gpu.n ? (double) plain_gpu.sum / (double) plain_gpu.n / us : 0.0,
+                    plain_gpu.n ? (double) plain_gpu.mn / us : 0.0, (double) plain_gpu.mx / us,
+                    (unsigned long long) plain_bad);
+        }
+    }
+
+    static ikf_pm4 * g_exit;
+    static void at_exit() {
+        if (!g_exit) return;
+        g_exit->report("exit");
+        if (g_exit->lib_stats) g_exit->lib_stats();
+        g_exit = nullptr;
+    }
+
+  private:
+    uint64_t key(int dev, const void * exec) const {
+        auto mix = [](uint64_t x) {
+            x ^= x >> 33; x *= 0xff51afd7ed558ccdULL; x ^= x >> 33; x *= 0xc4ceb9fe1a85ec53ULL; x ^= x >> 33;
+            return x;
+        };
+        return mix(reinterpret_cast<uintptr_t>(exec) ^ mix(((uint64_t) (unsigned) ord[dev] << 32) ^ gen));
+    }
+    // a second engine in the process asks for the same device again: the first answer stands (one init per ordinal)
+    static int init_once(init_fn_t fn, int ordinal) {
+        static std::map<int, int> rc;
+        auto it = rc.find(ordinal);
+        if (it != rc.end()) return it->second;
+        const int r = fn(ordinal);
+        rc[ordinal] = r;
+        return r;
+    }
+    // required = false: an optional symbol; its absence only turns off the feature that needs it
+    template <class F> static bool sym(const char * name, F & fp, bool required = true) {
+        fp = reinterpret_cast<F>(dlsym(RTLD_DEFAULT, name));
+        if (!fp && required) LLAMA_LOG_WARN("%s: IKF_PM4 disabled: %s not found (is libikpm4 loaded through HSA_TOOLS_LIB?)\n", __func__, name);
+        if (!fp && !required) LLAMA_LOG_WARN("%s: IKF_PM4_STAMP: %s not found (plain-path stamps off)\n", __func__, name);
+        return fp != nullptr;
+    }
+    bool resolve_stamp() {
+        if (!sym("ikpm4_stamp", stamp_call, false) || !sym("ikpm4_stamp_ring", stamp_ring_alloc, false)) return false;
+        stamp_ring = stamp_ring_alloc((int) kStampRing);
+        if (!stamp_ring) {
+            LLAMA_LOG_WARN("%s: IKF_PM4_STAMP: ikpm4_stamp_ring failed (plain-path stamps off)\n", __func__);
+            return false;
+        }
+        return true;
+    }
+    bool resolve() {
+        return sym("ikpm4_init", init) && sym("ikpm4_record_begin", rec_begin) && sym("ikpm4_record_end", rec_end) &&
+               sym("ikpm4_record_poll", rec_poll) && sym("ikpm4_key_state", key_state) && sym("ikpm4_replay", replay) &&
+               sym("ikpm4_stats", lib_stats);
+    }
+};
+ikf_pm4 * ikf_pm4::g_exit = nullptr;
 
 // Kernel entry points and runtime calls, resolved by name from the device backend. Streams and device
 // pointers are passed as void *; the ABI is the same as the hipStream_t / pointer signatures.
@@ -865,6 +1205,13 @@ struct llama_inkling_fast::impl {
     // two-card graphs: device 0's segment (visits [0,S), the send) and device 1's segment (receive, visits [S,48), head, taps)
     // are two graphs; ev_xfer orders them (G0 on st0, event, G1 on device 1's stream)
     std::map<int, void *> graphs0, graphs1;
+    ikf_pm4 pm4;                           // IKF_PM4 (off by default): PM4 replay of the graph launches below
+    // every engine graph_free goes through here so the PM4 key of a freed exec cannot match a later exec
+    void graph_free_(void * e) { pm4.on_free(); api.graph_free(e); }
+    // device index dev (arena index) graph launch; rec = may record (see ikf_pm4)
+    int graph_launch_(int dev, void * exec, void * s, bool rec = true) {
+        return pm4.launch(dev, exec, s, rec, [&] { return api.graph_launch(exec, s); });
+    }
     void * cap_exec0 = nullptr;
     int split_cap = 0;          // 1: device-0 segment capturing, 2: device-1 segment capturing
     bool split_graphs = false;
@@ -2159,19 +2506,19 @@ struct llama_inkling_fast::impl {
 
     void drop_graphs() {
         for (auto & g : graphs0) {
-            if (g.second) api.graph_free(g.second);
+            if (g.second) graph_free_(g.second);
         }
         graphs0.clear();
         for (auto & g : graphs1) {
-            if (g.second) api.graph_free(g.second);
+            if (g.second) graph_free_(g.second);
         }
         graphs1.clear();
         for (auto & g : graphs1s) {
-            if (g.second) api.graph_free(g.second);
+            if (g.second) graph_free_(g.second);
         }
         graphs1s.clear();
         for (auto & g : graphs) {
-            if (g.second) api.graph_free(g.second);
+            if (g.second) graph_free_(g.second);
         }
         graphs.clear();
         for (auto & g : progs) {
@@ -2179,7 +2526,7 @@ struct llama_inkling_fast::impl {
         }
         progs.clear();
         for (auto & g : seggraphs) {
-            if (g.second) api.graph_free(g.second);
+            if (g.second) graph_free_(g.second);
         }
         seggraphs.clear();
         for (auto & g : seglists) {
@@ -6624,7 +6971,7 @@ struct llama_inkling_fast::impl {
             const bool okc = replay();
             void * exec = api.graph_end(st);
             if (!okc) {
-                if (exec) api.graph_free(exec);
+                if (exec) graph_free_(exec);
                 LLAMA_LOG_ERROR("%s: segmented graph capture failed (T=%d, outputs=%d)\n", __func__, Tc, n_out);
                 { IKF_FALSE_AT(); return false; }
             }
@@ -6641,7 +6988,7 @@ struct llama_inkling_fast::impl {
             api.seg_post(st);
             return ok;
         }
-        const bool ok = api.graph_launch(git->second, st) == 0;
+        const bool ok = graph_launch_(0, git->second, st) == 0;
         api.seg_post(st);
         return ok;
     }
@@ -6699,7 +7046,7 @@ struct llama_inkling_fast::impl {
         auto drop = [&]() {
             auto it = graphs.find(key);
             if (it != graphs.end()) {
-                if (it->second) api.graph_free(it->second);
+                if (it->second) graph_free_(it->second);
                 graphs.erase(it);
             }
         };
@@ -6772,11 +7119,11 @@ struct llama_inkling_fast::impl {
                 e1 = api.graph_end(arenas[1].st);   // device 1 is current: the cut switched to it
             } else {
                 void * x = api.graph_end(st);       // the device-0 capture is still open: close it (device 0 is current)
-                if (x) api.graph_free(x);
+                if (x) graph_free_(x);
             }
             if (!okc || !cap1 || !e1 || !cap_exec0) {
-                if (e1) api.graph_free(e1);
-                if (cap_exec0) api.graph_free(cap_exec0);
+                if (e1) graph_free_(e1);
+                if (cap_exec0) graph_free_(cap_exec0);
                 cap_exec0 = nullptr;
                 return split_fallback(Tc, n_out);
             }
@@ -6786,13 +7133,13 @@ struct llama_inkling_fast::impl {
         }
         if (!set_view(0)) return split_fail("view 0", __LINE__);
         tok_wait(0, st);
-        if (api.graph_launch(graphs0[key], st) != 0) return split_fail("graph launch G0", __LINE__);
+        if (graph_launch_(0, graphs0[key], st) != 0) return split_fail("graph launch G0", __LINE__);
         tok_record(0, st);
         if (!api.ev_record(ev_xfer, st)) return split_fail("event record", __LINE__);
         if (!set_view(1)) return split_fail("view 1", __LINE__);
         if (!api.ev_wait(ev_xfer, arenas[1].st)) return split_fail("event wait", __LINE__);
         tok_wait(1, arenas[1].st);
-        if (api.graph_launch(graphs1[key], arenas[1].st) != 0) return split_fail("graph launch G1", __LINE__);
+        if (graph_launch_(1, graphs1[key], arenas[1].st) != 0) return split_fail("graph launch G1", __LINE__);
         tok_record(1, arenas[1].st);
         return true;   // the view stays on device 1 for the outputs' copies
     }
@@ -6828,10 +7175,10 @@ struct llama_inkling_fast::impl {
     // device 1's launches of one steady-state batch (the same calls as the serial path below); runs on the worker
     int tp2_dev1_launch(const Tp2Job & j) {
         if (!api.rt_set_device || api.rt_set_device(j.ord) != 0) return -1;
-        if (!j.execs) return api.graph_launch(j.exec1, j.s1);
+        if (!j.execs) return graph_launch_(1, j.exec1, j.s1, false);
         const bool okf = api.tp_seq_bump(j.base, 128u, j.s1) == 0 && api.ev_record(j.evf, j.s1) &&
-                         api.ev_wait(j.evf, j.side) && api.graph_launch(j.execs, j.side) == 0;
-        int r = okf ? api.graph_launch(j.exec1, j.s1) : -1;
+                         api.ev_wait(j.evf, j.side) && graph_launch_(1, j.execs, j.side, false) == 0;
+        int r = okf ? graph_launch_(1, j.exec1, j.s1, false) : -1;
         if (r == 0 && (!api.ev_record(j.evj, j.side) || !api.ev_wait(j.evj, j.s1))) r = -1;
         return r;
     }
@@ -6887,12 +7234,13 @@ struct llama_inkling_fast::impl {
         if (!set_view(0)) { IKF_FALSE_AT(); return false; }
         tp2_par_post(j);
         tp2_t_l1 = std::chrono::steady_clock::now();
-        const bool okg = api.graph_launch(graphs.find(key)->second, st) == 0;
+        const bool okg = graph_launch_(0, graphs.find(key)->second, st, false) == 0;
         const int r1 = tp2_par_wait();
         if (r1 != 0) { IKF_FALSE_AT(); return false; }
         return okg;
     }
     bool run_graphed(int Tc, int n_out) {
+        pm4.tick();
         static const int runner_mode = [] { const char * e = std::getenv("IKF_RUNNER"); return e ? std::atoi(e) : 0; }();
         if (runner_mode == 2 && !rd_on) return run_segmented(Tc, n_out);
         if (runner_mode == 1 && !rd_on && api.rec_begin && api.prog_launch) {
@@ -6957,8 +7305,8 @@ struct llama_inkling_fast::impl {
                 }
                 if (!set_view(0)) { IKF_FALSE_AT(); return false; }
                 if (!ok1 || !exec1) {
-                    if (exec1) api.graph_free(exec1);
-                    if (execs) api.graph_free(execs);
+                    if (exec1) graph_free_(exec1);
+                    if (execs) graph_free_(execs);
                     LLAMA_LOG_ERROR("%s: IKF_TP=2: device-1 graph capture failed (T=%d, outputs=%d)\n", __func__, Tc, n_out);
                     { IKF_FALSE_AT(); return false; }
                 }
@@ -6968,14 +7316,15 @@ struct llama_inkling_fast::impl {
             if (!set_view(1)) { IKF_FALSE_AT(); return false; }
             int r1 = 0;
             const auto tl0 = std::chrono::steady_clock::now();
+            pm4.span_begin(tl0);
             auto gs = graphs1s.find(key);
             if (gs != graphs1s.end()) {   // bump, fork the agents, device 1's graph, join
                 const bool okf = api.tp_seq_bump(tp2_base[1], 128u, st) == 0 && api.ev_record(tp2_evf1, st) &&
-                                 api.ev_wait(tp2_evf1, tp2_side1) && api.graph_launch(gs->second, tp2_side1) == 0;
-                r1 = okf ? api.graph_launch(g1->second, st) : -1;
+                                 api.ev_wait(tp2_evf1, tp2_side1) && graph_launch_(1, gs->second, tp2_side1, false) == 0;
+                r1 = okf ? graph_launch_(1, g1->second, st, false) : -1;
                 if (r1 == 0 && (!api.ev_record(tp2_evj1, tp2_side1) || !api.ev_wait(tp2_evj1, st))) r1 = -1;
             } else {
-                r1 = api.graph_launch(g1->second, st);
+                r1 = graph_launch_(1, g1->second, st);
             }
             {   // host time of device 1's launches (bump + fork + side graph + graph + join): a stall here holds device 0
                 const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tl0).count();
@@ -6986,6 +7335,7 @@ struct llama_inkling_fast::impl {
         }
         auto it = graphs.find(key);
         const auto tc0 = std::chrono::steady_clock::now();
+        if (tp2) pm4.span_end(tc0);   // IKF_PM4_LOG: device-1 launch start to device-0 launch start
         if (tp2) {   // host gap between device 1's launch and the start of device 0's capture / launch
             const double ms = std::chrono::duration<double, std::milli>(tc0 - tp2_t_l1).count();
             if (ms > 20.0) LLAMA_LOG_WARN("%s: IKF_TP=2: %.1f ms between device-1 launch and device-0 (T=%d)\n", __func__, ms, Tc);
@@ -6997,7 +7347,7 @@ struct llama_inkling_fast::impl {
             const bool okc = body(Tc, n_out, true);
             void * exec = api.graph_end(st);
             if (!okc) {
-                if (exec) api.graph_free(exec);
+                if (exec) graph_free_(exec);
                 LLAMA_LOG_ERROR("%s: graph capture failed (T=%d, outputs=%d)\n", __func__, Tc, n_out);
                 { IKF_FALSE_AT(); return false; }
             }
@@ -7016,7 +7366,7 @@ struct llama_inkling_fast::impl {
             return body(Tc, n_out, true);
         }
         const auto tg0 = std::chrono::steady_clock::now();
-        const bool okg = api.graph_launch(it->second, st) == 0;
+        const bool okg = graph_launch_(0, it->second, st) == 0;
         if (tp2) {
             const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tg0).count();
             if (ms > 20.0) LLAMA_LOG_WARN("%s: IKF_TP=2: device-0 launch took %.1f ms on the host (T=%d)\n", __func__, ms, Tc);
@@ -7780,6 +8130,7 @@ struct llama_inkling_fast::impl {
         if (pipe_pend) {
             const int hp = (pos - 1) & 1;   // the committed step (pos - 1)
             if (api.ev_sync(ev_ids[hp]) != 0) { IKF_FALSE_AT(); return false; }
+            pm4.poll();
             const int32_t prev = ids_ring[(size_t) hp * IKF_MAX_CHUNK];
             if (prev == x) {
                 fed = true;
@@ -11433,6 +11784,12 @@ std::unique_ptr<llama_inkling_fast> llama_inkling_fast::create(const llama_model
         }
     }
 
+    // IKF_PM4=1 (default off): libikpm4 init for each device the engine runs on (arena ordinals)
+    {
+        const int pm4_ords[2] = { s.arenas[0].ord, s.arenas.size() > 1 ? s.arenas[1].ord : 0 };
+        s.pm4.setup(pm4_ords, (int) s.arenas.size());
+    }
+
     // IKF_HEAD_SCREEN=1 (default off): exact screened greedy head (ik-screen.cu), after the gpu_argmax / pipe decisions
     s.screen_setup();
 
@@ -11744,7 +12101,9 @@ bool llama_inkling_fast::sync() {
     if (p->ids_n <= 0) {
         return true;
     }
-    return p->api.ev_sync(p->ev_ids[p->ids_half]) == 0;
+    const bool ok_sync = p->api.ev_sync(p->ev_ids[p->ids_half]) == 0;
+    p->pm4.poll();   // IKF_PM4: pending recordings of finished batches
+    return ok_sync;
 }
 
 bool llama_inkling_fast::argmax_row(int64_t row, int32_t * id) {
