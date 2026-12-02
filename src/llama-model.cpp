@@ -4469,7 +4469,11 @@ bool llama_model_release_tensor_buffer(const llama_model & model, const ggml_ten
         const char * what = dense ? "dense" : "expert";
         ggml_context * ctx = ctx_ptr.get();
         for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
-            const bool name_ok = dense ? llama_dense_tensor_name(ggml_get_name(t)) : llama_exps_tensor_name(ggml_get_name(t));
+            // the per-tensor scales of the expert weights (upstream ".scale"/".input_scale", created next to their weight
+            // in the same buffer) go with them: once the engine owns the experts, neither is read by the graph
+            static const std::regex re_exps_scale(R"(^blk\.[0-9]+\.ffn_(gate_up|down)_exps\.(scale|input_scale)$)");
+            const bool name_ok = dense ? llama_dense_tensor_name(ggml_get_name(t)) :
+                (llama_exps_tensor_name(ggml_get_name(t)) || std::regex_match(ggml_get_name(t), re_exps_scale));
             if (!name_ok) {
                 LLAMA_LOG_WARN("%s: refusing to release %s: tensor %s is not %s %s tensor\n", __func__,
                         ggml_backend_buffer_name(target), ggml_get_name(t), dense ? "a" : "an", what);

@@ -1614,6 +1614,16 @@ bool ggml_needs_scale(enum ggml_type type) {
     }
 }
 
+// fork: NVFP4 radiance weights carry their per-tensor scale2 folded into the packed blob at load, so the graph
+// passes no weight scale for them (src/llama-model.cpp create_tensor). Exempt them from the upstream scale requirement.
+static bool ggml_weight_needs_scale(const struct ggml_tensor * w) {
+    if (!ggml_needs_scale(w->type)) {
+        return false;
+    }
+    const struct ggml_tensor * base = w->view_src ? w->view_src : w;
+    return ((w->flags | base->flags) & GGML_TENSOR_FLAG_NVFP4_RADIANCE) == 0;
+}
+
 const char * ggml_op_name(enum ggml_op op) {
     return GGML_OP_NAME[op];
 }
@@ -3852,7 +3862,7 @@ struct ggml_tensor * ggml_mul_mat(
         struct ggml_context * ctx,
         struct ggml_tensor  * a,
         struct ggml_tensor  * b) {
-    if (ggml_needs_scale(a->type)) {
+    if (ggml_weight_needs_scale(a)) {
         GGML_LOG_ERROR("%s: tensor type %s requires a weight scale; use ggml_mul_mat_ext instead\n",
                 __func__, ggml_type_name(a->type));
         GGML_ABORT("fatal error");
@@ -3869,7 +3879,7 @@ struct ggml_tensor * ggml_mul_mat_ext(
         struct ggml_tensor  * scale_activations) {
     GGML_ASSERT(ggml_can_mul_mat(a, b));
     GGML_ASSERT(!ggml_is_transposed(a));
-    GGML_ASSERT(!ggml_needs_scale(a->type) || scale_weight != NULL);
+    GGML_ASSERT(!ggml_weight_needs_scale(a) || scale_weight != NULL);
     if (ggml_needs_scale(b->type)) {
         GGML_LOG_ERROR("%s: scaled tensor type %s currently cannot be used as the activation tensor\n",
                 __func__, ggml_type_name(b->type));
@@ -3968,7 +3978,7 @@ struct ggml_tensor * ggml_mul_mat_id(
         struct ggml_tensor  * as,
         struct ggml_tensor  * b,
         struct ggml_tensor  * ids) {
-    if (ggml_needs_scale(as->type)) {
+    if (ggml_weight_needs_scale(as)) {
         GGML_LOG_ERROR("%s: tensor type %s requires a weight scale; use ggml_mul_mat_id_ext instead\n",
                 __func__, ggml_type_name(as->type));
         GGML_ABORT("fatal error");
@@ -3991,7 +4001,7 @@ struct ggml_tensor * ggml_mul_mat_id_ext(
                 __func__, ggml_type_name(b->type));
         GGML_ABORT("fatal error");
     }
-    GGML_ASSERT(!ggml_needs_scale(as->type) || scale_weight != NULL);
+    GGML_ASSERT(!ggml_weight_needs_scale(as) || scale_weight != NULL);
     GGML_ASSERT(scale_weight == NULL || scale_weight->type == GGML_TYPE_F32);
     GGML_ASSERT(scale_activations == NULL || scale_activations->type == GGML_TYPE_F32);
 
