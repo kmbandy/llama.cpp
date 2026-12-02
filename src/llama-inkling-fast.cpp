@@ -3285,6 +3285,17 @@ struct llama_inkling_fast::impl {
     void * hs_W1 = nullptr;        // device 1: slice 1 (ML8 layout, V - V0 rows)
     void * hs_rec = nullptr;       // device 0 fine-grained: [IKF_HS_MAXR] {value, id, stamp, pad}
     unsigned int * hs_err = nullptr;   // device 0: merge timeouts
+    // IKF_HEAD_SPLIT_UNCHAINED=1 (default off, needs IKF_HEAD_SPLIT): greedy graphed verify batches of TP2 also run the split
+    // head (one batch at a time, hs_now). Then LOG holds device 0's slice only until hs_fix_full() rebuilds it (materialize,
+    // gumbel / reject rows). Device 0's ML8 head keeps every row (hs_setup permutes its layout), so the rebuild is exact.
+    bool hs_unch = false;
+    bool hs_pend = false;              // LOG rows [0, hs_pend_n) hold slice 0 only; hs_sx holds their normed hidden rows
+    int hs_pend_n = 0;
+    float * hs_sx = nullptr;           // device 0: normed hidden rows of the pending batch [IKF_MS_T][D]
+    bool hs_mrg = false;               // the ids of the last batch came from a split merge (argmax_row checks hs_err)
+    unsigned int hs_err_seen = 0;      // merge timeouts already reported
+    bool hs_bad = false;               // the last split batch had a merge timeout: its ids are not used (read once per batch)
+    bool hs_read = false;              // the logits of the last batch were read (sampling / llama_get_logits): next batch full head
     bool tp2_graph = true;                           // IKF_TP2_GRAPH (default 1): one graph per card per batch
     bool tp2_stream = true;                          // IKF_TP_STREAM=1|2: the MoE streams its partial (no separate encode / push)
     int tp2_stream_mode = 0;                         // 1: device 1 pushes from the MoE; 2: device 1's push agent on a side stream
@@ -6377,6 +6388,12 @@ struct llama_inkling_fast::impl {
             LLAMA_LOG_ERROR("IKF_HEAD_SPLIT: device-0 rewrite failed\n");
             return false;
         }
+        const char * eu = std::getenv("IKF_HEAD_SPLIT_UNCHAINED");
+        if (eu && std::atoi(eu) == 1) {
+            hs_sx = (float *) dalloc_on(0, sizeof(float) * (size_t) IKF_MS_T * (size_t) D);
+            hs_unch = hs_sx != nullptr;
+            if (!hs_unch) LLAMA_LOG_WARN("IKF_HEAD_SPLIT_UNCHAINED: scratch allocation failed: off\n");
+        }
         hs_off1 = off1; hs_W1 = w1; hs_rec = rec; hs_err = err; hs_V0 = v0; hs_ready = true;
         LLAMA_LOG_WARN("IKF_HEAD_SPLIT: head rows [0, %d) on device 0, [%d, %d) on device 1 (%.1f MiB), greedy chain rounds\n",
                        v0, v0, (int) V, (double) (tot - off1) / 1048576.0);
@@ -7400,15 +7417,39 @@ struct llama_inkling_fast::impl {
             }
             static const bool gc_env = [] { const char * e = std::getenv("IKF_GRAPH_CHECK"); return e && std::atoi(e) == 1; }();
             const bool gc_here = gc_env && Tc > IKF_GRAPH_T_MAX;
-            if (!(gc_here ? gc_check(Tc, n_out) : run_graphed(Tc, n_out))) return two_card ? split_fail("graph batch", __LINE__) : false;
+            // IKF_HEAD_SPLIT_UNCHAINED: a greedy graphed TP2 batch whose rows are all outputs, in order, runs the split head of
+            // the chain rounds (device 1 slice + push inside the graph, device 0 slice + merge below). Other batches: full head.
+            bool rel_id = n_out == Tc;
+            for (int g = 0; rel_id && g < n_out; ++g) rel_id = rel[g] == g;
+            // a batch whose predecessor's logits were read (sampled requests) keeps the full head: no rebuild cost for them
+            const bool hs_u = hs_unch && hs_ready && tp2 && gpu_argmax && Tc > 1 && n_out > 0 && rel_id && !gc_here && !pipe_on &&
+                              !hs_read;
+            hs_read = false;
+            hs_now = hs_u;
+            const bool ran_g = gc_here ? gc_check(Tc, n_out) : run_graphed(Tc, n_out);
+            hs_now = false;
+            if (!ran_g) return two_card ? split_fail("graph batch", __LINE__) : false;
+            if (!hs_u) hs_pend = false;   // LOG is written in full by this batch
             if (gpu_argmax && n_out > 0) {
                 // greedy ids of these rows: async D2H behind the batch, no sync. The logits are not copied here: they
                 // are copied when llama_get_logits* asks (materialize), or when the next batch needs LOG.
                 const int64_t off = row0 - dec_row0;
                 const bool scr = scr_eligible((int) n_out);   // the head of this graph was the screen (IDS, not LOG)
                 if (scr && !scr_after_head((int) off, (int) n_out)) return split_fail("screen rows", __LINE__);
+                hs_mrg = hs_u;
+                hs_bad = false;
+                if (hs_u) {
+                    // the merge always runs (device 1 pushed its rows; its stamps must be consumed), even without ids below.
+                    // The normed rows are kept for hs_fix_full (LOG holds slice 0 only until then).
+                    if (!api.hs_merge(LOG, V, hs_V0, (int) n_out, hs_rec, IDS, hs_err, arenas[0].st) ||
+                            api.memcpy(hs_sx, HX, (size_t) n_out * D * sizeof(float), 2, arenas[0].st) != 0) {
+                        return split_fail("head merge", __LINE__);
+                    }
+                    hs_pend = true;
+                    hs_pend_n = (int) n_out;
+                }
                 if (ids_ok && off >= 0 && off + n_out <= IKF_MAX_CHUNK) {
-                    if (!scr && !api.argmax_rows(LOG, n_out, (int) n_vocab, IDS, nullptr, st)) return split_fail("argmax", __LINE__);
+                    if (!scr && !hs_u && !api.argmax_rows(LOG, n_out, (int) n_vocab, IDS, nullptr, st)) return split_fail("argmax", __LINE__);
                     if (api.memcpy(ids_ring + off, IDS, (size_t) n_out * sizeof(int32_t), 3, st) != 0) return split_fail("ids copy", __LINE__);
                     if (!api.ev_record(ev_ids[0], st)) return split_fail("ids event", __LINE__);
                     ids_half = 0;
@@ -7439,6 +7480,9 @@ struct llama_inkling_fast::impl {
             }
         } else {
             // eager head groups: greedy ids per group on device; one group's logits stay on device (lazy) as well
+            hs_mrg = false;     // the split head is graphed batches only (IKF_HEAD_SPLIT_UNCHAINED)
+            hs_bad = false;
+            hs_pend = false;    // LOG is written in full by the groups below
             const int64_t off = row0 - dec_row0;
             const bool ids_here = gpu_argmax && ids_ok && n_out > 0 && off >= 0 && off + n_out <= IKF_MAX_CHUNK;
             const bool lazy_here = ids_here && n_out <= IKF_HEAD_GROUP && !two_card;
@@ -7673,8 +7717,18 @@ struct llama_inkling_fast::impl {
     // ---- IKF_GPU_ARGMAX / IKF_PIPE ----
 
     // Copies the held logit rows (lazy_src) to the caller's buffer on request. Synchronous (kind 1) on the stream.
+    // IKF_HEAD_SPLIT_UNCHAINED: rebuilds the full LOG of the pending split batch (device 0, all head rows) from hs_sx
+    bool hs_fix_full() {
+        hs_read = true;   // a sampler reads LOG: the next batch skips the split (its full head would be computed twice)
+        if (!hs_pend) return true;
+        if (!set_view(0) || !head_exact(hs_sx, hs_pend_n, LOG)) return false;
+        hs_pend = false;
+        return true;
+    }
+
     bool materialize() {
         if (!lazy_on) return true;
+        if (!hs_fix_full()) return false;
         if (!screen_ensure_lazy()) return false;
         lazy_on = false;
         return api.memcpy(lazy_dst, lazy_src, (size_t) lazy_n * V * sizeof(float), 1, st) == 0;
@@ -11498,6 +11552,8 @@ void llama_inkling_fast::begin_decode() {
     p->lazy_on = false;   // the previous call's logits are not readable any more
     p->dev_rows_valid = false;
     p->ids_n   = 0;
+    p->hs_mrg  = false;
+    p->hs_bad  = false;
 }
 
 // WP_SAMPLE_GPU_GUMBEL: sampled ids of the held logit rows rows[k] (output rows), at temperature 1/inv_t[k]
@@ -11572,6 +11628,7 @@ bool llama_inkling_fast::gumbel_rows(const int64_t * rows, int n, const float * 
         st.reason = GUM_NOT_GPU_ARGMAX;
         return false;
     }
+    if (!s.hs_fix_full()) { IKF_FALSE_AT(); return false; }   // IKF_HEAD_SPLIT_UNCHAINED: sampling reads the full LOG
     if (!s.dev_rows_valid) {
         st.reason = GUM_NOT_DEV_VALID;
         return false;
@@ -11632,6 +11689,7 @@ bool llama_inkling_fast::reject_rows(const int64_t * rows, int n, const float * 
         st.reason = GUM_NOT_GPU_ARGMAX;
         return false;
     }
+    if (!s.hs_fix_full()) { IKF_FALSE_AT(); return false; }   // IKF_HEAD_SPLIT_UNCHAINED: sampling reads the full LOG
     if (!s.dev_rows_valid) {
         st.reason = GUM_NOT_DEV_VALID;
         return false;
@@ -11698,6 +11756,14 @@ bool llama_inkling_fast::argmax_row(int64_t row, int32_t * id) {
     if (s.api.ev_sync(s.ev_ids[s.ids_half]) != 0) {
         { IKF_FALSE_AT(); return false; }
     }
+    if (s.hs_mrg) {   // IKF_HEAD_SPLIT_UNCHAINED: read the merge timeout count once per batch; a timeout -> the caller reads logits
+        unsigned int e = 0;
+        if (s.api.memcpy(&e, s.hs_err, sizeof e, 1, s.arenas[0].st) != 0) { IKF_FALSE_AT(); return false; }
+        s.hs_mrg = false;
+        s.hs_bad = e != s.hs_err_seen;
+        s.hs_err_seen = e;
+    }
+    if (s.hs_bad) return false;
     if (s.scr_on && !s.screen_resolve((int) (row - s.ids_row0))) {
         { IKF_FALSE_AT(); return false; }
     }
