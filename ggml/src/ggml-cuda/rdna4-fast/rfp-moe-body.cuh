@@ -504,6 +504,10 @@ __device__ __forceinline__ void rw_moe_fused_body(const rfp_moe_desc & d) {
 // (b) gate/up stores its output already split to bf16 hi/lo B fragments (rw_hf), so down tiles do no split and read
 //     the same 32 B per lane as the hi/lo values of V1 (bit-identical: the split is applied to the same f32 values).
 constexpr int RW_C2 = 4;                     // 16-K groups per pipelined chunk; NG (= K/16) is a multiple of 2 * RW_C2
+// Chunk size per format: NVFP4W needs C % 4 == 0. For the others C = 2 halves the A/B buffers of rw_tiles2 (fewer VGPRs);
+// the accumulation order is the same for any C (see rw_tiles2).
+constexpr int RW_C2_LO = 2;
+template <int ET> constexpr int rw_chunk_c = ET == RFP_E_NVFP4W ? RW_C2 : RW_C2_LO;
 
 template <int NT, int C = RW_C2>
 struct rw2_buf {
@@ -617,7 +621,7 @@ __device__ __forceinline__ void rw_gu_tile2(const rfp_moe_desc & d, int grp, int
         rw_f8 acc[2];
 #pragma unroll
         for (int i = 0; i < 8; i++) { acc[0][i] = 0.f; acc[1][i] = 0.f; }
-        rw_tiles2<ET, L, 2>(bl2, Nn, D, tl, lane, bfrag, acc, d.s16 != 0);
+        rw_tiles2<ET, L, 2, decltype(bfrag), rw_chunk_c<ET>>(bl2, Nn, D, tl, lane, bfrag, acc, d.s16 != 0);
         if (p_r >= 0) {
             const float wr = d.w[p_r];
             float hv[8];
@@ -711,7 +715,7 @@ __device__ __forceinline__ void rw_dn_tile2(const rfp_moe_desc & d, int grp, int
         rw_f8 acc[1];
 #pragma unroll
         for (int i = 0; i < 8; i++) acc[0][i] = 0.f;
-        rw_tiles2<ET, L, 1>(db, Nn, F, tl, lane, bfrag, acc, d.s16 != 0);
+        rw_tiles2<ET, L, 1, decltype(bfrag), rw_chunk_c<ET>>(db, Nn, F, tl, lane, bfrag, acc, d.s16 != 0);
         if (p_r >= 0) {
 #pragma unroll
             for (int i = 0; i < 8; i++) {
